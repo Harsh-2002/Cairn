@@ -71,7 +71,6 @@ jobs:
         cache-dependency-path: web/package-lock.json
     - run: npm ci --prefix web
     - run: npm run lint --prefix web
-    - run: npm run test:performance --prefix web
     - run: npm audit --prefix web --omit=dev --audit-level=moderate
     - run: npm audit --prefix web --audit-level=high
     - run: npm run build --prefix web
@@ -81,6 +80,25 @@ jobs:
         path: web/dist
         retention-days: 1
         if-no-files-found: error
+  web-regressions:
+    name: console browser regressions
+    if: ${{ inputs.profile == 'full' }}
+    needs:
+    - policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.revision }}
+        persist-credentials: false
+    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 26.13.0
+        cache: npm
+        cache-dependency-path: web/package-lock.json
+    - run: npm ci --prefix web
+    - run: npm run test:performance --prefix web
   storage-lab:
     name: storage laboratory safety and driver regressions
     needs:
@@ -1210,6 +1228,7 @@ jobs:
     - policy
     - docs
     - web-bundle
+    - web-regressions
     - storage-lab
     - reflink-filesystem
     - build
