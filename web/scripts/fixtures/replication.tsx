@@ -359,19 +359,24 @@ export async function runReplicationTests() {
       document.documentElement.scrollWidth <= window.innerWidth,
       "replication does not overflow the viewport",
     );
-    api.getBucketConfig = async () => ({
-      versioning: "Enabled",
-      ownership_mode: "BucketOwnerEnforced",
-      quota_bytes: null,
-      policy: null,
-      cors: null,
-      tagging: null,
-      lifecycle: null,
-      acl: null,
-      public_access_block: null,
-      encryption: null,
-      object_ttl: null,
-    });
+    let configReads = 0;
+    api.getBucketConfig = async () => {
+      configReads++;
+      return {
+        versioning: "Enabled",
+        ownership_mode: "BucketOwnerEnforced",
+        quota_bytes: null,
+        policy: null,
+        cors: null,
+        tagging: null,
+        lifecycle: null,
+        acl: null,
+        public_access_block: null,
+        encryption: null,
+        object_ttl: { enabled: true, max_ttl_secs: 30 * 86_400 },
+      };
+    };
+    api.setCompression = async () => null;
     api.getBucket = async () => {
       throw new Error("fixture compression unavailable");
     };
@@ -392,21 +397,6 @@ export async function runReplicationTests() {
         </MemoryRouter>,
       ),
     );
-    for (let i = 0; i < 100 && !host.querySelector('[aria-label="Settings sections"] button'); i++) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
-    }
-    const integrations = [
-      ...host.querySelectorAll<HTMLButtonElement>('[aria-label="Settings sections"] button'),
-    ].find((b) => b.textContent?.includes("Integrations"));
-    assert(integrations, "settings integrations section exists");
-    await act(async () => {
-      integrations.dispatchEvent(
-        new MouseEvent("mousedown", { bubbles: true, button: 0 }),
-      );
-      integrations.click();
-    });
     for (
       let i = 0;
       i < 100 && !host.textContent?.includes("Rule configuration is read-only");
@@ -416,7 +406,19 @@ export async function runReplicationTests() {
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
     }
-    const title = [...host.querySelectorAll("h3")].find((h) =>
+    const sections = [...host.querySelectorAll("section > h3")];
+    assert(
+      sections.map((heading) => heading.textContent).join(", ") ===
+        "General, Data protection, Access, Integrations",
+      "all four settings sections render in reading order without switching tabs",
+    );
+    const links = [...host.querySelectorAll<HTMLAnchorElement>('nav[aria-label="On this page"] a')];
+    assert(links.length === sections.length, "each section has a jump link");
+    for (const [index, link] of links.entries()) {
+      await act(async () => link.click());
+      assert(document.activeElement === sections[index], `jump focuses ${link.textContent}`);
+    }
+    const title = [...host.querySelectorAll("section h4")].find((h) =>
       h.textContent?.startsWith("Replication"),
     );
     const card = title?.closest('[data-slot="card"]');
@@ -437,6 +439,23 @@ export async function runReplicationTests() {
     const before = writes;
     await act(async () => save.click());
     assert(writes === before, "protected Settings sends no mutation");
+    const ttl = host.querySelector<HTMLInputElement>("#object-ttl-max");
+    assert(configReads === 1 && ttl?.value === "30", "TTL uses the loaded bucket configuration");
+
+    const quota = host.querySelector<HTMLInputElement>('input[placeholder="No limit"]');
+    const compressionCard = [...host.querySelectorAll("h4")]
+      .find((heading) => heading.textContent === "Compression")
+      ?.closest('[data-slot="card"]');
+    const compression = [...(compressionCard?.querySelectorAll("button") ?? [])]
+      .find((button) => button.textContent === "Save");
+    assert(quota && compression, "quota and compression editors are mounted together");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(quota, "5242880");
+      quota.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => compression.click());
+    assert(Number(configReads) === 2, "saving compression refreshes the configuration");
+    assert(quota.value === "5242880", "saving compression preserves the quota draft");
   } finally {
     await act(async () => root.unmount());
     host.remove();
