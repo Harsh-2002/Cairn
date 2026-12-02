@@ -33,13 +33,13 @@ export function BucketDetail() {
             </BreadcrumbLink>
           </BreadcrumbItem>
           <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbPage className="font-mono text-[13px]">{name}</BreadcrumbPage>
+          <BreadcrumbItem className="min-w-0">
+            <BreadcrumbPage className="wrap-anywhere font-mono text-[13px]">{name}</BreadcrumbPage>
           </BreadcrumbItem>
         </BreadcrumbList>
       </Breadcrumb>
 
-      <h1 className="mb-5 font-mono text-xl font-semibold tracking-tight">{name}</h1>
+      <h1 className="mb-5 wrap-anywhere font-mono text-xl font-semibold tracking-tight">{name}</h1>
 
       {/* These change the URL and page content, so they are links rather than ARIA tabs (which
           require an in-DOM tabpanel for every trigger). The active underline keeps the same visual

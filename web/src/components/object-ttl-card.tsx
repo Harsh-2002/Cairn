@@ -1,48 +1,36 @@
 // Per-bucket opt-in for the object TTL extension (`X-Amz-Meta-Object-Expires`). The setting only
 // enables interpretation of the header; an object uploaded without it never expires.
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/primitives/button";
 import { CardContent } from "@/components/primitives/card";
 import { Checkbox } from "@/components/primitives/checkbox";
 import { Input } from "@/components/primitives/input";
 import { Label } from "@/components/primitives/label";
-import { Skeleton } from "@/components/primitives/skeleton";
 import { FieldError } from "@/components/field-error";
 import { api, errorMessage } from "@/lib/api";
+import type { BucketConfigResp } from "@/lib/types";
 
 const DEFAULT_MAX_DAYS = 365;
 const MIN_DAYS = 1;
 const MAX_DAYS = 3_650;
 
-export function ObjectTtlCard({ bucket }: { bucket: string }) {
-  const [enabled, setEnabled] = useState(false);
-  const [maxDays, setMaxDays] = useState(String(DEFAULT_MAX_DAYS));
-  const [loading, setLoading] = useState(true);
+export function ObjectTtlCard({
+  bucket,
+  initialTtl,
+}: {
+  bucket: string;
+  initialTtl: BucketConfigResp["object_ttl"];
+}) {
+  const [enabled, setEnabled] = useState(initialTtl?.enabled === true);
+  const [maxDays, setMaxDays] = useState(() => String(
+    initialTtl?.max_ttl_secs
+      ? Math.max(1, Math.round(initialTtl.max_ttl_secs / 86_400))
+      : DEFAULT_MAX_DAYS,
+  ));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    api
-      .getBucketConfig(bucket)
-      .then((config) => {
-        if (!live) return;
-        const ttl = config.object_ttl;
-        setEnabled(ttl?.enabled === true);
-        if (ttl?.max_ttl_secs) {
-          setMaxDays(String(Math.max(1, Math.round(ttl.max_ttl_secs / 86_400))));
-        }
-      })
-      .catch((e) =>
-        live ? setErr(errorMessage(e, "Could not load object TTL")) : undefined,
-      )
-      .finally(() => live && setLoading(false));
-    return () => {
-      live = false;
-    };
-  }, [bucket]);
 
   async function save() {
     setErr(null);
@@ -67,14 +55,6 @@ export function ObjectTtlCard({ bucket }: { bucket: string }) {
     } finally {
       setBusy(false);
     }
-  }
-
-  if (loading) {
-    return (
-      <CardContent>
-        <Skeleton className="h-20 rounded-md" />
-      </CardContent>
-    );
   }
 
   return (
