@@ -2,6 +2,7 @@
   "policy": "always",
   "docs": "always",
   "web-bundle": "full",
+  "web-regressions": "full",
   "storage-lab": "full",
   "reflink-filesystem": "full",
   "build": "full",

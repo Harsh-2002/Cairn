@@ -77,7 +77,8 @@ case "${1:?CI task required}" in
     esac
     cargo nextest run --workspace "${EXTRA[@]}" --target "$TARGET"
     if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
-      cargo test --workspace --doc
+      # Match Nextest's target-specific build directory and compilation mode.
+      cargo test --workspace --doc --target "$TARGET"
     fi
     ;;
   fuzz-smoke)

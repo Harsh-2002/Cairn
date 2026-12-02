@@ -159,8 +159,10 @@ avoiding duplicate tests on identical source. Release dispatch still requires th
 it does not run the suite again. Release binaries and signed artifacts are built afresh and remain
 bound to the release commit under Section 31.6. PR test binaries are never promoted to releases.
 
-The console is installed, linted, audited and built once per full validation, then its bundle is
-shared with Rust build jobs. Assets are embedded in both debug and release binaries, so the shared
+The console is linted, audited and built once per full validation, then its bundle is shared with
+Rust build jobs. The mock-backed browser regressions run as a separate required job in parallel with
+bundle creation. GNU doctests use the same explicit target as Nextest to reuse compiled dependencies.
+Assets are embedded in both debug and release binaries, so the shared
 conformance binary runs without the build checkout or a runtime `web/dist` directory. Default
 conformance jobs share one server binary; distinct target,
 feature and coverage builds remain separate. Temporary binaries/bundles expire after one day and
