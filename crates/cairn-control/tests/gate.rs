@@ -4048,3 +4048,315 @@ async fn import_cancel_claim_resume_races_are_conditional_and_fenced() {
         .await
         .unwrap();
 }
+
+
+/// STO-17 regression: two concurrent target additions are read-modify-write CAS loops. The
+/// first CAS is paused while the second completes; releasing the first misses its stale witness,
+/// re-reads the new document, and preserves both targets.
+#[tokio::test]
+async fn concurrent_replication_target_adds_do_not_lose_an_update() {
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "repl-cas-adds").await;
+    let add = |dest: &'static str| {
+        let h_svc = h.svc.clone();
+        let principal = a.clone();
+        async move {
+            h_svc
+                .handle(
+                    &Method::POST,
+                    "/buckets/repl-cas-adds/replication/targets",
+                    &[],
+                    Some(&principal),
+                    Bytes::from(format!(
+                        r#"{{"endpoint":"https://peer.example.com:9000","region":"us-east-1","dest_bucket":"{dest}","access_key":"AK","secret":"peer-secret"}}"#
+                    )),
+                )
+                .await
+        }
+    };
+    h.meta.hang_next_bucket_config_cas();
+    let first = tokio::spawn(add("mirror-a"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.bucket_config_cas_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("first target CAS should reach the barrier");
+    let second = add("mirror-b").await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    h.meta.release_bucket_config_cas();
+    let first = first.await.unwrap();
+    assert_eq!(first.status, StatusCode::CREATED);
+    let listed = h
+        .svc
+        .handle(
+            &Method::GET,
+            "/buckets/repl-cas-adds/replication/targets",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    let targets = json(&listed)["targets"].as_array().unwrap().clone();
+    assert_eq!(targets.len(), 2, "both concurrent target adds must survive");
+    let dests: std::collections::HashSet<_> = targets
+        .iter()
+        .map(|t| t["dest_bucket"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(dests.contains("mirror-a") && dests.contains("mirror-b"));
+}
+
+/// STO-17 regression: a key rewrap advances the stored target document while a control add is
+/// between its read and CAS. The control CAS must miss, re-read, and preserve the rewrap change.
+#[tokio::test]
+async fn control_target_edit_cas_preserves_concurrent_rewrap_document() {
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "repl-cas-rewrap").await;
+    let seeded = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets/repl-cas-rewrap/replication/targets",
+            &[],
+            Some(&a),
+            Bytes::from_static(
+                br#"{"endpoint":"https://old.example.com:9000","region":"us-east-1","dest_bucket":"old","access_key":"AK","secret":"old-secret"}"#,
+            ),
+        )
+        .await;
+    assert_eq!(seeded.status, StatusCode::CREATED);
+
+    h.meta.hang_next_bucket_config_cas();
+    let principal = a.clone();
+    let svc = h.svc.clone();
+    let add_task = tokio::spawn(async move {
+        svc.handle(
+            &Method::POST,
+            "/buckets/repl-cas-rewrap/replication/targets",
+            &[],
+            Some(&principal),
+            Bytes::from_static(
+                br#"{"endpoint":"https://new.example.com:9000","region":"us-east-1","dest_bucket":"new","access_key":"AK","secret":"new-secret"}"#,
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.bucket_config_cas_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("control target CAS should reach the barrier");
+
+    // Simulate the raw rewrap CAS winning while control's CAS is paused: it replaces the stored
+    // document and marks the first target's region as re-sealed.
+    let bucket = BucketName::parse("repl-cas-rewrap").unwrap();
+    let original = h
+        .meta
+        .get_bucket_config(&bucket, cairn_types::bucket::ConfigAspect::ReplicationTargets)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&original.0).unwrap();
+    value[0]["region"] = serde_json::Value::String("rewrapped-by-active-key".to_owned());
+    let rewrapped = serde_json::to_string_pretty(&value).unwrap();
+    h.meta
+        .submit(Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: cairn_types::bucket::ConfigAspect::ReplicationTargets,
+            doc: Some(cairn_types::bucket::ConfigDoc(rewrapped)),
+        })
+        .await
+        .unwrap();
+
+    h.meta.release_bucket_config_cas();
+    let added = add_task.await.unwrap();
+    assert_eq!(added.status, StatusCode::CREATED);
+    let final_doc = h
+        .meta
+        .get_bucket_config(&bucket, cairn_types::bucket::ConfigAspect::ReplicationTargets)
+        .await
+        .unwrap()
+        .unwrap();
+    let final_value: serde_json::Value = serde_json::from_str(&final_doc.0).unwrap();
+    let targets = final_value.as_array().unwrap();
+    assert_eq!(targets.len(), 2, "the concurrent add must not clobber the rewrap");
+    assert_eq!(
+        targets[0]["region"], "rewrapped-by-active-key",
+        "the rewrap's document change must survive the control CAS retry"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|t| t["dest_bucket"].as_str() == Some("new"))
+    );
+}
+
+
+async fn seed_member(h: &Harness, id: &str) -> UserId {
+    let user_id = UserId(id.to_owned());
+    let ts = h.clock.now();
+    h.meta
+        .submit(Mutation::CreateUser(Box::new(UserRecord {
+            user: User {
+                id: user_id.clone(),
+                display_name: id.to_owned(),
+                access_key_id: format!("{id}-key"),
+                sigv4_access_key_id: None,
+                role: Role::Member,
+                is_active: true,
+                quota_bytes: None,
+                created_at: ts,
+                updated_at: ts,
+            },
+            bearer_secret_hash: "initial-hash".to_owned(),
+            sigv4_secret_ciphertext: None,
+            sigv4_secret_nonce: None,
+        })))
+        .await
+        .unwrap();
+    user_id
+}
+
+/// STO-18 regression: two concurrent credential rotations cannot both return a secret while one
+/// hash is silently lost. The first rotation is paused after load; the second wins; releasing the
+/// first misses the hash/updated_at CAS and returns 409, leaving the second secret authoritative.
+#[tokio::test]
+async fn concurrent_credential_rotations_keep_the_winning_hash_and_reject_the_loser() {
+    let h = harness().await;
+    let a = admin();
+    let id = "rot-race";
+    seed_member(&h, id).await;
+    h.meta.hang_next_user_rotate();
+    let svc = h.svc.clone();
+    let principal = a.clone();
+    let id_owned = id.to_owned();
+    let first = tokio::spawn(async move {
+        svc.handle(
+            &Method::POST,
+            &format!("/users/{id_owned}/rotate-credentials"),
+            &[],
+            Some(&principal),
+            Bytes::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.user_rotate_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("first rotation should reach the barrier");
+
+    let second = h
+        .svc
+        .handle(
+            &Method::POST,
+            &format!("/users/{id}/rotate-credentials"),
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::OK);
+    let second_secret = json(&second)["bearer_secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    h.meta.release_user_rotate();
+    let first = first.await.unwrap();
+    assert_eq!(
+        first.status,
+        StatusCode::CONFLICT,
+        "stale rotation must not return a secret that lost the hash race"
+    );
+    let creds = h
+        .meta
+        .user_by_bearer_key(&format!("{id}-key"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        creds.secret_hash,
+        cairn_auth::hash_bearer_secret(&second_secret),
+        "the winning rotation's returned secret must remain the stored credential"
+    );
+}
+
+/// STO-18 regression: deactivation during a paused rotation is preserved; the stale full-row
+/// update cannot resurrect the user or overwrite credentials.
+#[tokio::test]
+async fn deactivation_during_paused_rotation_stays_inactive_and_keeps_hash() {
+    let h = harness().await;
+    let a = admin();
+    let id = "rot-deactivate";
+    let user_id = seed_member(&h, id).await;
+    h.meta.hang_next_user_rotate();
+    let svc = h.svc.clone();
+    let principal = a.clone();
+    let id_owned = id.to_owned();
+    let rotate = tokio::spawn(async move {
+        svc.handle(
+            &Method::POST,
+            &format!("/users/{id_owned}/rotate-credentials"),
+            &[],
+            Some(&principal),
+            Bytes::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.user_rotate_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("rotation should reach the barrier");
+
+    let deactivate = h
+        .svc
+        .handle(
+            &Method::PATCH,
+            &format!("/users/{id}"),
+            &[],
+            Some(&a),
+            Bytes::from_static(br#"{"is_active":false}"#),
+        )
+        .await;
+    assert_eq!(deactivate.status, StatusCode::OK);
+    assert_eq!(json(&deactivate)["is_active"], false);
+
+    h.meta.release_user_rotate();
+    let rotate = rotate.await.unwrap();
+    assert_eq!(
+        rotate.status,
+        StatusCode::CONFLICT,
+        "the stale rotation must lose to the concurrent deactivation"
+    );
+    let user = h
+        .meta
+        .list_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| u.id == user_id)
+        .expect("user remains present");
+    assert!(!user.is_active, "deactivation must not be resurrected");
+    let creds = h
+        .meta
+        .user_by_bearer_key(&format!("{id}-key"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        creds.secret_hash, "initial-hash",
+        "the losing rotation must not overwrite the stored credential hash"
+    );
+}

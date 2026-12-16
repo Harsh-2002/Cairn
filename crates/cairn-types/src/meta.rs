@@ -397,6 +397,20 @@ pub enum Mutation {
         /// The document, or None to delete.
         doc: Option<ConfigDoc>,
     },
+    /// Compare-and-swap one bucket configuration aspect. Applies only when the stored document
+    /// exactly equals `expected` (`None` = absent); otherwise returns
+    /// [`crate::error::MetaError::PreconditionFailed`]. Used by control-plane read-modify-write
+    /// updates so a concurrent key rewrap or sibling edit is never clobbered (STO-17).
+    SetBucketConfigCas {
+        /// The bucket.
+        bucket: BucketName,
+        /// Which aspect.
+        aspect: ConfigAspect,
+        /// The document the caller read as its witness (`None` = expected absent).
+        expected: Option<ConfigDoc>,
+        /// The replacement document, or None to delete.
+        doc: Option<ConfigDoc>,
+    },
     /// Update the default retention of an already Object-Lock-enabled bucket.
     ///
     /// This specialized mutation deliberately repairs malformed/disabled legacy configuration
@@ -521,6 +535,36 @@ pub enum Mutation {
     UpdateUser(Box<UserRecord>),
     /// Deactivate a user.
     DeactivateUser(UserId),
+    /// Column-scoped user patch (role and/or active flag) conditional on the expected
+    /// `updated_at`. Never rewrites credentials, policy, or quota; a stale/concurrent edit
+    /// returns [`crate::error::MetaError::PreconditionFailed`] so the caller re-reads (STO-18).
+    PatchUser {
+        /// The user id.
+        user_id: UserId,
+        /// New role, if changing.
+        role: Option<crate::auth::Role>,
+        /// New active flag, if changing.
+        is_active: Option<bool>,
+        /// The update time to store.
+        updated_at: Timestamp,
+        /// The `updated_at` the caller read as its witness.
+        expected_updated_at: Timestamp,
+    },
+    /// Column-scoped Bearer secret hash rotation conditional on the expected `updated_at` and
+    /// stored secret hash. Leaves every other user column untouched and fails with
+    /// [`crate::error::MetaError::PreconditionFailed`] on a concurrent change (STO-18).
+    RotateUserCredentials {
+        /// The user id.
+        user_id: UserId,
+        /// The new Bearer secret hash.
+        secret_hash: String,
+        /// The update time to store.
+        updated_at: Timestamp,
+        /// The `updated_at` the caller read as its witness.
+        expected_updated_at: Timestamp,
+        /// The stored secret hash the caller read as its witness.
+        expected_secret_hash: String,
+    },
     /// Permanently delete a user and everything that lets them act: their record (which carries the
     /// identity policy column) and their session credentials. Removing the record evicts the
     /// authenticator's cached principal, so access is denied immediately. The user's usage accounting

@@ -321,6 +321,8 @@ impl CachedMetadataStore {
             mutation,
             Mutation::CreateUser(_)
                 | Mutation::UpdateUser(_)
+                | Mutation::PatchUser { .. }
+                | Mutation::RotateUserCredentials { .. }
                 | Mutation::DeactivateUser(_)
                 | Mutation::DeleteUser(_)
                 | Mutation::SetUserPolicy { .. }
@@ -433,7 +435,8 @@ impl CachedMetadataStore {
                 self.invalidate_bucket(&b.name);
             }
             Mutation::DeleteBucket(name) => self.invalidate_bucket(name),
-            Mutation::SetBucketConfig { bucket, aspect, .. } => {
+            Mutation::SetBucketConfig { bucket, aspect, .. }
+            | Mutation::SetBucketConfigCas { bucket, aspect, .. } => {
                 // The exact aspect is known; drop just it, and refresh the bucket row defensively
                 // (PublicAccessBlock-as-config never touches the row, but a stale row never hurts).
                 self.invalidate_bucket_aspect(bucket, *aspect);
@@ -464,6 +467,10 @@ impl CachedMetadataStore {
             }
             Mutation::DeactivateUser(id) | Mutation::DeleteUser(id) => {
                 self.invalidate_user_quota(id);
+            }
+            Mutation::PatchUser { user_id, .. }
+            | Mutation::RotateUserCredentials { user_id, .. } => {
+                self.invalidate_user_quota(user_id);
             }
 
             // --- mutations that never touch cached config reads: nothing to do here ---

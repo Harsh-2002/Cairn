@@ -427,6 +427,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_patch_rotation_and_bucket_config_cas_enforce_preconditions() {
+        use cairn_types::auth::Role;
+        use cairn_types::bucket::{ConfigAspect, ConfigDoc};
+        use cairn_types::meta::UserRecord;
+        use cairn_types::traits::MetadataStore;
+        use cairn_types::{
+            BucketName, MetaError, Mutation, MutationOutcome, Timestamp, User, UserId,
+        };
+        let store = super::open_in_memory().unwrap();
+        let user_id = UserId("u1".to_owned());
+        store
+            .submit(Mutation::CreateUser(Box::new(UserRecord {
+                user: User {
+                    id: user_id.clone(),
+                    display_name: "User One".to_owned(),
+                    access_key_id: "key-1".to_owned(),
+                    sigv4_access_key_id: None,
+                    role: Role::Member,
+                    is_active: true,
+                    quota_bytes: None,
+                    created_at: Timestamp(1),
+                    updated_at: Timestamp(10),
+                },
+                bearer_secret_hash: "initial-hash".to_owned(),
+                sigv4_secret_ciphertext: None,
+                sigv4_secret_nonce: None,
+            })))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .submit(Mutation::PatchUser {
+                    user_id: user_id.clone(),
+                    role: Some(Role::Administrator),
+                    is_active: Some(false),
+                    updated_at: Timestamp(20),
+                    expected_updated_at: Timestamp(10),
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+        let user = store
+            .list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|u| u.id == user_id)
+            .unwrap();
+        assert_eq!(user.role, Role::Administrator);
+        assert!(!user.is_active);
+        assert_eq!(user.updated_at, Timestamp(20));
+        // Stale patch/rotation preconditions fail and preserve the row.
+        assert!(matches!(
+            store
+                .submit(Mutation::PatchUser {
+                    user_id: user_id.clone(),
+                    role: Some(Role::Member),
+                    is_active: None,
+                    updated_at: Timestamp(30),
+                    expected_updated_at: Timestamp(10),
+                })
+                .await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        assert!(matches!(
+            store
+                .submit(Mutation::RotateUserCredentials {
+                    user_id: user_id.clone(),
+                    secret_hash: "stale-rotation".to_owned(),
+                    updated_at: Timestamp(30),
+                    expected_updated_at: Timestamp(20),
+                    expected_secret_hash: "wrong-hash".to_owned(),
+                })
+                .await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        assert!(matches!(
+            store
+                .submit(Mutation::RotateUserCredentials {
+                    user_id: user_id.clone(),
+                    secret_hash: "new-hash".to_owned(),
+                    updated_at: Timestamp(30),
+                    expected_updated_at: Timestamp(20),
+                    expected_secret_hash: "initial-hash".to_owned(),
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+        let creds = store
+            .user_by_bearer_key("key-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(creds.secret_hash, "new-hash");
+        // Column-scoped rotation did not reactivate the user.
+        assert!(
+            !store
+                .list_users()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|u| u.id == user_id)
+                .unwrap()
+                .is_active
+        );
+
+        let bucket = BucketName::parse("cas-bucket").unwrap();
+        assert!(matches!(
+            store
+                .submit(Mutation::SetBucketConfigCas {
+                    bucket: bucket.clone(),
+                    aspect: ConfigAspect::Policy,
+                    expected: None,
+                    doc: Some(ConfigDoc("v1".to_owned())),
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+        assert_eq!(
+            store
+                .get_bucket_config(&bucket, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("v1".to_owned()))
+        );
+        assert!(matches!(
+            store
+                .submit(Mutation::SetBucketConfigCas {
+                    bucket: bucket.clone(),
+                    aspect: ConfigAspect::Policy,
+                    expected: Some(ConfigDoc("stale".to_owned())),
+                    doc: Some(ConfigDoc("clobber".to_owned())),
+                })
+                .await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        assert_eq!(
+            store
+                .get_bucket_config(&bucket, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("v1".to_owned()))
+        );
+        assert!(matches!(
+            store
+                .submit(Mutation::SetBucketConfigCas {
+                    bucket: bucket.clone(),
+                    aspect: ConfigAspect::Policy,
+                    expected: Some(ConfigDoc("v1".to_owned())),
+                    doc: Some(ConfigDoc("v2".to_owned())),
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+        assert_eq!(
+            store
+                .get_bucket_config(&bucket, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("v2".to_owned()))
+        );
+    }
+
+    #[tokio::test]
     async fn import_job_transitions_are_cas_fenced_by_run_token() {
         use cairn_types::meta::{ImportJobRecord, ImportState};
         use cairn_types::traits::MetadataStore;

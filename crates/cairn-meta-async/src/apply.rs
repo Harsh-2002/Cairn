@@ -915,6 +915,61 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             }
             Ok(MutationOutcome::Ack)
         }
+        Mutation::SetBucketConfigCas {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(aspect);
+            let current = query_one(
+                driver,
+                "SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                vec![
+                    Value::Text(bucket.as_str().to_owned()),
+                    Value::Text(aspect_s.to_owned()),
+                ],
+            )
+            .await?
+            .and_then(|row| row.get_opt_text(0));
+            let matches = match (&expected, &current) {
+                (None, None) => true,
+                (Some(expected), Some(current)) => expected.0 == *current,
+                _ => false,
+            };
+            if !matches {
+                return Err(MetaError::PreconditionFailed);
+            }
+            match doc {
+                Some(d) => {
+                    driver
+                        .execute(
+                            "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                                Value::Text(d.0),
+                            ],
+                        )
+                        .await?;
+                }
+                None => {
+                    driver
+                        .execute(
+                            "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            Ok(MutationOutcome::Ack)
+        }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
             default_retention,
@@ -1337,6 +1392,89 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     vec![Value::Text(id.0)],
                 )
                 .await?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::PatchUser {
+            user_id,
+            role,
+            is_active,
+            updated_at,
+            expected_updated_at,
+        } => {
+            let rows = match (role, is_active) {
+                (Some(role), Some(active)) => {
+                    driver
+                        .execute(
+                            "UPDATE users SET role=?1, is_active=?2, updated_at=?3
+                             WHERE id=?4 AND updated_at=?5",
+                            vec![
+                                Value::Text(model::role_str(role).to_owned()),
+                                Value::Int(i64::from(active)),
+                                Value::Int(updated_at.0),
+                                Value::Text(user_id.0.clone()),
+                                Value::Int(expected_updated_at.0),
+                            ],
+                        )
+                        .await?
+                }
+                (Some(role), None) => {
+                    driver
+                        .execute(
+                            "UPDATE users SET role=?1, updated_at=?2
+                             WHERE id=?3 AND updated_at=?4",
+                            vec![
+                                Value::Text(model::role_str(role).to_owned()),
+                                Value::Int(updated_at.0),
+                                Value::Text(user_id.0.clone()),
+                                Value::Int(expected_updated_at.0),
+                            ],
+                        )
+                        .await?
+                }
+                (None, Some(active)) => {
+                    driver
+                        .execute(
+                            "UPDATE users SET is_active=?1, updated_at=?2
+                             WHERE id=?3 AND updated_at=?4",
+                            vec![
+                                Value::Int(i64::from(active)),
+                                Value::Int(updated_at.0),
+                                Value::Text(user_id.0.clone()),
+                                Value::Int(expected_updated_at.0),
+                            ],
+                        )
+                        .await?
+                }
+                (None, None) => return Err(MetaError::PreconditionFailed),
+            };
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RotateUserCredentials {
+            user_id,
+            secret_hash,
+            updated_at,
+            expected_updated_at,
+            expected_secret_hash,
+        } => {
+            let rows = driver
+                .execute(
+                    "UPDATE users SET secret_hash=?1, updated_at=?2
+                     WHERE id=?3 AND updated_at=?4 AND secret_hash=?5",
+                    vec![
+                        Value::Text(secret_hash),
+                        Value::Int(updated_at.0),
+                        Value::Text(user_id.0.clone()),
+                        Value::Int(expected_updated_at.0),
+                        Value::Text(expected_secret_hash),
+                    ],
+                )
+                .await?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeleteUser(id) => {

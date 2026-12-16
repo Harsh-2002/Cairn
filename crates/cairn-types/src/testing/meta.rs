@@ -495,6 +495,14 @@ pub struct InMemoryMetadataStore {
     import_cancel_release: AtomicBool,
     import_cancel_waker: Mutex<Option<std::task::Waker>>,
     get_multipart_calls: AtomicU64,
+    hang_next_bucket_config_cas: AtomicBool,
+    bucket_config_cas_hanging: AtomicBool,
+    bucket_config_cas_release: AtomicBool,
+    bucket_config_cas_waker: Mutex<Option<std::task::Waker>>,
+    hang_next_user_rotate: AtomicBool,
+    user_rotate_hanging: AtomicBool,
+    user_rotate_release: AtomicBool,
+    user_rotate_waker: Mutex<Option<std::task::Waker>>,
 }
 
 impl std::fmt::Debug for InMemoryMetadataStore {
@@ -588,6 +596,54 @@ impl InMemoryMetadataStore {
         self.multipart_claim_admit_release
             .store(true, Ordering::Release);
         if let Some(waker) = self.multipart_claim_admit_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Hold the next bucket-config CAS before it is applied, to interleave a concurrent edit or
+    /// key rewrap between the control plane's read and CAS.
+    pub fn hang_next_bucket_config_cas(&self) {
+        self.bucket_config_cas_hanging
+            .store(false, Ordering::Release);
+        self.bucket_config_cas_release
+            .store(false, Ordering::Release);
+        self.hang_next_bucket_config_cas
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the injected bucket-config CAS reached the pre-apply barrier.
+    #[must_use]
+    pub fn bucket_config_cas_is_hanging(&self) -> bool {
+        self.bucket_config_cas_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a bucket-config CAS held by [`Self::hang_next_bucket_config_cas`].
+    pub fn release_bucket_config_cas(&self) {
+        self.bucket_config_cas_release
+            .store(true, Ordering::Release);
+        if let Some(waker) = self.bucket_config_cas_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Hold the next `RotateUserCredentials` before it is applied, to interleave a concurrent
+    /// deactivation or second rotation after the control plane's read.
+    pub fn hang_next_user_rotate(&self) {
+        self.user_rotate_hanging.store(false, Ordering::Release);
+        self.user_rotate_release.store(false, Ordering::Release);
+        self.hang_next_user_rotate.store(true, Ordering::Release);
+    }
+
+    /// Whether the injected credential rotation reached the pre-apply barrier.
+    #[must_use]
+    pub fn user_rotate_is_hanging(&self) -> bool {
+        self.user_rotate_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a credential rotation held by [`Self::hang_next_user_rotate`].
+    pub fn release_user_rotate(&self) {
+        self.user_rotate_release.store(true, Ordering::Release);
+        if let Some(waker) = self.user_rotate_waker.lock().unwrap().take() {
             waker.wake();
         }
     }
@@ -1015,6 +1071,43 @@ impl MetadataStore for InMemoryMetadataStore {
                 }
                 *self.multipart_claim_admit_waker.lock().unwrap() = Some(cx.waker().clone());
                 if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(&mutation, Mutation::RotateUserCredentials { .. })
+            && self.hang_next_user_rotate.swap(false, Ordering::AcqRel)
+        {
+            self.user_rotate_hanging.store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.user_rotate_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.user_rotate_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.user_rotate_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(&mutation, Mutation::SetBucketConfigCas { .. })
+            && self
+                .hang_next_bucket_config_cas
+                .swap(false, Ordering::AcqRel)
+        {
+            self.bucket_config_cas_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.bucket_config_cas_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.bucket_config_cas_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.bucket_config_cas_release.load(Ordering::Acquire) {
                     std::task::Poll::Ready(())
                 } else {
                     std::task::Poll::Pending
@@ -3154,6 +3247,34 @@ impl State {
                 }
                 Ok(MutationOutcome::Ack)
             }
+            Mutation::SetBucketConfigCas {
+                bucket,
+                aspect,
+                expected,
+                doc,
+            } => {
+                if aspect == ConfigAspect::ObjectLock {
+                    return Err(MetaError::InvalidBucketState);
+                }
+                let k = (bucket.as_str().to_owned(), aspect);
+                let matches = match (&expected, st.config.get(&k)) {
+                    (None, None) => true,
+                    (Some(expected), Some(current)) => expected.0 == current.0,
+                    _ => false,
+                };
+                if !matches {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                match doc {
+                    Some(d) => {
+                        st.config.insert(k, d);
+                    }
+                    None => {
+                        st.config.remove(&k);
+                    }
+                }
+                Ok(MutationOutcome::Ack)
+            }
             Mutation::UpdateObjectLockConfiguration {
                 bucket,
                 default_retention,
@@ -3510,6 +3631,47 @@ impl State {
                 if let Some(u) = st.users.get_mut(&id.to_string()) {
                     u.user.is_active = false;
                 }
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::PatchUser {
+                user_id,
+                role,
+                is_active,
+                updated_at,
+                expected_updated_at,
+            } => {
+                let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
+                    return Err(MetaError::PreconditionFailed);
+                };
+                if record.user.updated_at != expected_updated_at || (role.is_none() && is_active.is_none()) {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                if let Some(role) = role {
+                    record.user.role = role;
+                }
+                if let Some(active) = is_active {
+                    record.user.is_active = active;
+                }
+                record.user.updated_at = updated_at;
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::RotateUserCredentials {
+                user_id,
+                secret_hash,
+                updated_at,
+                expected_updated_at,
+                expected_secret_hash,
+            } => {
+                let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
+                    return Err(MetaError::PreconditionFailed);
+                };
+                if record.user.updated_at != expected_updated_at
+                    || record.bearer_secret_hash != expected_secret_hash
+                {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                record.bearer_secret_hash = secret_hash;
+                record.user.updated_at = updated_at;
                 Ok(MutationOutcome::Ack)
             }
             Mutation::DeleteUser(id) => {

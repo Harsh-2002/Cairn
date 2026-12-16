@@ -775,6 +775,45 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::SetBucketConfigCas {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(aspect);
+            let current: Option<String> = conn
+                .prepare_cached(
+                    "SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                )
+                .map_err(engine_err)?
+                .query_row(params![bucket.as_str(), aspect_s], |r| r.get(0))
+                .optional()
+                .map_err(engine_err)?;
+            let matches = match (&expected, &current) {
+                (None, None) => true,
+                (Some(expected), Some(current)) => expected.0 == *current,
+                _ => false,
+            };
+            if !matches {
+                return Err(MetaError::PreconditionFailed);
+            }
+            match doc {
+                Some(d) => conn.execute(
+                    "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                    params![bucket.as_str(), aspect_s, d.0],
+                ),
+                None => conn.execute(
+                    "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                    params![bucket.as_str(), aspect_s],
+                ),
+            }
+            .map_err(engine_err)?;
+            Ok(MutationOutcome::Ack)
+        }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
             default_retention,
@@ -1222,6 +1261,83 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         Mutation::DeactivateUser(id) => {
             conn.execute("UPDATE users SET is_active=0 WHERE id=?1", params![id.0])
                 .map_err(engine_err)?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::PatchUser {
+            user_id,
+            role,
+            is_active,
+            updated_at,
+            expected_updated_at,
+        } => {
+            let rows = match (role, is_active) {
+                (Some(role), Some(active)) => conn
+                    .execute(
+                        "UPDATE users SET role=?1, is_active=?2, updated_at=?3
+                         WHERE id=?4 AND updated_at=?5",
+                        params![
+                            model::role_str(role),
+                            i64::from(active),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (Some(role), None) => conn
+                    .execute(
+                        "UPDATE users SET role=?1, updated_at=?2
+                         WHERE id=?3 AND updated_at=?4",
+                        params![
+                            model::role_str(role),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (None, Some(active)) => conn
+                    .execute(
+                        "UPDATE users SET is_active=?1, updated_at=?2
+                         WHERE id=?3 AND updated_at=?4",
+                        params![
+                            i64::from(active),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (None, None) => return Err(MetaError::PreconditionFailed),
+            };
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RotateUserCredentials {
+            user_id,
+            secret_hash,
+            updated_at,
+            expected_updated_at,
+            expected_secret_hash,
+        } => {
+            let rows = conn
+                .execute(
+                    "UPDATE users SET secret_hash=?1, updated_at=?2
+                     WHERE id=?3 AND updated_at=?4 AND secret_hash=?5",
+                    params![
+                        secret_hash,
+                        updated_at.0,
+                        user_id.0,
+                        expected_updated_at.0,
+                        expected_secret_hash
+                    ],
+                )
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeleteUser(id) => {

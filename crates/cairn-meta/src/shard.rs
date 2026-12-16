@@ -656,6 +656,7 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::CreateBucket(_)
             | Mutation::CreateObjectLockBucket(_)
             | Mutation::SetBucketConfig { .. }
+            | Mutation::SetBucketConfigCas { .. }
             | Mutation::UpdateObjectLockConfiguration { .. }
             | Mutation::SetVersioning { .. }
             | Mutation::SetOwnership { .. }
@@ -907,6 +908,8 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::SetAccountPublicAccessBlock(_)
             | Mutation::CreateUser(_)
             | Mutation::UpdateUser(_)
+            | Mutation::PatchUser { .. }
+            | Mutation::RotateUserCredentials { .. }
             | Mutation::DeactivateUser(_)
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
@@ -1486,7 +1489,8 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         Mutation::CreateBucket(b) => b.name.as_str(),
         Mutation::CreateObjectLockBucket(b) => b.name.as_str(),
         Mutation::DeleteBucket(name) => name.as_str(),
-        Mutation::SetBucketConfig { bucket, .. } => bucket.as_str(),
+        Mutation::SetBucketConfig { bucket, .. }
+        | Mutation::SetBucketConfigCas { bucket, .. } => bucket.as_str(),
         Mutation::UpdateObjectLockConfiguration { bucket, .. } => bucket.as_str(),
         Mutation::SetVersioning { bucket, .. } => bucket.as_str(),
         Mutation::SetOwnership { bucket, .. } => bucket.as_str(),
@@ -1523,6 +1527,8 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         | Mutation::SetAccountPublicAccessBlock(_)
         | Mutation::CreateUser(_)
         | Mutation::UpdateUser(_)
+        | Mutation::PatchUser { .. }
+        | Mutation::RotateUserCredentials { .. }
         | Mutation::DeactivateUser(_)
         | Mutation::DeleteUser(_)
         | Mutation::CreateSessionCredential(_)
