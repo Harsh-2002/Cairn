@@ -129,16 +129,6 @@ case "${1:?CI task required}" in
     printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
     cp "$archive" "${RUNNER_TEMP}/codeql-bundle-linux64.tar.zst"
     ;;
-  cargo-fuzz)
-    set -euo pipefail
-    name=cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz
-    archive="${RUNNER_TEMP}/${name}"
-    gh release download 0.13.2 --repo rust-fuzz/cargo-fuzz --pattern "$name" --dir "$RUNNER_TEMP" --clobber
-    printf '%s  %s\n' b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c "$archive" | sha256sum -c -
-    mkdir -p "${HOME}/.cargo/bin"
-    tar -xzf "$archive" -C "${HOME}/.cargo/bin" cargo-fuzz
-    "${HOME}/.cargo/bin/cargo-fuzz" --version
-    ;;
   actionlint)
     # GitHub's unauthenticated release-asset CDN has been returning intermittent 504s; the
     # authenticated release API is both pinned by this checksum and independent of that path.
