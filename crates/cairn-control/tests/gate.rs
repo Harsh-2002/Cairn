@@ -3852,3 +3852,199 @@ async fn resync_reports_the_existing_object_replication_trap() {
         "the caller must be told the backfill half will enqueue nothing"
     );
 }
+
+/// RUN-02 regression: cancel vs claim is a CAS, not an unconditional overwrite. Cancel reads
+/// Pending, a concurrent claim moves the job to Running and installs a run token, cancel's stale
+/// CAS misses and retries against Running, and the final state is Cancelled with no stale token;
+/// resuming a Running job is refused and a stale progress write is fenced out.
+#[tokio::test]
+async fn import_cancel_claim_resume_races_are_conditional_and_fenced() {
+    use cairn_types::meta::ImportBucketProgress;
+    let h = harness().await;
+    let a = admin();
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/imports",
+            &[],
+            Some(&a),
+            Bytes::from_static(
+                br#"{"source_endpoint":"https://minio.example:9000","source_region":"us-east-1","access_key":"AK","secret":"s","buckets":[{"source":"src","dest":"dst"}]}"#,
+            ),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let id = json(&resp)["id"].as_str().unwrap().to_owned();
+
+    // Pause the first cancel transition after control read the Pending state.
+    h.meta.hang_next_import_cancel();
+    let svc_cancel = h.svc.clone();
+    let cancel_id = id.clone();
+    let cancel_principal = a.clone();
+    let cancel_task = tokio::spawn(async move {
+        svc_cancel
+            .handle(
+                &Method::DELETE,
+                &format!("/imports/{cancel_id}"),
+                &[],
+                Some(&cancel_principal),
+                Bytes::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.import_cancel_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("cancel transition should reach the barrier");
+
+    // The worker claims Pending -> Running with a fresh token while cancel is parked.
+    h.meta
+        .submit(Mutation::SetImportJobState {
+            id: id.clone(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(cairn_types::time::Timestamp(60_000)),
+            updated_at: cairn_types::time::Timestamp(1),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some("run-1".to_owned()),
+        })
+        .await
+        .unwrap();
+
+    // Resuming a Running job must be refused, not spawn a second active run.
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            &format!("/imports/{id}/resume"),
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CONFLICT);
+    assert_eq!(
+        h.meta.get_import_job(&id).await.unwrap().unwrap().state,
+        ImportState::Running
+    );
+
+    h.meta.release_import_cancel();
+    let resp = cancel_task.await.unwrap();
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    let job = h.meta.get_import_job(&id).await.unwrap().unwrap();
+    assert_eq!(job.state, ImportState::Cancelled);
+
+    // The stale worker token is fenced: progress and terminal completion cannot overwrite cancel.
+    assert!(matches!(
+        h.meta
+            .submit(Mutation::UpdateImportJobProgress {
+                id: id.clone(),
+                run_token: "run-1".to_owned(),
+                buckets: vec![ImportBucketProgress {
+                    source_bucket: "src".to_owned(),
+                    dest_bucket: "dst".to_owned(),
+                    objects_done: 1,
+                    objects_failed: 0,
+                    objects_total: 1,
+                    bytes_done: 1,
+                    bytes_total: 1,
+                    cursor: None,
+                    state: ImportState::Running,
+                    last_error: None,
+                }],
+                objects_done: 1,
+                objects_total: 1,
+                bytes_done: 1,
+                bytes_total: 1,
+                last_error: None,
+                lease_until: Some(cairn_types::time::Timestamp(60_000)),
+                updated_at: cairn_types::time::Timestamp(2),
+            })
+            .await,
+        Err(cairn_types::MetaError::PreconditionFailed)
+    ));
+    assert!(
+        h.meta
+            .submit(Mutation::SetImportJobState {
+                id: id.clone(),
+                state: ImportState::Completed,
+                last_error: None,
+                lease_until: None,
+                updated_at: cairn_types::time::Timestamp(3),
+                allowed_from: vec![ImportState::Running],
+                expected_run_token: Some("run-1".to_owned()),
+                new_run_token: None,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        h.meta.get_import_job(&id).await.unwrap().unwrap().state,
+        ImportState::Cancelled
+    );
+
+    // Explicit resume moves Cancelled -> Pending; a second resume is idempotent while Pending.
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            &format!("/imports/{id}/resume"),
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        h.meta.get_import_job(&id).await.unwrap().unwrap().state,
+        ImportState::Pending
+    );
+    // A new claim installs a new token; the old token remains rejected.
+    h.meta
+        .submit(Mutation::SetImportJobState {
+            id: id.clone(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(cairn_types::time::Timestamp(90_000)),
+            updated_at: cairn_types::time::Timestamp(4),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some("run-2".to_owned()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        h.meta
+            .submit(Mutation::SetImportJobState {
+                id: id.clone(),
+                state: ImportState::Completed,
+                last_error: None,
+                lease_until: None,
+                updated_at: cairn_types::time::Timestamp(5),
+                allowed_from: vec![ImportState::Running],
+                expected_run_token: Some("run-1".to_owned()),
+                new_run_token: None,
+            })
+            .await
+            .is_err(),
+        "stale run-1 token must not complete a run-2 job"
+    );
+    h.meta
+        .submit(Mutation::SetImportJobState {
+            id,
+            state: ImportState::Completed,
+            last_error: None,
+            lease_until: None,
+            updated_at: cairn_types::time::Timestamp(6),
+            allowed_from: vec![ImportState::Running],
+            expected_run_token: Some("run-2".to_owned()),
+            new_run_token: None,
+        })
+        .await
+        .unwrap();
+}

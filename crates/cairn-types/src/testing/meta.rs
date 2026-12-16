@@ -32,7 +32,7 @@ use crate::time::Timestamp;
 use crate::traits::{MetadataStore, ReconcileOracle};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "replication_upload.rs"]
 mod replication_upload;
@@ -95,6 +95,8 @@ struct State {
     request_metrics: BTreeMap<(i64, String, String, String), MetricCell>,
     /// S3 import jobs (ARCH 27), keyed by job id.
     import_jobs: BTreeMap<String, ImportJobRecord>,
+    /// Active import run claim tokens (`import_jobs.run_token`).
+    import_run_tokens: BTreeMap<String, String>,
 }
 
 /// The accumulated metrics for one rollup key in the in-memory double (mirrors the SQL columns).
@@ -488,6 +490,11 @@ pub struct InMemoryMetadataStore {
     multipart_claim_admit_hanging: AtomicBool,
     multipart_claim_admit_release: AtomicBool,
     multipart_claim_admit_waker: Mutex<Option<std::task::Waker>>,
+    hang_next_import_cancel: AtomicBool,
+    import_cancel_hanging: AtomicBool,
+    import_cancel_release: AtomicBool,
+    import_cancel_waker: Mutex<Option<std::task::Waker>>,
+    get_multipart_calls: AtomicU64,
 }
 
 impl std::fmt::Debug for InMemoryMetadataStore {
@@ -581,6 +588,34 @@ impl InMemoryMetadataStore {
         self.multipart_claim_admit_release
             .store(true, Ordering::Release);
         if let Some(waker) = self.multipart_claim_admit_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Number of matrix-session lookups observed by this double (request-path test seam).
+    #[must_use]
+    pub fn multipart_session_reads(&self) -> u64 {
+        self.get_multipart_calls.load(Ordering::Acquire)
+    }
+
+    /// Hold the next import-cancel state transition before it is applied, to interleave a
+    /// concurrent claim between the control plane's read and CAS.
+    pub fn hang_next_import_cancel(&self) {
+        self.import_cancel_hanging.store(false, Ordering::Release);
+        self.import_cancel_release.store(false, Ordering::Release);
+        self.hang_next_import_cancel.store(true, Ordering::Release);
+    }
+
+    /// Whether the injected import cancel reached the pre-apply barrier.
+    #[must_use]
+    pub fn import_cancel_is_hanging(&self) -> bool {
+        self.import_cancel_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release an import cancel held by [`Self::hang_next_import_cancel`].
+    pub fn release_import_cancel(&self) {
+        self.import_cancel_release.store(true, Ordering::Release);
+        if let Some(waker) = self.import_cancel_waker.lock().unwrap().take() {
             waker.wake();
         }
     }
@@ -987,6 +1022,30 @@ impl MetadataStore for InMemoryMetadataStore {
             })
             .await;
         }
+        if matches!(
+            &mutation,
+            Mutation::SetImportJobState {
+                state: ImportState::Cancelled,
+                ..
+            }
+        ) && self
+            .hang_next_import_cancel
+            .swap(false, Ordering::AcqRel)
+        {
+            self.import_cancel_hanging.store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.import_cancel_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.import_cancel_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.import_cancel_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
         if matches!(&mutation, Mutation::PublishObjectWrite { .. })
             && self
                 .hang_next_publish_object_write
@@ -1343,6 +1402,7 @@ impl MetadataStore for InMemoryMetadataStore {
         &self,
         upload: &UploadId,
     ) -> Result<Option<MultipartSession>, MetaError> {
+        self.get_multipart_calls.fetch_add(1, Ordering::AcqRel);
         Ok(self
             .state
             .lock()
@@ -3467,11 +3527,13 @@ impl State {
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateImportJob(rec) => {
+                st.import_run_tokens.remove(&rec.id);
                 st.import_jobs.insert(rec.id.clone(), *rec);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::UpdateImportJobProgress {
                 id,
+                run_token,
                 buckets,
                 objects_done,
                 objects_total,
@@ -3481,6 +3543,16 @@ impl State {
                 lease_until,
                 updated_at,
             } => {
+                let current = st
+                    .import_jobs
+                    .get(&id)
+                    .filter(|j| j.state == ImportState::Running)
+                    .is_some_and(|_| {
+                        st.import_run_tokens.get(&id).map(String::as_str) == Some(run_token.as_str())
+                    });
+                if !current {
+                    return Err(MetaError::PreconditionFailed);
+                }
                 if let Some(j) = st.import_jobs.get_mut(&id) {
                     j.buckets = buckets;
                     j.objects_done = objects_done;
@@ -3499,12 +3571,36 @@ impl State {
                 last_error,
                 lease_until,
                 updated_at,
+                allowed_from,
+                expected_run_token,
+                new_run_token,
             } => {
+                if allowed_from.is_empty() {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                let matches = st.import_jobs.get(&id).is_some_and(|j| {
+                    allowed_from.contains(&j.state)
+                        && expected_run_token.as_ref().is_none_or(|expected| {
+                            st.import_run_tokens.get(&id).map(String::as_str)
+                                == Some(expected.as_str())
+                        })
+                });
+                if !matches {
+                    return Err(MetaError::PreconditionFailed);
+                }
                 if let Some(j) = st.import_jobs.get_mut(&id) {
                     j.state = state;
                     j.last_error = last_error;
                     j.lease_until = lease_until;
                     j.updated_at = updated_at;
+                }
+                match new_run_token {
+                    Some(token) => {
+                        st.import_run_tokens.insert(id, token);
+                    }
+                    None => {
+                        st.import_run_tokens.remove(&id);
+                    }
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3524,6 +3620,7 @@ impl State {
                     .collect();
                 for id in &ids {
                     st.import_jobs.remove(id);
+                    st.import_run_tokens.remove(id);
                 }
                 Ok(MutationOutcome::ImportJobsPruned(ids.len() as u64))
             }

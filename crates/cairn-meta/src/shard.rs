@@ -155,6 +155,26 @@ impl ShardedMetadataStore {
     fn for_upload(&self, upload: &str) -> &Arc<dyn MetadataStore> {
         &self.shards[decode_upload_shard(upload, self.n())]
     }
+
+    /// Project every existing user quota from the global shard onto all shards. Run at startup so
+    /// quotas set before sharding was upgraded (or before a shard existed) are enforced there too.
+    ///
+    /// # Errors
+    /// Returns the first metadata read/write failure.
+    pub async fn sync_user_quotas(&self) -> Result<(), MetaError> {
+        if self.n() <= 1 {
+            return Ok(());
+        }
+        for user in self.global().list_users().await? {
+            let quota = self.global().get_user_quota(&user.id).await?;
+            self.submit(Mutation::SetUserQuota {
+                user_id: user.id,
+                quota_bytes: quota,
+            })
+            .await?;
+        }
+        Ok(())
+    }
     async fn submit_baseline(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
         use cairn_types::storage_baseline::StorageBaselineTransition as Transition;
         let outcome = |status| Ok(MutationOutcome::StorageBaselineUpdated(status));
@@ -863,14 +883,31 @@ impl MetadataStore for ShardedMetadataStore {
                 self.global().submit(mutation).await
             }
 
+            // Per-user quota is authoritative on shard 0 but every bucket shard needs the quota
+            // projection to enforce it inside its own commit savepoint (STO-15).
+            Mutation::SetUserQuota { .. } => {
+                let outcome = self.global().submit(mutation.clone()).await?;
+                for shard in self.shards.iter().skip(1) {
+                    shard.submit(mutation.clone()).await?;
+                }
+                Ok(outcome)
+            }
+            // Deleting a user must also clear its quota projection on every shard; the global
+            // apply removes the authoritative row/sessions (the other shards have none).
+            Mutation::DeleteUser(_) => {
+                let outcome = self.global().submit(mutation.clone()).await?;
+                for shard in self.shards.iter().skip(1) {
+                    shard.submit(mutation.clone()).await?;
+                }
+                Ok(outcome)
+            }
+
             // --- account-global mutations: shard 0 ---
             Mutation::SetUserPolicy { .. }
-            | Mutation::SetUserQuota { .. }
             | Mutation::SetAccountPublicAccessBlock(_)
             | Mutation::CreateUser(_)
             | Mutation::UpdateUser(_)
             | Mutation::DeactivateUser(_)
-            | Mutation::DeleteUser(_)
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
             | Mutation::DeleteSessionCredential { .. }

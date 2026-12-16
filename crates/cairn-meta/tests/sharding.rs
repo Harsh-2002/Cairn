@@ -781,3 +781,83 @@ async fn n2_delete_with_activity_records_nothing_for_a_protected_delete() {
             .is_some()
     );
 }
+
+/// STO-15 regression: a user quota set on the global shard is projected to every metadata shard
+/// and enforced inside a nonzero shard's own bucket write commit.
+#[tokio::test]
+async fn nonzero_shard_bucket_write_enforces_projected_user_quota() {
+    let n = 3;
+    let (store, _) = shards(n);
+    let user_id = UserId("quota-user".to_owned());
+    store
+        .submit(Mutation::CreateUser(Box::new(
+            cairn_types::meta::UserRecord {
+                user: cairn_types::meta::User {
+                    id: user_id.clone(),
+                    display_name: "Quota User".to_owned(),
+                    access_key_id: "quota-key".to_owned(),
+                    sigv4_access_key_id: None,
+                    role: cairn_types::auth::Role::Member,
+                    is_active: true,
+                    quota_bytes: None,
+                    created_at: Timestamp(1),
+                    updated_at: Timestamp(1),
+                },
+                bearer_secret_hash: "hash".to_owned(),
+                sigv4_secret_ciphertext: None,
+                sigv4_secret_nonce: None,
+            },
+        )))
+        .await
+        .unwrap();
+    store
+        .submit(Mutation::SetUserQuota {
+            user_id: user_id.clone(),
+            quota_bytes: Some(100),
+        })
+        .await
+        .unwrap();
+
+    let name = (0..64)
+        .map(|i| format!("quota-bucket-{i}"))
+        .find(|name| cairn_meta::shard_for_bucket(name, n) != 0)
+        .expect("a nonzero-shard bucket name exists");
+    assert_ne!(cairn_meta::shard_for_bucket(&name, n), 0);
+    let fixture = store.begin_fixture().await.unwrap();
+    store.submit(bucket(&name)).await.unwrap();
+
+    let mut first = row(&name, "k1", 150);
+    first.owner_id = user_id.clone();
+    assert!(
+        matches!(
+            store.submit_fixture(&fixture, put(first)).await,
+            Err(MetaError::QuotaExceeded)
+        ),
+        "150 bytes over a projected 100-byte user quota must be rejected on the nonzero shard"
+    );
+
+    let mut second = row(&name, "k2", 60);
+    second.owner_id = user_id.clone();
+    store.submit_fixture(&fixture, put(second)).await.unwrap();
+    let mut third = row(&name, "k3", 60);
+    third.owner_id = user_id.clone();
+    assert!(
+        matches!(
+            store.submit_fixture(&fixture, put(third)).await,
+            Err(MetaError::QuotaExceeded)
+        ),
+        "cumulative 120 bytes must exceed the projected quota"
+    );
+
+    // Clearing the quota propagates too and lets the write through.
+    store
+        .submit(Mutation::SetUserQuota {
+            user_id,
+            quota_bytes: None,
+        })
+        .await
+        .unwrap();
+    let mut fourth = row(&name, "k4", 60);
+    fourth.owner_id = UserId("quota-user".to_owned());
+    store.submit_fixture(&fixture, put(fourth)).await.unwrap();
+}

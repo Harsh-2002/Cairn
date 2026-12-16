@@ -427,6 +427,177 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_job_transitions_are_cas_fenced_by_run_token() {
+        use cairn_types::meta::{ImportJobRecord, ImportState};
+        use cairn_types::traits::MetadataStore;
+        use cairn_types::{MetaError, Mutation, MutationOutcome, Timestamp};
+        let store = super::open_in_memory().unwrap();
+        store
+            .submit(Mutation::CreateImportJob(Box::new(ImportJobRecord {
+                id: "job".to_owned(),
+                source_endpoint: "https://source.example.test".to_owned(),
+                source_region: "us-east-1".to_owned(),
+                access_key_id: "ak".to_owned(),
+                secret_ciphertext: vec![1],
+                secret_nonce: None,
+                ca_cert_pem: None,
+                insecure_skip_verify: false,
+                workers: 1,
+                state: ImportState::Pending,
+                buckets: Vec::new(),
+                objects_done: 0,
+                objects_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                last_error: None,
+                lease_until: None,
+                created_at: Timestamp(1),
+                updated_at: Timestamp(1),
+            })))
+            .await
+            .unwrap();
+        let claim = |token: &str| Mutation::SetImportJobState {
+            id: "job".to_owned(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(Timestamp(60_000)),
+            updated_at: Timestamp(2),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some(token.to_owned()),
+        };
+        assert!(matches!(
+            store.submit(claim("run-1")).await,
+            Ok(MutationOutcome::Ack)
+        ));
+        assert!(matches!(
+            store.submit(claim("run-again")).await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        let progress = |token: &str| Mutation::UpdateImportJobProgress {
+            id: "job".to_owned(),
+            run_token: token.to_owned(),
+            buckets: Vec::new(),
+            objects_done: 3,
+            objects_total: 3,
+            bytes_done: 30,
+            bytes_total: 30,
+            last_error: None,
+            lease_until: Some(Timestamp(60_000)),
+            updated_at: Timestamp(3),
+        };
+        assert!(matches!(
+            store.submit(progress("wrong")).await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        assert!(matches!(
+            store.submit(progress("run-1")).await,
+            Ok(MutationOutcome::Ack)
+        ));
+        // A final-state write must still present the active token.
+        assert!(matches!(
+            store
+                .submit(Mutation::SetImportJobState {
+                    id: "job".to_owned(),
+                    state: ImportState::Completed,
+                    last_error: None,
+                    lease_until: None,
+                    updated_at: Timestamp(4),
+                    allowed_from: vec![ImportState::Running],
+                    expected_run_token: Some("wrong-token".to_owned()),
+                    new_run_token: None,
+                })
+                .await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        // Cancel clears the token; stale progress and completion are rejected.
+        assert!(matches!(
+            store
+                .submit(Mutation::SetImportJobState {
+                    id: "job".to_owned(),
+                    state: ImportState::Cancelled,
+                    last_error: None,
+                    lease_until: None,
+                    updated_at: Timestamp(4),
+                    allowed_from: vec![ImportState::Running],
+                    expected_run_token: Some("run-1".to_owned()),
+                    new_run_token: None,
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+        assert!(matches!(
+            store.submit(progress("run-1")).await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        assert!(matches!(
+            store
+                .submit(Mutation::SetImportJobState {
+                    id: "job".to_owned(),
+                    state: ImportState::Completed,
+                    last_error: None,
+                    lease_until: None,
+                    updated_at: Timestamp(5),
+                    allowed_from: vec![ImportState::Running],
+                    expected_run_token: Some("run-1".to_owned()),
+                    new_run_token: None,
+                })
+                .await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        // Resume Cancelled -> Pending, claim a second run, and prove run-1 cannot complete it.
+        assert!(matches!(
+            store
+                .submit(Mutation::SetImportJobState {
+                    id: "job".to_owned(),
+                    state: ImportState::Pending,
+                    last_error: None,
+                    lease_until: None,
+                    updated_at: Timestamp(5),
+                    allowed_from: vec![ImportState::Cancelled],
+                    expected_run_token: None,
+                    new_run_token: None,
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+        assert!(matches!(
+            store.submit(claim("run-2")).await,
+            Ok(MutationOutcome::Ack)
+        ));
+        assert!(matches!(
+            store
+                .submit(Mutation::SetImportJobState {
+                    id: "job".to_owned(),
+                    state: ImportState::Completed,
+                    last_error: None,
+                    lease_until: None,
+                    updated_at: Timestamp(6),
+                    allowed_from: vec![ImportState::Running],
+                    expected_run_token: Some("run-1".to_owned()),
+                    new_run_token: None,
+                })
+                .await,
+            Err(MetaError::PreconditionFailed)
+        ));
+        assert!(matches!(
+            store
+                .submit(Mutation::SetImportJobState {
+                    id: "job".to_owned(),
+                    state: ImportState::Completed,
+                    last_error: None,
+                    lease_until: None,
+                    updated_at: Timestamp(6),
+                    allowed_from: vec![ImportState::Running],
+                    expected_run_token: Some("run-2".to_owned()),
+                    new_run_token: None,
+                })
+                .await,
+            Ok(MutationOutcome::Ack)
+        ));
+    }
+
+    #[tokio::test]
     async fn read_pool_skips_checkout_probe_and_bounds_blocking_readers() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};

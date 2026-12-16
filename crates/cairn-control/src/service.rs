@@ -2797,57 +2797,125 @@ impl ControlService {
         }
     }
 
-    /// `DELETE /imports/{id}`: request cancellation. The worker observes it at the next page boundary.
+    /// `DELETE /imports/{id}`: request cancellation. The worker observes it at the next page
+    /// boundary. The transition is a CAS from the observed live state, so a concurrent claim
+    /// cannot be overwritten by a stale cancel and vice versa.
     async fn cancel_import(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
-        match self.meta.get_import_job(id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return ControlResponse::not_found(),
-            Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        use cairn_types::meta::ImportState;
+        use cairn_types::MetaError;
+        for _ in 0..8 {
+            let job = match self.meta.get_import_job(id).await {
+                Ok(Some(job)) => job,
+                Ok(None) => return ControlResponse::not_found(),
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
+            };
+            match job.state {
+                ImportState::Cancelled => {
+                    return ControlResponse::no_content();
+                }
+                ImportState::Completed | ImportState::Failed => {
+                    return ControlResponse::error(
+                        StatusCode::CONFLICT,
+                        "import job already finished",
+                    );
+                }
+                from @ (ImportState::Pending | ImportState::Running) => {
+                    match self
+                        .meta
+                        .submit(Mutation::SetImportJobState {
+                            id: id.to_owned(),
+                            state: ImportState::Cancelled,
+                            last_error: None,
+                            lease_until: None,
+                            updated_at: self.clock.now(),
+                            allowed_from: vec![from],
+                            expected_run_token: None,
+                            new_run_token: None,
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            self.record_activity("CancelImportJob", None, None, principal)
+                                .await;
+                            return ControlResponse::no_content();
+                        }
+                        Err(MetaError::PreconditionFailed) => continue,
+                        Err(e) => return ControlResponse::error_internal(&e.to_string()),
+                    }
+                }
+            }
         }
-        if let Err(e) = self
-            .meta
-            .submit(Mutation::SetImportJobState {
-                id: id.to_owned(),
-                state: cairn_types::meta::ImportState::Cancelled,
-                last_error: None,
-                lease_until: None,
-                updated_at: self.clock.now(),
-            })
-            .await
-        {
-            return ControlResponse::error_internal(&e.to_string());
-        }
-        self.record_activity("CancelImportJob", None, None, principal)
-            .await;
-        ControlResponse::no_content()
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "import job changed concurrently; retry",
+        )
     }
 
-    /// `POST /imports/{id}/resume`: move a failed/cancelled job back to pending and wake the worker.
+    /// `POST /imports/{id}/resume`: move a failed/cancelled job back to pending and wake the
+    /// worker. A Running job is refused (never spawn a second active run); a concurrent state
+    /// change makes the CAS retry against the freshly observed state.
     async fn resume_import(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
-        match self.meta.get_import_job(id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return ControlResponse::not_found(),
-            Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        use cairn_types::meta::ImportState;
+        use cairn_types::MetaError;
+        for _ in 0..8 {
+            let job = match self.meta.get_import_job(id).await {
+                Ok(Some(job)) => job,
+                Ok(None) => return ControlResponse::not_found(),
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
+            };
+            match job.state {
+                ImportState::Pending => {
+                    self.pulse_import();
+                    return ControlResponse::json(
+                        StatusCode::ACCEPTED,
+                        &wire::CreateImportResp { id: id.to_owned() },
+                    );
+                }
+                ImportState::Running => {
+                    return ControlResponse::error(
+                        StatusCode::CONFLICT,
+                        "import job is already running",
+                    );
+                }
+                ImportState::Completed => {
+                    return ControlResponse::error(
+                        StatusCode::CONFLICT,
+                        "import job already completed",
+                    );
+                }
+                from @ (ImportState::Failed | ImportState::Cancelled) => {
+                    match self
+                        .meta
+                        .submit(Mutation::SetImportJobState {
+                            id: id.to_owned(),
+                            state: ImportState::Pending,
+                            last_error: None,
+                            lease_until: None,
+                            updated_at: self.clock.now(),
+                            allowed_from: vec![from],
+                            expected_run_token: None,
+                            new_run_token: None,
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            self.record_activity("ResumeImportJob", None, None, principal)
+                                .await;
+                            self.pulse_import();
+                            return ControlResponse::json(
+                                StatusCode::ACCEPTED,
+                                &wire::CreateImportResp { id: id.to_owned() },
+                            );
+                        }
+                        Err(MetaError::PreconditionFailed) => continue,
+                        Err(e) => return ControlResponse::error_internal(&e.to_string()),
+                    }
+                }
+            }
         }
-        if let Err(e) = self
-            .meta
-            .submit(Mutation::SetImportJobState {
-                id: id.to_owned(),
-                state: cairn_types::meta::ImportState::Pending,
-                last_error: None,
-                lease_until: None,
-                updated_at: self.clock.now(),
-            })
-            .await
-        {
-            return ControlResponse::error_internal(&e.to_string());
-        }
-        self.record_activity("ResumeImportJob", None, None, principal)
-            .await;
-        self.pulse_import();
-        ControlResponse::json(
-            StatusCode::ACCEPTED,
-            &wire::CreateImportResp { id: id.to_owned() },
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "import job changed concurrently; retry",
         )
     }
 

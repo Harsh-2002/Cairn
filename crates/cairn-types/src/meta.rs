@@ -837,10 +837,14 @@ pub enum Mutation {
     CreateImportJob(Box<ImportJobRecord>),
     /// Persist an import job's progress: the per-bucket cursors/counters (`buckets`), the denormalized
     /// aggregate counters, and a renewed running lease. Emitted by the engine's throttled checkpoint
-    /// callback while a job runs. Column-scoped `UPDATE ... WHERE id = ?` (never touches `state`).
+    /// callback while a job runs. Column-scoped `UPDATE ... WHERE id = ? AND state='running' AND
+    /// run_token = ?` (never touches `state`), so a stale worker cannot renew a cancelled/resumed
+    /// job; a token/state mismatch returns [`crate::error::MetaError::PreconditionFailed`].
     UpdateImportJobProgress {
         /// The job id.
         id: String,
+        /// The active run claim token that must still match.
+        run_token: String,
         /// The per-bucket progress (serialized to the `buckets_json` column).
         buckets: Vec<ImportBucketProgress>,
         /// Denormalized total objects copied so far.
@@ -858,9 +862,13 @@ pub enum Mutation {
         /// The update time.
         updated_at: Timestamp,
     },
-    /// Transition an import job's lifecycle state: `Pending -> Running` (claim, stamps the lease),
-    /// `-> Completed`/`Failed` (terminal), or `-> Cancelled`/back to `Pending` (operator resume).
-    /// Column-scoped `UPDATE ... WHERE id = ?`.
+    /// Conditionally transition an import job's lifecycle state: `Pending -> Running` (claim,
+    /// stamps the lease and a fresh run token), `Running -> Completed`/`Failed` (fenced by the
+    /// claim's run token), `-> Cancelled` (from Pending/Running), or `Failed`/`Cancelled -> Pending`
+    /// (operator resume). The update applies only when the current state is in `allowed_from` and,
+    /// when `expected_run_token` is set, the stored run token matches; otherwise it returns
+    /// [`crate::error::MetaError::PreconditionFailed`]. `new_run_token` replaces (or clears) the
+    /// stored token.
     SetImportJobState {
         /// The job id.
         id: String,
@@ -872,6 +880,12 @@ pub enum Mutation {
         lease_until: Option<Timestamp>,
         /// The update time.
         updated_at: Timestamp,
+        /// Current states from which this transition is allowed (must be non-empty).
+        allowed_from: Vec<ImportState>,
+        /// Require the stored claim run token to equal this value.
+        expected_run_token: Option<String>,
+        /// Replacement run token (`Some` on claim, `None` clears it).
+        new_run_token: Option<String>,
     },
     /// Reclaim finished (`completed`/`failed`/`cancelled`) import jobs whose `updated_at` is before
     /// `before_ms`, keeping the table bounded. Running/pending jobs are never pruned. One mutation

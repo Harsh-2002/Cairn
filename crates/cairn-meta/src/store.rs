@@ -1346,13 +1346,11 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> Result<Option<MultipartSession>, MetaError> {
         let id = upload.as_str().to_owned();
         self.with_read(move |conn| {
-            conn.query_row(
-                "SELECT * FROM multipart_uploads WHERE id=?1",
-                params![id],
-                model::multipart_from_row,
-            )
-            .optional()
-            .map_err(engine_err)
+            conn.prepare_cached("SELECT * FROM multipart_uploads WHERE id=?1")
+                .map_err(engine_err)?
+                .query_row(params![id], model::multipart_from_row)
+                .optional()
+                .map_err(engine_err)
         })
         .await
     }

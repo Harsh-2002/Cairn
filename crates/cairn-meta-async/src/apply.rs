@@ -1430,6 +1430,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
         }
         Mutation::UpdateImportJobProgress {
             id,
+            run_token,
             buckets,
             objects_done,
             objects_total,
@@ -1439,12 +1440,12 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             lease_until,
             updated_at,
         } => {
-            driver
+            let rows = driver
                 .execute(
                     "UPDATE import_jobs SET
                        buckets_json=?2, objects_done=?3, objects_total=?4, bytes_done=?5, bytes_total=?6,
                        last_error=?7, lease_until=?8, updated_at=?9
-                     WHERE id=?1",
+                     WHERE id=?1 AND state='running' AND run_token=?10",
                     vec![
                         Value::Text(id.clone()),
                         Value::Text(model::to_json(&buckets)),
@@ -1455,9 +1456,13 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         opt_text(last_error.clone()),
                         lease_until.map_or(Value::Null, |t| Value::Int(t.0)),
                         Value::Int(updated_at.0),
+                        Value::Text(run_token),
                     ],
                 )
                 .await?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetImportJobState {
@@ -1466,20 +1471,43 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             last_error,
             lease_until,
             updated_at,
+            allowed_from,
+            expected_run_token,
+            new_run_token,
         } => {
-            driver
-                .execute(
-                    "UPDATE import_jobs SET state=?2, last_error=?3, lease_until=?4, updated_at=?5
-                     WHERE id=?1",
-                    vec![
-                        Value::Text(id.clone()),
-                        Value::Text(model::import_state_str(state).to_owned()),
-                        opt_text(last_error.clone()),
-                        lease_until.map_or(Value::Null, |t| Value::Int(t.0)),
-                        Value::Int(updated_at.0),
-                    ],
-                )
-                .await?;
+            if allowed_from.is_empty() {
+                return Err(MetaError::PreconditionFailed);
+            }
+            let mut sql = String::from(
+                "UPDATE import_jobs SET state=?1, last_error=?2, lease_until=?3, updated_at=?4, \
+                 run_token=?5 WHERE id=?6 AND state IN (",
+            );
+            let mut values = vec![
+                Value::Text(model::import_state_str(state).to_owned()),
+                opt_text(last_error.clone()),
+                lease_until.map_or(Value::Null, |t| Value::Int(t.0)),
+                Value::Int(updated_at.0),
+                new_run_token.map_or(Value::Null, Value::Text),
+                Value::Text(id),
+            ];
+            let mut next = values.len() + 1;
+            for (i, from) in allowed_from.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("?{next}"));
+                values.push(Value::Text(model::import_state_str(*from).to_owned()));
+                next += 1;
+            }
+            sql.push(')');
+            if let Some(expected) = expected_run_token {
+                sql.push_str(&format!(" AND run_token=?{next}"));
+                values.push(Value::Text(expected));
+            }
+            let rows = driver.execute(&sql, values).await?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::PruneImportJobs { before_ms, limit } => {

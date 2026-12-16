@@ -98,10 +98,16 @@ pub async fn import_loop(
                 // never deliberately start another claim after observing shutdown.
                 return;
             }
-            let Some(id) = claim_next(&stack).await else {
+            let Some((id, run_token)) = claim_next(&stack).await else {
                 break;
             };
-            active.push(run_one(stack.clone(), cfg.clone(), id, global.clone()));
+            active.push(run_one(
+                stack.clone(),
+                cfg.clone(),
+                id,
+                run_token,
+                global.clone(),
+            ));
         }
 
         if active.is_empty() {
@@ -154,13 +160,26 @@ async fn reclaim_running(stack: &Arc<AppStack>, shutdown: &tokio::sync::watch::R
         if *shutdown.borrow() {
             return;
         }
-        if let Err(error) = stack
+        match stack
             .meta
-            .submit(set_state(&id, ImportState::Pending, None, None, now))
+            .submit(transition_state(
+                &id,
+                ImportState::Pending,
+                None,
+                None,
+                now,
+                &[ImportState::Running],
+                None,
+                None,
+            ))
             .await
         {
-            tracing::warn!(job = %id, %error, "failed to reclaim orphaned import job");
-            return;
+            Ok(_) => {}
+            Err(cairn_types::MetaError::PreconditionFailed) => continue,
+            Err(error) => {
+                tracing::warn!(job = %id, %error, "failed to reclaim orphaned import job");
+                return;
+            }
         }
     }
 }
@@ -217,31 +236,49 @@ async fn prune_import_history(
     }
 }
 
-/// Select and claim one job before its future is added to the active set. Claiming synchronously in
-/// the sole scheduler prevents the same pending row from being selected more than once.
-async fn claim_next(stack: &Arc<AppStack>) -> Option<String> {
-    let id = next_pending(stack).await?;
-    let now = SystemClock::new().now();
-    stack
-        .meta
-        .submit(set_state(
-            &id,
-            ImportState::Running,
-            None,
-            Some(lease_from(now)),
-            now,
-        ))
-        .await
-        .ok()?;
-    Some(id)
+/// Select and claim one job before its future is added to the active set. The claim is a CAS from
+/// `Pending` that installs a fresh run token, so a concurrent cancel wins cleanly instead of being
+/// overwritten by a claim.
+async fn claim_next(stack: &Arc<AppStack>) -> Option<(String, String)> {
+    for _ in 0..8 {
+        let id = next_pending(stack).await?;
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let now = SystemClock::new().now();
+        match stack
+            .meta
+            .submit(transition_state(
+                &id,
+                ImportState::Running,
+                None,
+                Some(lease_from(now)),
+                now,
+                &[ImportState::Pending],
+                None,
+                Some(&token),
+            ))
+            .await
+        {
+            Ok(_) => return Some((id, token)),
+            Err(cairn_types::MetaError::PreconditionFailed) => continue,
+            Err(error) => {
+                tracing::warn!(job = %id, %error, "failed to claim import job");
+                return None;
+            }
+        }
+    }
+    None
 }
 
-fn set_state(
+#[allow(clippy::too_many_arguments)]
+fn transition_state(
     id: &str,
     state: ImportState,
     last_error: Option<String>,
     lease_until: Option<Timestamp>,
     updated_at: Timestamp,
+    allowed_from: &[ImportState],
+    expected_run_token: Option<&str>,
+    new_run_token: Option<&str>,
 ) -> Mutation {
     Mutation::SetImportJobState {
         id: id.to_owned(),
@@ -249,15 +286,27 @@ fn set_state(
         last_error,
         lease_until,
         updated_at,
+        allowed_from: allowed_from.to_vec(),
+        expected_run_token: expected_run_token.map(str::to_owned),
+        new_run_token: new_run_token.map(str::to_owned),
     }
 }
 
-async fn fail_job(stack: &Arc<AppStack>, id: &str, msg: String) {
+async fn fail_job(stack: &Arc<AppStack>, id: &str, token: &str, msg: String) {
     let now = SystemClock::new().now();
     tracing::warn!(job = %id, error = %msg, "import job failed");
     let _ = stack
         .meta
-        .submit(set_state(id, ImportState::Failed, Some(msg), None, now))
+        .submit(transition_state(
+            id,
+            ImportState::Failed,
+            Some(msg),
+            None,
+            now,
+            &[ImportState::Running],
+            Some(token),
+            None,
+        ))
         .await;
 }
 
@@ -265,6 +314,7 @@ async fn run_one(
     stack: Arc<AppStack>,
     cfg: ImportLoopConfig,
     id: String,
+    run_token: String,
     global: Arc<tokio::sync::Semaphore>,
 ) {
     let clock = SystemClock::new();
@@ -280,11 +330,11 @@ async fn run_one(
         Ok(pt) => match String::from_utf8(pt.to_vec()) {
             Ok(s) => s,
             Err(_) => {
-                return fail_job(&stack, &id, "source secret is not valid UTF-8".to_owned()).await;
+                return fail_job(&stack, &id, &run_token, "source secret is not valid UTF-8".to_owned()).await;
             }
         },
         Err(e) => {
-            return fail_job(&stack, &id, format!("unsealing source secret failed: {e}")).await;
+            return fail_job(&stack, &id, &run_token, format!("unsealing source secret failed: {e}")).await;
         }
     };
 
@@ -300,13 +350,13 @@ async fn run_one(
     }) {
         Ok(s) => s,
         Err(e) => {
-            return fail_job(&stack, &id, format!("building source client: {e}")).await;
+            return fail_job(&stack, &id, &run_token, format!("building source client: {e}")).await;
         }
     };
 
     let plan = match build_plan(&source, &record).await {
         Ok(p) => p,
-        Err(e) => return fail_job(&stack, &id, e).await,
+        Err(e) => return fail_job(&stack, &id, &run_token, e).await,
     };
 
     let principal = build_principal(&stack, &cfg.root_access_key).await;
@@ -328,6 +378,7 @@ async fn run_one(
     let progress = DbProgress {
         stack: stack.clone(),
         job_id: id.clone(),
+        run_token: run_token.clone(),
     };
     let report = ImportEngine::new(opts)
         .with_global_semaphore(global)
@@ -356,12 +407,15 @@ async fn run_one(
     };
     let _ = stack
         .meta
-        .submit(set_state(
+        .submit(transition_state(
             &id,
             final_state,
             bucket_failure.flatten(),
             None,
             now,
+            &[ImportState::Running],
+            Some(&run_token),
+            None,
         ))
         .await;
     tracing::info!(
@@ -421,6 +475,7 @@ async fn build_principal(stack: &Arc<AppStack>, root_access_key: &str) -> Princi
 struct DbProgress {
     stack: Arc<AppStack>,
     job_id: String,
+    run_token: String,
 }
 
 #[async_trait]
@@ -439,21 +494,27 @@ impl ProgressSink for DbProgress {
                     )
                 });
         let last_error = buckets.iter().rev().find_map(|b| b.last_error.clone());
-        let _ = self
-            .stack
-            .meta
-            .submit(Mutation::UpdateImportJobProgress {
-                id: self.job_id.clone(),
-                buckets: buckets.to_vec(),
-                objects_done,
-                objects_total,
-                bytes_done,
-                bytes_total,
-                last_error,
-                lease_until: Some(lease_from(now)),
-                updated_at: now,
-            })
-            .await;
+        if matches!(
+            self.stack
+                .meta
+                .submit(Mutation::UpdateImportJobProgress {
+                    id: self.job_id.clone(),
+                    run_token: self.run_token.clone(),
+                    buckets: buckets.to_vec(),
+                    objects_done,
+                    objects_total,
+                    bytes_done,
+                    bytes_total,
+                    last_error,
+                    lease_until: Some(lease_from(now)),
+                    updated_at: now,
+                })
+                .await,
+            Err(cairn_types::MetaError::PreconditionFailed)
+        ) {
+            // A cancel/resume reclaimed the run: stop this stale worker at the page boundary.
+            return false;
+        }
         // Cancellation: the DELETE handler flips the job to Cancelled; the sink observes it here.
         !matches!(
             self.stack.meta.get_import_job(&self.job_id).await,

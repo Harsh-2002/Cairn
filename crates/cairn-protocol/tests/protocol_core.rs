@@ -20822,3 +20822,83 @@ async fn complete_multipart_rereads_authoritative_parts_under_claim_after_replac
     assert_eq!(st, StatusCode::OK);
     assert_eq!(got, b"replacement-part");
 }
+
+/// PERF-10 regression: a multipart request reuses the one session read performed for
+/// pre-authorization replica classification instead of querying `get_multipart` twice.
+#[tokio::test]
+async fn multipart_request_reads_session_once() {
+    let (h, meta) = in_memory_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("one-read"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("one-read"),
+                Some("obj"),
+                &[("uploads", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upload_id = between(
+        &String::from_utf8(body).unwrap(),
+        "<UploadId>",
+        "</UploadId>",
+    );
+    let before = meta.multipart_session_reads();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("one-read"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str())],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        meta.multipart_session_reads(),
+        before + 1,
+        "ListParts must reuse the pre-authorization session read"
+    );
+    let before = meta.multipart_session_reads();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("one-read"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"part".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        meta.multipart_session_reads(),
+        before + 1,
+        "UploadPart must reuse the pre-authorization session read"
+    );
+}

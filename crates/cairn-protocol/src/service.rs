@@ -533,6 +533,9 @@ impl S3Service {
         // Authorize centrally against the object resource.
         let mut action = object_action(&req)?;
         let mut missing_replica_cleanup = false;
+        // One session read feeds both the pre-authorization replica classification and the
+        // handler below (no second `get_multipart` round-trip per multipart request).
+        let mut upload_session: Option<MultipartSession> = None;
         // An existing upload's classification is immutable. Later operations authorize from
         // persisted intent, never headers a part uploader can forge or omit. Read errors fail closed.
         if let Some(id) = req
@@ -557,6 +560,7 @@ impl S3Service {
                 } else if replica_marker(&req) {
                     return Err(Error::AccessDenied);
                 }
+                upload_session = Some(session);
             } else if replica_marker(&req) && matches!(req.method, Method::GET | Method::DELETE) {
                 // A confirmed absent session has no persisted intent left after successful abort.
                 // Let a replication-only principal establish NoSuchUpload, without granting access
@@ -607,10 +611,10 @@ impl S3Service {
                     && req.query("partNumber").is_some()
                     && req.header("x-amz-copy-source").is_some() =>
             {
-                self.upload_part_copy(&req, &bucket).await
+                self.upload_part_copy(&req, &bucket, upload_session).await
             }
             Method::PUT if req.has_query("uploadId") && req.query("partNumber").is_some() => {
-                self.upload_part(req, body, &bucket).await
+                self.upload_part(req, body, &bucket, upload_session).await
             }
             Method::PUT if req.header("x-amz-copy-source").is_some() => {
                 self.copy_object(&req, &bucket).await
@@ -635,10 +639,15 @@ impl S3Service {
                 self.create_multipart(&req, is_replica).await
             }
             Method::POST if req.has_query("uploadId") => {
-                self.complete_multipart(req, body, &bucket).await
+                self.complete_multipart(req, body, &bucket, upload_session)
+                    .await
             }
-            Method::GET if req.has_query("uploadId") => self.list_parts(&req).await,
-            Method::DELETE if req.has_query("uploadId") => self.abort_multipart(&req).await,
+            Method::GET if req.has_query("uploadId") => {
+                self.list_parts(&req, upload_session).await
+            }
+            Method::DELETE if req.has_query("uploadId") => {
+                self.abort_multipart(&req, upload_session).await
+            }
             // HEAD is exempt from the guard below for the same reason as in `bucket_op`: it writes
             // nothing, and S3 answers HeadObject whatever `?subresource` rides along.
             Method::HEAD => self.head_object(&req).await,
@@ -1872,13 +1881,14 @@ impl S3Service {
     /// 2026-07; abort / list-parts / upload-part / upload-part-copy did not (audit 2026-07,
     /// critical) — an unscoped abort destroyed a victim's staged bytes, and an unscoped
     /// `upload_part` SUPERSEDED a victim's part at that part number.
-    async fn scoped_multipart(
+    fn scoped_multipart(
         &self,
-        upload_id: &UploadId,
+        _upload_id: &UploadId,
         bucket: &BucketName,
         key: &ObjectKey,
+        preloaded: Option<MultipartSession>,
     ) -> Result<MultipartSession> {
-        match self.meta.get_multipart(upload_id).await? {
+        match preloaded {
             Some(s) if s.bucket == *bucket && s.key == *key => Ok(s),
             _ => Err(Error::NoSuchUpload),
         }
@@ -2063,6 +2073,7 @@ impl S3Service {
         req: S3Request,
         raw_body: cairn_types::BodyStream,
         bucket: &Bucket,
+        preloaded: Option<MultipartSession>,
     ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
@@ -2075,8 +2086,7 @@ impl S3Service {
         // so an unscoped id lets a caller overwrite a part of another key's live upload. Staying
         // ahead of `stage_part` also means a rejected request stages nothing to reclaim.
         let session = self
-            .scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+            .scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         let sampled = self.put_timings.sample();
         let total_timer = sampled.then(|| self.put_timings.start(PutStage::Total));
         let declared_size = declared_multipart_size(&req, self.max_object_size)?;
@@ -2273,7 +2283,12 @@ impl S3Service {
     /// optional `x-amz-copy-source-range` are parsed; the source range is opened from the blob
     /// store (logical coordinates), restaged as a part, recorded, and a `CopyPartResult` carrying
     /// the part ETag and last-modified time is returned.
-    async fn upload_part_copy(&self, req: &S3Request, dest_bucket: &Bucket) -> Result<S3Response> {
+    async fn upload_part_copy(
+        &self,
+        req: &S3Request,
+        dest_bucket: &Bucket,
+        preloaded: Option<MultipartSession>,
+    ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
         let part_number: u16 = req
@@ -2285,8 +2300,7 @@ impl S3Service {
         // whatever sat at this number, so an unscoped id splices attacker-chosen bytes into another
         // key's upload. Must stay ahead of the `stage_part` below.
         let session = self
-            .scoped_multipart(&upload_id, &dest_bucket.name, &key)
-            .await?;
+            .scoped_multipart(&upload_id, &dest_bucket.name, &key, preloaded)?;
 
         // Resolve the copy source object version (reusing the copy-source parser and the
         // copy-source-if-* precondition checks shared with CopyObject).
@@ -2548,6 +2562,7 @@ impl S3Service {
         req: S3Request,
         body: cairn_types::BodyStream,
         bucket: &Bucket,
+        preloaded: Option<MultipartSession>,
     ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
@@ -2567,8 +2582,7 @@ impl S3Service {
         // Capture the session here: `encrypt_parts` (pinned at initiate) tells the pre-claim loop
         // whether each part carries a sealed DEK to open before assembly (ARCH 27, Increment 3a).
         let scoped = self
-            .scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+            .scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
 
         // Validate the requested parts against what was uploaded BEFORE claiming the session, so a
         // part-validation failure (the common client error: wrong ETag, gap, out-of-order, or an
@@ -3197,15 +3211,18 @@ impl S3Service {
         }
     }
 
-    async fn abort_multipart(&self, req: &S3Request) -> Result<S3Response> {
+    async fn abort_multipart(
+        &self,
+        req: &S3Request,
+        preloaded: Option<MultipartSession>,
+    ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
         // Scope-check before the destructive submit. The writer then removes only an `active`
         // session: once Complete owns `completing`, Abort loses atomically and must not reclaim the
         // part bytes that completion is reading.
-        self.scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+        self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         match self
             .meta
             .submit(Mutation::AbortMultipart(upload_id.clone()))
@@ -3224,15 +3241,18 @@ impl S3Service {
         }
     }
 
-    async fn list_parts(&self, req: &S3Request) -> Result<S3Response> {
+    async fn list_parts(
+        &self,
+        req: &S3Request,
+        preloaded: Option<MultipartSession>,
+    ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
         // Existence alone is not enough: the response renders the parts of whatever session the id
         // names, so an unscoped id leaks another key's part numbers, sizes and ETags (= per-part
         // content MD5s) under the caller's own path.
-        self.scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+        self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         let marker: u16 = req
             .query("part-number-marker")
             .and_then(|s| s.parse().ok())
