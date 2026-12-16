@@ -1309,6 +1309,13 @@ impl MetadataStore for ShardedMetadataStore {
         self.global().next_import_job_id(state).await
     }
 
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        self.global().expired_running_import_job_ids(now).await
+    }
+
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
         self.global().get_import_job(id).await
     }

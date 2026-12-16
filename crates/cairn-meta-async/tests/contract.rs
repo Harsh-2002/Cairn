@@ -665,6 +665,134 @@ async fn both() -> (
 // ----------------------------------------------------------------------------------------------
 
 #[tokio::test]
+async fn versioning_cannot_downgrade_to_unversioned_parity() {
+    let (a, b) = both().await;
+    for store in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {
+        let enabled = bucket("ver-parity", VersioningState::Enabled);
+        let name = enabled.name.clone();
+        store
+            .submit(Mutation::CreateBucket(Box::new(enabled)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .submit(Mutation::SetVersioning {
+                    bucket: name.clone(),
+                    state: VersioningState::Unversioned,
+                })
+                .await,
+            Err(MetaError::InvalidBucketState)
+        ));
+        assert_eq!(
+            store.get_bucket(&name).await.unwrap().unwrap().versioning,
+            VersioningState::Enabled
+        );
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: name.clone(),
+                state: VersioningState::Suspended,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .submit(Mutation::SetVersioning {
+                    bucket: name.clone(),
+                    state: VersioningState::Unversioned,
+                })
+                .await,
+            Err(MetaError::InvalidBucketState)
+        ));
+        assert_eq!(
+            store.get_bucket(&name).await.unwrap().unwrap().versioning,
+            VersioningState::Suspended
+        );
+        let fresh = bucket("ver-parity-new", VersioningState::Unversioned);
+        let fresh_name = fresh.name.clone();
+        store
+            .submit(Mutation::CreateBucket(Box::new(fresh)))
+            .await
+            .unwrap();
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: fresh_name,
+                state: VersioningState::Unversioned,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_running_import_job_ids_parity() {
+    use cairn_types::meta::{ImportJobRecord, ImportState};
+    let (a, b) = both().await;
+    for s in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {
+        let make = |id: &str,
+                    state: ImportState,
+                    lease: Option<cairn_types::Timestamp>,
+                    created: i64| ImportJobRecord {
+            id: id.to_owned(),
+            source_endpoint: "https://peer.example.com:9000".to_owned(),
+            source_region: "us-east-1".to_owned(),
+            access_key_id: "AKSRC".to_owned(),
+            secret_ciphertext: vec![1, 2],
+            secret_nonce: None,
+            ca_cert_pem: None,
+            insecure_skip_verify: false,
+            workers: 1,
+            state,
+            buckets: Vec::new(),
+            objects_done: 0,
+            objects_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            last_error: None,
+            lease_until: lease,
+            created_at: cairn_types::Timestamp(created),
+            updated_at: cairn_types::Timestamp(created),
+        };
+        for record in [
+            make(
+                "stale-b",
+                ImportState::Running,
+                Some(cairn_types::Timestamp(50)),
+                2,
+            ),
+            make(
+                "stale-a",
+                ImportState::Running,
+                Some(cairn_types::Timestamp(50)),
+                1,
+            ),
+            make(
+                "live",
+                ImportState::Running,
+                Some(cairn_types::Timestamp(150)),
+                3,
+            ),
+            make("no-lease", ImportState::Running, None, 4),
+            make(
+                "pending-stale",
+                ImportState::Pending,
+                Some(cairn_types::Timestamp(1)),
+                5,
+            ),
+        ] {
+            s.submit(Mutation::CreateImportJob(Box::new(record)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            s.expired_running_import_job_ids(cairn_types::Timestamp(100))
+                .await
+                .unwrap(),
+            vec!["stale-a".to_owned(), "stale-b".to_owned()]
+        );
+    }
+}
+
+#[tokio::test]
 async fn object_share_capability_parity() {
     let (a, b) = both().await;
     for store in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {

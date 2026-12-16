@@ -875,6 +875,24 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                     return Err(MetaError::InvalidBucketState);
                 }
             }
+            if state == VersioningState::Unversioned {
+                // PR-07: Unversioned is the initial state only. Enabling or suspending versioning
+                // can never be downgraded back to Unversioned (which would silently change DELETE
+                // semantics from markers/permanent versions to in-place removal).
+                let current: Option<String> = conn
+                    .query_row(
+                        "SELECT versioning_state FROM buckets WHERE name=?1",
+                        params![bucket.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(engine_err)?;
+                if current.as_deref().is_some_and(|current| {
+                    current != model::versioning_str(VersioningState::Unversioned)
+                }) {
+                    return Err(MetaError::InvalidBucketState);
+                }
+            }
             conn.execute(
                 "UPDATE buckets SET versioning_state=?2 WHERE name=?1",
                 params![bucket.as_str(), model::versioning_str(state)],

@@ -524,6 +524,12 @@ pub trait MetadataStore: Send + Sync {
     /// This constant-row, indexed read is the scheduler/recovery primitive: it deliberately does
     /// not select or decode `buckets_json`, so terminal history cannot amplify worker memory.
     async fn next_import_job_id(&self, state: ImportState) -> Result<Option<String>, MetaError>;
+    /// Return ids of `Running` import jobs whose lease is set and strictly older than `now`, in
+    /// `(created_at ASC, id ASC)` order. Used by the periodic stale-lease reaper (NV-05).
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError>;
     /// Fetch a single import job by id (secret-free), or `None` if no such job exists.
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError>;
     /// Fetch a single import job's **full record**, including the sealed source secret and per-bucket
