@@ -21,6 +21,7 @@ fn body_of(data: Vec<u8>) -> cairn_types::BlobStream {
 /// to fail `get_object` for a key a number of times (transiently) before succeeding.
 struct FakeSource {
     data: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+    metadata: BTreeMap<String, Vec<(String, String)>>,
     page_size: usize,
     fail_get: StdMutex<BTreeMap<String, u32>>,
 }
@@ -29,6 +30,7 @@ impl FakeSource {
     fn new(page_size: usize) -> Self {
         Self {
             data: BTreeMap::new(),
+            metadata: BTreeMap::new(),
             page_size,
             fail_get: StdMutex::new(BTreeMap::new()),
         }
@@ -39,6 +41,16 @@ impl FakeSource {
             objects
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), v.to_vec()))
+                .collect(),
+        );
+        self
+    }
+    fn with_metadata(mut self, key: &str, metadata: &[(&str, &str)]) -> Self {
+        self.metadata.insert(
+            key.to_owned(),
+            metadata
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         );
         self
@@ -96,7 +108,7 @@ impl SourceReader for FakeSource {
             size: bytes.len() as u64,
             etag: None,
             content_type: Some("application/octet-stream".to_owned()),
-            user_metadata: vec![],
+            user_metadata: self.metadata.get(key).cloned().unwrap_or_default(),
             content_encoding: None,
             cache_control: None,
             content_disposition: None,
@@ -112,6 +124,7 @@ impl SourceReader for FakeSource {
 struct RecordingDest {
     buckets: StdMutex<Vec<String>>,
     objects: StdMutex<BTreeMap<(String, String), Vec<u8>>>,
+    metadata: StdMutex<BTreeMap<(String, String), Vec<(String, String)>>>,
 }
 
 #[async_trait]
@@ -130,7 +143,11 @@ impl DestWriter for RecordingDest {
         self.objects
             .lock()
             .unwrap()
-            .insert((bucket.to_owned(), obj.key), buf);
+            .insert((bucket.to_owned(), obj.key.clone()), buf);
+        self.metadata
+            .lock()
+            .unwrap()
+            .insert((bucket.to_owned(), obj.key), obj.user_metadata);
         Ok(())
     }
 }
@@ -393,4 +410,32 @@ async fn timed_out_job_releases_shared_permit_for_later_job() {
         1,
         "all timeout/copy paths release the shared permit"
     );
+}
+
+#[tokio::test]
+async fn import_strips_reserved_replica_control_metadata_case_insensitively() {
+    let source = FakeSource::new(4)
+        .with_bucket("src", &[("forged", b"payload")])
+        .with_metadata(
+            "forged",
+            &[
+                ("normal", "kept"),
+                ("cairn-replica", "true"),
+                ("CAIRN-REPLICA-acl", "forged-acl"),
+                ("cairn-replica-version-id", "attacker-version"),
+            ],
+        );
+    let dest = RecordingDest::default();
+    let report = engine()
+        .run(
+            &source,
+            &dest,
+            &[plan("src", "dst")],
+            &CollectProgress::new(),
+        )
+        .await;
+    assert_eq!(report.objects_copied, 1);
+    let metadata = dest.metadata.lock().unwrap();
+    let copied = &metadata[&("dst".to_owned(), "forged".to_owned())];
+    assert_eq!(copied, &vec![("normal".to_owned(), "kept".to_owned())]);
 }

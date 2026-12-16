@@ -7640,7 +7640,9 @@ fn user_metadata(req: &S3Request) -> Vec<(String, String)> {
             k.strip_prefix("x-amz-meta-")
                 // The `cairn-replica*` keys are internal replication control headers (loop-prevention
                 // marker + preserved source version id), never the object's own user metadata.
-                .filter(|n| !n.starts_with("cairn-replica"))
+                .filter(|n| {
+                    !(n.len() >= 13 && n.as_bytes()[..13].eq_ignore_ascii_case(b"cairn-replica"))
+                })
                 .map(|n| (n.to_owned(), v.clone()))
         })
         .collect()

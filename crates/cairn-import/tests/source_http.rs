@@ -296,3 +296,52 @@ async fn slow_body_trickle_hits_idle_deadline() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn reserved_replica_metadata_headers_are_not_imported_as_user_metadata() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authority = format!("127.0.0.1:{}", addr.port());
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let response = if path == "/bkt/poison" {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .header("x-amz-meta-normal", "kept")
+                            .header("x-amz-meta-cairn-replica", "true")
+                            .header("x-amz-meta-Cairn-Replica-Acl", "forged")
+                            .header("x-amz-meta-cairn-replica-version-id", "pinned")
+                            .body(Full::new(Bytes::from_static(b"body")))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(Bytes::from_static(b"not found")))
+                            .unwrap()
+                    };
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, service)
+                    .await;
+            });
+        }
+    });
+    let obj = source(&authority)
+        .get_object("bkt", "poison")
+        .await
+        .unwrap();
+    assert_eq!(
+        obj.user_metadata,
+        vec![("normal".to_owned(), "kept".to_owned())]
+    );
+    assert_eq!(drain(obj.body).await, b"body");
+}

@@ -123,6 +123,28 @@ pub struct ObjectPage {
     pub is_truncated: bool,
 }
 
+/// The metadata key prefix reserved for Cairn's internal replication control headers. Import
+/// sources are untrusted for control metadata: these keys must never reach the destination put
+/// path, where replaying them as `x-amz-meta-*` headers would be interpreted as replica control
+/// state (loop suppression, version pinning, ACL injection). Matching is ASCII case-insensitive.
+pub const RESERVED_REPLICA_METADATA_PREFIX: &str = "cairn-replica";
+
+/// Whether a user-metadata key (without the `x-amz-meta-` prefix) is reserved replication control
+/// state and must not be forwarded by import.
+#[must_use]
+pub fn is_reserved_replica_metadata_key(name: &str) -> bool {
+    let prefix = RESERVED_REPLICA_METADATA_PREFIX;
+    name.len() >= prefix.len()
+        && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Drop reserved replication control keys from source user metadata. Import must apply this at
+/// every boundary (source extraction, engine handoff and destination replay) so no SourceReader
+/// or DestWriter implementation can replay forged replica headers.
+pub fn strip_reserved_replica_metadata(user_metadata: &mut Vec<(String, String)>) {
+    user_metadata.retain(|(name, _)| !is_reserved_replica_metadata_key(name));
+}
+
 /// A source object with its metadata and a **streamed** body. The engine never materializes `body`;
 /// it hands the stream straight to [`DestWriter::put_object`].
 pub struct SourceObject {
@@ -487,7 +509,8 @@ impl ImportEngine {
                 .await
                 .map_err(|_| "global import semaphore closed".to_owned())?;
             let attempt_work = async {
-                let src = source.get_object(src_bucket, &obj.key).await?;
+                let mut src = source.get_object(src_bucket, &obj.key).await?;
+                strip_reserved_replica_metadata(&mut src.user_metadata);
                 let size = src.size;
                 dest.put_object(dest_bucket, src).await?;
                 Ok::<u64, ImportError>(size)

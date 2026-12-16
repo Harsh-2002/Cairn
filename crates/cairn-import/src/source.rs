@@ -316,11 +316,14 @@ impl SourceReader for HttpS3Source {
         let cache_control = hdr(http::header::CACHE_CONTROL);
         let content_disposition = hdr(http::header::CONTENT_DISPOSITION);
         let content_language = hdr(http::header::CONTENT_LANGUAGE);
-        // User metadata: x-amz-meta-* headers, key stored WITHOUT the prefix.
+        // User metadata: x-amz-meta-* headers, key stored WITHOUT the prefix. Reserved replication
+        // control headers (cairn-replica*) are internal destination state, never user metadata:
+        // strip them case-insensitively before they can be replayed into the destination put path.
         let mut user_metadata = Vec::new();
         for (name, value) in headers.iter() {
             let n = name.as_str();
             if let Some(meta_key) = n.strip_prefix("x-amz-meta-")
+                && !crate::is_reserved_replica_metadata_key(meta_key)
                 && let Ok(v) = value.to_str()
             {
                 user_metadata.push((meta_key.to_owned(), v.to_owned()));
