@@ -817,7 +817,7 @@ fn list_impl(
         if rows.is_empty() {
             break;
         }
-        let exhausted = rows.len() <= batch;
+        let mut exhausted = rows.len() <= batch;
         for summary in rows.into_iter().take(batch + 1) {
             if page.items.len() + page.common_prefixes.len() >= limit {
                 page.truncated = true;
@@ -864,15 +864,19 @@ fn list_impl(
                     let cp = format!("{}{}{}", prefix, &rest[..idx], delim);
                     if seen_cp.insert(cp.clone()) {
                         page.common_prefixes.push(cp.clone());
-                    }
-                    // Skip every key under this common prefix.
-                    match prefix_upper_bound(&cp) {
-                        Some(next) => {
-                            seek = next;
-                            continue 'outer;
+                        // Skip every key under this common prefix, including the remaining
+                        // prefetched rows of this batch: advance the SQL seek past the group
+                        // and keep consuming the rows already in hand instead of re-querying
+                        // after every prefix.
+                        match prefix_upper_bound(&cp) {
+                            Some(next) => seek = next,
+                            None => {
+                                exhausted = true;
+                                break;
+                            }
                         }
-                        None => break 'outer,
                     }
+                    continue;
                 }
             }
             seek = successor(&key);
@@ -883,6 +887,11 @@ fn list_impl(
         }
     }
     Ok(page)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FETCH_ROWS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[expect(
@@ -900,6 +909,8 @@ fn fetch_rows(
     visible_at: Option<Timestamp>,
     limit: usize,
 ) -> Result<Vec<ObjectSummary>, MetaError> {
+    #[cfg(test)]
+    FETCH_ROWS_CALLS.with(|calls| calls.set(calls.get() + 1));
     let visible_at = visible_at.map_or(i64::MAX, Timestamp::as_millis);
     let mut sql = String::from(
         "SELECT key, version_id, is_latest, is_delete_marker, etag, size_logical, updated_at, \
@@ -2783,6 +2794,63 @@ mod listing_batch_tests {
         assert!(
             pages > 1,
             "the delimiter case must page through every batch"
+        );
+    }
+
+    #[test]
+    fn thousand_prefix_delimiter_page_is_one_linear_batch() {
+        // 1000 delimiter groups (one key each) plus one lookahead item: the page must collapse
+        // every group from one prefetched batch instead of re-querying after every prefix.
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO buckets
+             (name, owner_id, created_at, versioning_state, ownership_mode, region)
+             VALUES ('b', 'owner', 1, 'unversioned', 'bucket_owner_enforced', 'us-east-1')",
+            [],
+        )
+        .unwrap();
+        for i in 0..1000 {
+            conn.execute(
+                "INSERT INTO object_versions
+                 (id, bucket_name, key, version_id, is_latest, is_delete_marker, size_logical,
+                  size_physical, etag, content_type, compression, storage_class, owner_id,
+                  user_metadata, checksums, created_at, updated_at)
+                 VALUES (?1, 'b', ?2, 'null', 1, 0, 1, 1, 'e', 'text/plain', 'Uncompressed',
+                         'Standard', 'owner', '[]', '[]', 1, 1)",
+                rusqlite::params![format!("row-{i:04}"), format!("p{i:04}/leaf")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO object_versions
+             (id, bucket_name, key, version_id, is_latest, is_delete_marker, size_logical,
+              size_physical, etag, content_type, compression, storage_class, owner_id,
+              user_metadata, checksums, created_at, updated_at)
+             VALUES ('tail', 'b', 'zzz', 'null', 1, 0, 1, 1, 'e', 'text/plain', 'Uncompressed',
+                     'Standard', 'owner', '[]', '[]', 1, 1)",
+            [],
+        )
+        .unwrap();
+        FETCH_ROWS_CALLS.with(|calls| calls.set(0));
+        let page = list_impl(
+            &conn,
+            "b",
+            &ListQuery {
+                delimiter: Some("/".to_owned()),
+                limit: 1000,
+                ..ListQuery::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(page.common_prefixes.len(), 1000);
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert_eq!(
+            FETCH_ROWS_CALLS.with(std::cell::Cell::get),
+            1,
+            "all 1000 prefixes must be collapsed from the single prefetched batch"
         );
     }
 }
