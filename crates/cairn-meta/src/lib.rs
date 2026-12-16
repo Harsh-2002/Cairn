@@ -23,6 +23,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use cache::CachedMetadataStore;
@@ -198,12 +199,16 @@ pub fn open(db_path: &Path, opts: &OpenOptions) -> Result<SqliteMetadataStore, M
     });
     let pool = Pool::builder()
         .max_size(opts.read_pool_size)
+        // SQLite connections are in-process handles: a broken database surfaces on the query
+        // itself, so r2d2's per-checkout `SELECT 1` validation is pure overhead on every read.
+        .test_on_check_out(false)
         .build(manager)
         .map_err(|e| MetaError::Engine(e.to_string()))?;
 
     Ok(SqliteMetadataStore {
         writer,
         pool,
+        read_permits: Arc::new(tokio::sync::Semaphore::new(opts.read_pool_size.max(1) as usize)),
         db_path: Some(db_path.to_owned()),
     })
 }
@@ -261,11 +266,13 @@ pub fn open_in_memory() -> Result<SqliteMetadataStore, MetaError> {
         .with_init(|c| c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"));
     let pool = Pool::builder()
         .max_size(4)
+        .test_on_check_out(false)
         .build(manager)
         .map_err(|e| MetaError::Engine(e.to_string()))?;
     Ok(SqliteMetadataStore {
         writer,
         pool,
+        read_permits: Arc::new(tokio::sync::Semaphore::new(4)),
         db_path: None,
     })
 }
@@ -276,6 +283,7 @@ impl SqliteMetadataStore {
     pub fn reconcile_oracle(&self) -> SqliteReconcileOracle {
         SqliteReconcileOracle {
             pool: self.pool.clone(),
+            read_permits: Arc::clone(&self.read_permits),
         }
     }
 }
@@ -284,6 +292,7 @@ impl SqliteMetadataStore {
 #[derive(Clone)]
 pub struct SqliteReconcileOracle {
     pool: Pool<SqliteConnectionManager>,
+    read_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for SqliteReconcileOracle {
@@ -298,7 +307,14 @@ impl ReconcileOracle for SqliteReconcileOracle {
     async fn live_blobs(&self, candidates: &[StoragePath]) -> Result<Vec<bool>, MetaError> {
         let paths: Vec<String> = candidates.iter().map(|p| p.as_str().to_owned()).collect();
         let pool = self.pool.clone();
+        let permit = self
+            .read_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MetaError::Engine(e.to_string()))?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = pool.get().map_err(|e| MetaError::Engine(e.to_string()))?;
             let mut stmt = conn
                 .prepare_cached(
@@ -321,7 +337,14 @@ impl ReconcileOracle for SqliteReconcileOracle {
     async fn live_session(&self, upload: &UploadId) -> Result<bool, MetaError> {
         let id = upload.as_str().to_owned();
         let pool = self.pool.clone();
+        let permit = self
+            .read_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MetaError::Engine(e.to_string()))?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = pool.get().map_err(|e| MetaError::Engine(e.to_string()))?;
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM multipart_uploads WHERE id=?1)",
@@ -341,7 +364,14 @@ impl ReconcileOracle for SqliteReconcileOracle {
     ) -> Result<Vec<bool>, MetaError> {
         let paths: Vec<String> = candidates.iter().map(|p| p.as_str().to_owned()).collect();
         let pool = self.pool.clone();
+        let permit = self
+            .read_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MetaError::Engine(e.to_string()))?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = pool.get().map_err(|e| MetaError::Engine(e.to_string()))?;
             let mut stmt = conn
                 .prepare_cached(
@@ -394,5 +424,49 @@ mod tests {
     fn unknown_free_space_is_none_not_zero() {
         let missing = std::path::Path::new("/nonexistent-cairn-probe-dir/x");
         assert_eq!(super::available_space(missing), None);
+    }
+
+    #[tokio::test]
+    async fn read_pool_skips_checkout_probe_and_bounds_blocking_readers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let store = Arc::new(super::open_in_memory().unwrap());
+        assert!(
+            !store.pool.test_on_check_out(),
+            "metadata checkouts must not issue a SELECT 1 validity probe"
+        );
+        assert_eq!(store.pool.max_size(), 4);
+        assert_eq!(store.read_permits.available_permits(), 4);
+        let oracle = store.reconcile_oracle();
+        assert_eq!(oracle.read_permits.available_permits(), 4);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let store = Arc::clone(&store);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            tasks.push(tokio::spawn(async move {
+                store
+                    .with_read(move |_conn| {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(
+            max_active.load(Ordering::SeqCst) <= 4,
+            "at most the read-pool size may occupy blocking threads: {}",
+            max_active.load(Ordering::SeqCst)
+        );
     }
 }

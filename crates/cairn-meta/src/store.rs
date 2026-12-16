@@ -25,6 +25,7 @@ use cairn_types::traits::MetadataStore;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::Arc;
 
 const LIST_BATCH: usize = 1024;
 /// Constant-row query used by readiness to exercise a real read-pool connection without touching
@@ -82,6 +83,10 @@ const REPLICATION_LEASE_SECS: i64 = 300;
 pub struct SqliteMetadataStore {
     pub(crate) writer: Writer,
     pub(crate) pool: Pool<SqliteConnectionManager>,
+    /// Async checkout budget matching the read pool size. Acquired before `spawn_blocking` so a
+    /// burst of metadata reads waits on a worker future rather than occupying the shared blocking
+    /// pool (blob file I/O) while queued on a pooled connection.
+    pub(crate) read_permits: Arc<tokio::sync::Semaphore>,
     /// The on-disk database path, used to stat the `-wal` sidecar. `None` for in-memory stores.
     pub(crate) db_path: Option<std::path::PathBuf>,
 }
@@ -120,6 +125,7 @@ impl SqliteMetadataStore {
             writer,
             pool,
             db_path: _,
+            read_permits: _,
         } = self;
         drop(pool);
         writer.checkpoint_and_shutdown().await
@@ -224,8 +230,15 @@ impl SqliteMetadataStore {
         F: FnOnce(&Connection) -> Result<T, MetaError> + Send + 'static,
         T: Send + 'static,
     {
+        let permit = self
+            .read_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MetaError::Engine(e.to_string()))?;
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = pool.get().map_err(|e| MetaError::Engine(e.to_string()))?;
             f(&conn)
         })
