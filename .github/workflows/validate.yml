@@ -239,6 +239,7 @@ jobs:
       uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
       with:
         preinstalled-runtimes: false
+        swap-storage: true
         large-packages: false
     - uses: ./.github/actions/setup
       with:
@@ -1145,6 +1146,7 @@ jobs:
       uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
       with:
         preinstalled-runtimes: false
+        swap-storage: true
         large-packages: false
     - uses: ./.github/actions/setup
       with:
@@ -1240,6 +1242,7 @@ jobs:
       uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
       with:
         preinstalled-runtimes: false
+        swap-storage: true
         large-packages: false
     - uses: ./.github/actions/setup
       with:
