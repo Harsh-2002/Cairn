@@ -15,6 +15,16 @@ use cairn_types::SecretKey32;
 
 /// Maximum length of a single chunk header line (defense against a non-terminating header).
 const MAX_HEADER_LINE: usize = 16 * 1024;
+/// Framing allowance above the decoded payload for raw aws-chunked input (PR-10). Real SDK chunk
+/// headers are a tiny fraction of payload; a tiny-chunk flood beyond this framing factor is refused
+/// while a legitimate near-ceiling streaming PUT is accepted.
+const RAW_FRAMING_ALLOWANCE: u64 = 64 * 1024;
+
+pub(crate) fn raw_input_limit(max_payload: u64) -> u64 {
+    max_payload
+        .saturating_mul(2)
+        .saturating_add(RAW_FRAMING_ALLOWANCE)
+}
 
 /// A streaming chunk-signature verifier context (signed streaming only).
 #[derive(Clone)]
@@ -63,6 +73,9 @@ pub enum DecodeError {
     /// The stream ended before the terminating zero-size chunk.
     #[error("incomplete chunk stream")]
     Incomplete,
+    /// Bytes arrived after the terminating chunk/trailer section.
+    #[error("trailing data after chunked body")]
+    TrailingData,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +95,8 @@ pub struct ChunkDecoder {
     remaining: u64,
     emitted: u64,
     max_payload: u64,
+    received: u64,
+    max_raw: u64,
     verifier: Option<ChunkVerifier>,
     chunk_signature: Option<String>,
     chunk_hash: Sha256,
@@ -118,6 +133,8 @@ impl ChunkDecoder {
             remaining: 0,
             emitted: 0,
             max_payload,
+            received: 0,
+            max_raw: raw_input_limit(max_payload),
             verifier,
             chunk_signature: None,
             chunk_hash: Sha256::new(&SHA256),
@@ -140,6 +157,10 @@ impl ChunkDecoder {
     /// Feed raw bytes; append any de-framed payload to `out`. Safe to call with arbitrary
     /// slices, including ones that split a header or payload across calls.
     pub fn push(&mut self, mut input: &[u8], out: &mut Vec<Bytes>) -> Result<(), DecodeError> {
+        self.received = self.received.saturating_add(input.len() as u64);
+        if self.received > self.max_raw {
+            return Err(DecodeError::SizeExceeded);
+        }
         while !input.is_empty() {
             match self.state {
                 State::Header => {
@@ -202,15 +223,21 @@ impl ChunkDecoder {
                     if line_end {
                         let line = strip_cr(&self.trailer);
                         let empty = line.is_empty();
+                        let malformed = !empty
+                            && (!line.contains(&b':')
+                                || line.first() == Some(&b':')
+                                || line.iter().any(|&b| b == b'\r' || b == b'\n'));
                         self.trailer.clear();
                         if empty {
                             self.state = State::Done;
+                        } else if malformed {
+                            return Err(DecodeError::BadHeader);
                         }
                     }
                 }
                 State::Done => {
-                    // Trailing bytes after the terminating chunk are ignored.
-                    input = &[];
+                    // PR-12: no trailing bytes are accepted after the terminating chunk/trailers.
+                    return Err(DecodeError::TrailingData);
                 }
             }
         }
@@ -221,9 +248,6 @@ impl ChunkDecoder {
     pub fn finish(&self) -> Result<(), DecodeError> {
         match self.state {
             State::Done => Ok(()),
-            // A producer that omits the final trailer blank line but sent the zero chunk has
-            // reached the trailer state with nothing pending; accept that as terminated.
-            State::Trailer if self.trailer.is_empty() => Ok(()),
             _ => Err(DecodeError::Incomplete),
         }
     }
@@ -378,7 +402,8 @@ pub fn decode_stream(
                             | DecodeError::BadHex
                             | DecodeError::HeaderTooLong
                             | DecodeError::MissingCrlf
-                            | DecodeError::Incomplete => BodyError::Malformed(e.to_string()),
+                            | DecodeError::Incomplete
+                            | DecodeError::TrailingData => BodyError::Malformed(e.to_string()),
                         };
                         return Some((Err(body_err), st));
                     }
@@ -502,6 +527,54 @@ mod tests {
     }
 
     #[test]
+    fn trailing_data_and_missing_trailer_terminator_are_rejected() {
+        let mut d = ChunkDecoder::unsigned(1 << 20);
+        let mut out = Vec::new();
+        assert_eq!(
+            d.push(b"1\r\na\r\n0\r\n\r\nextra", &mut out),
+            Err(DecodeError::TrailingData)
+        );
+        let mut d = ChunkDecoder::unsigned(1 << 20);
+        let mut out = Vec::new();
+        d.push(b"1\r\na\r\n0\r\n", &mut out).unwrap();
+        assert_eq!(d.finish(), Err(DecodeError::Incomplete));
+        let mut d = ChunkDecoder::unsigned(1 << 20);
+        let mut out = Vec::new();
+        assert_eq!(
+            d.push(b"1\r\na\r\n0\r\nnot-a-trailer\r\n\r\n", &mut out),
+            Err(DecodeError::BadHeader)
+        );
+    }
+
+    #[test]
+    fn raw_framing_limit_allows_near_ceiling_payload_and_rejects_tiny_chunk_flood() {
+        // A payload exactly at the ceiling with normal framing is accepted.
+        let payload = vec![b'x'; 64];
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+        body.extend_from_slice(&payload);
+        body.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(body.len() > payload.len());
+        let mut decoder = ChunkDecoder::unsigned(payload.len() as u64);
+        let mut out = Vec::new();
+        decoder.push(&body, &mut out).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(cat(&out), payload);
+        // One-byte chunks with large headers exceed the framing allowance.
+        let ceiling = 1024_u64;
+        let mut flood = Vec::new();
+        for _ in 0..1000 {
+            flood.extend_from_slice(b"1;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\nx\r\n");
+        }
+        let mut decoder = ChunkDecoder::unsigned(ceiling);
+        let mut out = Vec::new();
+        assert_eq!(
+            decoder.push(&flood, &mut out),
+            Err(DecodeError::SizeExceeded)
+        );
+    }
+
+    #[test]
     fn signed_chunk_chain_verifies_and_detects_tampering() {
         // Build a signed body the way a client would, using the same primitives the decoder
         // verifies against, then confirm a good body decodes and a tampered one is rejected.
@@ -522,7 +595,7 @@ mod tests {
             body.extend_from_slice(b"\r\n");
             prev = sig;
         }
-        body.extend_from_slice(b"\r\n"); // trailer terminator
+        // The empty final chunk already emitted its blank trailer terminator.
 
         let verifier = ChunkVerifier {
             key,

@@ -2135,6 +2135,23 @@ impl MetadataStore for InMemoryMetadataStore {
             .map(|job| job.id.clone()))
     }
 
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        let st = self.state.lock().unwrap();
+        let mut jobs: Vec<&ImportJobRecord> = st
+            .import_jobs
+            .values()
+            .filter(|job| {
+                job.state == ImportState::Running
+                    && job.lease_until.is_some_and(|until| until < now)
+            })
+            .collect();
+        jobs.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(jobs.into_iter().map(|job| job.id.clone()).collect())
+    }
+
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
         Ok(self
             .state
@@ -3557,6 +3574,14 @@ impl State {
                     && st
                         .config
                         .contains_key(&(bucket.as_str().to_owned(), ConfigAspect::ObjectLock))
+                {
+                    return Err(MetaError::InvalidBucketState);
+                }
+                if state == VersioningState::Unversioned
+                    && st
+                        .buckets
+                        .get(bucket.as_str())
+                        .is_some_and(|b| b.versioning != VersioningState::Unversioned)
                 {
                     return Err(MetaError::InvalidBucketState);
                 }

@@ -60,8 +60,12 @@ metadata commit is **the single linearization point of control-plane and multipa
 - `cache.rs` — `CachedMetadataStore`, a decorator that memoises the auth-path reads
   (`get_bucket`, `get_bucket_config`, `get_account_public_access_block`) plus bucket/user quota
   presence (`get_bucket_quota`, `get_user_quota`) used by the ordinary-write overlay decision
-  (F-10). Sharded, byte-budgeted,
-  caches negatives; `submit` invalidates affected entries (when unsure, the whole bucket).
+  (F-10), with hot bucket policy/ACL/BPA also cached in their parsed typed form. Sharded,
+  byte-budgeted,
+  caches negatives; `submit` precomputes the invalidation plan, invalidates affected entries (when
+  unsure, the whole bucket), and moves the mutation into the inner store without cloning it. New
+  import-job reads (such as `expired_running_import_job_ids`) must be mirrored through cache/shard/
+  SQLite/libSQL/in-memory like any shared read.
 - `shard.rs` — `ShardedMetadataStore`: bucket-partitioned routing (`CAIRN_META_SHARDS`, default `1`
   = byte-for-byte pass-through). Account-global tables (users, activity, metrics, shares) live on
   shard 0; per-bucket tables on `shard_for_bucket`. The global share table intentionally has no

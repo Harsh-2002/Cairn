@@ -66,34 +66,71 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 pub fn parse_iso8601(s: &str) -> Option<Timestamp> {
     let s = s.trim();
     let b = s.as_bytes();
-    // Need at least `YYYY-MM-DDTHH:MM:SS` followed by something (a `Z` or a fraction).
+    // `YYYY-MM-DDTHH:MM:SS[.<digits>]Z` — exact delimiters, ASCII digits, and no suffix garbage.
     if b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
         || b[13] != b':'
         || b[16] != b':'
+        || b[b.len() - 1] != b'Z'
     {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let minute: i64 = s.get(14..16)?.parse().ok()?;
-    let second: i64 = s.get(17..19)?.parse().ok()?;
+    let tail = &b[19..b.len() - 1];
+    if !tail.is_empty()
+        && (tail[0] != b'.' || tail.len() < 2 || tail[1..].iter().any(|c| !c.is_ascii_digit()))
+    {
+        return None;
+    }
+    if b[..19]
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| !matches!(index, 4 | 7 | 10 | 13 | 16) && !byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        std::str::from_utf8(&b[range]).ok()?.parse().ok()
+    };
+    let year = num(0..4)?;
+    let month = num(5..7)? as u32;
+    let day = num(8..10)? as u32;
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    let second = num(17..19)?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
+        || day > days_in_month(year, month)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 59
     {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    Some(Timestamp(
-        days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000,
-    ))
+    let millis = days
+        .checked_mul(86_400_000)?
+        .checked_add(hour.checked_mul(3_600_000)?)?
+        .checked_add(minute.checked_mul(60_000)?)?
+        .checked_add(second.checked_mul(1_000)?)?;
+    Some(Timestamp(millis))
+}
+
+/// Whether `year` is a Gregorian leap year.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Number of days in a validated `(year, month)` pair.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

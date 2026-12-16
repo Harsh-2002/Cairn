@@ -336,6 +336,48 @@ async fn multipart_replays_the_source_part_layout() {
 }
 
 #[tokio::test]
+async fn small_layout_multipart_reserves_the_control_buffer_allowance() {
+    use cairn_types::object::MultipartPartRecord;
+
+    let layout = vec![MultipartPartRecord {
+        part_number: 1,
+        size: 16,
+    }];
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let mut object = object(16, reads.clone(), None);
+    object.multipart_parts = Some(&layout);
+    let runtime = ReplicationSinkRuntime::new(20 * 1024 * 1024, Duration::from_secs(1)).unwrap();
+    let sink = HttpS3Sink::new(
+        S3SinkConfig {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            dest_bucket: "dest".to_owned(),
+            dest_buckets: HashMap::new(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "AKID".to_owned(),
+            secret_access_key: "test-secret".into(),
+            ca_cert_path: None,
+            ca_cert_pem: None,
+            insecure_skip_verify: false,
+            reject_ttl_objects: false,
+            allow_internal_endpoints: true,
+            allow_plaintext_sse_over_http: false,
+        },
+        runtime,
+    )
+    .unwrap();
+    let error = sink
+        .put_object(&BucketName::parse("source").unwrap(), "rule", object)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, cairn_types::ReplicationError::Terminal(_)),
+        "over-budget multipart allowance must fail before any network attempt: {error:?}"
+    );
+    assert!(error.to_string().contains("buffer budget"), "{error}");
+    assert!(reads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn multipart_rejects_a_malformed_source_layout_before_contacting_the_destination() {
     use cairn_types::object::MultipartPartRecord;
 

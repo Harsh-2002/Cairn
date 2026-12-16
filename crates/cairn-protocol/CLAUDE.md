@@ -19,7 +19,11 @@ Clock/Crypto>`) — never a concrete engine.
   task drains these samples; this is diagnostic timing, not a change to durability.
 - `overlay.rs` — `Overlay`: the bounded acknowledged-write overlay keyed by (bucket, key), its
   per-key stripes and its FIFO fold task. An ordinary PUT inserts its row before the ACK; GET/HEAD
-  read the overlay before the index, and mutations and listings drain it first.
+  read the overlay before the index, and mutations and listings drain it first. Waiters use a watch
+  notification (no polling), an empty overlay fast-paths without cloning the key, the fold task is
+  retained so `shutdown()` can drain and join it before the final checkpoint, and the cached row
+  identity compares both bucket `created_at` and `owner_id` (an immutable bucket incarnation UUID
+  remains a schema follow-up).
 - `keyprovider.rs` — the SSE-KMS `KeyProvider` trait + `LocalRingProvider` (v1). Maps a KMS key id
   to DEK-sealing crypto and gates writes via the `CAIRN_KMS_KEY_IDS` allow-list. **Label-only**: every
   DEK is sealed under the same node master ring regardless of key id — the id is a label, not
@@ -27,7 +31,8 @@ Clock/Crypto>`) — never a concrete engine.
   provider (AWS KMS/Vault) can slot in later without touching the S3 surface.
 - `chunked.rs` — the SigV4 streaming `aws-chunked` decoder (`ChunkDecoder`, `ChunkVerifier`,
   `decode_stream`). The single highest-risk ingest component (F-5); fuzzed via the `chunked_decoder`
-  target under `fuzz/`, proptested in `mod fuzz_props`.
+  target under `fuzz/`, proptested in `mod fuzz_props`. Rejects trailing bytes, missing trailer
+  terminators, malformed trailer lines, and raw framing above `max_payload * 2 + 64 KiB`.
 - `error_map.rs` — `map`/`error_response`: `Error`→(`StatusCode`, S3 code, XML). **Exhaustive
   match, no wildcard arm** — every variant maps explicitly.
 - `request.rs` — library-neutral `S3Request`/`S3Response`/`S3Body` (no hyper here; `cairn-server`
@@ -85,7 +90,9 @@ Clock/Crypto>`) — never a concrete engine.
   staging) and `complete_multipart` opens every part key before claiming the session (a bad key
   leaves the upload retryable). Mandatory-SSE buckets refuse a plaintext client PUT — transparent
   `AtRest` satisfies the data goal but NOT the client contract, so it is force-upgraded to
-  advertised SSE-S3.
+  advertised SSE-S3. The stored bucket `encryption` aspect is decoded strictly (unknown fields,
+  unknown algorithm, or incompatible combinations are `Internal` corruption on every read/default/
+  required path), and a malformed stored object SSE descriptor fails closed on GET/HEAD/Copy too.
 - **Replication intent fails closed.** A failed replication-config read or malformed stored XML
   must not become an empty outbox. PUT/copy/Complete and marker deletes propagate errors before
   commit; preserve exact-path cleanup and release completion ownership. Bulk delete shares one
@@ -129,9 +136,13 @@ Clock/Crypto>`) — never a concrete engine.
 - The request head is `Sync`; the body is passed *separately* to `handle` so it can borrow across
   awaits — only body-consuming ops (object PUT, `?delete`, `complete-multipart`, config PUTs) take
   it. `streaming_body` de-frames SigV4-streaming bodies; a signed sentinel without `chunk_signing`
-  context on the principal is `SignatureDoesNotMatch`.
+  context on the principal is `SignatureDoesNotMatch`. Declared streaming size validation checks
+  `x-amz-decoded-content-length` against the object ceiling and raw `Content-Length` against the
+  framing bound, while the decoder enforces the decoded payload ceiling (PR-10).
 - CORS preflight (`OPTIONS`) is evaluated against stored CORS rules *before* auth — browsers send
-  it credential-less (ARCH 18.2).
+  it credential-less (ARCH 18.2). A missing bucket and an existing unauthorized/no-rule bucket both
+  return `AccessDenied` (403), and a missing `CopyObject` source bucket does the same, so the
+  pre-auth paths do not reveal bucket existence (PR-11).
 - `S3Body::ZeroCopy` always carries the portable `stream` too; non-fast paths (TLS, musl, the
   default build) serve byte-identical output. Don't assume the sendfile path engaged.
 - **`DeleteObjects` runs its keys bounded-concurrent** (`buffered`), not serially, so the single

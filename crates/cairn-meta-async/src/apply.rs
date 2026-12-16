@@ -1136,6 +1136,21 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     return Err(MetaError::InvalidBucketState);
                 }
             }
+            if state == VersioningState::Unversioned {
+                // PR-07: versioning cannot be downgraded back to Unversioned once changed.
+                let current = query_one(
+                    driver,
+                    "SELECT versioning_state FROM buckets WHERE name=?1",
+                    vec![Value::Text(bucket.as_str().to_owned())],
+                )
+                .await?
+                .map(|row| row.get_text(0));
+                if current.as_deref().is_some_and(|current| {
+                    current != model::versioning_str(VersioningState::Unversioned)
+                }) {
+                    return Err(MetaError::InvalidBucketState);
+                }
+            }
             driver
                 .execute(
                     "UPDATE buckets SET versioning_state=?2 WHERE name=?1",

@@ -292,17 +292,31 @@ impl StoppedBackgroundTasks {
             );
         }
         self.worker_report.merge(tail_report);
-        let finalization = match tokio::time::timeout(
-            final_flush_grace,
-            finalize_shutdown(&self.stack, self.request_metrics_retention_secs),
-        )
+        let finalization = match tokio::time::timeout(final_flush_grace, async {
+            // RUN-07: join the detached overlay fold task after draining acknowledged writes,
+            // before the final checkpoint can observe a stale index.
+            let mut overlay_failed = false;
+            if let Some(overlay) = self.stack.overlay.as_ref()
+                && let Err(error) = overlay.shutdown().await
+            {
+                overlay_failed = true;
+                tracing::error!(%error, "overlay fold task shutdown incomplete");
+            }
+            let report = finalize_shutdown(&self.stack, self.request_metrics_retention_secs).await;
+            (overlay_failed, report)
+        })
         .await
         {
-            Ok(report) => report,
+            Ok((overlay_failed, report)) => {
+                if overlay_failed {
+                    self.worker_report.failed += 1;
+                }
+                report
+            }
             Err(_) => {
                 tracing::error!(
                     timeout_seconds = final_flush_grace.as_secs(),
-                    "final metrics/counter flush and WAL checkpoint exceeded the shutdown deadline"
+                    "final overlay join, metrics/counter flush and WAL checkpoint exceeded the shutdown deadline"
                 );
                 FinalizeReport {
                     timed_out: true,
@@ -861,7 +875,7 @@ async fn replication_prune_loop(
 ) {
     let clock = SystemClock::new();
     let interval = Duration::from_secs(retention_secs.clamp(60, 3600));
-    let retention_ms = (retention_secs as i64).saturating_mul(1000);
+    let retention_ms = retention_ms_from_secs(retention_secs);
     while wait_for_interval_or_shutdown(interval, &mut shutdown).await {
         let before_ms = clock.now().as_millis().saturating_sub(retention_ms);
         if let Err(e) = stack
@@ -872,6 +886,14 @@ async fn replication_prune_loop(
             tracing::warn!(error = %e, "replication outbox prune failed");
         }
     }
+}
+
+/// Convert a configured retention in seconds to milliseconds without `as` wrap (RUN-08). Values
+/// above `i64::MAX` seconds clamp to `i64::MAX` milliseconds, which keeps every real row.
+fn retention_ms_from_secs(retention_secs: u64) -> i64 {
+    i64::try_from(retention_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000)
 }
 
 /// Periodically reclaim terminally-failed webhook-outbox (`events_outbox`) rows older than the
@@ -886,7 +908,7 @@ async fn events_outbox_prune_loop(
 ) {
     let clock = SystemClock::new();
     let interval = Duration::from_secs(retention_secs.clamp(60, 3600));
-    let retention_ms = (retention_secs as i64).saturating_mul(1000);
+    let retention_ms = retention_ms_from_secs(retention_secs);
     while wait_for_interval_or_shutdown(interval, &mut shutdown).await {
         let before_ms = clock.now().as_millis().saturating_sub(retention_ms);
         if let Err(e) = stack
@@ -1607,6 +1629,58 @@ impl BucketRoutedSink for StoredTargetRouter {
     }
 }
 
+/// RAII backpressure gate for the WAL checkpointer (NV-03): aborting or panicking the checkpoint
+/// task while writes are paused still resumes admission, so in-flight requests can drain and the
+/// writer never remains permanently closed.
+struct WalWritePause {
+    stores: Vec<Arc<cairn_meta::SqliteMetadataStore>>,
+    paused: Vec<bool>,
+}
+
+impl WalWritePause {
+    fn new(stores: &[Arc<cairn_meta::SqliteMetadataStore>]) -> Self {
+        Self {
+            stores: stores.to_vec(),
+            paused: vec![false; stores.len()],
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.iter().any(|paused| *paused)
+    }
+
+    fn any_paused(&self) -> bool {
+        self.is_paused()
+    }
+
+    #[cfg(test)]
+    fn pause(&mut self) {
+        for (idx, paused) in self.paused.iter_mut().enumerate() {
+            if !*paused {
+                self.stores[idx].set_writes_paused(true);
+                *paused = true;
+            }
+        }
+        metrics::gauge!("cairn_wal_write_paused").set(1.0);
+    }
+
+    fn resume(&mut self) {
+        for (idx, paused) in self.paused.iter_mut().enumerate() {
+            if *paused {
+                self.stores[idx].set_writes_paused(false);
+                *paused = false;
+            }
+        }
+        metrics::gauge!("cairn_wal_write_paused").set(0.0);
+    }
+}
+
+impl Drop for WalWritePause {
+    fn drop(&mut self) {
+        self.resume();
+    }
+}
+
 /// Periodically run a truncating WAL checkpoint on the metadata store and publish the WAL size
 /// and checkpoint stats as metrics (ARCH 8.4/11.2, F-3). Without this the `-wal` file can grow
 /// unbounded under sustained writes with a long-lived reader, inflating disk use and read
@@ -1651,7 +1725,7 @@ async fn checkpoint_loop(
     // Resume below a quarter of the high-water mark. The hysteresis keeps the gate from opening
     // and closing on the same checkpoint boundary.
     let resume_bytes = backpressure_bytes / 4;
-    let mut writes_paused = vec![false; stores.len()];
+    let mut writes_paused = WalWritePause::new(&stores);
     let mut elapsed = Duration::ZERO;
     while wait_for_interval_or_shutdown(poll, &mut shutdown).await {
         elapsed += poll;
@@ -1668,14 +1742,14 @@ async fn checkpoint_loop(
         // without limit, and dropping the write would be worse than delaying it. In-flight
         // mutations still finish, and healthy shards keep accepting writes.
         if backpressure_bytes > 0 {
-            for (shard, resume) in apply_shard_backpressure(
+            for (shard, pause) in apply_shard_backpressure(
                 &wal_sizes,
-                &mut writes_paused,
+                &mut writes_paused.paused,
                 backpressure_bytes,
                 resume_bytes,
             ) {
-                stores[shard].set_writes_paused(!resume);
-                if !resume {
+                stores[shard].set_writes_paused(pause);
+                if pause {
                     tracing::warn!(
                         shard,
                         wal_bytes = wal_sizes[shard].unwrap_or(0),
@@ -1692,7 +1766,7 @@ async fn checkpoint_loop(
                 }
             }
         }
-        let any_paused = writes_paused.iter().any(|paused| *paused);
+        let any_paused = writes_paused.any_paused();
         metrics::gauge!("cairn_wal_write_paused").set(f64::from(u8::from(any_paused)));
 
         // Checkpoint when the interval has elapsed, the combined WAL has grown past the configured
@@ -1740,10 +1814,13 @@ async fn checkpoint_loop(
         if backpressure_bytes > 0 {
             // A shard below `resume_bytes` cannot satisfy the high-water check, so a single
             // transition call applies only resume actions for paused shards.
-            for (shard, resume) in
-                apply_shard_backpressure(&after_sizes, &mut writes_paused, u64::MAX, resume_bytes)
-            {
-                if resume {
+            for (shard, resume) in apply_shard_backpressure(
+                &after_sizes,
+                &mut writes_paused.paused,
+                u64::MAX,
+                resume_bytes,
+            ) {
+                if !resume {
                     stores[shard].set_writes_paused(false);
                     tracing::info!(
                         shard,
@@ -1754,17 +1831,12 @@ async fn checkpoint_loop(
                 }
             }
         }
-        let any_paused = writes_paused.iter().any(|paused| *paused);
+        let any_paused = writes_paused.any_paused();
         metrics::gauge!("cairn_wal_write_paused").set(f64::from(u8::from(any_paused)));
     }
-    // Never leave admission closed when the loop exits (including shutdown). In-flight requests
-    // waiting behind the gate must be able to finish their drain.
-    for (idx, paused) in writes_paused.iter().enumerate() {
-        if *paused {
-            stores[idx].set_writes_paused(false);
-        }
-    }
-    metrics::gauge!("cairn_wal_write_paused").set(0.0);
+    // `WalWritePause::drop` also releases admission on normal exit, cooperative shutdown, task
+    // abort, or panic; this explicit call keeps normal shutdown immediate.
+    writes_paused.resume();
 }
 
 /// Apply per-shard backpressure hysteresis to `paused`, returning `(shard index, now_paused)`
@@ -2139,6 +2211,10 @@ enum SkipReason {
     /// here is a false alarm on a healthy store. Re-tried next pass. A blob that is *missing*
     /// (`BlobError::NotFound`) is a different thing and IS reported corrupt.
     IoError,
+    /// The listed version was superseded or deleted before its blob could be opened (STO-10): a
+    /// concurrent delete/overwrite removed the row or replaced its storage path, so the vanished
+    /// file is normal lifecycle rather than corruption.
+    Superseded,
 }
 
 impl SkipReason {
@@ -2151,16 +2227,18 @@ impl SkipReason {
             Self::DeleteMarker => "delete_marker",
             Self::MetadataUnavailable => "metadata_unavailable",
             Self::IoError => "io_error",
+            Self::Superseded => "superseded",
         }
     }
     /// Every variant, in tally order.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::KeyUnavailable,
         Self::CompositeEtag,
         Self::NoBlob,
         Self::DeleteMarker,
         Self::MetadataUnavailable,
         Self::IoError,
+        Self::Superseded,
     ];
     const fn index(self) -> usize {
         match self {
@@ -2170,6 +2248,7 @@ impl SkipReason {
             Self::DeleteMarker => 3,
             Self::MetadataUnavailable => 4,
             Self::IoError => 5,
+            Self::Superseded => 6,
         }
     }
 }
@@ -2336,7 +2415,7 @@ async fn scrub_loop(
                         {
                             Ok(Some(row)) => {
                                 tokio::select! {
-                                    outcome = scrub_version_paced(&*stack.blob, &*stack.crypto, &row, bytes_per_sec) => outcome,
+                                    outcome = scrub_version_paced(&*stack.blob, &*stack.crypto, Some(&*stack.meta), &row, bytes_per_sec) => outcome,
                                     _ = shutdown.changed() => return,
                                 }
                             }
@@ -2413,6 +2492,7 @@ async fn scrub_loop(
             skipped_delete_marker = tally.skipped_for(SkipReason::DeleteMarker),
             skipped_metadata_unavailable = tally.skipped_for(SkipReason::MetadataUnavailable),
             skipped_io_error = tally.skipped_for(SkipReason::IoError),
+            skipped_superseded = tally.skipped_for(SkipReason::Superseded),
             enumeration_errors = enum_errors,
             "scrub pass complete"
         );
@@ -2438,7 +2518,7 @@ async fn scrub_version(
     crypto: &dyn cairn_types::traits::Crypto,
     row: &cairn_types::object::ObjectVersionRow,
 ) -> ScrubOutcome {
-    scrub_version_paced(blobs, crypto, row, 0).await
+    scrub_version_paced(blobs, crypto, None, row, 0).await
 }
 
 /// Pace logical bytes between chunks without accumulating credit while another object is opened.
@@ -2446,6 +2526,7 @@ async fn scrub_version(
 async fn scrub_version_paced(
     blobs: &dyn cairn_types::traits::BlobStore,
     crypto: &dyn cairn_types::traits::Crypto,
+    meta: Option<&dyn cairn_types::traits::MetadataStore>,
     row: &cairn_types::object::ObjectVersionRow,
     bytes_per_sec: u64,
 ) -> ScrubOutcome {
@@ -2482,11 +2563,26 @@ async fn scrub_version_paced(
         .await
     {
         Ok(h) => h,
-        // A blob missing from under its row is real damage (`cairn integrity --repair` would drop the
-        // dangling row), reported as corruption with its own kind. But a transient FS failure — fd
-        // exhaustion, a full or flaky disk — is not bit rot; skip-and-count so it does not page an
-        // operator, and re-try next pass.
-        Err(BlobError::NotFound) => return ScrubOutcome::Corrupt("missing_blob"),
+        // A blob missing from under its row can be real damage — or the listed version was
+        // concurrently deleted/overwritten and its superseded blob reclaimed before this open
+        // (STO-10). Re-read the exact version row; only a row still pointing at this same path is
+        // genuine missing-blob corruption. A transient FS failure — fd exhaustion, a full or flaky
+        // disk — is not bit rot; skip-and-count so it does not page an operator, and re-try.
+        Err(BlobError::NotFound) => {
+            let Some(meta) = meta else {
+                return ScrubOutcome::Corrupt("missing_blob");
+            };
+            return match meta
+                .get_version(&row.bucket, &row.key, &row.version_id)
+                .await
+            {
+                Ok(Some(current)) if current.storage_path.as_ref() == Some(path) => {
+                    ScrubOutcome::Corrupt("missing_blob")
+                }
+                Ok(_) => ScrubOutcome::Skipped(SkipReason::Superseded),
+                Err(_) => ScrubOutcome::Skipped(SkipReason::MetadataUnavailable),
+            };
+        }
         Err(BlobError::Io(_) | BlobError::OutOfSpace) => {
             return ScrubOutcome::Skipped(SkipReason::IoError);
         }
@@ -2784,6 +2880,7 @@ mod tests {
     }
 
     #[test]
+
     fn wal_backpressure_gate_is_per_shard_not_combined() {
         let mut paused = vec![false, false, false];
         // Only shard 0 is over the high-water mark: only shard 0 pauses; the combined sum being
@@ -2797,6 +2894,85 @@ mod tests {
             apply_shard_backpressure(&[Some(64), Some(256), Some(500)], &mut paused, 256, 64);
         assert_eq!(actions, vec![(0, false), (1, true), (2, true)]);
         assert_eq!(paused, vec![false, true, true]);
+    }
+
+    #[test]
+    fn retention_seconds_convert_without_wraparound() {
+        assert_eq!(retention_ms_from_secs(0), 0);
+        assert_eq!(retention_ms_from_secs(1), 1_000);
+        assert_eq!(retention_ms_from_secs(u64::MAX), i64::MAX);
+        assert_eq!(
+            retention_ms_from_secs(i64::MAX as u64 / 1000),
+            9_223_372_036_854_775_000
+        );
+        assert_eq!(
+            retention_ms_from_secs(9_223_372_036_854_775),
+            9_223_372_036_854_775_000
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_write_pause_guard_releases_writer_on_drop() {
+        use cairn_types::traits::MetadataStore;
+        let store = Arc::new(cairn_meta::open_in_memory().unwrap());
+        let stores = [store.clone()];
+        let mut pause = WalWritePause::new(&stores);
+        pause.pause();
+        assert!(pause.is_paused());
+        let mut submit = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .submit(Mutation::SetAccountPublicAccessBlock(Default::default()))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !submit.is_finished(),
+            "paused writer must hold new mutations until admission resumes"
+        );
+        drop(pause);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut submit)
+            .await
+            .expect("drop must resume admission")
+            .expect("submit task")
+            .expect("submit succeeds");
+        assert!(matches!(outcome, MutationOutcome::Ack));
+    }
+
+    #[tokio::test]
+    async fn aborting_a_task_holding_wal_write_pause_resumes_writer() {
+        use cairn_types::traits::MetadataStore;
+        let store = Arc::new(cairn_meta::open_in_memory().unwrap());
+        let stores = [store.clone()];
+        let mut pause = WalWritePause::new(&stores);
+        pause.pause();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _pause = pause;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        let mut submit = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .submit(Mutation::SetAccountPublicAccessBlock(Default::default()))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!submit.is_finished(), "paused task blocks admission");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut submit)
+            .await
+            .expect("aborting the paused task must drop the guard and resume writes")
+            .expect("submit task")
+            .expect("submit succeeds");
+        assert!(matches!(outcome, MutationOutcome::Ack));
     }
 
     struct DropFlag(Arc<AtomicBool>);
@@ -4161,7 +4337,7 @@ mod tests {
             assert!(
                 tokio::time::timeout(
                     std::time::Duration::from_millis(20),
-                    super::super::scrub_version_paced(&blobs, &crypto, &row, 1)
+                    super::super::scrub_version_paced(&blobs, &crypto, None, &row, 1)
                 )
                 .await
                 .is_err()
@@ -4190,7 +4366,8 @@ mod tests {
                 let background = async {
                     if let Some(rate) = rate {
                         assert_eq!(
-                            super::super::scrub_version_paced(&blobs, &crypto, &row, rate).await,
+                            super::super::scrub_version_paced(&blobs, &crypto, None, &row, rate)
+                                .await,
                             ScrubOutcome::Verified
                         );
                     }
@@ -4271,6 +4448,92 @@ mod tests {
             );
         }
 
+        /// STO-10: a concurrent delete/overwrite that removed the row or replaced its storage path
+        /// before the scrub opened the old blob is normal lifecycle (superseded), not corruption.
+        #[tokio::test]
+        async fn stale_row_is_superseded_while_same_row_missing_blob_stays_corrupt() {
+            use cairn_types::Mutation;
+            use cairn_types::meta::{InitialObjectState, Precondition};
+            use cairn_types::testing::{FixtureMetadataStore, InMemoryMetadataStore};
+
+            let dir = tempfile::tempdir().unwrap();
+            let blobs =
+                LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+                    .await
+                    .unwrap();
+            let crypto = crypto_with_key_id(1, 0xa1);
+            let mut row = staged_row(&blobs, b"old body", None, None, None).await;
+            row.id = cairn_types::storage::StorageToken::generate()
+                .as_str()
+                .to_owned();
+            let meta = InMemoryMetadataStore::new();
+            let fixture = meta.begin_fixture().await.unwrap();
+            fixture
+                .submit(
+                    &meta,
+                    Mutation::CreateBucket(Box::new(cairn_types::Bucket {
+                        name: BucketName::parse("scrub-bucket").unwrap(),
+                        owner_id: cairn_types::UserId("owner".to_owned()),
+                        created_at: Timestamp(0),
+                        versioning: cairn_types::bucket::VersioningState::Unversioned,
+                        ownership_mode: cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
+                        region: "us-east-1".to_owned(),
+                        compression: None,
+                    })),
+                )
+                .await
+                .unwrap();
+            fixture
+                .submit(
+                    &meta,
+                    Mutation::PutObjectVersion {
+                        row: Box::new(row.clone()),
+                        precondition: Precondition::default(),
+                        initial_state: InitialObjectState::default(),
+                        replication: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            let path = dir.path().join(row.storage_path.as_ref().unwrap().as_str());
+            std::fs::remove_file(&path).expect("remove blob");
+
+            // The row still points at the vanished path: real corruption.
+            assert_eq!(
+                super::super::scrub_version_paced(&blobs, &crypto, Some(&meta), &row, 0).await,
+                ScrubOutcome::Corrupt("missing_blob")
+            );
+            // Concurrent delete: no row remains for this exact version.
+            let deleted = InMemoryMetadataStore::new();
+            assert_eq!(
+                super::super::scrub_version_paced(&blobs, &crypto, Some(&deleted), &row, 0).await,
+                ScrubOutcome::Skipped(SkipReason::Superseded)
+            );
+            // Concurrent unversioned overwrite: same version key now carries a different blob path.
+            let mut replacement = staged_row(&blobs, b"new body", None, None, None).await;
+            replacement.id = cairn_types::storage::StorageToken::generate()
+                .as_str()
+                .to_owned();
+            assert_ne!(replacement.storage_path, row.storage_path);
+            let replacement_fixture = meta.begin_fixture().await.unwrap();
+            replacement_fixture
+                .submit(
+                    &meta,
+                    Mutation::PutObjectVersion {
+                        row: Box::new(replacement),
+                        precondition: Precondition::default(),
+                        initial_state: InitialObjectState::default(),
+                        replication: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                super::super::scrub_version_paced(&blobs, &crypto, Some(&meta), &row, 0).await,
+                ScrubOutcome::Skipped(SkipReason::Superseded)
+            );
+        }
+
         /// THE ACCOUNTING INVARIANT: every walked version lands in exactly one bucket, and a pass
         /// that verified nothing is distinguishable from one that verified everything cleanly.
         #[test]
@@ -4286,6 +4549,7 @@ mod tests {
                 ScrubOutcome::Skipped(SkipReason::NoBlob),
                 ScrubOutcome::Skipped(SkipReason::MetadataUnavailable),
                 ScrubOutcome::Skipped(SkipReason::IoError),
+                ScrubOutcome::Skipped(SkipReason::Superseded),
             ];
             for o in outcomes {
                 t.record(o);
@@ -4293,7 +4557,7 @@ mod tests {
             assert_eq!(t.walked(), outcomes.len() as u64);
             assert_eq!(t.scanned, 3, "corrupt versions were still fully read");
             assert_eq!(t.corrupt, 1);
-            assert_eq!(t.skipped_total(), 6);
+            assert_eq!(t.skipped_total(), 7);
             for r in SkipReason::ALL {
                 assert_eq!(t.skipped_for(r), 1, "reason {} miscounted", r.label());
             }

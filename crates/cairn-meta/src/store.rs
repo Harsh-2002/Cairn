@@ -1995,6 +1995,27 @@ impl MetadataStore for SqliteMetadataStore {
         .await
     }
 
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        let state = model::import_state_str(ImportState::Running).to_owned();
+        self.with_read(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM import_jobs \
+                     WHERE state=?1 AND lease_until IS NOT NULL AND lease_until < ?2 \
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(engine_err)?;
+            stmt.query_map(params![state, now.0], |row| row.get(0))
+                .map_err(engine_err)?
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(engine_err)
+        })
+        .await
+    }
+
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
         let id = id.to_owned();
         self.with_read(move |conn| {

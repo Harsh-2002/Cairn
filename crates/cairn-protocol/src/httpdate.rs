@@ -38,31 +38,73 @@ pub fn http_date(ts: Timestamp) -> String {
 #[must_use]
 pub fn parse_http_date(s: &str) -> Option<Timestamp> {
     let s = s.trim();
-    // "Day, DD Mon YYYY HH:MM:SS GMT"
-    let rest = s.split_once(", ")?.1; // drop the weekday and ", "
-    let mut parts = rest.split(' ');
-    let day: i64 = parts.next()?.parse().ok()?;
-    let mon_str = parts.next()?;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    let tz = parts.next()?;
-    if tz != "GMT" || parts.next().is_some() {
+    // "Day, DD Mon YYYY HH:MM:SS GMT" — exact 29-byte IMF-fixdate grammar.
+    let b = s.as_bytes();
+    if b.len() != 29
+        || b[3] != b','
+        || b[4] != b' '
+        || b[7] != b' '
+        || b[11] != b' '
+        || b[16] != b' '
+        || b[19] != b':'
+        || b[22] != b':'
+        || b[25] != b' '
+        || &b[26..29] != b"GMT"
+    {
         return None;
     }
+    let weekday = std::str::from_utf8(&b[0..3]).ok()?;
+    let weekday_index = DAYS.iter().position(|d| *d == weekday)? as i64;
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let bytes = &b[range];
+        if bytes.iter().any(|byte| !byte.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok()?.parse::<i64>().ok()
+    };
+    let day = digits(5..7)?;
+    let mon_str = std::str::from_utf8(&b[8..11]).ok()?;
     let month = MONTHS.iter().position(|m| *m == mon_str)? as i64 + 1;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let mut hms = time.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let min: i64 = hms.next()?.parse().ok()?;
-    let sec: i64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+    let year = digits(12..16)?;
+    let hour = digits(17..19)?;
+    let min = digits(20..22)?;
+    let sec = digits(23..25)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || day > days_in_month(year, month as u32)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
         return None;
     }
     let days = days_from_civil(year, month as u32, day as u32);
-    let secs = days * 86400 + hour * 3600 + min * 60 + sec;
-    Some(Timestamp(secs * 1000))
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?;
+    // Reject a weekday that disagrees with the calendar date (malformed header field).
+    if (days + 4).rem_euclid(7) != weekday_index {
+        return None;
+    }
+    secs.checked_mul(1_000).map(Timestamp)
+}
+
+/// Whether `year` is a Gregorian leap year.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Number of days in a validated `(year, month)` pair.
+fn days_in_month(year: i64, month: u32) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 /// Howard Hinnant's `days_from_civil`: days since the Unix epoch for a proleptic Gregorian date.
@@ -127,5 +169,21 @@ mod tests {
         assert_eq!(parse_http_date("Fri, 24 Foo 2013 00:00:00 GMT"), None);
         assert_eq!(parse_http_date("Fri, 24 May 2013 00:00:00 PST"), None);
         assert_eq!(parse_http_date("Fri, 24 May 2013 25:00:00 GMT"), None);
+        // PR-08: strict grammar, impossible dates, and overflow are rejected rather than wrapped.
+        for bad in [
+            "Fri, 24 May 2013 00:00:00 GMTgarbage",
+            "Fri, 24 May +013 00:00:00 GMT",
+            "Fri, 24 May 2013 -1:00:00 GMT",
+            "Fri, 31 Feb 2013 00:00:00 GMT",
+            "Fri, 29 Feb 2013 00:00:00 GMT",
+            "Sat, 24 May 2013 00:00:00 GMT",
+            "Fri, 24 May 2013 00:60:00 GMT",
+            "Fri, 24 May 2013 00:00:60 GMT",
+            "Fri, 9999 May 999999999999999999999 00:00:00 GMT",
+            "Fri,  4 May 2013 00:00:00 GMT",
+        ] {
+            assert!(parse_http_date(bad).is_none(), "{bad:?} must be rejected");
+        }
+        assert!(parse_http_date("Thu, 29 Feb 2024 12:00:00 GMT").is_some());
     }
 }

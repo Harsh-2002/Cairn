@@ -6345,6 +6345,66 @@ async fn delete_with_activity_rejects_a_non_delete_inner_operation() {
 }
 
 #[tokio::test]
+async fn versioning_cannot_downgrade_to_unversioned() {
+    let store = cairn_meta::open_in_memory().unwrap();
+    let b = bucket("ver-no-downgrade");
+    store
+        .submit(Mutation::CreateBucket(Box::new(b.clone())))
+        .await
+        .unwrap();
+    // Enabled -> Unversioned is rejected (PR-07).
+    assert!(matches!(
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: b.name.clone(),
+                state: VersioningState::Unversioned,
+            })
+            .await,
+        Err(MetaError::InvalidBucketState)
+    ));
+    assert_eq!(
+        store.get_bucket(&b.name).await.unwrap().unwrap().versioning,
+        VersioningState::Enabled
+    );
+    store
+        .submit(Mutation::SetVersioning {
+            bucket: b.name.clone(),
+            state: VersioningState::Suspended,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: b.name.clone(),
+                state: VersioningState::Unversioned,
+            })
+            .await,
+        Err(MetaError::InvalidBucketState)
+    ));
+    assert_eq!(
+        store.get_bucket(&b.name).await.unwrap().unwrap().versioning,
+        VersioningState::Suspended
+    );
+    // A bucket that is already Unversioned may keep that state.
+    let fresh = Bucket {
+        versioning: VersioningState::Unversioned,
+        ..bucket("ver-fresh")
+    };
+    store
+        .submit(Mutation::CreateBucket(Box::new(fresh.clone())))
+        .await
+        .unwrap();
+    store
+        .submit(Mutation::SetVersioning {
+            bucket: fresh.name,
+            state: VersioningState::Unversioned,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn delete_with_activity_commits_a_delete_marker_and_its_audit_row() {
     let store = cairn_meta::open_in_memory().unwrap();
     let fixture = store.begin_fixture().await.unwrap();

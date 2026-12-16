@@ -292,6 +292,17 @@ impl std::fmt::Debug for CachedMetadataStore {
     }
 }
 
+/// The cache invalidation a mutation requires, computed before the mutation is moved into the
+/// inner store so the decorator never has to deep-clone the full `Mutation` (PERF-16).
+#[derive(Debug)]
+enum Invalidation {
+    None,
+    Bucket(BucketName),
+    Aspect(BucketName, ConfigAspect),
+    AccountBpa,
+    UserQuota(UserId),
+}
+
 impl CachedMetadataStore {
     /// Wrap `inner`, caching the hot config reads within an approximate `budget_bytes`.
     ///
@@ -340,8 +351,8 @@ impl CachedMetadataStore {
     /// identity policy — the inputs the authenticator caches. Runs regardless of `enabled` (the
     /// auth cache is independent of the config cache). `SetUserQuota` is intentionally excluded:
     /// quota is enforced at write time and is not part of any cached authentication answer.
-    fn note_user_mutation(&self, mutation: &Mutation) {
-        if matches!(
+    fn is_user_mutation(mutation: &Mutation) -> bool {
+        matches!(
             mutation,
             Mutation::CreateUser(_)
                 | Mutation::UpdateUser(_)
@@ -350,7 +361,11 @@ impl CachedMetadataStore {
                 | Mutation::DeactivateUser(_)
                 | Mutation::DeleteUser(_)
                 | Mutation::SetUserPolicy { .. }
-        ) {
+        )
+    }
+
+    fn note_user_mutation(&self, is_user_mutation: bool) {
+        if is_user_mutation {
             self.auth_epoch.fetch_add(1, Ordering::Release);
         }
     }
@@ -471,56 +486,46 @@ impl CachedMetadataStore {
         }
     }
 
-    /// Inspect a mutation and invalidate exactly the cache entries it could have affected.
-    /// Conservative by construction: any mutation naming a bucket whose config *might* change
-    /// drops that bucket's whole config set.
-    fn invalidate_for(&self, mutation: &Mutation) {
+    /// Classify a mutation into the cache invalidation it requires. Conservative by construction:
+    /// any mutation naming a bucket whose config *might* change drops that bucket's whole config
+    /// set. Returning a small plan lets `submit` move the mutation into the inner store without
+    /// deep-cloning it (PERF-16).
+    fn invalidation_for(&self, mutation: &Mutation) -> Invalidation {
         if !self.enabled {
-            return;
+            return Invalidation::None;
         }
         match mutation {
             // --- mutations that change a bucket's row and/or config ---
             Mutation::CreateBucket(b) | Mutation::CreateObjectLockBucket(b) => {
-                self.invalidate_bucket(&b.name);
+                Invalidation::Bucket(b.name.clone())
             }
-            Mutation::DeleteBucket(name) => self.invalidate_bucket(name),
+            Mutation::DeleteBucket(name) => Invalidation::Bucket(name.clone()),
             Mutation::SetBucketConfig { bucket, aspect, .. }
             | Mutation::SetBucketConfigCas { bucket, aspect, .. }
             | Mutation::CompareAndSetBucketConfig { bucket, aspect, .. } => {
-                // The exact aspect is known; drop just it, and refresh the bucket row defensively
-                // (PublicAccessBlock-as-config never touches the row, but a stale row never hurts).
-                self.invalidate_bucket_aspect(bucket, *aspect);
-                self.bucket.invalidate(bucket);
+                Invalidation::Aspect(bucket.clone(), *aspect)
             }
             Mutation::UpdateObjectLockConfiguration { bucket, .. } => {
-                self.invalidate_bucket_aspect(bucket, ConfigAspect::ObjectLock);
-                self.bucket.invalidate(bucket);
+                Invalidation::Aspect(bucket.clone(), ConfigAspect::ObjectLock)
             }
             Mutation::SetVersioning { bucket, .. }
             | Mutation::SetOwnership { bucket, .. }
             | Mutation::SetBucketQuota { bucket, .. }
-            | Mutation::SetBucketCompression { bucket, .. } => {
-                // These change the bucket row directly; aspects are untouched but invalidating
-                // the whole bucket is cheap and unambiguously correct.
-                self.invalidate_bucket(bucket);
-            }
-
+            | Mutation::SetBucketCompression { bucket, .. } => Invalidation::Bucket(bucket.clone()),
             // --- the account-wide public-access-block singleton ---
-            Mutation::SetAccountPublicAccessBlock(_) => self.invalidate_account_bpa(),
+            Mutation::SetAccountPublicAccessBlock(_) => Invalidation::AccountBpa,
 
             // --- user quota presence ---
-            Mutation::SetUserQuota { user_id, .. } => {
-                self.invalidate_user_quota(user_id);
-            }
+            Mutation::SetUserQuota { user_id, .. } => Invalidation::UserQuota(user_id.clone()),
             Mutation::CreateUser(rec) | Mutation::UpdateUser(rec) => {
-                self.invalidate_user_quota(&rec.user.id);
+                Invalidation::UserQuota(rec.user.id.clone())
             }
             Mutation::DeactivateUser(id) | Mutation::DeleteUser(id) => {
-                self.invalidate_user_quota(id);
+                Invalidation::UserQuota(id.clone())
             }
             Mutation::PatchUser { user_id, .. }
             | Mutation::RotateUserCredentials { user_id, .. } => {
-                self.invalidate_user_quota(user_id);
+                Invalidation::UserQuota(user_id.clone())
             }
 
             // --- mutations that never touch cached config reads: nothing to do here ---
@@ -578,8 +583,6 @@ impl CachedMetadataStore {
             | Mutation::ClaimReplicationUploadCleanup { .. }
             | Mutation::RecoverClaimedReplication
             | Mutation::EnqueueReplication(_)
-            // Touches only `replication_outbox` and `object_versions.replication_status`; this
-            // cache holds bucket rows and config aspects, neither of which changes.
             | Mutation::RequeueReplicationVersions { .. }
             | Mutation::EnqueueWebhooks(_)
             | Mutation::ClaimWebhookBatch { .. }
@@ -594,7 +597,21 @@ impl CachedMetadataStore {
             | Mutation::CreateImportJob(_)
             | Mutation::UpdateImportJobProgress { .. }
             | Mutation::SetImportJobState { .. }
-            | Mutation::PruneImportJobs { .. } => {}
+            | Mutation::PruneImportJobs { .. } => Invalidation::None,
+        }
+    }
+
+    /// Apply a precomputed invalidation plan around a write.
+    fn apply_invalidation(&self, invalidation: &Invalidation) {
+        match invalidation {
+            Invalidation::None => {}
+            Invalidation::Bucket(bucket) => self.invalidate_bucket(bucket),
+            Invalidation::Aspect(bucket, aspect) => {
+                self.invalidate_bucket_aspect(bucket, *aspect);
+                self.bucket.invalidate(bucket);
+            }
+            Invalidation::AccountBpa => self.invalidate_account_bpa(),
+            Invalidation::UserQuota(user_id) => self.invalidate_user_quota(user_id),
         }
     }
 }
@@ -629,13 +646,16 @@ impl MetadataStore for CachedMetadataStore {
         // Invalidate around the write so no reader can repopulate a stale entry from a snapshot
         // taken before the commit: drop before forwarding, and again after it lands. The auth
         // epoch is bumped on the same before/after schedule so the authenticator's cache cannot
-        // serve a credential/policy minted from a pre-commit view.
-        self.note_user_mutation(&mutation);
-        self.invalidate_for(&mutation);
-        let outcome = self.inner.submit(mutation.clone()).await;
+        // serve a credential/policy minted from a pre-commit view. Invalidation is precomputed and
+        // the mutation is moved (never deep-cloned) into the inner store (PERF-16).
+        let user_mutation = Self::is_user_mutation(&mutation);
+        let invalidation = self.invalidation_for(&mutation);
+        self.note_user_mutation(user_mutation);
+        self.apply_invalidation(&invalidation);
+        let outcome = self.inner.submit(mutation).await;
         if outcome.is_ok() {
-            self.note_user_mutation(&mutation);
-            self.invalidate_for(&mutation);
+            self.note_user_mutation(user_mutation);
+            self.apply_invalidation(&invalidation);
         }
         outcome
     }
@@ -1022,6 +1042,13 @@ impl MetadataStore for CachedMetadataStore {
         self.inner.next_import_job_id(state).await
     }
 
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        self.inner.expired_running_import_job_ids(now).await
+    }
+
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
         self.inner.get_import_job(id).await
     }
@@ -1097,6 +1124,39 @@ mod tests {
     use cairn_types::bucket::VersioningState;
     use cairn_types::testing::InMemoryMetadataStore;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn invalidation_plan_matches_cache_effects() {
+        let store = Arc::new(CountingStore::new());
+        let cache = CachedMetadataStore::new(store, 64 * 1024);
+        let bucket = BucketName::parse("plan-bucket").unwrap();
+        let plan = cache.invalidation_for(&Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: ConfigAspect::Policy,
+            doc: None,
+        });
+        assert!(matches!(
+            plan,
+            Invalidation::Aspect(name, ConfigAspect::Policy) if name == bucket
+        ));
+        assert!(matches!(
+            cache.invalidation_for(&Mutation::DeleteBucket(bucket.clone())),
+            Invalidation::Bucket(name) if name == bucket
+        ));
+        assert!(matches!(
+            cache.invalidation_for(&Mutation::SetAccountPublicAccessBlock(
+                PublicAccessBlock::default()
+            )),
+            Invalidation::AccountBpa
+        ));
+        assert!(matches!(
+            cache.invalidation_for(&Mutation::SetUserQuota {
+                user_id: UserId("u".to_owned()),
+                quota_bytes: None,
+            }),
+            Invalidation::UserQuota(id) if id == UserId("u".to_owned())
+        ));
+    }
 
     #[test]
     fn bpa_packing_round_trips_every_flag_combination() {
@@ -1457,6 +1517,12 @@ mod tests {
             state: ImportState,
         ) -> Result<Option<String>, MetaError> {
             self.inner.next_import_job_id(state).await
+        }
+        async fn expired_running_import_job_ids(
+            &self,
+            now: Timestamp,
+        ) -> Result<Vec<String>, MetaError> {
+            self.inner.expired_running_import_job_ids(now).await
         }
         async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
             self.inner.get_import_job(id).await

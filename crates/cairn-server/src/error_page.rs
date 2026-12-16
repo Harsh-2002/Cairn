@@ -44,15 +44,27 @@ pub const VARY: &str = "accept, sec-fetch-dest, upgrade-insecure-requests";
 /// the page, which is a strictly better outcome than raw XML in the frame.
 #[must_use]
 pub fn wants_html_pairs(method: &Method, headers: &[(String, String)]) -> bool {
-    if method != Method::GET {
-        return false;
-    }
-    let get = |name: &str| {
+    wants_html_with(method, |name| {
         headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
-    };
+    })
+}
+
+/// Same negotiation directly over a Hyper/HeaderMap without cloning every request header
+/// (PERF-17). Invalid/absent values simply do not match, mirroring the pairs form.
+#[must_use]
+pub fn wants_html_headers(method: &Method, headers: &http::HeaderMap) -> bool {
+    wants_html_with(method, |name| {
+        headers.get(name).and_then(|value| value.to_str().ok())
+    })
+}
+
+fn wants_html_with<'a>(method: &Method, get: impl Fn(&str) -> Option<&'a str>) -> bool {
+    if method != Method::GET {
+        return false;
+    }
     // Compare the media type exactly, ignoring any parameters: `text/html;q=0.8` matches, the
     // unrelated type `text/htmlx` must not.
     let accepts_html = get("accept").is_some_and(|a| {
