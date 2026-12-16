@@ -421,6 +421,72 @@ async fn overlay_harness_with_authz(
     )
 }
 
+/// Harness with the in-memory metadata double and a known storage generation, for driving exact
+/// cleanup claims alongside protocol operations.
+async fn claim_race_harness() -> (
+    Harness,
+    Arc<cairn_types::testing::InMemoryMetadataStore>,
+    StorageToken,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let dyn_meta: Arc<dyn MetadataStore> = meta.clone();
+    let blob: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let generation = StorageToken::generate();
+    dyn_meta
+        .submit(cairn_types::Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+    let recovery_slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let runtime = runtime_with_slots(
+        dyn_meta.clone(),
+        blob.clone(),
+        generation.clone(),
+        None,
+        recovery_slots.clone(),
+    );
+    let svc = S3Service::new(
+        dyn_meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        Arc::new(cairn_types::testing::TestClock::default()),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    (
+        Harness {
+            svc,
+            runtime,
+            recovery_slots,
+            meta: dyn_meta,
+            blob,
+            _dir: dir,
+        },
+        meta,
+        generation,
+    )
+}
+
+async fn wait_multipart_claim_admit_hanging(
+    meta: &cairn_types::testing::InMemoryMetadataStore,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !meta.multipart_claim_admit_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the completion claim must reach the admission gate");
+}
+
 async fn wait_publish_object_write_hanging(
     meta: &cairn_types::testing::InMemoryMetadataStore,
 ) {
@@ -20550,4 +20616,209 @@ async fn put_writes_a_sidecar_that_matches_the_published_row() {
     if record.storage_path == data && data_bytes.len() == row.size_physical as usize {
         assert_eq!(data_bytes, b"sidecar identity");
     }
+}
+
+/// STO-07 regression: CompleteMultipartUpload must act on the part rows authoritative under its
+/// completion claim. A replacement committed between the pre-claim snapshot and the claim records
+/// cleanup debt for the superseded part; draining that cleanup must not make completion open a
+/// deleted old path or publish superseded bytes.
+#[tokio::test]
+async fn complete_multipart_rereads_authoritative_parts_under_claim_after_replacement_cleanup() {
+    use cairn_types::{Mutation, MutationOutcome};
+    let (h, meta, generation) = claim_race_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("race"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("race"),
+                Some("obj"),
+                &[("uploads", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upload_id = between(
+        &String::from_utf8(body).unwrap(),
+        "<UploadId>",
+        "</UploadId>",
+    );
+    let (st, headers, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("race"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"old-part".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let old_etag = header(&headers, "etag").unwrap().to_owned();
+    let upload = UploadId::from_string(upload_id.clone());
+    let old_path = meta
+        .list_parts(&upload, 0, 10)
+        .await
+        .unwrap()
+        .items[0]
+        .storage_path
+        .clone();
+
+    meta.hang_next_multipart_claim_admit();
+    let complete_body = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{old_etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let svc_complete = h.svc.clone();
+    let upload_for_task = upload_id.clone();
+    let complete_task = tokio::spawn(async move {
+        drain(
+            send(
+                &svc_complete,
+                req(
+                    Method::POST,
+                    Some("race"),
+                    Some("obj"),
+                    &[("uploadId", upload_for_task.as_str())],
+                    &[],
+                    complete_body.into_bytes(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    wait_multipart_claim_admit_hanging(&meta).await;
+
+    // Replace the part while completion is paused before its claim.
+    let (st, headers, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("race"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"replacement-part".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let replacement_etag = header(&headers, "etag").unwrap().to_owned();
+
+    // Drain the superseded part's cleanup debt (its old path is no longer referenced).
+    let MutationOutcome::StorageCleanupBatch(batch) = h
+        .meta
+        .submit(Mutation::ClaimStorageCleanup {
+            generation: generation.clone(),
+            limit: 64,
+            now: cairn_types::Timestamp(1000),
+            lease_secs: 60,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("cleanup batch expected");
+    };
+    assert!(
+        batch.iter().any(|cleanup| cleanup.path == old_path),
+        "replacing the part must enqueue cleanup debt for the superseded path"
+    );
+    for cleanup in batch {
+        let (_, lease) = StorageIoWatch::new(
+            cleanup.id.clone(),
+            cleanup.generation.clone(),
+            Arc::new(()),
+        );
+        h.blob.cleanup_storage(&cleanup, lease).await.unwrap();
+        let _ = h
+            .meta
+            .submit(Mutation::Storage {
+                bucket: cleanup.bucket.clone(),
+                operation: StorageMutation::FinishCleanup {
+                    cleanup,
+                    now: cairn_types::Timestamp(1000),
+                },
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        !h._dir.path().join(old_path.as_str()).exists(),
+        "cleanup drain must unlink the superseded part file"
+    );
+
+    meta.release_multipart_claim_admit();
+    let (st, _, resp) = tokio::time::timeout(std::time::Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete finishes after release")
+        .unwrap();
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "the old ETag must be invalid against the replacement under the claim: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    assert!(String::from_utf8_lossy(&resp).contains("InvalidPart"));
+    h.settle_recovery().await;
+    assert!(
+        h.meta
+            .current_version(
+                &BucketName::parse("race").unwrap(),
+                &ObjectKey::parse("obj").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Retrying with the authoritative replacement ETag succeeds and publishes its bytes.
+    let retry = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{replacement_etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let (st, _, resp) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("race"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str())],
+                &[],
+                retry.into_bytes(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let (st, _, got) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("race"), Some("obj"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got, b"replacement-part");
 }

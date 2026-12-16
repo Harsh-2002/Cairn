@@ -2488,6 +2488,61 @@ impl S3Service {
         Ok(resp)
     }
 
+    /// Validate the requested part list against a session's stored parts and build the typed
+    /// assembly references. Used once before claiming (to keep ordinary client mistakes retryable)
+    /// and again after claiming against the authoritative part rows.
+    fn multipart_completion_parts(
+        &self,
+        requested: &[(u16, String)],
+        stored: &std::collections::HashMap<u16, cairn_types::meta::PartRecord>,
+        session: &MultipartSession,
+    ) -> Result<(Vec<PartRef>, Vec<String>, Vec<Option<ChecksumValue>>)> {
+        let mut refs = Vec::with_capacity(requested.len());
+        let mut part_md5s = Vec::with_capacity(requested.len());
+        let mut part_checksums = Vec::with_capacity(requested.len());
+        for (i, (pn, etag)) in requested.iter().enumerate() {
+            // AWS-correct S3 error codes (audit 2026-07): a missing or ETag-mismatched part ->
+            // InvalidPart (not NoSuchUpload, which falsely tells the client the whole upload
+            // vanished), an undersized non-final part -> EntityTooSmall. All 400.
+            let rec = stored.get(pn).ok_or(Error::InvalidPart)?;
+            if strip_quotes(etag) != rec.etag {
+                return Err(Error::InvalidPart);
+            }
+            if i + 1 < requested.len() && rec.size < 5 * 1024 * 1024 {
+                return Err(Error::EntityTooSmall);
+            }
+            // Part-level SSE at rest (ARCH 27, Increment 3a): open the sealed per-part DEK, so a
+            // wrong/rotated/retired master key or a tampered envelope fails closed (a typed
+            // error) and leaves the upload retryable (audit #14) rather than bricking it in
+            // `completing`. `assemble` decrypts each ciphertext part via the typed
+            // `PartRef.cipher`, which also pins its legacy-v2/current-v3 reader.
+            let cipher = match &rec.part_dek {
+                Some(sealed) => self.open_part_cipher(sealed)?,
+                None => {
+                    // Defense-in-depth: an encrypt-parts session must not carry a plaintext part.
+                    // The happy path always couples `part_dek` with the on-disk ciphertext
+                    // (UploadPart / UploadPartCopy set them together), so a `None` here means a
+                    // corrupt/tampered session — fail closed, never assemble it.
+                    if session.encrypt_parts {
+                        return Err(Error::Internal(
+                            "multipart part: encrypted session has a plaintext part".to_owned(),
+                        ));
+                    }
+                    cairn_types::blob::BlobCipher::KnownPlaintext
+                }
+            };
+            refs.push(PartRef {
+                part_number: *pn,
+                storage_path: rec.storage_path.clone(),
+                size: rec.size,
+                cipher,
+            });
+            part_md5s.push(rec.etag.clone());
+            part_checksums.push(rec.checksum.clone());
+        }
+        Ok((refs, part_md5s, part_checksums))
+    }
+
     async fn complete_multipart(
         &self,
         req: S3Request,
@@ -2544,55 +2599,12 @@ impl S3Service {
             last_pn = *pn;
         }
 
-        let mut refs = Vec::with_capacity(requested.len());
-        let mut part_md5s = Vec::with_capacity(requested.len());
-        let mut part_checksums = Vec::with_capacity(requested.len());
-        for (i, (pn, etag)) in requested.iter().enumerate() {
-            // AWS-correct S3 error codes (audit 2026-07): a missing or ETag-mismatched part ->
-            // InvalidPart (not NoSuchUpload, which falsely tells the client the whole upload
-            // vanished), an undersized non-final part -> EntityTooSmall. All 400.
-            let rec = stored.get(pn).ok_or(Error::InvalidPart)?;
-            if strip_quotes(etag) != rec.etag {
-                return Err(Error::InvalidPart);
-            }
-            if i + 1 < requested.len() && rec.size < 5 * 1024 * 1024 {
-                return Err(Error::EntityTooSmall);
-            }
-            // Part-level SSE at rest (ARCH 27, Increment 3a): open the sealed per-part DEK BEFORE
-            // claiming the session, so a wrong/rotated/retired master key or a tampered envelope fails
-            // closed here (a typed error) and leaves the upload retryable (audit #14) rather than
-            // bricking it in `completing`. `assemble` decrypts each ciphertext part via the typed
-            // `PartRef.cipher`, which also pins its legacy-v2/current-v3 reader.
-            let cipher = match &rec.part_dek {
-                Some(sealed) => self.open_part_cipher(sealed)?,
-                None => {
-                    // Defense-in-depth: an encrypt-parts session must not carry a plaintext part. The
-                    // happy path always couples `part_dek` with the on-disk ciphertext (UploadPart /
-                    // UploadPartCopy set them together), so a `None` here means a corrupt/tampered
-                    // session — fail closed, never assemble it.
-                    if scoped.encrypt_parts {
-                        return Err(Error::Internal(
-                            "multipart part: encrypted session has a plaintext part".to_owned(),
-                        ));
-                    }
-                    cairn_types::blob::BlobCipher::KnownPlaintext
-                }
-            };
-            refs.push(PartRef {
-                part_number: *pn,
-                storage_path: rec.storage_path.clone(),
-                size: rec.size,
-                cipher,
-            });
-            part_md5s.push(rec.etag.clone());
-            part_checksums.push(rec.checksum.clone());
-        }
-
-        // Decide the object-level checksum from the per-part checksums (already in hand from the
-        // validated `stored` map) plus any `x-amz-checksum-type`/`x-amz-checksum-*` hints on the
-        // Complete request. Computed BEFORE claiming the session so a genuinely-inconsistent request
-        // (mixed present algorithms) fails with InvalidRequest while the upload stays retryable.
-        let checksum_plan = plan_multipart_checksum(&req, &part_checksums)?;
+        // Pre-claim validation keeps common client errors (wrong ETag, gap, out-of-order,
+        // undersized part, inconsistent checksums) retryable on the active session. The
+        // authoritative snapshot is rebuilt again under the completion claim below.
+        let (_, _, pre_checksums) =
+            self.multipart_completion_parts(&requested, &stored, &scoped)?;
+        let _ = plan_multipart_checksum(&req, &pre_checksums)?;
         let is_replica = scoped.replica_intent.is_some();
         if is_replica && bucket.versioning != VersioningState::Enabled {
             return Err(Error::InvalidRequest(
@@ -2655,6 +2667,59 @@ impl S3Service {
                 return Err(Error::Internal(
                     "unexpected multipart storage admission outcome".into(),
                 ));
+            }
+        };
+
+        // The claim fences further part replacement (`RecordPart` requires an `active` session),
+        // so re-read the authoritative part rows under it. A replacement that committed between
+        // the pre-claim snapshot and this claim recorded cleanup debt for its predecessor; using
+        // the old snapshot could open a path cleanup already unlinked or assemble superseded
+        // bytes/layout. Validation failures here release the claim through recovery.
+        let stored: std::collections::HashMap<u16, cairn_types::meta::PartRecord> =
+            match self.meta.list_parts(&upload_id, 0, 10_000).await {
+                Ok(page) => page
+                    .items
+                    .into_iter()
+                    .map(|p| (p.part_number, p))
+                    .collect(),
+                Err(error) => {
+                    return Err(self
+                        .multipart_failure_after_claim(
+                            &upload_id,
+                            &claim_token,
+                            error.into(),
+                            &mut claim_guard,
+                        )
+                        .await);
+                }
+            };
+        let (refs, part_md5s, part_checksums) =
+            match self.multipart_completion_parts(&requested, &stored, &session) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    return Err(self
+                        .multipart_failure_after_claim(
+                            &upload_id,
+                            &claim_token,
+                            error,
+                            &mut claim_guard,
+                        )
+                        .await);
+                }
+            };
+        // Decide the object-level checksum from the authoritative per-part checksums plus any
+        // `x-amz-checksum-type`/`x-amz-checksum-*` hints on the Complete request.
+        let checksum_plan = match plan_multipart_checksum(&req, &part_checksums) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Err(self
+                    .multipart_failure_after_claim(
+                        &upload_id,
+                        &claim_token,
+                        error,
+                        &mut claim_guard,
+                    )
+                    .await);
             }
         };
 

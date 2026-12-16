@@ -484,6 +484,10 @@ pub struct InMemoryMetadataStore {
     publish_object_write_hanging: AtomicBool,
     publish_object_write_release: AtomicBool,
     publish_object_write_waker: Mutex<Option<std::task::Waker>>,
+    hang_next_multipart_claim_admit: AtomicBool,
+    multipart_claim_admit_hanging: AtomicBool,
+    multipart_claim_admit_release: AtomicBool,
+    multipart_claim_admit_waker: Mutex<Option<std::task::Waker>>,
 }
 
 impl std::fmt::Debug for InMemoryMetadataStore {
@@ -550,6 +554,33 @@ impl InMemoryMetadataStore {
         self.publish_object_write_release
             .store(true, Ordering::Release);
         if let Some(waker) = self.publish_object_write_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Hold the next multipart completion claim admission before it is applied, so a test can
+    /// interleave an authoritative part replacement and cleanup between the pre-claim snapshot
+    /// and the claim itself.
+    pub fn hang_next_multipart_claim_admit(&self) {
+        self.multipart_claim_admit_hanging
+            .store(false, Ordering::Release);
+        self.multipart_claim_admit_release
+            .store(false, Ordering::Release);
+        self.hang_next_multipart_claim_admit
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the injected multipart claim reached the pre-apply barrier.
+    #[must_use]
+    pub fn multipart_claim_admit_is_hanging(&self) -> bool {
+        self.multipart_claim_admit_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a multipart claim held by [`Self::hang_next_multipart_claim_admit`].
+    pub fn release_multipart_claim_admit(&self) {
+        self.multipart_claim_admit_release
+            .store(true, Ordering::Release);
+        if let Some(waker) = self.multipart_claim_admit_waker.lock().unwrap().take() {
             waker.wake();
         }
     }
@@ -932,6 +963,29 @@ impl MetadataStore for InMemoryMetadataStore {
             .swap(false, Ordering::AcqRel)
         {
             return Err(MetaError::OutOfSpace);
+        }
+        if matches!(
+            &mutation,
+            Mutation::AdmitStorageWrite { operation, .. }
+                if matches!(operation.as_ref(), Mutation::ClaimMultipart { .. })
+        ) && self
+            .hang_next_multipart_claim_admit
+            .swap(false, Ordering::AcqRel)
+        {
+            self.multipart_claim_admit_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.multipart_claim_admit_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
         }
         if matches!(&mutation, Mutation::PublishObjectWrite { .. })
             && self
