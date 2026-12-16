@@ -24430,3 +24430,815 @@ async fn bucket_delete_recreate_during_staging_leaves_only_staged_rejected_file(
     );
     resolve_storage(&*h.meta, &*h.blob, &recovery).await;
 }
+
+// ===========================================================================================
+// NV-07 — concrete x-amz-content-sha256 verification on bounded non-PUT/UploadPart bodies
+// ===========================================================================================
+
+const NV07_BAD_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn nv07_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BodyOp {
+    CompleteMultipart,
+    DeleteObjects,
+    PutBucketVersioning,
+    PutBucketTagging,
+    PutBucketCors,
+    PutBucketPolicy,
+    PutLifecycle,
+    PutReplication,
+    PutBucketEncryption,
+    PutBucketAcl,
+    PutPublicAccessBlock,
+    PutOwnershipControls,
+    PutBucketObjectLock,
+    PutObjectTagging,
+    PutObjectAcl,
+    PutObjectRetention,
+    PutObjectLegalHold,
+}
+
+const ALL_BODY_OPS: &[BodyOp] = &[
+    BodyOp::CompleteMultipart,
+    BodyOp::DeleteObjects,
+    BodyOp::PutBucketVersioning,
+    BodyOp::PutBucketTagging,
+    BodyOp::PutBucketCors,
+    BodyOp::PutBucketPolicy,
+    BodyOp::PutLifecycle,
+    BodyOp::PutReplication,
+    BodyOp::PutBucketEncryption,
+    BodyOp::PutBucketAcl,
+    BodyOp::PutPublicAccessBlock,
+    BodyOp::PutOwnershipControls,
+    BodyOp::PutBucketObjectLock,
+    BodyOp::PutObjectTagging,
+    BodyOp::PutObjectAcl,
+    BodyOp::PutObjectRetention,
+    BodyOp::PutObjectLegalHold,
+];
+
+fn body_op_name(op: BodyOp) -> &'static str {
+    match op {
+        BodyOp::CompleteMultipart => "CompleteMultipartUpload",
+        BodyOp::DeleteObjects => "DeleteObjects",
+        BodyOp::PutBucketVersioning => "PutBucketVersioning",
+        BodyOp::PutBucketTagging => "PutBucketTagging",
+        BodyOp::PutBucketCors => "PutBucketCors",
+        BodyOp::PutBucketPolicy => "PutBucketPolicy",
+        BodyOp::PutLifecycle => "PutLifecycle",
+        BodyOp::PutReplication => "PutReplication",
+        BodyOp::PutBucketEncryption => "PutBucketEncryption",
+        BodyOp::PutBucketAcl => "PutBucketAcl",
+        BodyOp::PutPublicAccessBlock => "PutPublicAccessBlock",
+        BodyOp::PutOwnershipControls => "PutOwnershipControls",
+        BodyOp::PutBucketObjectLock => "PutBucketObjectLock",
+        BodyOp::PutObjectTagging => "PutObjectTagging",
+        BodyOp::PutObjectAcl => "PutObjectAcl",
+        BodyOp::PutObjectRetention => "PutObjectRetention",
+        BodyOp::PutObjectLegalHold => "PutObjectLegalHold",
+    }
+}
+
+struct BodyScenario {
+    h: Harness,
+    bucket: String,
+    method: Method,
+    key: Option<String>,
+    query: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+    limit: usize,
+    ok_status: StatusCode,
+}
+
+fn nv07_single_request(
+    s: &BodyScenario,
+    headers: &[(&str, &str)],
+) -> (S3Request, cairn_types::BodyStream) {
+    let query: Vec<(&str, &str)> = s.query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (request, _) = req(
+        s.method.clone(),
+        Some(&s.bucket),
+        s.key.as_deref(),
+        &query,
+        headers,
+        Vec::new(),
+    );
+    let body_bytes = s.body.clone();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(body_bytes))
+    }));
+    (request, body)
+}
+
+fn nv07_acl_body() -> Vec<u8> {
+    b"<AccessControlPolicy>\
+      <Owner><ID>admin</ID></Owner>\
+      <AccessControlList>\
+      <Grant><Grantee xsi:type=\"CanonicalUser\"><ID>admin</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant>\
+      </AccessControlList>\
+      </AccessControlPolicy>"
+        .to_vec()
+}
+
+const NV07_TAGGING_BODY: &[u8] =
+    b"<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>";
+
+async fn nv07_create_bucket(h: &Harness, bucket: &str) {
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+async fn nv07_put_object(h: &Harness, bucket: &str, key: &str) {
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some(bucket),
+                Some(key),
+                &[],
+                &[],
+                b"payload".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+async fn nv07_status_and_code(
+    h: &Harness,
+    request: (S3Request, cairn_types::BodyStream),
+) -> (StatusCode, String) {
+    let (st, _, body) = drain(send(&h.svc, request).await).await;
+    (st, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn nv07_send_chunks(
+    h: &Harness,
+    method: Method,
+    bucket: &str,
+    key: Option<&str>,
+    query: &[(&str, &str)],
+    headers: &[(&str, &str)],
+    chunks: Vec<Vec<u8>>,
+) -> (StatusCode, String) {
+    let (request, _) = req(method, Some(bucket), key, query, headers, Vec::new());
+    let body: cairn_types::BodyStream =
+        Box::pin(futures_util::stream::iter(chunks.into_iter().map(
+            |chunk| Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(chunk)),
+        )));
+    nv07_status_and_code(h, (request, body)).await
+}
+
+/// Snapshot the bucket's durable metadata state (row, all config aspects, versions/tags/locks,
+/// multipart sessions/parts, activity, webhook outbox, and replication counts) to prove a rejected
+/// request neither mutated metadata nor emitted side effects.
+async fn nv07_snapshot(h: &Harness, bucket: &str) -> String {
+    use cairn_types::bucket::ConfigAspect;
+    let meta: &dyn MetadataStore = &*h.meta;
+    let name = BucketName::parse(bucket).unwrap();
+    let bucket_row = meta.get_bucket(&name).await.unwrap();
+    let mut configs = Vec::new();
+    for aspect in [
+        ConfigAspect::Policy,
+        ConfigAspect::Acl,
+        ConfigAspect::Cors,
+        ConfigAspect::Lifecycle,
+        ConfigAspect::Replication,
+        ConfigAspect::ReplicationTargets,
+        ConfigAspect::Tagging,
+        ConfigAspect::PublicAccessBlock,
+        ConfigAspect::Encryption,
+        ConfigAspect::ObjectLock,
+        ConfigAspect::Notification,
+        ConfigAspect::ObjectTtl,
+    ] {
+        let doc = meta
+            .get_bucket_config(&name, aspect)
+            .await
+            .unwrap()
+            .map(|d| d.0);
+        configs.push(format!("{aspect:?}={doc:?}"));
+    }
+    let query = cairn_types::meta::ListQuery {
+        limit: 1000,
+        ..Default::default()
+    };
+    let versions = meta.list_versions(&name, &query).await.unwrap();
+    let mut version_state = Vec::new();
+    for row in versions.items {
+        let tags = meta
+            .get_object_tags(&name, &row.key, &row.version_id)
+            .await
+            .unwrap();
+        let lock = meta
+            .get_object_lock(&name, &row.key, &row.version_id)
+            .await
+            .unwrap();
+        version_state.push(format!("{row:?} tags={tags:?} lock={lock:?}"));
+    }
+    let uploads = meta.list_multipart_uploads(&name, &query).await.unwrap();
+    let mut upload_state = Vec::new();
+    for session in uploads.items {
+        let parts = meta
+            .list_parts(&session.upload_id, 0, 1000)
+            .await
+            .unwrap()
+            .items;
+        upload_state.push(format!("{session:?} parts={parts:?}"));
+    }
+    let activity = meta.list_activity(100).await.unwrap();
+    let webhooks = meta
+        .list_due_webhooks(100, cairn_types::Timestamp(i64::MAX))
+        .await
+        .unwrap();
+    let replication = meta.replication_counts(Some(&name)).await.unwrap();
+    format!(
+        "bucket={bucket_row:?}\nconfigs={configs:?}\nversions={version_state:?}\nuploads={upload_state:?}\nactivity={activity:?}\nwebhooks={webhooks:?}\nreplication={replication:?}"
+    )
+}
+
+async fn body_op_scenario(op: BodyOp) -> BodyScenario {
+    let h = harness().await;
+    let mut s = BodyScenario {
+        h,
+        bucket: "nv07".to_owned(),
+        method: Method::PUT,
+        key: None,
+        query: Vec::new(),
+        body: Vec::new(),
+        limit: 64 * 1024,
+        ok_status: StatusCode::OK,
+    };
+    match op {
+        BodyOp::CompleteMultipart => {
+            let upload_id = init_mpu(&s.h, "nv07", "part.bin").await;
+            let (st, hdrs, _) = drain(
+                send(
+                    &s.h.svc,
+                    req(
+                        Method::PUT,
+                        Some("nv07"),
+                        Some("part.bin"),
+                        &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                        &[],
+                        b"hello".to_vec(),
+                    ),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let etag = header(&hdrs, "etag").unwrap().to_owned();
+            s.method = Method::POST;
+            s.key = Some("part.bin".to_owned());
+            s.query = vec![("uploadId", upload_id)];
+            s.body = format!(
+                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+            )
+            .into_bytes();
+            s.limit = 8 * 1024 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::DeleteObjects => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            nv07_put_object(&s.h, "nv07", "victim").await;
+            s.method = Method::POST;
+            s.query = vec![("delete", String::new())];
+            s.body = b"<Delete><Object><Key>victim</Key></Object></Delete>".to_vec();
+            s.limit = 8 * 1024 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketVersioning => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("versioning", String::new())];
+            s.body = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                .to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketTagging => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("tagging", String::new())];
+            s.body = NV07_TAGGING_BODY.to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutBucketCors => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("cors", String::new())];
+            s.body = b"<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>".to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutBucketPolicy => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("policy", String::new())];
+            s.body = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::nv07/*"}]}"#.to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutLifecycle => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("lifecycle", String::new())];
+            s.body = br#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ID>nv07</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><Expiration><Days>2</Days></Expiration></Rule></LifecycleConfiguration>"#.to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutReplication => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            let (st, _, _) = drain(
+                send(
+                    &s.h.svc,
+                    req(
+                        Method::PUT,
+                        Some("nv07"),
+                        None,
+                        &[("versioning", "")],
+                        &[],
+                        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                            .to_vec(),
+                    ),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            s.query = vec![("replication", String::new())];
+            s.body = replication_config_xml("", false);
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutBucketEncryption => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("encryption", String::new())];
+            s.body =
+                cairn_xml::server_side_encryption_configuration("AES256", None, false).into_bytes();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketAcl => {
+            acl_enabled_bucket(&s.h, "nv07").await;
+            s.query = vec![("acl", String::new())];
+            s.body = nv07_acl_body();
+            s.limit = 256 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutPublicAccessBlock => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("publicAccessBlock", String::new())];
+            s.body = b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>".to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutOwnershipControls => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("ownershipControls", String::new())];
+            s.body = b"<OwnershipControls><Rule><ObjectOwnership>ObjectWriter</ObjectOwnership></Rule></OwnershipControls>".to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketObjectLock => {
+            create_lock_bucket(&s.h, "nv07").await;
+            s.query = vec![("object-lock", String::new())];
+            s.body = default_retention_body("GOVERNANCE", "Days", 1);
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectTagging => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            nv07_put_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("tagging", String::new())];
+            s.body = NV07_TAGGING_BODY.to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectAcl => {
+            acl_enabled_bucket(&s.h, "nv07").await;
+            nv07_put_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("acl", String::new())];
+            s.body = nv07_acl_body();
+            s.limit = 256 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectRetention => {
+            let version = lock_bucket_with_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("retention", String::new()), ("versionId", version)];
+            s.body = retention_body("GOVERNANCE", "2099-01-01T00:00:00Z");
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectLegalHold => {
+            let version = lock_bucket_with_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("legal-hold", String::new()), ("versionId", version)];
+            s.body = b"<LegalHold><Status>ON</Status></LegalHold>".to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+    }
+    s
+}
+
+#[tokio::test]
+async fn nv07_table_every_bounded_body_operation_verifies_concrete_sha256() {
+    for &op in ALL_BODY_OPS {
+        let s = body_op_scenario(op).await;
+        let name = body_op_name(op);
+        let good = nv07_sha256_hex(&s.body);
+        let before = nv07_snapshot(&s.h, &s.bucket).await;
+
+        // A concrete digest mismatch is BadDigest and occurs before parsing/mutation.
+        let (st, xml) = nv07_status_and_code(
+            &s.h,
+            nv07_single_request(&s, &[("x-amz-content-sha256", NV07_BAD_DIGEST)]),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: mismatch status");
+        assert!(
+            xml.contains("<Code>BadDigest</Code>"),
+            "{name}: mismatch must be BadDigest, got {xml}"
+        );
+        assert_eq!(
+            nv07_snapshot(&s.h, &s.bucket).await,
+            before,
+            "{name}: BadDigest must leave metadata and side effects untouched"
+        );
+
+        // Size violation keeps priority over digest verification and remains EntityTooLarge.
+        let mut oversize = s.body.clone();
+        oversize.resize(s.limit + 1, b'x');
+        let query: Vec<(&str, &str)> = s.query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (st, xml) = nv07_send_chunks(
+            &s.h,
+            s.method.clone(),
+            &s.bucket,
+            s.key.as_deref(),
+            &query,
+            &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+            vec![oversize],
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: oversize status");
+        assert!(
+            xml.contains("<Code>EntityTooLarge</Code>"),
+            "{name}: oversize must stay EntityTooLarge even with a bad digest, got {xml}"
+        );
+        assert_eq!(
+            nv07_snapshot(&s.h, &s.bucket).await,
+            before,
+            "{name}: EntityTooLarge must leave metadata untouched"
+        );
+
+        // The matching concrete digest succeeds with the operation's normal status.
+        let (st, xml) = nv07_status_and_code(
+            &s.h,
+            nv07_single_request(&s, &[("x-amz-content-sha256", good.as_str())]),
+        )
+        .await;
+        assert_eq!(
+            st, s.ok_status,
+            "{name}: matching digest must succeed; response={xml}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nv07_header_variants_duplicates_presigned_unsigned_and_chunked_bodies() {
+    let h = harness().await;
+    nv07_create_bucket(&h, "nv07").await;
+    let body = NV07_TAGGING_BODY.to_vec();
+    let good = nv07_sha256_hex(&body);
+    let tagging_query = [("tagging", "")];
+
+    // Absent, sentinel, or malformed headers are outside concrete verification and still parse.
+    let malformed_long = "z".repeat(64);
+    for value in [
+        None,
+        Some("UNSIGNED-PAYLOAD"),
+        Some("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+        Some("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+        Some("not-a-digest"),
+        Some(malformed_long.as_str()),
+    ] {
+        let headers: Vec<(&str, &str)> = value
+            .map(|v| ("x-amz-content-sha256", v))
+            .into_iter()
+            .collect();
+        let (st, xml) = nv07_send_chunks(
+            &h,
+            Method::PUT,
+            "nv07",
+            None,
+            &tagging_query,
+            &headers,
+            vec![body.clone()],
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NO_CONTENT,
+            "header {value:?} must not be treated as a concrete digest: {xml}"
+        );
+    }
+
+    // Whitespace-padded uppercase hex is trimmed/lowercased and matches across transport chunks.
+    let padded_upper = format!("  {}  ", good.to_ascii_uppercase());
+    let maybe_chunks = vec![
+        body[..5].to_vec(),
+        body[5..20].to_vec(),
+        body[20..].to_vec(),
+    ];
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", padded_upper.as_str())],
+        maybe_chunks,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "chunked body with uppercase+whitespace hex must verify: {xml}"
+    );
+    let stored = h
+        .meta
+        .get_bucket_config(
+            &BucketName::parse("nv07").unwrap(),
+            cairn_types::bucket::ConfigAspect::Tagging,
+        )
+        .await
+        .unwrap()
+        .expect("tagging stored");
+    assert!(stored.0.contains("prod"), "tagging stored: {}", stored.0);
+
+    // A chunked body with a wrong digest is rejected and leaves the prior config.
+    let before = nv07_snapshot(&h, "nv07").await;
+    let changed =
+        b"<Tagging><TagSet><Tag><Key>env</Key><Value>changed</Value></Tag></TagSet></Tagging>"
+            .to_vec();
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        vec![changed[..7].to_vec(), changed[7..].to_vec()],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(xml.contains("<Code>BadDigest</Code>"), "{xml}");
+    assert_eq!(
+        nv07_snapshot(&h, "nv07").await,
+        before,
+        "chunked mismatch must not mutate state"
+    );
+
+    // Duplicate headers follow SigV4 first-value selection: good first succeeds, bad first rejects.
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[
+            ("x-amz-content-sha256", good.as_str()),
+            ("x-amz-content-sha256", NV07_BAD_DIGEST),
+        ],
+        vec![body.clone()],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "first header value is the effective SigV4 value and matches: {xml}"
+    );
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[
+            ("x-amz-content-sha256", NV07_BAD_DIGEST),
+            ("x-amz-content-sha256", good.as_str()),
+        ],
+        vec![body.clone()],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(xml.contains("<Code>BadDigest</Code>"), "{xml}");
+
+    // Presigned requests sign UNSIGNED-PAYLOAD regardless of headers, so they are excluded.
+    let mut presigned = admin();
+    presigned.method = AuthMethod::SigV4Presigned;
+    let presigned_body =
+        b"<Tagging><TagSet><Tag><Key>who</Key><Value>presigned</Value></Tag></TagSet></Tagging>"
+            .to_vec();
+    let (st, xml) = nv07_status_and_code(
+        &h,
+        (
+            req_with_principal(
+                Method::PUT,
+                Some("nv07"),
+                None,
+                &tagging_query,
+                &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+                Vec::new(),
+                presigned,
+            )
+            .0,
+            Box::pin(futures_util::stream::once(async move {
+                Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(presigned_body))
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "presigned request is not bound to a concrete payload header: {xml}"
+    );
+
+    // Anonymous/unsigned requests have no signature binding and are excluded too.
+    let unsigned_body =
+        b"<Tagging><TagSet><Tag><Key>who</Key><Value>unsigned</Value></Tag></TagSet></Tagging>"
+            .to_vec();
+    let (mut request, _) = req(
+        Method::PUT,
+        Some("nv07"),
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        Vec::new(),
+    );
+    request.principal = None;
+    let unsigned_stream: cairn_types::BodyStream =
+        Box::pin(futures_util::stream::once(async move {
+            Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(unsigned_body))
+        }));
+    let (st, xml) = nv07_status_and_code(&h, (request, unsigned_stream)).await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "anonymous/unsigned request has no signature binding: {xml}"
+    );
+
+    // A malformed body-stream error retains InvalidArgument precedence over digest checking.
+    let (request, _) = req(
+        Method::PUT,
+        Some("nv07"),
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        Vec::new(),
+    );
+    let broken_body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async {
+        Err::<Bytes, cairn_types::error::BodyError>(cairn_types::error::BodyError::Malformed(
+            "broken".to_owned(),
+        ))
+    }));
+    let (st, xml) = nv07_status_and_code(&h, (request, broken_body)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        xml.contains("<Code>InvalidArgument</Code>"),
+        "stream error precedence: {xml}"
+    );
+}
+
+#[tokio::test]
+async fn nv07_malformed_xml_matching_hash_is_malformed_xml_but_mismatch_is_bad_digest() {
+    let h = harness().await;
+    nv07_create_bucket(&h, "nv07").await;
+    let malformed = b"<VersioningConfiguration><Status>Enabled</Status>".to_vec();
+    let good = nv07_sha256_hex(&malformed);
+
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &[("versioning", "")],
+        &[("x-amz-content-sha256", good.as_str())],
+        vec![malformed.clone()],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        xml.contains("<Code>MalformedXML</Code>"),
+        "matching hash reaches parser: {xml}"
+    );
+
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &[("versioning", "")],
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        vec![malformed],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        xml.contains("<Code>BadDigest</Code>"),
+        "mismatch rejects before XML parsing: {xml}"
+    );
+}
+
+#[tokio::test]
+async fn nv07_auth_denied_remains_403_for_matching_and_mismatching_digests() {
+    use cairn_types::authz::OwnershipMode;
+    use cairn_types::bucket::{Bucket, VersioningState};
+
+    let h = harness_with_authz(Arc::new(cairn_types::testing::DenyAll)).await;
+    h.meta
+        .submit(cairn_types::Mutation::CreateBucket(Box::new(Bucket::new(
+            BucketName::parse("nv07").unwrap(),
+            UserId("admin".to_owned()),
+            cairn_types::Timestamp::from_secs(0),
+            VersioningState::Unversioned,
+            OwnershipMode::BucketOwnerEnforced,
+            "us-east-1",
+            None,
+        ))))
+        .await
+        .unwrap();
+    let body = NV07_TAGGING_BODY.to_vec();
+    let good = nv07_sha256_hex(&body);
+    let delete_body = b"<Delete><Object><Key>victim</Key></Object></Delete>".to_vec();
+    let delete_good = nv07_sha256_hex(&delete_body);
+    let cases = [
+        (
+            "tagging matching",
+            Method::PUT,
+            "tagging",
+            body.clone(),
+            good.clone(),
+        ),
+        (
+            "tagging mismatch",
+            Method::PUT,
+            "tagging",
+            body,
+            NV07_BAD_DIGEST.to_owned(),
+        ),
+        (
+            "delete matching",
+            Method::POST,
+            "delete",
+            delete_body.clone(),
+            delete_good,
+        ),
+        (
+            "delete mismatch",
+            Method::POST,
+            "delete",
+            delete_body,
+            NV07_BAD_DIGEST.to_owned(),
+        ),
+    ];
+    for (label, method, subresource, body_bytes, hash) in cases {
+        let (st, xml) = nv07_send_chunks(
+            &h,
+            method,
+            "nv07",
+            None,
+            &[(subresource, "")],
+            &[("x-amz-content-sha256", hash.as_str())],
+            vec![body_bytes],
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label}: auth denial precedes body verification"
+        );
+        assert!(
+            xml.contains("<Code>AccessDenied</Code>") && !xml.contains("BadDigest"),
+            "{label}: denial must not leak body-vs-auth: {xml}"
+        );
+    }
+}

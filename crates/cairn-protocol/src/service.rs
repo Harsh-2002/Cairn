@@ -14,7 +14,7 @@ use crate::storage_write::{PreparedStorageWrite, StorageWriteGuard, StorageWrite
 use base64::Engine;
 use cairn_types::SecretKey32;
 use cairn_types::WriteFence;
-use cairn_types::auth::{Principal, RequesterClass, Role};
+use cairn_types::auth::{AuthMethod, Principal, RequesterClass, Role};
 use cairn_types::authz::{
     Acl, Action, AuthzInput, Decision, Grant, Grantee, OwnershipMode, Permission,
     PublicAccessBlock, RequestContext, Resource,
@@ -2865,7 +2865,7 @@ impl S3Service {
     ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
-        let xml = drain_body(body, 8 * 1024 * 1024).await?;
+        let xml = drain_verified_body(&req, body, 8 * 1024 * 1024).await?;
         let requested = cairn_xml::parse_complete_multipart(&xml)?;
         if requested.is_empty() {
             return Err(Error::InvalidArgument("no parts specified".to_owned()));
@@ -4221,7 +4221,7 @@ impl S3Service {
         body: cairn_types::BodyStream,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
-        let xml = drain_body(body, 8 * 1024 * 1024).await?;
+        let xml = drain_verified_body(req, body, 8 * 1024 * 1024).await?;
         let (quiet, keys) = cairn_xml::parse_delete(&xml)?;
         // S3 caps a multi-object delete at 1000 keys per request (ARCH 21.5); reject a larger
         // batch as a malformed request rather than processing it partially.
@@ -4686,7 +4686,7 @@ impl S3Service {
         body: cairn_types::BodyStream,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let state = cairn_xml::parse_versioning_configuration(&doc)?;
         match self
             .meta
@@ -4807,7 +4807,7 @@ impl S3Service {
         aspect: ConfigAspect,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
-        let doc = drain_body(body, 1024 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 1024 * 1024).await?;
         // PR-12: a policy document is UTF-8 JSON; invalid UTF-8 must be rejected, not lossily
         // rewritten into replacement characters and stored.
         let text = if aspect == ConfigAspect::Policy {
@@ -4933,7 +4933,7 @@ impl S3Service {
         body: cairn_types::BodyStream,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
-        let doc = drain_body(body, 1024 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 1024 * 1024).await?;
         let rule = cairn_xml::parse_server_side_encryption_configuration(&doc)?;
         let mut json = serde_json::Map::new();
         if rule.sse_algorithm.eq_ignore_ascii_case(SSE_AWS_KMS) {
@@ -5184,7 +5184,7 @@ impl S3Service {
             return cairn_authz::expand_canned_acl(canned, owner)
                 .ok_or_else(|| Error::InvalidArgument("invalid canned ACL".to_owned()));
         }
-        let doc = drain_body(body, 256 * 1024).await?;
+        let doc = drain_verified_body(req, body, 256 * 1024).await?;
         if doc.iter().all(u8::is_ascii_whitespace) {
             return Err(Error::InvalidArgument(
                 "missing x-amz-acl or AccessControlPolicy body".to_owned(),
@@ -5226,7 +5226,7 @@ impl S3Service {
         body: cairn_types::BodyStream,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let bpa = cairn_xml::parse_public_access_block_configuration(&doc)?;
         let json = serde_json::to_string(&bpa)
             .map_err(|_| Error::Internal("config (de)serialization failed".to_owned()))?;
@@ -5254,7 +5254,7 @@ impl S3Service {
         body: cairn_types::BodyStream,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let mode = cairn_xml::parse_ownership_controls(&doc)?;
         self.meta
             .submit(Mutation::SetOwnership {
@@ -5328,7 +5328,7 @@ impl S3Service {
                 })?;
             self.ensure_object_visible(&req, &row)?;
         }
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let tags = cairn_xml::parse_tagging(&doc)?;
         cairn_xml::validate_tags(&tags, cairn_xml::MAX_TAGS_OBJECT)?;
         let _stripe = self.lock_key_index(&bucket, &key).await?;
@@ -5628,7 +5628,7 @@ impl S3Service {
         let _ = self
             .resolve_lock_target(&bucket, &key, &req, snapshot)
             .await?;
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let new = cairn_xml::parse_retention(&doc)?;
         let now = self.clock.now();
         // A retain-until in the past would be an immediately-expired no-op "lock" — reject it rather
@@ -5723,7 +5723,7 @@ impl S3Service {
         let _ = self
             .resolve_lock_target(&bucket, &key, &req, snapshot)
             .await?;
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let on = cairn_xml::parse_legal_hold(&doc)?;
         let _stripe = self.lock_key_index(&bucket, &key).await?;
         let row = self
@@ -5845,7 +5845,7 @@ impl S3Service {
         body: cairn_types::BodyStream,
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
-        let doc = drain_body(body, 64 * 1024).await?;
+        let doc = drain_verified_body(&req, body, 64 * 1024).await?;
         let config = cairn_xml::parse_object_lock_configuration(&doc)?;
         match self
             .meta
@@ -9063,9 +9063,44 @@ fn streaming_payload_ceiling(req: &S3Request, ceiling: u64) -> u64 {
         .map_or(ceiling, |declared| declared.min(ceiling))
 }
 
-/// Buffer a (small, XML) request body up to `limit` bytes.
-async fn drain_body(body: cairn_types::BodyStream, limit: usize) -> Result<Vec<u8>> {
+/// The concrete SigV4 payload digest a request commits to, when one exists (NV-07).
+///
+/// Only an authenticated, non-presigned request whose effective `x-amz-content-sha256` header is
+/// a concrete 64-ASCII-hex digest gets payload verification. The `UNSIGNED-PAYLOAD` and
+/// `STREAMING-*` sentinels are not digests (streaming bodies are authenticated by their chunk
+/// chain elsewhere), presigned URLs sign `UNSIGNED-PAYLOAD`, and anonymous requests have no
+/// signature binding. Duplicate headers follow SigV4's first-value selection (`S3Request::header`
+/// mirrors the request view): the selected value is trimmed and lowercased, and malformed values
+/// or later duplicate values are ignored exactly as SigV4 canonicalization ignored them.
+fn concrete_content_sha256(req: &S3Request) -> Option<String> {
+    let principal = req.principal.as_ref()?;
+    if principal.method == AuthMethod::SigV4Presigned {
+        return None;
+    }
+    let value = req.header("x-amz-content-sha256")?.trim();
+    (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+/// Buffer a bounded request body (XML/config document or bulk-delete manifest) up to `limit`
+/// bytes, verifying a concrete signed SHA-256 payload digest when the request carries one
+/// (NV-07).
+///
+/// The bytes are hashed incrementally during collection, with no second pass and no extra buffer.
+/// Existing precedence is preserved: a chunk that would exceed `limit` returns `EntityTooLarge`
+/// immediately (even if the body would also hash wrong), and a body-stream error returns
+/// `InvalidArgument`; only a complete body whose digest disagrees returns `BadDigest`. Callers
+/// invoke this after authentication and authorization and before XML parsing or any mutation.
+/// PutObject and UploadPart keep their own staging/streaming verification paths.
+async fn drain_verified_body(
+    req: &S3Request,
+    body: cairn_types::BodyStream,
+    limit: usize,
+) -> Result<Vec<u8>> {
     use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    let expected = concrete_content_sha256(req);
+    let mut hasher = expected.as_ref().map(|_| Sha256::new());
     let mut body = body;
     let mut buf = Vec::new();
     while let Some(chunk) = body.next().await {
@@ -9073,7 +9108,15 @@ async fn drain_body(body: cairn_types::BodyStream, limit: usize) -> Result<Vec<u
         if buf.len() + chunk.len() > limit {
             return Err(Error::EntityTooLarge);
         }
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&chunk[..]);
+        }
         buf.extend_from_slice(&chunk);
+    }
+    if let (Some(expected), Some(hasher)) = (expected, hasher)
+        && hex::encode(hasher.finalize()) != expected
+    {
+        return Err(Error::BadDigest);
     }
     Ok(buf)
 }
