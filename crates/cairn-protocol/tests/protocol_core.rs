@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use cairn_protocol::{
-    PutStage, S3Body, S3Request, S3Response, S3Service, StorageRecoveryPermit,
+    Overlay, PutStage, S3Body, S3Request, S3Response, S3Service, StorageRecoveryPermit,
     StorageWriteRecovery, StorageWriteRuntime,
 };
 use cairn_types::auth::{AuthMethod, ClientSource, Principal, Role};
@@ -381,6 +381,375 @@ async fn harness_with_authz(authz: Arc<dyn cairn_types::traits::AuthorizationEng
         blob,
         _dir: dir,
     }
+}
+
+/// Harness wired with the acknowledged-write overlay over the in-memory metadata double.
+async fn overlay_harness_with_authz(
+    authz: Arc<dyn cairn_types::traits::AuthorizationEngine>,
+) -> (Harness, Arc<cairn_types::testing::InMemoryMetadataStore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let dyn_meta: Arc<dyn MetadataStore> = meta.clone();
+    let blob: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let (runtime, recovery_slots) = storage_runtime_with_slots(dyn_meta.clone(), blob.clone()).await;
+    let overlay = Overlay::start(dyn_meta.clone(), 64);
+    let svc = S3Service::new(
+        dyn_meta.clone(),
+        blob.clone(),
+        authz,
+        Arc::new(cairn_types::testing::TestClock::default()),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone())
+    .with_overlay(overlay);
+    (
+        Harness {
+            svc,
+            runtime,
+            recovery_slots,
+            meta: dyn_meta,
+            blob,
+            _dir: dir,
+        },
+        meta,
+    )
+}
+
+async fn wait_publish_object_write_hanging(
+    meta: &cairn_types::testing::InMemoryMetadataStore,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !meta.publish_object_write_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the acknowledged write's index fold must reach the publication gate");
+}
+
+#[tokio::test]
+async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
+    let (h, meta) = overlay_harness_with_authz(Arc::new(cairn_authz::PolicyEngine)).await;
+    acl_enabled_bucket(&h, "ovb").await;
+    let policy = br#"{"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::ovb","arn:aws:s3:::ovb/*"]},
+        {"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::ovb/protected","Condition":{"StringEquals":{"s3:ExistingObjectTag/protected":"true"}}}]}"#.to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                None,
+                &[("policy", "")],
+                &[],
+                policy,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Acknowledge a tagged, ACL-bearing PUT while its index fold is held at the Writer gate.
+    meta.hang_next_publish_object_write();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("fresh"),
+                &[],
+                &[("x-amz-tagging", "env=staging"), ("x-amz-acl", "private")],
+                b"v1".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_publish_object_write_hanging(&meta).await;
+
+    // The acknowledged row, its tags, and its bytes are visible through the overlay.
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("fresh"),
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"v1");
+
+    let (st, _, tagging) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("fresh"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tagging = String::from_utf8(tagging).unwrap();
+    assert!(tagging.contains("<Key>env</Key><Value>staging</Value>"), "{tagging}");
+
+    // Server-side copy and UploadPartCopy resolve the overlay source row and carried tags.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("copied"),
+                &[],
+                &[("x-amz-copy-source", "/ovb/fresh")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("copied"),
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"v1");
+
+    let upload_id = init_mpu(&h, "ovb", "multi").await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("multi"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[("x-amz-copy-source", "/ovb/fresh")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "UploadPartCopy must resolve the overlay source");
+
+    // Tag and ACL mutations serialize behind the pending fold, then target the exact new row.
+    let svc_tag = h.svc.clone();
+    let tag_task = tokio::spawn(async move {
+        send(
+            &svc_tag,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("fresh"),
+                &[("tagging", "")],
+                &[],
+                b"<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>"
+                    .to_vec(),
+            ),
+        )
+        .await
+        .status
+    });
+    let svc_acl = h.svc.clone();
+    let acl_task = tokio::spawn(async move {
+        send(
+            &svc_acl,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("fresh"),
+                &[("acl", "")],
+                &[("x-amz-acl", "public-read")],
+                vec![],
+            ),
+        )
+        .await
+        .status
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!tag_task.is_finished(), "tagging must wait for the pending fold");
+    assert!(!acl_task.is_finished(), "ACL mutation must wait for the pending fold");
+    meta.release_publish_object_write();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), tag_task)
+            .await
+            .expect("tagging finishes after release")
+            .unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), acl_task)
+            .await
+            .expect("ACL finishes after release")
+            .unwrap(),
+        StatusCode::OK
+    );
+    let row = meta
+        .current_version(&BucketName::parse("ovb").unwrap(), &ObjectKey::parse("fresh").unwrap())
+        .await
+        .unwrap()
+        .expect("the PUT row is now folded");
+    assert_eq!(
+        row.acl,
+        Some(cairn_authz::expand_canned_acl("public-read", &UserId("admin".to_owned())).unwrap()),
+        "PutObjectAcl must update the exact acknowledged row"
+    );
+    let (_, _, tagging) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("fresh"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    let tagging = String::from_utf8(tagging).unwrap();
+    assert!(tagging.contains("<Key>env</Key><Value>prod</Value>"), "{tagging}");
+
+    // Deleting tags also serializes behind a pending overwrite.
+    meta.hang_next_publish_object_write();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("deltag"),
+                &[],
+                &[("x-amz-tagging", "drop=yes")],
+                b"d".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_publish_object_write_hanging(&meta).await;
+    let svc_del = h.svc.clone();
+    let del_task = tokio::spawn(async move {
+        send(
+            &svc_del,
+            req(
+                Method::DELETE,
+                Some("ovb"),
+                Some("deltag"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await
+        .status
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!del_task.is_finished(), "tag deletion must wait for the pending fold");
+    meta.release_publish_object_write();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), del_task)
+            .await
+            .expect("tag deletion finishes after release")
+            .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, tagging) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("deltag"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(!String::from_utf8(tagging).unwrap().contains("<Tag>"));
+
+    // A tag-conditioned Deny observes the tag carried by a still-pending overlay row.
+    meta.hang_next_publish_object_write();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("protected"),
+                &[],
+                &[("x-amz-tagging", "protected=true")],
+                b"locked".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_publish_object_write_hanging(&meta).await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("protected"),
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "authorization must see the pending row's carried tag"
+    );
+    meta.release_publish_object_write();
 }
 
 async fn in_memory_harness() -> (Harness, Arc<cairn_types::testing::InMemoryMetadataStore>) {

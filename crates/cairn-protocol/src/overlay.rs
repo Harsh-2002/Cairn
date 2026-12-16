@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 struct Latest {
     created_at: Timestamp,
     row: Arc<ObjectVersionRow>,
+    /// The version's initial tag set, acknowledged with the row. Tag reads and tag-conditioned
+    /// authorization observe it until the index fold lands (STO-06).
+    tags: Arc<Vec<(String, String)>>,
 }
 
 /// One acknowledged write waiting for its index fold.
@@ -133,12 +136,22 @@ impl Overlay {
     /// caller's bucket incarnation.
     #[must_use]
     pub fn latest(&self, bucket: &Bucket, key: &ObjectKey) -> Option<Arc<ObjectVersionRow>> {
+        self.latest_with_tags(bucket, key).map(|(row, _)| row)
+    }
+
+    /// The newest acknowledged row and its initial tags for a key that is not yet folded.
+    #[must_use]
+    pub fn latest_with_tags(
+        &self,
+        bucket: &Bucket,
+        key: &ObjectKey,
+    ) -> Option<(Arc<ObjectVersionRow>, Arc<Vec<(String, String)>>)> {
         self.latest
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&(bucket.name.clone(), key.clone()))
             .filter(|entry| entry.created_at == bucket.created_at)
-            .map(|entry| Arc::clone(&entry.row))
+            .map(|entry| (Arc::clone(&entry.row), Arc::clone(&entry.tags)))
     }
 
     /// Acknowledge `row` and queue its fold. The caller holds the key's stripe.
@@ -148,6 +161,7 @@ impl Overlay {
         key: &ObjectKey,
         row: Arc<ObjectVersionRow>,
         mutation: Mutation,
+        tags: Vec<(String, String)>,
     ) {
         self.latest
             .write()
@@ -157,6 +171,7 @@ impl Overlay {
                 Latest {
                     created_at: bucket.created_at,
                     row: Arc::clone(&row),
+                    tags: Arc::new(tags),
                 },
             );
         self.record_pending();
@@ -440,6 +455,7 @@ mod tests {
             Latest {
                 created_at: bucket.created_at,
                 row: Arc::new(row(&bucket, &key_b)),
+                tags: Arc::new(Vec::new()),
             },
         );
 

@@ -480,6 +480,10 @@ pub struct InMemoryMetadataStore {
     reject_next_storage_admission_out_of_space: AtomicBool,
     hang_next_storage_admission_ack: AtomicBool,
     storage_admission_ack_hanging: AtomicBool,
+    hang_next_publish_object_write: AtomicBool,
+    publish_object_write_hanging: AtomicBool,
+    publish_object_write_release: AtomicBool,
+    publish_object_write_waker: Mutex<Option<std::task::Waker>>,
 }
 
 impl std::fmt::Debug for InMemoryMetadataStore {
@@ -522,6 +526,32 @@ impl InMemoryMetadataStore {
     #[must_use]
     pub fn storage_admission_ack_is_hanging(&self) -> bool {
         self.storage_admission_ack_hanging.load(Ordering::Acquire)
+    }
+
+    /// Hold the next ordinary object publication before it is applied, leaving the acknowledged
+    /// write visible only through the protocol overlay until [`Self::release_publish_object_write`].
+    pub fn hang_next_publish_object_write(&self) {
+        self.publish_object_write_hanging
+            .store(false, Ordering::Release);
+        self.publish_object_write_release
+            .store(false, Ordering::Release);
+        self.hang_next_publish_object_write
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the injected publication reached the pre-apply barrier.
+    #[must_use]
+    pub fn publish_object_write_is_hanging(&self) -> bool {
+        self.publish_object_write_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a publication held by [`Self::hang_next_publish_object_write`].
+    pub fn release_publish_object_write(&self) {
+        self.publish_object_write_release
+            .store(true, Ordering::Release);
+        if let Some(waker) = self.publish_object_write_waker.lock().unwrap().take() {
+            waker.wake();
+        }
     }
 
     /// Apply the next replication completion, then withhold its writer acknowledgement.
@@ -902,6 +932,26 @@ impl MetadataStore for InMemoryMetadataStore {
             .swap(false, Ordering::AcqRel)
         {
             return Err(MetaError::OutOfSpace);
+        }
+        if matches!(&mutation, Mutation::PublishObjectWrite { .. })
+            && self
+                .hang_next_publish_object_write
+                .swap(false, Ordering::AcqRel)
+        {
+            self.publish_object_write_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.publish_object_write_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.publish_object_write_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.publish_object_write_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
         }
         if matches!(&mutation, Mutation::RenewReplicationClaim { .. })
             && self
