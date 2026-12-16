@@ -13,6 +13,9 @@ and a console wizard drive the same API). This is an operator runbook; the spec 
   objects exactly as to a normal upload.
 - Copies the **current version** of each object with its content type, user metadata (`x-amz-meta-*`),
   standard headers (content-encoding/-disposition/-language, cache-control), and tags preserved.
+  Reserved `cairn-replica*` metadata keys are never imported: they are internal replication control
+  headers and are stripped case-insensitively at the source, engine and destination boundaries so a
+  source store cannot forge replica state, pin a version id, or inject a replicated ACL.
 - Is **bounded and resumable**: it pages the source listing (never loading a whole bucket into
   memory), copies under a capped worker pool, and checkpoints a per-bucket cursor after every page so
   a restart or a cancel-and-resume continues rather than re-copying.
