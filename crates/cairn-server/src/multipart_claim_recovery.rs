@@ -625,6 +625,7 @@ mod tests {
             }),
             index_spool: cairn_types::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -721,6 +722,7 @@ mod tests {
                     operation: Box::new(put(row)),
                     index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                     activity: None,
+                    webhooks: Vec::new(),
                 })
                 .await;
             assert_eq!(outcome.is_err(), lose_ack);
@@ -1011,6 +1013,7 @@ mod tests {
                 }),
                 index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                 activity: None,
+                webhooks: Vec::new(),
             })
             .await
             .is_err()

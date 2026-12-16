@@ -667,6 +667,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
         operation: Box::new(put(row.clone())),
         index_spool: crate::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     };
     assert_eq!(
         meta.submit(publication.clone()).await.unwrap(),
@@ -685,6 +686,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(put(wrong)),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .is_err()
@@ -695,6 +697,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(publication.clone()),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .is_err()
@@ -742,6 +745,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(conditional),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .is_err()
@@ -753,6 +757,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(put(row)),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap(),
@@ -927,6 +932,7 @@ pub(super) fn publish_part(plan: &crate::storage::StorageWritePlan) -> Mutation 
         }),
         index_spool: crate::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     }
 }
 
@@ -956,6 +962,7 @@ pub async fn assert_prepare_storage_restore(meta: &dyn MetadataStore) {
             operation: Box::new(put(row.clone())),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap(),
@@ -1337,6 +1344,7 @@ fn publish_completion(plan: &crate::storage::StorageWritePlan, owner: UserId) ->
         }),
         index_spool: crate::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     }
 }
 
@@ -1552,6 +1560,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             index_spool: IndexSpoolState::Materialized,
             activity: None,
             relaxed: false,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1621,6 +1630,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             index_spool: IndexSpoolState::Materialized,
             activity: None,
             relaxed: false,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1648,6 +1658,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             index_spool: IndexSpoolState::Materialized,
             activity: None,
             relaxed: false,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1670,6 +1681,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
                 index_spool: IndexSpoolState::Materialized,
                 activity: None,
                 relaxed: false,
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -1727,6 +1739,7 @@ pub async fn assert_publication_co_commits_activity(meta: &dyn MetadataStore) {
             operation: Box::new(put(row.clone())),
             index_spool: IndexSpoolState::Materialized,
             activity: Some(Box::new(activity.clone())),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1765,6 +1778,7 @@ pub async fn assert_publication_co_commits_activity(meta: &dyn MetadataStore) {
             operation: Box::new(conditional),
             index_spool: IndexSpoolState::Materialized,
             activity: Some(Box::new(rejected.clone())),
+            webhooks: Vec::new(),
         })
         .await
         .is_err(),
@@ -1800,6 +1814,7 @@ pub async fn assert_publication_co_commits_activity(meta: &dyn MetadataStore) {
             operation: Box::new(put(row_duplicate.clone())),
             index_spool: IndexSpoolState::Materialized,
             activity: Some(Box::new(activity.clone())),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1838,6 +1853,7 @@ pub async fn assert_unused_index_spool_is_not_retired(meta: &dyn MetadataStore) 
             operation: Box::new(put(row)),
             index_spool: IndexSpoolState::NeverCreated,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();

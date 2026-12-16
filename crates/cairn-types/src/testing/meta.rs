@@ -32,7 +32,7 @@ use crate::time::Timestamp;
 use crate::traits::{MetadataStore, ReconcileOracle};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "replication_upload.rs"]
 mod replication_upload;
@@ -95,6 +95,8 @@ struct State {
     request_metrics: BTreeMap<(i64, String, String, String), MetricCell>,
     /// S3 import jobs (ARCH 27), keyed by job id.
     import_jobs: BTreeMap<String, ImportJobRecord>,
+    /// Active import run claim tokens (`import_jobs.run_token`).
+    import_run_tokens: BTreeMap<String, String>,
 }
 
 /// The accumulated metrics for one rollup key in the in-memory double (mirrors the SQL columns).
@@ -485,6 +487,29 @@ pub struct InMemoryMetadataStore {
     reject_next_storage_admission_out_of_space: AtomicBool,
     hang_next_storage_admission_ack: AtomicBool,
     storage_admission_ack_hanging: AtomicBool,
+    hang_next_publish_object_write: AtomicBool,
+    publish_object_write_hanging: AtomicBool,
+    publish_object_write_release: AtomicBool,
+    publish_object_write_waker: Mutex<Option<std::task::Waker>>,
+    hang_next_multipart_claim_admit: AtomicBool,
+    multipart_claim_admit_hanging: AtomicBool,
+    multipart_claim_admit_release: AtomicBool,
+    multipart_claim_admit_waker: Mutex<Option<std::task::Waker>>,
+    hang_next_import_cancel: AtomicBool,
+    import_cancel_hanging: AtomicBool,
+    import_cancel_release: AtomicBool,
+    import_cancel_waker: Mutex<Option<std::task::Waker>>,
+    get_multipart_calls: AtomicU64,
+    webhook_batch_submits: AtomicU64,
+    activity_submits: AtomicU64,
+    hang_next_bucket_config_cas: AtomicBool,
+    bucket_config_cas_hanging: AtomicBool,
+    bucket_config_cas_release: AtomicBool,
+    bucket_config_cas_waker: Mutex<Option<std::task::Waker>>,
+    hang_next_user_rotate: AtomicBool,
+    user_rotate_hanging: AtomicBool,
+    user_rotate_release: AtomicBool,
+    user_rotate_waker: Mutex<Option<std::task::Waker>>,
 }
 
 impl std::fmt::Debug for InMemoryMetadataStore {
@@ -551,6 +576,148 @@ impl InMemoryMetadataStore {
     #[must_use]
     pub fn storage_admission_ack_is_hanging(&self) -> bool {
         self.storage_admission_ack_hanging.load(Ordering::Acquire)
+    }
+
+    /// Hold the next ordinary object publication before it is applied, leaving the acknowledged
+    /// write visible only through the protocol overlay until [`Self::release_publish_object_write`].
+    pub fn hang_next_publish_object_write(&self) {
+        self.publish_object_write_hanging
+            .store(false, Ordering::Release);
+        self.publish_object_write_release
+            .store(false, Ordering::Release);
+        self.hang_next_publish_object_write
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the injected publication reached the pre-apply barrier.
+    #[must_use]
+    pub fn publish_object_write_is_hanging(&self) -> bool {
+        self.publish_object_write_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a publication held by [`Self::hang_next_publish_object_write`].
+    pub fn release_publish_object_write(&self) {
+        self.publish_object_write_release
+            .store(true, Ordering::Release);
+        if let Some(waker) = self.publish_object_write_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Hold the next multipart completion claim admission before it is applied, so a test can
+    /// interleave an authoritative part replacement and cleanup between the pre-claim snapshot
+    /// and the claim itself.
+    pub fn hang_next_multipart_claim_admit(&self) {
+        self.multipart_claim_admit_hanging
+            .store(false, Ordering::Release);
+        self.multipart_claim_admit_release
+            .store(false, Ordering::Release);
+        self.hang_next_multipart_claim_admit
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the injected multipart claim reached the pre-apply barrier.
+    #[must_use]
+    pub fn multipart_claim_admit_is_hanging(&self) -> bool {
+        self.multipart_claim_admit_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a multipart claim held by [`Self::hang_next_multipart_claim_admit`].
+    pub fn release_multipart_claim_admit(&self) {
+        self.multipart_claim_admit_release
+            .store(true, Ordering::Release);
+        if let Some(waker) = self.multipart_claim_admit_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Hold the next bucket-config CAS before it is applied, to interleave a concurrent edit or
+    /// key rewrap between the control plane's read and CAS.
+    pub fn hang_next_bucket_config_cas(&self) {
+        self.bucket_config_cas_hanging
+            .store(false, Ordering::Release);
+        self.bucket_config_cas_release
+            .store(false, Ordering::Release);
+        self.hang_next_bucket_config_cas
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the injected bucket-config CAS reached the pre-apply barrier.
+    #[must_use]
+    pub fn bucket_config_cas_is_hanging(&self) -> bool {
+        self.bucket_config_cas_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a bucket-config CAS held by [`Self::hang_next_bucket_config_cas`].
+    pub fn release_bucket_config_cas(&self) {
+        self.bucket_config_cas_release
+            .store(true, Ordering::Release);
+        if let Some(waker) = self.bucket_config_cas_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Hold the next `RotateUserCredentials` before it is applied, to interleave a concurrent
+    /// deactivation or second rotation after the control plane's read.
+    pub fn hang_next_user_rotate(&self) {
+        self.user_rotate_hanging.store(false, Ordering::Release);
+        self.user_rotate_release.store(false, Ordering::Release);
+        self.hang_next_user_rotate.store(true, Ordering::Release);
+    }
+
+    /// Whether the injected credential rotation reached the pre-apply barrier.
+    #[must_use]
+    pub fn user_rotate_is_hanging(&self) -> bool {
+        self.user_rotate_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release a credential rotation held by [`Self::hang_next_user_rotate`].
+    pub fn release_user_rotate(&self) {
+        self.user_rotate_release.store(true, Ordering::Release);
+        if let Some(waker) = self.user_rotate_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    /// Number of matrix-session lookups observed by this double (request-path test seam).
+    #[must_use]
+    pub fn multipart_session_reads(&self) -> u64 {
+        self.get_multipart_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of standalone `EnqueueWebhooks` mutations submitted (co-committed webhooks do not
+    /// increment this).
+    #[must_use]
+    pub fn webhook_batch_submits(&self) -> u64 {
+        self.webhook_batch_submits.load(Ordering::Acquire)
+    }
+
+    /// Number of standalone `RecordActivity` mutations submitted.
+    #[must_use]
+    pub fn activity_submits(&self) -> u64 {
+        self.activity_submits.load(Ordering::Acquire)
+    }
+
+    /// Hold the next import-cancel state transition before it is applied, to interleave a
+    /// concurrent claim between the control plane's read and CAS.
+    pub fn hang_next_import_cancel(&self) {
+        self.import_cancel_hanging.store(false, Ordering::Release);
+        self.import_cancel_release.store(false, Ordering::Release);
+        self.hang_next_import_cancel.store(true, Ordering::Release);
+    }
+
+    /// Whether the injected import cancel reached the pre-apply barrier.
+    #[must_use]
+    pub fn import_cancel_is_hanging(&self) -> bool {
+        self.import_cancel_hanging.load(Ordering::Acquire)
+    }
+
+    /// Release an import cancel held by [`Self::hang_next_import_cancel`].
+    pub fn release_import_cancel(&self) {
+        self.import_cancel_release.store(true, Ordering::Release);
+        if let Some(waker) = self.import_cancel_waker.lock().unwrap().take() {
+            waker.wake();
+        }
     }
 
     /// Apply the next replication completion, then withhold its writer acknowledgement.
@@ -940,6 +1107,12 @@ impl MetadataStore for InMemoryMetadataStore {
                 return Err(MetaError::OutOfSpace);
             }
         }
+        if matches!(&mutation, Mutation::EnqueueWebhooks(_)) {
+            self.webhook_batch_submits.fetch_add(1, Ordering::AcqRel);
+        }
+        if matches!(&mutation, Mutation::RecordActivity(_)) {
+            self.activity_submits.fetch_add(1, Ordering::AcqRel);
+        }
         if matches!(
             &mutation,
             Mutation::Storage {
@@ -951,6 +1124,108 @@ impl MetadataStore for InMemoryMetadataStore {
             .swap(false, Ordering::AcqRel)
         {
             return Err(MetaError::OutOfSpace);
+        }
+        if matches!(
+            &mutation,
+            Mutation::AdmitStorageWrite { operation, .. }
+                if matches!(operation.as_ref(), Mutation::ClaimMultipart { .. })
+        ) && self
+            .hang_next_multipart_claim_admit
+            .swap(false, Ordering::AcqRel)
+        {
+            self.multipart_claim_admit_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.multipart_claim_admit_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(&mutation, Mutation::RotateUserCredentials { .. })
+            && self.hang_next_user_rotate.swap(false, Ordering::AcqRel)
+        {
+            self.user_rotate_hanging.store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.user_rotate_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.user_rotate_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.user_rotate_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(&mutation, Mutation::SetBucketConfigCas { .. })
+            && self
+                .hang_next_bucket_config_cas
+                .swap(false, Ordering::AcqRel)
+        {
+            self.bucket_config_cas_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.bucket_config_cas_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.bucket_config_cas_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.bucket_config_cas_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(
+            &mutation,
+            Mutation::SetImportJobState {
+                state: ImportState::Cancelled,
+                ..
+            }
+        ) && self.hang_next_import_cancel.swap(false, Ordering::AcqRel)
+        {
+            self.import_cancel_hanging.store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.import_cancel_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.import_cancel_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.import_cancel_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(&mutation, Mutation::PublishObjectWrite { .. })
+            && self
+                .hang_next_publish_object_write
+                .swap(false, Ordering::AcqRel)
+        {
+            self.publish_object_write_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.publish_object_write_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.publish_object_write_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.publish_object_write_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
         }
         if matches!(&mutation, Mutation::RenewReplicationClaim { .. })
             && self
@@ -1302,6 +1577,7 @@ impl MetadataStore for InMemoryMetadataStore {
         &self,
         upload: &UploadId,
     ) -> Result<Option<MultipartSession>, MetaError> {
+        self.get_multipart_calls.fetch_add(1, Ordering::AcqRel);
         Ok(self
             .state
             .lock()
@@ -2295,6 +2571,7 @@ impl State {
                 operation,
                 index_spool,
                 activity,
+                webhooks,
                 // The double keeps full checks: its tests do not exercise the relaxed fold.
                 relaxed: _,
             } => {
@@ -2312,6 +2589,11 @@ impl State {
                     {
                         st.activity.push(*entry);
                     }
+                    for entry in webhooks {
+                        if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
+                            st.webhook_outbox.push(entry);
+                        }
+                    }
                 }
                 Ok(outcome)
             }
@@ -2323,6 +2605,7 @@ impl State {
                 operation,
                 index_spool,
                 activity,
+                webhooks,
             } => {
                 plan.validate_publication(&operation)?;
                 if !storage::owns_publication(st, &plan)? {
@@ -2343,12 +2626,18 @@ impl State {
                     {
                         st.activity.push(*entry);
                     }
+                    for entry in webhooks {
+                        if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
+                            st.webhook_outbox.push(entry);
+                        }
+                    }
                 }
                 Ok(outcome)
             }
             Mutation::DeleteWithActivity {
                 operation,
                 activity,
+                webhooks,
             } => {
                 if !matches!(
                     operation.as_ref(),
@@ -2370,6 +2659,18 @@ impl State {
                     .any(|existing| existing.id == activity.id)
                 {
                     st.activity.push(*activity);
+                }
+                if matches!(
+                    &outcome,
+                    MutationOutcome::Deleted { .. }
+                        | MutationOutcome::DeleteNotApplied
+                        | MutationOutcome::DeleteMarker { .. }
+                ) {
+                    for entry in webhooks {
+                        if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
+                            st.webhook_outbox.push(entry);
+                        }
+                    }
                 }
                 Ok(outcome)
             }
@@ -3083,6 +3384,34 @@ impl State {
                 }
                 Ok(MutationOutcome::Ack)
             }
+            Mutation::SetBucketConfigCas {
+                bucket,
+                aspect,
+                expected,
+                doc,
+            } => {
+                if aspect == ConfigAspect::ObjectLock {
+                    return Err(MetaError::InvalidBucketState);
+                }
+                let k = (bucket.as_str().to_owned(), aspect);
+                let matches = match (&expected, st.config.get(&k)) {
+                    (None, None) => true,
+                    (Some(expected), Some(current)) => expected.0 == current.0,
+                    _ => false,
+                };
+                if !matches {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                match doc {
+                    Some(d) => {
+                        st.config.insert(k, d);
+                    }
+                    None => {
+                        st.config.remove(&k);
+                    }
+                }
+                Ok(MutationOutcome::Ack)
+            }
             Mutation::UpdateObjectLockConfiguration {
                 bucket,
                 default_retention,
@@ -3441,6 +3770,49 @@ impl State {
                 }
                 Ok(MutationOutcome::Ack)
             }
+            Mutation::PatchUser {
+                user_id,
+                role,
+                is_active,
+                updated_at,
+                expected_updated_at,
+            } => {
+                let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
+                    return Err(MetaError::PreconditionFailed);
+                };
+                if record.user.updated_at != expected_updated_at
+                    || (role.is_none() && is_active.is_none())
+                {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                if let Some(role) = role {
+                    record.user.role = role;
+                }
+                if let Some(active) = is_active {
+                    record.user.is_active = active;
+                }
+                record.user.updated_at = updated_at;
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::RotateUserCredentials {
+                user_id,
+                secret_hash,
+                updated_at,
+                expected_updated_at,
+                expected_secret_hash,
+            } => {
+                let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
+                    return Err(MetaError::PreconditionFailed);
+                };
+                if record.user.updated_at != expected_updated_at
+                    || record.bearer_secret_hash != expected_secret_hash
+                {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                record.bearer_secret_hash = secret_hash;
+                record.user.updated_at = updated_at;
+                Ok(MutationOutcome::Ack)
+            }
             Mutation::DeleteUser(id) => {
                 // Mirror the SQL backends, where `DELETE FROM users` takes the policy column with it:
                 // drop the user record, its identity policy, and every session credential scoped to
@@ -3456,11 +3828,13 @@ impl State {
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateImportJob(rec) => {
+                st.import_run_tokens.remove(&rec.id);
                 st.import_jobs.insert(rec.id.clone(), *rec);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::UpdateImportJobProgress {
                 id,
+                run_token,
                 buckets,
                 objects_done,
                 objects_total,
@@ -3470,6 +3844,17 @@ impl State {
                 lease_until,
                 updated_at,
             } => {
+                let current = st
+                    .import_jobs
+                    .get(&id)
+                    .filter(|j| j.state == ImportState::Running)
+                    .is_some_and(|_| {
+                        st.import_run_tokens.get(&id).map(String::as_str)
+                            == Some(run_token.as_str())
+                    });
+                if !current {
+                    return Err(MetaError::PreconditionFailed);
+                }
                 if let Some(j) = st.import_jobs.get_mut(&id) {
                     j.buckets = buckets;
                     j.objects_done = objects_done;
@@ -3488,12 +3873,36 @@ impl State {
                 last_error,
                 lease_until,
                 updated_at,
+                allowed_from,
+                expected_run_token,
+                new_run_token,
             } => {
+                if allowed_from.is_empty() {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                let matches = st.import_jobs.get(&id).is_some_and(|j| {
+                    allowed_from.contains(&j.state)
+                        && expected_run_token.as_ref().is_none_or(|expected| {
+                            st.import_run_tokens.get(&id).map(String::as_str)
+                                == Some(expected.as_str())
+                        })
+                });
+                if !matches {
+                    return Err(MetaError::PreconditionFailed);
+                }
                 if let Some(j) = st.import_jobs.get_mut(&id) {
                     j.state = state;
                     j.last_error = last_error;
                     j.lease_until = lease_until;
                     j.updated_at = updated_at;
+                }
+                match new_run_token {
+                    Some(token) => {
+                        st.import_run_tokens.insert(id, token);
+                    }
+                    None => {
+                        st.import_run_tokens.remove(&id);
+                    }
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3513,6 +3922,7 @@ impl State {
                     .collect();
                 for id in &ids {
                     st.import_jobs.remove(id);
+                    st.import_run_tokens.remove(id);
                 }
                 Ok(MutationOutcome::ImportJobsPruned(ids.len() as u64))
             }

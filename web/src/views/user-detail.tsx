@@ -41,10 +41,17 @@ import { useResource } from "@/lib/use-resource";
 import type { RotateCredentialsResp } from "@/lib/types";
 import type { PolicyDoc } from "@/lib/policy";
 
-type Confirming = "deactivate" | "rotate" | "remove-policy" | null;
+type ConfirmKind = "deactivate" | "rotate" | "remove-policy";
+type PendingConfirm = { kind: ConfirmKind; userId: string };
 
 export function UserDetail() {
+  // Key by route id so navigating between users drops every pending confirmation and
+  // builder/rotation state instead of targeting the next user.
   const { id = "" } = useParams<{ id: string }>();
+  return <UserDetailPage key={id} id={id} />;
+}
+
+function UserDetailPage({ id }: { id: string }) {
   const res = useResource(() => api.getUser(id), [id]);
   const user = res.data;
 
@@ -69,7 +76,7 @@ export function UserDetail() {
   // doc from the builder; null = invalid JSON or grants nothing.
   const [doc, setDoc] = useState<PolicyDoc | null>(null);
   const [saving, setSaving] = useState(false);
-  const [confirming, setConfirming] = useState<Confirming>(null);
+  const [confirming, setConfirming] = useState<PendingConfirm | null>(null);
   const [busyConfirm, setBusyConfirm] = useState(false);
   const [rotated, setRotated] = useState<RotateCredentialsResp | null>(null);
   // Reveals the builder on a user that has no policy yet.
@@ -120,13 +127,13 @@ export function UserDetail() {
     });
   }, [rotated]);
 
-  async function setActive(next: boolean) {
+  async function setActive(next: boolean, userId = id) {
     // Busy-guarded: keep the confirm dialog open (and disabled) until the PATCH
     // settles, so a fast double-click can't fire two requests and the action
     // shows an in-flight state.
     setBusyConfirm(true);
     try {
-      await api.patchUser(id, { is_active: next });
+      await api.patchUser(userId, { is_active: next });
       setConfirming(null);
       toast.success(next ? "User activated" : "User deactivated");
       res.refresh();
@@ -137,10 +144,10 @@ export function UserDetail() {
     }
   }
 
-  async function rotate() {
+  async function rotate(userId = id) {
     setBusyConfirm(true);
     try {
-      const r = await api.rotateCredentials(id);
+      const r = await api.rotateCredentials(userId);
       setConfirming(null);
       setRotated(r);
       toast.success("New Bearer secret created");
@@ -169,10 +176,10 @@ export function UserDetail() {
     }
   }
 
-  async function removePolicy() {
+  async function removePolicy(userId = id) {
     setBusyConfirm(true);
     try {
-      await api.deleteUserPolicy(id);
+      await api.deleteUserPolicy(userId);
       setConfirming(null);
       toast.success("Policy removed");
       setDoc(null);
@@ -233,7 +240,9 @@ export function UserDetail() {
                 className="w-full sm:w-auto"
                 disabled={busyConfirm}
                 onClick={() =>
-                  user.is_active ? setConfirming("deactivate") : setActive(true)
+                  user.is_active
+                    ? setConfirming({ kind: "deactivate", userId: id })
+                    : setActive(true, id)
                 }
               >
                 {user.is_active ? "Deactivate user" : "Activate user"}
@@ -241,7 +250,9 @@ export function UserDetail() {
               <Button
                 variant="outline"
                 className="w-full sm:w-auto"
-                onClick={() => setConfirming("rotate")}
+                onClick={() =>
+                  setConfirming({ kind: "rotate", userId: id })
+                }
               >
                 Rotate Bearer secret
               </Button>
@@ -368,7 +379,9 @@ export function UserDetail() {
                     <Button
                       variant="destructive-outline"
                       disabled={saving}
-                      onClick={() => setConfirming("remove-policy")}
+                      onClick={() =>
+                        setConfirming({ kind: "remove-policy", userId: id })
+                      }
                     >
                       Remove policy
                     </Button>
@@ -401,7 +414,7 @@ export function UserDetail() {
       ) : null}
 
       <ConfirmDialog
-        open={confirming === "deactivate"}
+        open={confirming?.kind === "deactivate"}
         onOpenChange={(o) => !o && setConfirming(null)}
         destructive
         busy={busyConfirm}
@@ -409,10 +422,10 @@ export function UserDetail() {
         description="Deactivating blocks this user's S3 access immediately. You can reactivate them later."
         confirmLabel="Deactivate user"
         cancelLabel="Keep active"
-        onConfirm={() => setActive(false)}
+        onConfirm={() => setActive(false, confirming?.userId ?? id)}
       />
       <ConfirmDialog
-        open={confirming === "rotate"}
+        open={confirming?.kind === "rotate"}
         onOpenChange={(o) => !o && setConfirming(null)}
         destructive
         busy={busyConfirm}
@@ -420,10 +433,10 @@ export function UserDetail() {
         description="Rotating stops the current key working immediately. Anything using the old secret will need the new one. The new secret is shown only once."
         confirmLabel="Rotate secret"
         cancelLabel="Keep current secret"
-        onConfirm={rotate}
+        onConfirm={() => rotate(confirming?.userId ?? id)}
       />
       <ConfirmDialog
-        open={confirming === "remove-policy"}
+        open={confirming?.kind === "remove-policy"}
         onOpenChange={(o) => !o && setConfirming(null)}
         destructive
         busy={busyConfirm}
@@ -431,7 +444,7 @@ export function UserDetail() {
         description="Removing the policy revokes this user's access to all buckets. They keep their keys but can do nothing until a new policy is attached."
         confirmLabel="Remove policy"
         cancelLabel="Keep policy"
-        onConfirm={removePolicy}
+        onConfirm={() => removePolicy(confirming?.userId ?? id)}
       />
     </Page>
   );

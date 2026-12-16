@@ -40,9 +40,13 @@ const UPLOAD_COLUMNS: Column[] = [
 const UPLOAD_SKELETON_WIDTHS = ["w-56", "w-64", "w-20", "w-8"];
 
 export function MultipartUploads() {
-  // :name comes from the parent /buckets/:name layout route.
+  // :name comes from the parent /buckets/:name layout route. Keying by bucket resets the
+  // listing and any open abort confirmation while navigating between buckets.
   const { name = "" } = useParams<{ name: string }>();
+  return <MultipartUploadsPage key={name} name={name} />;
+}
 
+function MultipartUploadsPage({ name }: { name: string }) {
   const { data, error, loading, refreshing, refresh } = useResource(
     () => listMultipartUploads(name),
     [name],
@@ -50,18 +54,22 @@ export function MultipartUploads() {
   const uploads = data?.uploads ?? [];
 
   // ---- abort flow (mirrors the object-delete flow) -----------------------------
-  const [pending, setPending] = useState<MultipartUpload | null>(null);
+  const [pending, setPending] = useState<{
+    bucket: string;
+    upload: MultipartUpload;
+  } | null>(null);
   const [aborting, setAborting] = useState(false);
 
   async function confirmAbort() {
-    const u = pending;
-    if (!u || aborting) return;
+    const target = pending;
+    if (!target || aborting) return;
+    const { bucket, upload: u } = target;
     setAborting(true);
     try {
-      await abortMultipartUpload(name, u.key, u.uploadId);
+      await abortMultipartUpload(bucket, u.key, u.uploadId);
       toast.success("Upload aborted.");
       setPending(null);
-      void refresh();
+      if (bucket === name) void refresh();
     } catch (e) {
       toast.error(errorMessage(e, "Abort failed."));
     } finally {
@@ -151,7 +159,7 @@ export function MultipartUploads() {
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem
                       variant="destructive"
-                      onSelect={() => setPending(u)}
+                      onSelect={() => setPending({ bucket: name, upload: u })}
                     >
                       <Trash2 aria-hidden="true" />
                       Abort upload
@@ -174,7 +182,7 @@ export function MultipartUploads() {
           <>
             This discards the in-progress multipart upload for{" "}
             <span className="break-all font-mono text-[13px] text-foreground">
-              {pending?.key}
+              {pending?.bucket}/{pending?.upload.key}
             </span>{" "}
             and deletes any parts already staged for it. This cannot be undone.
           </>

@@ -200,7 +200,7 @@ The vocabulary is deliberately small and identical screen to screen. A "Save" bu
 - The shared `DataTable` wraps every list (buckets, users, activity, tags, objects) in a bordered, horizontally-scrollable shell with a `minWidth` floor (default 560px) so a narrow viewport scrolls instead of clipping. Header cells are Label type on the Surface-Tint header row; data cells are Mono. Loading is `SkeletonRows`, never a centered spinner. One table component, one row vocabulary, everywhere.
 
 ### PermissionBuilder (signature, the model for the whole console)
-- The way Cairn makes an S3 concept legible: presets and a visual builder up front for the common case, raw JSON one click away for experts, the two always kept in sync. Plain choices over IAM jargon. Every complex configuration surface (replication, lifecycle) should aspire to this shape.
+- The way Cairn makes an S3 concept legible: presets and a visual builder up front for the common case, raw JSON one click away for experts, the two always kept in sync. Plain choices over IAM jargon. Every complex configuration surface (replication, lifecycle) should aspire to this shape. A seeded policy carrying any key outside the strict preset shape (such as `Condition` or `Sid`, or a document `Id`) is treated as custom: mounting emits the parsed seed verbatim and never renders a widened preset, so saving without edits preserves every restriction. Route-parameter views (`BucketBrowser`, `MultipartUploads`, `UserDetail`) are keyed by the route parameter so navigation drops dialogs and in-flight state, and pending confirmations capture their target bucket/user id as defense in depth.
 
 ## 6. Do's and Don'ts
 

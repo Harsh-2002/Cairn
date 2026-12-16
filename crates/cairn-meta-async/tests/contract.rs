@@ -2847,6 +2847,7 @@ async fn import_jobs_parity() {
             source_bucket: "src".to_owned(),
             dest_bucket: "dst".to_owned(),
             objects_done: done,
+            objects_failed: 0,
             objects_total: 10,
             bytes_done: done * 10,
             bytes_total: 100,
@@ -2917,9 +2918,22 @@ async fn import_jobs_parity() {
         assert_eq!(got.objects_total, 10);
         assert_eq!(got.buckets.len(), 1);
 
-        // Progress checkpoint (per-bucket cursor + counters + lease).
+        // Claim (Pending -> Running, installs the run token), then progress checkpoint.
+        s.submit(Mutation::SetImportJobState {
+            id: "job1".to_owned(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(Timestamp(1500)),
+            updated_at: Timestamp(1200),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some("run-token".to_owned()),
+        })
+        .await
+        .unwrap();
         s.submit(Mutation::UpdateImportJobProgress {
             id: "job1".to_owned(),
+            run_token: "run-token".to_owned(),
             buckets: vec![bucket(5, Some("tok"), ImportState::Running)],
             objects_done: 5,
             objects_total: 10,
@@ -2935,13 +2949,16 @@ async fn import_jobs_parity() {
         assert_eq!(got.objects_done, 5);
         assert_eq!(got.buckets[0].cursor.as_deref(), Some("tok"));
 
-        // Terminal state, then prune finished jobs past the horizon in bounded transactions.
+        // Terminal state (fenced by the run token), then prune finished jobs.
         s.submit(Mutation::SetImportJobState {
             id: "job1".to_owned(),
             state: ImportState::Completed,
             last_error: None,
             lease_until: None,
             updated_at: Timestamp(3000),
+            allowed_from: vec![ImportState::Running],
+            expected_run_token: Some("run-token".to_owned()),
+            new_run_token: None,
         })
         .await
         .unwrap();
@@ -4146,6 +4163,7 @@ async fn delete_with_activity_parity() {
                     bypass: GovernanceBypass::Denied,
                 }),
                 activity: Box::new(entry.clone()),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4181,6 +4199,7 @@ async fn delete_with_activity_parity() {
                     bypass: GovernanceBypass::Denied,
                 }),
                 activity: Box::new(entry.clone()),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4199,6 +4218,7 @@ async fn delete_with_activity_parity() {
                     "delete-activity",
                     "object",
                 )),
+                webhooks: Vec::new(),
             })
             .await;
         assert!(
@@ -4257,6 +4277,7 @@ async fn delete_with_activity_protected_parity() {
                     "delete-activity-worm",
                     "locked",
                 )),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();

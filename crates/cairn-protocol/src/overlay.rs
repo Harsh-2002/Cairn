@@ -24,7 +24,13 @@ use std::time::{Duration, Instant};
 struct Latest {
     created_at: Timestamp,
     row: Arc<ObjectVersionRow>,
+    /// The version's initial tag set, acknowledged with the row. Tag reads and tag-conditioned
+    /// authorization observe it until the index fold lands (STO-06).
+    tags: Arc<Vec<(String, String)>>,
 }
+
+/// A pending row plus its acknowledged initial tag set.
+pub type LatestWithTags = (Arc<ObjectVersionRow>, Arc<Vec<(String, String)>>);
 
 /// One acknowledged write waiting for its index fold.
 struct FoldItem {
@@ -158,12 +164,18 @@ impl Overlay {
     /// caller's bucket incarnation.
     #[must_use]
     pub fn latest(&self, bucket: &Bucket, key: &ObjectKey) -> Option<Arc<ObjectVersionRow>> {
+        self.latest_with_tags(bucket, key).map(|(row, _)| row)
+    }
+
+    /// The newest acknowledged row and its initial tags for a key that is not yet folded.
+    #[must_use]
+    pub fn latest_with_tags(&self, bucket: &Bucket, key: &ObjectKey) -> Option<LatestWithTags> {
         self.latest
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&(bucket.name.clone(), key.clone()))
             .filter(|entry| entry.created_at == bucket.created_at)
-            .map(|entry| Arc::clone(&entry.row))
+            .map(|entry| (Arc::clone(&entry.row), Arc::clone(&entry.tags)))
     }
 
     /// Acknowledge `row` and queue its fold. The caller holds the key's stripe.
@@ -178,6 +190,7 @@ impl Overlay {
         key: &ObjectKey,
         row: Arc<ObjectVersionRow>,
         mutation: Mutation,
+        tags: Vec<(String, String)>,
     ) -> Result<(), MetaError> {
         let permit = self
             .tx
@@ -192,6 +205,7 @@ impl Overlay {
                 Latest {
                     created_at: bucket.created_at,
                     row: Arc::clone(&row),
+                    tags: Arc::new(tags),
                 },
             );
         let item = QueueItem::Write(Box::new(FoldItem {
@@ -583,6 +597,7 @@ mod tests {
             Latest {
                 created_at: bucket.created_at,
                 row: Arc::new(row(&bucket, &key_b)),
+                tags: Arc::new(Vec::new()),
             },
         );
 
@@ -677,6 +692,7 @@ mod tests {
             }),
             index_spool: IndexSpoolState::NeverCreated,
             activity: None,
+            webhooks: Vec::new(),
             relaxed: false,
         };
         (mutation, row)
@@ -696,7 +712,7 @@ mod tests {
             row
         };
         let (m1, r1) = publication(&bucket, &key, make_row('1'), &generation);
-        overlay.acknowledge(&bucket, &key, r1, m1).await.unwrap();
+        overlay.acknowledge(&bucket, &key, r1, m1, Vec::new()).await.unwrap();
         // Wait for the first fold to reach the hanging acknowledgement, freeing the channel slot.
         for _ in 0..1000 {
             if meta.publish_object_ack_is_hanging() {
@@ -717,7 +733,7 @@ mod tests {
 
         let (m2, r2) = publication(&bucket, &key, make_row('2'), &generation);
         overlay
-            .acknowledge(&bucket, &key, r2.clone(), m2)
+            .acknowledge(&bucket, &key, r2.clone(), m2, Vec::new())
             .await
             .unwrap();
         assert_eq!(overlay.latest(&bucket, &key).unwrap().id, r2.id);
@@ -727,7 +743,7 @@ mod tests {
         let (m3, r3) = publication(&bucket, &key, make_row('3'), &generation);
         let cancelled = tokio::time::timeout(
             Duration::from_millis(20),
-            overlay.acknowledge(&bucket, &key, r3, m3),
+            overlay.acknowledge(&bucket, &key, r3, m3, Vec::new()),
         )
         .await;
         assert!(
@@ -752,7 +768,7 @@ mod tests {
         let row = row(&bucket, &key);
         let (mutation, row) = publication(&bucket, &key, row, &generation);
         overlay
-            .acknowledge(&bucket, &key, row.clone(), mutation)
+            .acknowledge(&bucket, &key, row.clone(), mutation, Vec::new())
             .await
             .unwrap();
         // The first barrier covers the retries; after retry exhaustion the row is retained.
@@ -777,7 +793,7 @@ mod tests {
         let overlay = Overlay::start(meta.clone(), 8);
         let (mutation, row) = publication(&bucket, &key, row(&bucket, &key), &generation);
         overlay
-            .acknowledge(&bucket, &key, row, mutation)
+            .acknowledge(&bucket, &key, row, mutation, Vec::new())
             .await
             .unwrap();
         assert!(overlay.drain().await.is_err());
@@ -827,11 +843,11 @@ mod tests {
         let (mutation_a, row_a) = publication(&bucket, &key, row_a, &generation);
         let (mutation_b, row_b) = publication(&bucket, &key, row_b, &generation);
         overlay
-            .acknowledge(&bucket, &key, row_a.clone(), mutation_a)
+            .acknowledge(&bucket, &key, row_a.clone(), mutation_a, Vec::new())
             .await
             .unwrap();
         overlay
-            .acknowledge(&bucket, &key, row_b.clone(), mutation_b)
+            .acknowledge(&bucket, &key, row_b.clone(), mutation_b, Vec::new())
             .await
             .unwrap();
         overlay.drain().await.unwrap();

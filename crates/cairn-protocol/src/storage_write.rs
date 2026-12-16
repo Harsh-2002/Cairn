@@ -171,6 +171,7 @@ impl StorageWriteGuard {
         operation: Mutation,
         index_spool: IndexSpoolState,
         activity: Option<Box<ActivityEntry>>,
+        webhooks: Vec<cairn_types::meta::WebhookEntry>,
     ) -> Mutation {
         Mutation::PublishStorageWrite {
             plan: Box::new(
@@ -183,6 +184,7 @@ impl StorageWriteGuard {
             operation: Box::new(operation),
             index_spool,
             activity,
+            webhooks,
         }
     }
 
@@ -193,6 +195,7 @@ impl StorageWriteGuard {
         operation: Mutation,
         index_spool: IndexSpoolState,
         activity: Option<Box<ActivityEntry>>,
+        webhooks: Vec<cairn_types::meta::WebhookEntry>,
         relaxed: bool,
     ) -> Mutation {
         Mutation::PublishObjectWrite {
@@ -206,6 +209,7 @@ impl StorageWriteGuard {
             operation: Box::new(operation),
             index_spool,
             activity,
+            webhooks,
             relaxed,
         }
     }

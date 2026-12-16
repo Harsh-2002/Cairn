@@ -50,6 +50,9 @@ use std::sync::Arc;
 type Result<T> = std::result::Result<T, Error>;
 
 /// The S3 data-plane service, using the canonical trait spine for every operation.
+/// The assembly inputs derived from a validated requested-part list.
+type MultipartCompletionParts = (Vec<PartRef>, Vec<String>, Vec<Option<ChecksumValue>>);
+
 #[derive(Clone)]
 pub struct S3Service {
     meta: Arc<dyn MetadataStore>,
@@ -602,6 +605,9 @@ impl S3Service {
         // Authorize centrally against the object resource.
         let mut action = object_action(&req)?;
         let mut missing_replica_cleanup = false;
+        // One session read feeds both the pre-authorization replica classification and the
+        // handler below (no second `get_multipart` round-trip per multipart request).
+        let mut upload_session: Option<MultipartSession> = None;
         // An existing upload's classification is immutable. Later operations authorize from
         // persisted intent, never headers a part uploader can forge or omit. Read errors fail closed.
         if let Some(id) = req
@@ -626,6 +632,7 @@ impl S3Service {
                 } else if replica_marker(&req) {
                     return Err(Error::AccessDenied);
                 }
+                upload_session = Some(session);
             } else if replica_marker(&req) && matches!(req.method, Method::GET | Method::DELETE) {
                 // A confirmed absent session has no persisted intent left after successful abort.
                 // Let a replication-only principal establish NoSuchUpload, without granting access
@@ -677,10 +684,10 @@ impl S3Service {
                     && req.query("partNumber").is_some()
                     && req.header("x-amz-copy-source").is_some() =>
             {
-                self.upload_part_copy(&req, &bucket, &object_snapshot).await
+                self.upload_part_copy(&req, &bucket, &object_snapshot, upload_session).await
             }
             Method::PUT if req.has_query("uploadId") && req.query("partNumber").is_some() => {
-                self.upload_part(req, body, &bucket).await
+                self.upload_part(req, body, &bucket, upload_session).await
             }
             Method::PUT if req.header("x-amz-copy-source").is_some() => {
                 self.copy_object(&req, &bucket, &object_snapshot).await
@@ -724,10 +731,13 @@ impl S3Service {
                 self.create_multipart(&req, is_replica).await
             }
             Method::POST if req.has_query("uploadId") => {
-                self.complete_multipart(req, body, &bucket).await
+                self.complete_multipart(req, body, &bucket, upload_session)
+                    .await
             }
-            Method::GET if req.has_query("uploadId") => self.list_parts(&req).await,
-            Method::DELETE if req.has_query("uploadId") => self.abort_multipart(&req).await,
+            Method::GET if req.has_query("uploadId") => self.list_parts(&req, upload_session).await,
+            Method::DELETE if req.has_query("uploadId") => {
+                self.abort_multipart(&req, upload_session).await
+            }
             // HEAD is exempt from the guard below for the same reason as in `bucket_op`: it writes
             // nothing, and S3 answers HeadObject whatever `?subresource` rides along.
             Method::HEAD => self.head_object(&req, &object_snapshot).await,
@@ -1375,6 +1385,22 @@ impl S3Service {
                         .await,
                     Ok(None)
                 );
+            let overlay_tags = if overlay_fast {
+                initial_tags.clone()
+            } else {
+                Vec::new()
+            };
+            let notification_config = self.load_notification_config(&bucket.name).await;
+            let put_webhooks = self.event_webhooks(
+                notification_config.as_ref(),
+                &bucket.name,
+                &key,
+                &version_id,
+                EventKind::ObjectCreatedPut,
+                Some(staged.size_logical),
+                Some(staged.etag.as_str()),
+                now,
+            );
             let row = std::sync::Arc::new(row);
             let mutation = write_guard.planned_publication(
                 Mutation::PutObjectVersion {
@@ -1396,6 +1422,7 @@ impl S3Service {
                     req.principal.as_ref(),
                     now,
                 ))),
+                put_webhooks,
                 overlay_fast,
             );
             let publication = if overlay_fast {
@@ -1408,7 +1435,13 @@ impl S3Service {
                 );
                 if same_bucket {
                     if let Err(error) = overlay
-                        .acknowledge(bucket, &key, Arc::clone(&row), mutation)
+                        .acknowledge(
+                            bucket,
+                            &key,
+                            Arc::clone(&row),
+                            mutation,
+                            overlay_tags,
+                        )
                         .await
                     {
                         drop(stripe);
@@ -1448,20 +1481,10 @@ impl S3Service {
                 if enqueued_repl {
                     self.pulse_replication();
                 }
-                // Emit an ObjectCreated:Put event notification (best-effort).
-                let notification_timer =
-                    sampled.then(|| self.put_timings.start(PutStage::Notification));
-                self.emit_events(
-                    &bucket.name,
-                    &key,
-                    &version_id,
-                    EventKind::ObjectCreatedPut,
-                    Some(staged.size_logical),
-                    Some(staged.etag.as_str()),
-                    now,
-                )
-                .await;
-                if let Some(timer) = notification_timer {
+                // The ObjectCreated:Put notification outbox entries were co-committed in the
+                // publication transaction; no separate notification await remains here.
+                if let Some(timer) = sampled.then(|| self.put_timings.start(PutStage::Notification))
+                {
                     timer.complete();
                 }
                 let mut resp = S3Response::status(StatusCode::OK)
@@ -1738,6 +1761,7 @@ impl S3Service {
         // A copy kept for event-notification emission, since `key` is moved into the mutation below.
         let event_key = key.clone();
         let now = self.clock.now();
+        let notification_config = self.load_notification_config(&bucket.name).await;
         // An inbound replicated delete-marker propagation carries the loop-prevention marker; the
         // marker it creates must NOT itself be re-enqueued for replication (ARCH 20.4), which
         // matters for two-way replication where the destination bucket also has a rule.
@@ -1772,6 +1796,16 @@ impl S3Service {
                 None => (None, None),
             };
             let event_version = version_id.clone();
+            let delete_webhooks = self.event_webhooks(
+                notification_config.as_ref(),
+                &bucket.name,
+                &event_key,
+                &event_version,
+                EventKind::ObjectRemovedDelete,
+                None,
+                None,
+                now,
+            );
             let outcome = self
                 .meta
                 .submit(Mutation::DeleteWithActivity {
@@ -1794,6 +1828,7 @@ impl S3Service {
                         req.principal.as_ref(),
                         now,
                     )),
+                    webhooks: delete_webhooks,
                 })
                 .await;
             match outcome {
@@ -1806,16 +1841,6 @@ impl S3Service {
                 }
                 Err(error) => return Err(error.into()),
             }
-            self.emit_events(
-                &bucket.name,
-                &event_key,
-                &event_version,
-                EventKind::ObjectRemovedDelete,
-                None,
-                None,
-                now,
-            )
-            .await;
             // Mirror the delete-marker-CREATING branch below: name the version acted on, and say
             // whether it was a marker.
             return Ok(S3Response::status(StatusCode::NO_CONTENT)
@@ -1842,6 +1867,16 @@ impl S3Service {
                             replication: Vec::new(),
                         })
                         .await?;
+                    self.emit_events(
+                        &bucket.name,
+                        &event_key,
+                        &marker_id,
+                        EventKind::ObjectRemovedDeleteMarkerCreated,
+                        None,
+                        None,
+                        now,
+                    )
+                    .await;
                 } else {
                     let replication = self
                         .replication_outbox(
@@ -1860,6 +1895,16 @@ impl S3Service {
                             version_id: row.version_id.clone(),
                             updated_at: row.updated_at,
                         });
+                    let marker_webhooks = self.event_webhooks(
+                        notification_config.as_ref(),
+                        &bucket.name,
+                        &event_key,
+                        &marker_id,
+                        EventKind::ObjectRemovedDeleteMarkerCreated,
+                        None,
+                        None,
+                        now,
+                    );
                     self.meta
                         .submit(Mutation::DeleteWithActivity {
                             operation: Box::new(Mutation::CreateDeleteMarker {
@@ -1881,22 +1926,13 @@ impl S3Service {
                                 req.principal.as_ref(),
                                 now,
                             )),
+                            webhooks: marker_webhooks,
                         })
                         .await?;
                     if enqueued_repl {
                         self.pulse_replication();
                     }
                 }
-                self.emit_events(
-                    &bucket.name,
-                    &event_key,
-                    &marker_id,
-                    EventKind::ObjectRemovedDeleteMarkerCreated,
-                    None,
-                    None,
-                    now,
-                )
-                .await;
                 if is_replica {
                     // An inbound replica marker is applied through the version-preserving
                     // `PutObjectVersion` upsert, which has no co-committed activity field: keep
@@ -1939,6 +1975,16 @@ impl S3Service {
                         version_id: row.version_id.clone(),
                         updated_at: row.updated_at,
                     });
+                let marker_webhooks = self.event_webhooks(
+                    notification_config.as_ref(),
+                    &bucket.name,
+                    &event_key,
+                    &VersionId::null(),
+                    EventKind::ObjectRemovedDeleteMarkerCreated,
+                    None,
+                    None,
+                    now,
+                );
                 let outcome = self
                     .meta
                     .submit(Mutation::DeleteWithActivity {
@@ -1961,6 +2007,7 @@ impl S3Service {
                             req.principal.as_ref(),
                             now,
                         )),
+                        webhooks: marker_webhooks,
                     })
                     .await;
                 match outcome {
@@ -1979,16 +2026,6 @@ impl S3Service {
                     }
                     Err(error) => return Err(error.into()),
                 }
-                self.emit_events(
-                    &bucket.name,
-                    &event_key,
-                    &VersionId::null(),
-                    EventKind::ObjectRemovedDeleteMarkerCreated,
-                    None,
-                    None,
-                    now,
-                )
-                .await;
                 Ok(S3Response::status(StatusCode::NO_CONTENT)
                     .with_header("x-amz-delete-marker", "true")
                     .with_header("x-amz-request-id", &req.request_id))
@@ -2001,6 +2038,16 @@ impl S3Service {
                     Some(row) => (Some(row.id.clone()), Some(row.updated_at)),
                     None => (None, None),
                 };
+                let delete_webhooks = self.event_webhooks(
+                    notification_config.as_ref(),
+                    &bucket.name,
+                    &event_key,
+                    &VersionId::null(),
+                    EventKind::ObjectRemovedDelete,
+                    None,
+                    None,
+                    now,
+                );
                 let outcome = self
                     .meta
                     .submit(Mutation::DeleteWithActivity {
@@ -2023,6 +2070,7 @@ impl S3Service {
                             req.principal.as_ref(),
                             now,
                         )),
+                        webhooks: delete_webhooks,
                     })
                     .await;
                 match outcome {
@@ -2036,16 +2084,6 @@ impl S3Service {
                     }
                     Err(error) => return Err(error.into()),
                 }
-                self.emit_events(
-                    &bucket.name,
-                    &event_key,
-                    &VersionId::null(),
-                    EventKind::ObjectRemovedDelete,
-                    None,
-                    None,
-                    now,
-                )
-                .await;
                 Ok(S3Response::status(StatusCode::NO_CONTENT)
                     .with_header("x-amz-request-id", &req.request_id))
             }
@@ -2062,13 +2100,14 @@ impl S3Service {
     /// 2026-07; abort / list-parts / upload-part / upload-part-copy did not (audit 2026-07,
     /// critical) — an unscoped abort destroyed a victim's staged bytes, and an unscoped
     /// `upload_part` SUPERSEDED a victim's part at that part number.
-    async fn scoped_multipart(
+    fn scoped_multipart(
         &self,
-        upload_id: &UploadId,
+        _upload_id: &UploadId,
         bucket: &BucketName,
         key: &ObjectKey,
+        preloaded: Option<MultipartSession>,
     ) -> Result<MultipartSession> {
-        match self.meta.get_multipart(upload_id).await? {
+        match preloaded {
             Some(s) if s.bucket == *bucket && s.key == *key => Ok(s),
             _ => Err(Error::NoSuchUpload),
         }
@@ -2253,6 +2292,7 @@ impl S3Service {
         req: S3Request,
         raw_body: cairn_types::BodyStream,
         bucket: &Bucket,
+        preloaded: Option<MultipartSession>,
     ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
@@ -2264,9 +2304,7 @@ impl S3Service {
         // Scope BEFORE staging: `Mutation::RecordPart` SUPERSEDES any existing part at this number,
         // so an unscoped id lets a caller overwrite a part of another key's live upload. Staying
         // ahead of `stage_part` also means a rejected request stages nothing to reclaim.
-        let session = self
-            .scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+        let session = self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         let sampled = self.put_timings.sample();
         let total_timer = sampled.then(|| self.put_timings.start(PutStage::Total));
         let declared_size = declared_multipart_size(&req, self.max_object_size)?;
@@ -2416,6 +2454,7 @@ impl S3Service {
                 },
                 staged.index_spool,
                 None,
+                Vec::new(),
             ))
             .await
         {
@@ -2468,6 +2507,7 @@ impl S3Service {
         req: &S3Request,
         dest_bucket: &Bucket,
         _dest_snapshot: &AuthorizedObjectSnapshot,
+        preloaded: Option<MultipartSession>,
     ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
@@ -2479,9 +2519,7 @@ impl S3Service {
         // Same scoping rule as `upload_part`, and for the same reason: the recorded part supersedes
         // whatever sat at this number, so an unscoped id splices attacker-chosen bytes into another
         // key's upload. Must stay ahead of the `stage_part` below.
-        let session = self
-            .scoped_multipart(&upload_id, &dest_bucket.name, &key)
-            .await?;
+        let session = self.scoped_multipart(&upload_id, &dest_bucket.name, &key, preloaded)?;
 
         // Resolve the copy source object version (reusing the copy-source parser and the
         // copy-source-if-* precondition checks shared with CopyObject).
@@ -2521,22 +2559,18 @@ impl S3Service {
             )
             .await?;
         // Authorized: resolve the exact source snapshot used for authorization (or the normal
-        // version lookup when the decision did not consult object state) and evaluate preconditions.
+        // overlay-aware version lookup when the decision did not consult object state) and
+        // evaluate preconditions.
         let src_row = if let Some(row) = authorized_snapshot_row(&src_snapshot, src_versioned)? {
             row.clone()
         } else {
-            match src_version {
-                Some(v) => self
-                    .meta
-                    .get_version(&src_bucket, &src_key, &VersionId::from_string(v))
-                    .await?
-                    .ok_or(Error::NoSuchVersion)?,
-                None => self
-                    .meta
-                    .current_version(&src_bucket, &src_key)
-                    .await?
-                    .ok_or(Error::NoSuchKey)?,
-            }
+            self.lookup_version(&src_bucket_obj, &src_key, req_src_version.as_ref())
+                .await?
+                .ok_or(if src_versioned {
+                    Error::NoSuchVersion
+                } else {
+                    Error::NoSuchKey
+                })?
         };
         if src_row.is_delete_marker {
             return Err(Error::NoSuchKey);
@@ -2657,6 +2691,7 @@ impl S3Service {
                 },
                 staged.index_spool,
                 None,
+                Vec::new(),
             ))
             .await
         {
@@ -2692,11 +2727,67 @@ impl S3Service {
         Ok(resp)
     }
 
+    /// Validate the requested part list against a session's stored parts and build the typed
+    /// assembly references. Used once before claiming (to keep ordinary client mistakes retryable)
+    /// and again after claiming against the authoritative part rows.
+    fn multipart_completion_parts(
+        &self,
+        requested: &[(u16, String)],
+        stored: &std::collections::HashMap<u16, cairn_types::meta::PartRecord>,
+        session: &MultipartSession,
+    ) -> Result<MultipartCompletionParts> {
+        let mut refs = Vec::with_capacity(requested.len());
+        let mut part_md5s = Vec::with_capacity(requested.len());
+        let mut part_checksums = Vec::with_capacity(requested.len());
+        for (i, (pn, etag)) in requested.iter().enumerate() {
+            // AWS-correct S3 error codes (audit 2026-07): a missing or ETag-mismatched part ->
+            // InvalidPart (not NoSuchUpload, which falsely tells the client the whole upload
+            // vanished), an undersized non-final part -> EntityTooSmall. All 400.
+            let rec = stored.get(pn).ok_or(Error::InvalidPart)?;
+            if strip_quotes(etag) != rec.etag {
+                return Err(Error::InvalidPart);
+            }
+            if i + 1 < requested.len() && rec.size < 5 * 1024 * 1024 {
+                return Err(Error::EntityTooSmall);
+            }
+            // Part-level SSE at rest (ARCH 27, Increment 3a): open the sealed per-part DEK, so a
+            // wrong/rotated/retired master key or a tampered envelope fails closed (a typed
+            // error) and leaves the upload retryable (audit #14) rather than bricking it in
+            // `completing`. `assemble` decrypts each ciphertext part via the typed
+            // `PartRef.cipher`, which also pins its legacy-v2/current-v3 reader.
+            let cipher = match &rec.part_dek {
+                Some(sealed) => self.open_part_cipher(sealed)?,
+                None => {
+                    // Defense-in-depth: an encrypt-parts session must not carry a plaintext part.
+                    // The happy path always couples `part_dek` with the on-disk ciphertext
+                    // (UploadPart / UploadPartCopy set them together), so a `None` here means a
+                    // corrupt/tampered session — fail closed, never assemble it.
+                    if session.encrypt_parts {
+                        return Err(Error::Internal(
+                            "multipart part: encrypted session has a plaintext part".to_owned(),
+                        ));
+                    }
+                    cairn_types::blob::BlobCipher::KnownPlaintext
+                }
+            };
+            refs.push(PartRef {
+                part_number: *pn,
+                storage_path: rec.storage_path.clone(),
+                size: rec.size,
+                cipher,
+            });
+            part_md5s.push(rec.etag.clone());
+            part_checksums.push(rec.checksum.clone());
+        }
+        Ok((refs, part_md5s, part_checksums))
+    }
+
     async fn complete_multipart(
         &self,
         req: S3Request,
         body: cairn_types::BodyStream,
         bucket: &Bucket,
+        preloaded: Option<MultipartSession>,
     ) -> Result<S3Response> {
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
@@ -2715,9 +2806,8 @@ impl S3Service {
         // ultimately GC'd object: a silently-lost acknowledged write (audit 2026-07).
         // Capture the session here: `encrypt_parts` (pinned at initiate) tells the pre-claim loop
         // whether each part carries a sealed DEK to open before assembly (ARCH 27, Increment 3a).
-        let scoped = self
-            .scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+        let had_preloaded_session = preloaded.is_some();
+        let scoped = self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
 
         // Validate the requested parts against what was uploaded BEFORE claiming the session, so a
         // part-validation failure (the common client error: wrong ETag, gap, out-of-order, or an
@@ -2748,55 +2838,31 @@ impl S3Service {
             last_pn = *pn;
         }
 
-        let mut refs = Vec::with_capacity(requested.len());
-        let mut part_md5s = Vec::with_capacity(requested.len());
-        let mut part_checksums = Vec::with_capacity(requested.len());
-        for (i, (pn, etag)) in requested.iter().enumerate() {
-            // AWS-correct S3 error codes (audit 2026-07): a missing or ETag-mismatched part ->
-            // InvalidPart (not NoSuchUpload, which falsely tells the client the whole upload
-            // vanished), an undersized non-final part -> EntityTooSmall. All 400.
-            let rec = stored.get(pn).ok_or(Error::InvalidPart)?;
-            if strip_quotes(etag) != rec.etag {
-                return Err(Error::InvalidPart);
-            }
-            if i + 1 < requested.len() && rec.size < 5 * 1024 * 1024 {
-                return Err(Error::EntityTooSmall);
-            }
-            // Part-level SSE at rest (ARCH 27, Increment 3a): open the sealed per-part DEK BEFORE
-            // claiming the session, so a wrong/rotated/retired master key or a tampered envelope fails
-            // closed here (a typed error) and leaves the upload retryable (audit #14) rather than
-            // bricking it in `completing`. `assemble` decrypts each ciphertext part via the typed
-            // `PartRef.cipher`, which also pins its legacy-v2/current-v3 reader.
-            let cipher = match &rec.part_dek {
-                Some(sealed) => self.open_part_cipher(sealed)?,
-                None => {
-                    // Defense-in-depth: an encrypt-parts session must not carry a plaintext part. The
-                    // happy path always couples `part_dek` with the on-disk ciphertext (UploadPart /
-                    // UploadPartCopy set them together), so a `None` here means a corrupt/tampered
-                    // session — fail closed, never assemble it.
-                    if scoped.encrypt_parts {
-                        return Err(Error::Internal(
-                            "multipart part: encrypted session has a plaintext part".to_owned(),
-                        ));
-                    }
-                    cairn_types::blob::BlobCipher::KnownPlaintext
+        // Pre-claim validation keeps common client errors (wrong ETag, gap, out-of-order,
+        // undersized part, inconsistent checksums) retryable on the active session. The
+        // authoritative snapshot is rebuilt again under the completion claim below.
+        let (_, _, pre_checksums) = match self
+            .multipart_completion_parts(&requested, &stored, &scoped)
+        {
+            Ok(parts) => parts,
+            Err(error) => {
+                // The pre-auth session snapshot can be stale after a long body drain: an
+                // Abort that committed before validation removed the session and its parts, so
+                // report NoSuchUpload instead of blaming the requested parts. The live-upload
+                // error path still leaves the session active and retryable.
+                if had_preloaded_session && self.meta.get_multipart(&upload_id).await?.is_none() {
+                    return Err(Error::NoSuchUpload);
                 }
-            };
-            refs.push(PartRef {
-                part_number: *pn,
-                storage_path: rec.storage_path.clone(),
-                size: rec.size,
-                cipher,
-            });
-            part_md5s.push(rec.etag.clone());
-            part_checksums.push(rec.checksum.clone());
+                return Err(error);
+            }
+        };
+        let pre_checksum = plan_multipart_checksum(&req, &pre_checksums);
+        if let Err(error) = pre_checksum {
+            if had_preloaded_session && self.meta.get_multipart(&upload_id).await?.is_none() {
+                return Err(Error::NoSuchUpload);
+            }
+            return Err(error);
         }
-
-        // Decide the object-level checksum from the per-part checksums (already in hand from the
-        // validated `stored` map) plus any `x-amz-checksum-type`/`x-amz-checksum-*` hints on the
-        // Complete request. Computed BEFORE claiming the session so a genuinely-inconsistent request
-        // (mixed present algorithms) fails with InvalidRequest while the upload stays retryable.
-        let checksum_plan = plan_multipart_checksum(&req, &part_checksums)?;
         let is_replica = scoped.replica_intent.is_some();
         if is_replica && bucket.versioning != VersioningState::Enabled {
             return Err(Error::InvalidRequest(
@@ -2859,6 +2925,55 @@ impl S3Service {
                 return Err(Error::Internal(
                     "unexpected multipart storage admission outcome".into(),
                 ));
+            }
+        };
+
+        // The claim fences further part replacement (`RecordPart` requires an `active` session),
+        // so re-read the authoritative part rows under it. A replacement that committed between
+        // the pre-claim snapshot and this claim recorded cleanup debt for its predecessor; using
+        // the old snapshot could open a path cleanup already unlinked or assemble superseded
+        // bytes/layout. Validation failures here release the claim through recovery.
+        let stored: std::collections::HashMap<u16, cairn_types::meta::PartRecord> =
+            match self.meta.list_parts(&upload_id, 0, 10_000).await {
+                Ok(page) => page.items.into_iter().map(|p| (p.part_number, p)).collect(),
+                Err(error) => {
+                    return Err(self
+                        .multipart_failure_after_claim(
+                            &upload_id,
+                            &claim_token,
+                            error.into(),
+                            &mut claim_guard,
+                        )
+                        .await);
+                }
+            };
+        let (refs, part_md5s, part_checksums) =
+            match self.multipart_completion_parts(&requested, &stored, &session) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    return Err(self
+                        .multipart_failure_after_claim(
+                            &upload_id,
+                            &claim_token,
+                            error,
+                            &mut claim_guard,
+                        )
+                        .await);
+                }
+            };
+        // Decide the object-level checksum from the authoritative per-part checksums plus any
+        // `x-amz-checksum-type`/`x-amz-checksum-*` hints on the Complete request.
+        let checksum_plan = match plan_multipart_checksum(&req, &part_checksums) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Err(self
+                    .multipart_failure_after_claim(
+                        &upload_id,
+                        &claim_token,
+                        error,
+                        &mut claim_guard,
+                    )
+                    .await);
             }
         };
 
@@ -3250,6 +3365,26 @@ impl S3Service {
             }
             None => None,
         };
+        let complete_activity = self.activity_entry(
+            "CompleteMultipartUpload",
+            bucket.name.as_str(),
+            Some(key.as_str()),
+            Some(staged.size_logical),
+            Some(etag.as_str()),
+            req.principal.as_ref(),
+            now,
+        );
+        let notification_config = self.load_notification_config(&bucket.name).await;
+        let complete_webhooks = self.event_webhooks(
+            notification_config.as_ref(),
+            &bucket.name,
+            &key,
+            &version_id,
+            EventKind::ObjectCreatedCompleteMultipartUpload,
+            Some(staged.size_logical),
+            Some(etag.as_str()),
+            now,
+        );
         match self
             .meta
             .submit(claim_guard.publication(
@@ -3261,7 +3396,8 @@ impl S3Service {
                     replication,
                 },
                 staged.index_spool,
-                None,
+                Some(Box::new(complete_activity)),
+                complete_webhooks,
             ))
             .await
         {
@@ -3275,27 +3411,8 @@ impl S3Service {
                 if enqueued_repl {
                     self.pulse_replication();
                 }
-                // Emit an ObjectCreated:CompleteMultipartUpload event (best-effort).
-                self.emit_events(
-                    &bucket.name,
-                    &key,
-                    &version_id,
-                    EventKind::ObjectCreatedCompleteMultipartUpload,
-                    Some(staged.size_logical),
-                    Some(etag.as_str()),
-                    now,
-                )
-                .await;
-                // Audit the mutation (ARCH 26.3, best-effort).
-                self.audit(
-                    "CompleteMultipartUpload",
-                    bucket.name.as_str(),
-                    Some(key.as_str()),
-                    Some(staged.size_logical),
-                    Some(etag.as_str()),
-                    req.principal.as_ref(),
-                )
-                .await;
+                // Completion activity and event notifications were co-committed in the
+                // publication savepoint.
                 let location = format!("/{}/{}", bucket.name.as_str(), key.as_str());
                 // The object-level checksum (if any) rides both the result body and the response
                 // headers, with the type derived from the value (COMPOSITE = the `-N` suffix).
@@ -3365,15 +3482,18 @@ impl S3Service {
         }
     }
 
-    async fn abort_multipart(&self, req: &S3Request) -> Result<S3Response> {
+    async fn abort_multipart(
+        &self,
+        req: &S3Request,
+        preloaded: Option<MultipartSession>,
+    ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
         // Scope-check before the destructive submit. The writer then removes only an `active`
         // session: once Complete owns `completing`, Abort loses atomically and must not reclaim the
         // part bytes that completion is reading.
-        self.scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+        self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         match self
             .meta
             .submit(Mutation::AbortMultipart(upload_id.clone()))
@@ -3392,15 +3512,18 @@ impl S3Service {
         }
     }
 
-    async fn list_parts(&self, req: &S3Request) -> Result<S3Response> {
+    async fn list_parts(
+        &self,
+        req: &S3Request,
+        preloaded: Option<MultipartSession>,
+    ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let upload_id = UploadId::from_string(req.query("uploadId").unwrap_or_default().to_owned());
         // Existence alone is not enough: the response renders the parts of whatever session the id
         // names, so an unscoped id leaks another key's part numbers, sizes and ETags (= per-part
         // content MD5s) under the caller's own path.
-        self.scoped_multipart(&upload_id, &bucket.name, &key)
-            .await?;
+        self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         let marker: u16 = req
             .query("part-number-marker")
             .and_then(|s| s.parse().ok())
@@ -3538,22 +3661,18 @@ impl S3Service {
             )
             .await?;
         // Authorized: now the requester may learn the source object's existence / ETag / mtime.
-        // Act on the exact snapshot authorization evaluated when it consulted object state.
+        // Act on the exact snapshot authorization evaluated when it consulted object state (or the
+        // overlay-aware lookup when it did not).
         let src_row = if let Some(row) = authorized_snapshot_row(&src_snapshot, src_versioned)? {
             row.clone()
         } else {
-            match src_version {
-                Some(v) => self
-                    .meta
-                    .get_version(&src_bucket, &src_key, &VersionId::from_string(v))
-                    .await?
-                    .ok_or(Error::NoSuchVersion)?,
-                None => self
-                    .meta
-                    .current_version(&src_bucket, &src_key)
-                    .await?
-                    .ok_or(Error::NoSuchKey)?,
-            }
+            self.lookup_version(&src_bucket_obj, &src_key, req_src_version.as_ref())
+                .await?
+                .ok_or(if src_versioned {
+                    Error::NoSuchVersion
+                } else {
+                    Error::NoSuchKey
+                })?
         };
         if src_row.is_delete_marker {
             return Err(Error::NoSuchKey);
@@ -3605,9 +3724,9 @@ impl S3Service {
             cairn_xml::validate_tags(&t, cairn_xml::MAX_TAGS_OBJECT)?;
             t
         } else {
-            // COPY: the destination inherits the source version's stored tags.
-            self.meta
-                .get_object_tags(&src_bucket, &src_key, &src_row.version_id)
+            // COPY: the destination inherits the source version's stored tags (including tags
+            // carried by a pending overlay row).
+            self.object_tags_for_resolved(&src_bucket_obj, &src_key, &src_row)
                 .await?
         };
         let content_type = if replace {
@@ -3866,6 +3985,26 @@ impl S3Service {
             }
         };
         let enqueued_repl = !replication.is_empty();
+        let copy_activity = self.activity_entry(
+            "CopyObject",
+            dest_bucket.name.as_str(),
+            Some(dest_key_for_event.as_str()),
+            Some(staged.size_logical),
+            Some(staged.etag.as_str()),
+            req.principal.as_ref(),
+            now,
+        );
+        let notification_config = self.load_notification_config(&dest_bucket.name).await;
+        let copy_webhooks = self.event_webhooks(
+            notification_config.as_ref(),
+            &dest_bucket.name,
+            &dest_key_for_event,
+            &version_id,
+            EventKind::ObjectCreatedCopy,
+            Some(staged.size_logical),
+            Some(staged.etag.as_str()),
+            now,
+        );
         let publication = self
             .meta
             .submit(write_guard.planned_publication(
@@ -3879,7 +4018,8 @@ impl S3Service {
                     replication,
                 },
                 staged.index_spool,
-                None,
+                Some(Box::new(copy_activity)),
+                copy_webhooks,
                 false,
             ))
             .await;
@@ -3893,27 +4033,8 @@ impl S3Service {
                 if enqueued_repl {
                     self.pulse_replication();
                 }
-                // Emit an ObjectCreated:Copy event for the destination (best-effort).
-                self.emit_events(
-                    &dest_bucket.name,
-                    &dest_key_for_event,
-                    &version_id,
-                    EventKind::ObjectCreatedCopy,
-                    Some(staged.size_logical),
-                    Some(staged.etag.as_str()),
-                    now,
-                )
-                .await;
-                // Audit the mutation against the destination (ARCH 26.3, best-effort).
-                self.audit(
-                    "CopyObject",
-                    dest_bucket.name.as_str(),
-                    Some(dest_key_for_event.as_str()),
-                    Some(staged.size_logical),
-                    Some(staged.etag.as_str()),
-                    req.principal.as_ref(),
-                )
-                .await;
+                // The destination activity and ObjectCreated:Copy webhook entries were
+                // co-committed inside the publication savepoint.
                 let body = cairn_xml::copy_object_result(&staged.etag, now);
                 let mut resp = S3Response::xml(StatusCode::OK, body)
                     .with_header("x-amz-request-id", &req.request_id);
@@ -4002,6 +4123,7 @@ impl S3Service {
             deleted: Option<(String, Option<String>, bool, Option<String>)>,
             error: Option<(String, String, String)>,
             repl_enqueued: bool,
+            webhooks: Vec<WebhookEntry>,
         }
         // Share one resolution across marker entries, but keep permanent version deletes
         // independent of replication availability. Each key still authorizes before exposing errors.
@@ -4012,6 +4134,9 @@ impl S3Service {
         } else {
             Ok(None)
         };
+        // Read the notification config once for the whole batch and accumulate all matching
+        // webhook entries into one outbox mutation instead of up to 1,000 submits.
+        let notification_config = self.load_notification_config(&bucket.name).await;
         let mut group_of: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut groups: Vec<Vec<(usize, String, Option<String>)>> = Vec::new();
@@ -4025,11 +4150,13 @@ impl S3Service {
         let process_key = |key_s: String, version: Option<String>| {
             let bucket = &bucket;
             let replication_config = &replication_config;
+            let notification_config = &notification_config;
             async move {
                 let mut out = KeyOutcome {
                     deleted: None,
                     error: None,
                     repl_enqueued: false,
+                    webhooks: Vec::new(),
                 };
                 let Ok(key) = ObjectKey::parse(&key_s) else {
                     out.error = Some((
@@ -4235,7 +4362,8 @@ impl S3Service {
                             Some(v) => VersionId::from_string(v.clone()),
                             None => VersionId::null(),
                         };
-                        self.emit_events(
+                        out.webhooks = self.event_webhooks(
+                            notification_config.as_ref(),
                             &bucket.name,
                             &event_key,
                             &ev,
@@ -4243,8 +4371,7 @@ impl S3Service {
                             None,
                             None,
                             now,
-                        )
-                        .await;
+                        );
                         if !quiet {
                             out.deleted = Some((key_s, version, false, None));
                         }
@@ -4254,7 +4381,8 @@ impl S3Service {
                             Some(v) => VersionId::from_string(v.clone()),
                             None => VersionId::null(),
                         };
-                        self.emit_events(
+                        out.webhooks = self.event_webhooks(
+                            notification_config.as_ref(),
                             &bucket.name,
                             &event_key,
                             &ev,
@@ -4262,14 +4390,14 @@ impl S3Service {
                             None,
                             None,
                             now,
-                        )
-                        .await;
+                        );
                         if !quiet {
                             out.deleted = Some((key_s, version, false, None));
                         }
                     }
                     Ok(MutationOutcome::DeleteMarker { version_id: mv, .. }) => {
-                        self.emit_events(
+                        out.webhooks = self.event_webhooks(
+                            notification_config.as_ref(),
                             &bucket.name,
                             &event_key,
                             &mv,
@@ -4277,8 +4405,7 @@ impl S3Service {
                             None,
                             None,
                             now,
-                        )
-                        .await;
+                        );
                         if !quiet {
                             // S3 surfaces a marker insert with DeleteMarker=true and the marker
                             // id in DeleteMarkerVersionId; the request's VersionId stays empty.
@@ -4358,8 +4485,10 @@ impl S3Service {
         // Whether any key enqueued a delete-marker replication entry; if so we pulse the worker once
         // after the batch, mirroring the single-object DELETE's event-driven wake.
         let mut any_repl_enqueued = false;
+        let mut pending_webhooks = Vec::new();
         for out in outcomes {
             any_repl_enqueued |= out.repl_enqueued;
+            pending_webhooks.extend(out.webhooks);
             if let Some(d) = out.deleted {
                 deleted.push(d);
             }
@@ -4370,6 +4499,15 @@ impl S3Service {
         // Event-driven drain: a single wake covers every delete marker enqueued in this batch.
         if any_repl_enqueued {
             self.pulse_replication();
+        }
+        // One outbox mutation for the whole batch instead of one per deleted key.
+        if !pending_webhooks.is_empty()
+            && let Err(error) = self
+                .meta
+                .submit(Mutation::EnqueueWebhooks(pending_webhooks))
+                .await
+        {
+            tracing::warn!(bucket = %bucket.name.as_str(), %error, "batch event notification enqueue failed (best-effort)");
         }
         // Audit the batch as ONE aggregate entry (ARCH 26.3, best-effort): a per-key entry inside the
         // bounded-concurrent fan-out would multiply writer submits on the hot delete path, so record a
@@ -4840,13 +4978,36 @@ impl S3Service {
         body: cairn_types::BodyStream,
         snapshot: &AuthorizedObjectSnapshot,
     ) -> Result<S3Response> {
-        let (row, bucket) = self.resolve_object(req, snapshot).await?;
+        let (initial, bucket) = self.resolve_object(req, snapshot).await?;
         // Under BucketOwnerEnforced ownership ACLs are disabled; reject with the
         // AccessControlListNotSupported semantics (400), as PutBucketAcl does.
         if bucket.ownership_mode == OwnershipMode::BucketOwnerEnforced {
             return Err(Error::AclNotSupported);
         }
         let acl = self.resolve_acl_input(req, body, &bucket.owner_id).await?;
+        let key = initial.key;
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        let _stripe = self.lock_key_index(&bucket, &key).await?;
+        let row = match authorized_snapshot_row(snapshot, version_id.is_some())? {
+            Some(row) => row.clone(),
+            None => match &version_id {
+                Some(v) => self
+                    .meta
+                    .get_version(&bucket.name, &key, v)
+                    .await?
+                    .ok_or(Error::NoSuchVersion)?,
+                None => self
+                    .meta
+                    .current_version(&bucket.name, &key)
+                    .await?
+                    .ok_or(Error::NoSuchKey)?,
+            },
+        };
+        if row.is_delete_marker {
+            return Err(Error::NoSuchKey);
+        }
         let operation = Mutation::SetObjectAcl {
             bucket: bucket.name,
             key: row.key.clone(),
@@ -4966,28 +5127,25 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
-        if let Some(tags) = authorized_snapshot_tags(snapshot, req.query("versionId").is_some())? {
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        if let Some(tags) = authorized_snapshot_tags(snapshot, version_id.is_some())? {
             return Ok(S3Response::xml(StatusCode::OK, cairn_xml::tagging(tags))
                 .with_header("x-amz-request-id", &req.request_id));
         }
-        let row = match req.query("versionId") {
-            // Tag GET/PUT/DELETE operate on the named version when `?versionId` is given, not
-            // always the current one (audit #15) — matching PutObjectAcl's resolution.
-            Some(vid) => self
-                .meta
-                .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
-                .await?
-                .ok_or(Error::NoSuchVersion)?,
-            None => self
-                .meta
-                .current_version(&bucket.name, &key)
-                .await?
-                .ok_or(Error::NoSuchKey)?,
-        };
-        let tags = self
-            .meta
-            .get_object_tags(&bucket.name, &key, &row.version_id)
-            .await?;
+        // Tag GET/PUT/DELETE operate on the named version when `?versionId` is given, not
+        // always the current one (audit #15) — matching PutObjectAcl's resolution. Resolve
+        // through the overlay so an acknowledged write's tags are visible immediately.
+        let row = self
+            .lookup_version(&bucket, &key, version_id.as_ref())
+            .await?
+            .ok_or(if version_id.is_some() {
+                Error::NoSuchVersion
+            } else {
+                Error::NoSuchKey
+            })?;
+        let tags = self.object_tags_for_resolved(&bucket, &key, &row).await?;
         Ok(S3Response::xml(StatusCode::OK, cairn_xml::tagging(&tags))
             .with_header("x-amz-request-id", &req.request_id))
     }
@@ -5000,17 +5158,34 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
         let key = req.key.clone().expect("key present");
-        let row = if let Some(row) =
-            authorized_snapshot_row(snapshot, req.query("versionId").is_some())?
-        {
-            row.clone()
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        // Keep the early missing-object answer before consuming the body, then re-resolve the
+        // exact version under the key's stripe after any pending fold so the mutation targets
+        // the same authoritative row.
+        if let Some(row) = authorized_snapshot_row(snapshot, version_id.is_some())? {
+            let _ = row;
         } else {
-            match req.query("versionId") {
-                // Tag GET/PUT/DELETE operate on the named version when `?versionId` is given, not
-                // always the current one (audit #15) — matching PutObjectAcl's resolution.
-                Some(vid) => self
+            let _ = self
+                .lookup_version(&bucket, &key, version_id.as_ref())
+                .await?
+                .ok_or(if version_id.is_some() {
+                    Error::NoSuchVersion
+                } else {
+                    Error::NoSuchKey
+                })?;
+        }
+        let doc = drain_body(body, 64 * 1024).await?;
+        let tags = cairn_xml::parse_tagging(&doc)?;
+        cairn_xml::validate_tags(&tags, cairn_xml::MAX_TAGS_OBJECT)?;
+        let _stripe = self.lock_key_index(&bucket, &key).await?;
+        let row = match authorized_snapshot_row(snapshot, version_id.is_some())? {
+            Some(row) => row.clone(),
+            None => match &version_id {
+                Some(v) => self
                     .meta
-                    .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
+                    .get_version(&bucket.name, &key, v)
                     .await?
                     .ok_or(Error::NoSuchVersion)?,
                 None => self
@@ -5018,11 +5193,8 @@ impl S3Service {
                     .current_version(&bucket.name, &key)
                     .await?
                     .ok_or(Error::NoSuchKey)?,
-            }
+            },
         };
-        let doc = drain_body(body, 64 * 1024).await?;
-        let tags = cairn_xml::parse_tagging(&doc)?;
-        cairn_xml::validate_tags(&tags, cairn_xml::MAX_TAGS_OBJECT)?;
         // Captured before the mutation moves `bucket.name`/`key`; audited only on the success path.
         let audit_bucket = bucket.name.as_str().to_owned();
         let audit_key = key.as_str().to_owned();
@@ -5058,17 +5230,16 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
-        let row = if let Some(row) =
-            authorized_snapshot_row(snapshot, req.query("versionId").is_some())?
-        {
-            row.clone()
-        } else {
-            match req.query("versionId") {
-                // Tag GET/PUT/DELETE operate on the named version when `?versionId` is given, not
-                // always the current one (audit #15) — matching PutObjectAcl's resolution.
-                Some(vid) => self
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        let _stripe = self.lock_key_index(&bucket, &key).await?;
+        let row = match authorized_snapshot_row(snapshot, version_id.is_some())? {
+            Some(row) => row.clone(),
+            None => match &version_id {
+                Some(v) => self
                     .meta
-                    .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
+                    .get_version(&bucket.name, &key, v)
                     .await?
                     .ok_or(Error::NoSuchVersion)?,
                 None => self
@@ -5076,7 +5247,7 @@ impl S3Service {
                     .current_version(&bucket.name, &key)
                     .await?
                     .ok_or(Error::NoSuchKey)?,
-            }
+            },
         };
         // Captured before the mutation moves `bucket.name`/`key`; audited only on the success path.
         let audit_bucket = bucket.name.as_str().to_owned();
@@ -5112,7 +5283,30 @@ impl S3Service {
     /// when present, otherwise the current version (matching tagging/ACL resolution).
     async fn resolve_lock_target(
         &self,
-        bucket: &BucketName,
+        bucket: &Bucket,
+        key: &ObjectKey,
+        req: &S3Request,
+        snapshot: &AuthorizedObjectSnapshot,
+    ) -> Result<ObjectVersionRow> {
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        if let Some(row) = authorized_snapshot_row(snapshot, version_id.is_some())? {
+            return Ok(row.clone());
+        }
+        self.lookup_version(bucket, key, version_id.as_ref())
+            .await?
+            .ok_or(if version_id.is_some() {
+                Error::NoSuchVersion
+            } else {
+                Error::NoSuchKey
+            })
+    }
+
+    /// Re-resolve a lock target under the key's stripe after any pending fold landed.
+    async fn resolve_folded_lock_target(
+        &self,
+        bucket: &Bucket,
         key: &ObjectKey,
         req: &S3Request,
         snapshot: &AuthorizedObjectSnapshot,
@@ -5123,12 +5317,12 @@ impl S3Service {
         match req.query("versionId") {
             Some(vid) => self
                 .meta
-                .get_version(bucket, key, &VersionId::from_string(vid.to_owned()))
+                .get_version(&bucket.name, key, &VersionId::from_string(vid.to_owned()))
                 .await?
                 .ok_or(Error::NoSuchVersion),
             None => self
                 .meta
-                .current_version(bucket, key)
+                .current_version(&bucket.name, key)
                 .await?
                 .ok_or(Error::NoSuchKey),
         }
@@ -5248,7 +5442,7 @@ impl S3Service {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let row = self
-            .resolve_lock_target(&bucket.name, &key, req, snapshot)
+            .resolve_lock_target(&bucket, &key, req, snapshot)
             .await?;
         let state = self
             .meta
@@ -5269,8 +5463,8 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
         let key = req.key.clone().expect("key present");
-        let row = self
-            .resolve_lock_target(&bucket.name, &key, &req, snapshot)
+        let _ = self
+            .resolve_lock_target(&bucket, &key, &req, snapshot)
             .await?;
         let doc = drain_body(body, 64 * 1024).await?;
         let new = cairn_xml::parse_retention(&doc)?;
@@ -5282,6 +5476,8 @@ impl S3Service {
                 "x-amz-object-lock retain-until-date must be in the future".to_owned(),
             ));
         }
+        let _stripe = self.lock_key_index(&bucket, &key).await?;
+        let row = self.resolve_folded_lock_target(&bucket, &key, &req, snapshot).await?;
         let bypass = self
             .governance_bypass_capability(&req, &bucket, &key, &row.version_id)
             .await?;
@@ -5339,7 +5535,7 @@ impl S3Service {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let row = self
-            .resolve_lock_target(&bucket.name, &key, req, snapshot)
+            .resolve_lock_target(&bucket, &key, req, snapshot)
             .await?;
         let state = self
             .meta
@@ -5360,11 +5556,13 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
         let key = req.key.clone().expect("key present");
-        let row = self
-            .resolve_lock_target(&bucket.name, &key, &req, snapshot)
+        let _ = self
+            .resolve_lock_target(&bucket, &key, &req, snapshot)
             .await?;
         let doc = drain_body(body, 64 * 1024).await?;
         let on = cairn_xml::parse_legal_hold(&doc)?;
+        let _stripe = self.lock_key_index(&bucket, &key).await?;
+        let row = self.resolve_folded_lock_target(&bucket, &key, &req, snapshot).await?;
         // Captured before the mutation moves `bucket.name`/`key`; audited only on the success path.
         let audit_bucket = bucket.name.as_str().to_owned();
         let audit_key = key.as_str().to_owned();
@@ -5705,32 +5903,30 @@ impl S3Service {
             .await;
     }
 
-    /// Emit event notifications for an object event (ARCH 20-style). Reads the bucket's webhook
-    /// configuration (one cached read; a no-op for buckets without notifications), matches each
-    /// endpoint by event + prefix/suffix, renders the S3-event-record JSON, and enqueues a delivery
-    /// entry per match. Best-effort: a notification failure never fails the object operation.
-    #[allow(clippy::too_many_arguments)]
-    async fn emit_events(
-        &self,
-        bucket: &BucketName,
-        key: &ObjectKey,
-        version_id: &VersionId,
-        event: EventKind,
-        size: Option<u64>,
-        etag: Option<&str>,
-        now: cairn_types::Timestamp,
-    ) {
-        if let Err(e) = self
-            .try_emit_events(bucket, key, version_id, event, size, etag, now)
+    /// Read the bucket's notification config once (best-effort). A read/parse failure is logged
+    /// and treated as no endpoints so notifications never fail an object operation.
+    async fn load_notification_config(&self, bucket: &BucketName) -> Option<NotificationConfig> {
+        match self
+            .meta
+            .get_bucket_config(bucket, ConfigAspect::Notification)
             .await
         {
-            tracing::warn!(bucket = %bucket.as_str(), key = ?key.as_str(), error = ?e, "event notification enqueue failed (best-effort)");
+            Ok(Some(doc)) => {
+                Some(serde_json::from_str::<NotificationConfig>(&doc.0).unwrap_or_default())
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(bucket = %bucket.as_str(), %error, "notification configuration read failed (best-effort)");
+                None
+            }
         }
     }
 
+    /// Build the webhook-outbox entries for one object event from an already-loaded config.
     #[allow(clippy::too_many_arguments)]
-    async fn try_emit_events(
+    fn event_webhooks(
         &self,
+        config: Option<&NotificationConfig>,
         bucket: &BucketName,
         key: &ObjectKey,
         version_id: &VersionId,
@@ -5738,17 +5934,12 @@ impl S3Service {
         size: Option<u64>,
         etag: Option<&str>,
         now: cairn_types::Timestamp,
-    ) -> Result<()> {
-        let config = match self
-            .meta
-            .get_bucket_config(bucket, ConfigAspect::Notification)
-            .await?
-        {
-            Some(doc) => serde_json::from_str::<NotificationConfig>(&doc.0).unwrap_or_default(),
-            None => return Ok(()),
+    ) -> Vec<WebhookEntry> {
+        let Some(config) = config else {
+            return Vec::new();
         };
         if config.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let mut entries = Vec::new();
         for ep in &config.endpoints {
@@ -5785,10 +5976,40 @@ impl S3Service {
                 lease_until: None,
             });
         }
-        if !entries.is_empty() {
-            self.meta.submit(Mutation::EnqueueWebhooks(entries)).await?;
+        entries
+    }
+
+    /// Emit event notifications for an object event (ARCH 20-style), reading the bucket's
+    /// webhook configuration once and submitting one outbox batch. Best-effort: a notification
+    /// failure never fails the object operation.
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_events(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version_id: &VersionId,
+        event: EventKind,
+        size: Option<u64>,
+        etag: Option<&str>,
+        now: cairn_types::Timestamp,
+    ) {
+        let config = self.load_notification_config(bucket).await;
+        let entries = self.event_webhooks(
+            config.as_ref(),
+            bucket,
+            key,
+            version_id,
+            event,
+            size,
+            etag,
+            now,
+        );
+        if entries.is_empty() {
+            return;
         }
-        Ok(())
+        if let Err(error) = self.meta.submit(Mutation::EnqueueWebhooks(entries)).await {
+            tracing::warn!(bucket = %bucket.as_str(), key = ?key.as_str(), %error, "event notification enqueue failed (best-effort)");
+        }
     }
 
     // --- helpers ---
@@ -5912,37 +6133,24 @@ impl S3Service {
                 .as_ref()
                 .is_some_and(|p| p.user_policy.is_some())
             || bucket.ownership_mode != cairn_types::authz::OwnershipMode::BucketOwnerEnforced;
+        // Decide against exactly the row the request will serve: an acknowledged overwrite may
+        // still be waiting to fold, so the overlay supplies its row, ACL, and carried tags.
         let mut snapshot_row = None;
-        let acl_row = if needs_object_meta {
+        let (acl_row, existing_tags) = if needs_object_meta {
             match &resource {
-                Resource::Service => None,
                 Resource::Object { key, .. } => {
-                    let resolved = match acl_version {
-                        Some(vid) => {
-                            // A named version exists only in the index; fold the overlay first so
-                            // an acknowledged write is not invisible to this decision.
-                            self.drain_overlay().await?;
-                            self.meta.get_version(&bucket.name, key, vid).await?
-                        }
-                        // Decide against exactly the row the request will serve: an acknowledged
-                        // overwrite may still be waiting to fold, and authorizing it with the
-                        // previous object's ACL would apply stale permissions to the new body.
-                        None => match self
-                            .overlay
-                            .as_ref()
-                            .and_then(|overlay| overlay.latest(bucket, key))
-                        {
-                            Some(row) => Some((*row).clone()),
-                            None => self.meta.current_version(&bucket.name, key).await?,
-                        },
+                    let row = self.lookup_version(bucket, key, acl_version).await?;
+                    let tags = match &row {
+                        Some(row) => self.object_tags_for_resolved(bucket, key, row).await?,
+                        None => Vec::new(),
                     };
-                    snapshot_row = resolved.clone();
-                    resolved
+                    snapshot_row = row.clone();
+                    (row, tags)
                 }
-                Resource::Bucket(_) => None,
+                Resource::Service | Resource::Bucket(_) => (None, Vec::new()),
             }
         } else {
-            None
+            (None, Vec::new())
         };
         // Load ACLs only when ownership mode keeps them enabled; under BucketOwnerEnforced
         // (the default) ACLs are disabled, so this stays a no-op on the hot path.
@@ -5962,18 +6170,6 @@ impl S3Service {
                 };
                 (bucket_acl, acl_row.as_ref().and_then(|row| row.acl.clone()))
             };
-        // Load the existing object's tags and parse any request-supplied tags so policies
-        // conditioned on s3:ExistingObjectTag/aws:RequestTag evaluate correctly (ARCH 15.6,
-        // Medium #5) — against the resolved version (audit #33). The request tags come from the
-        // inline `x-amz-tagging` header (a `PutObject`/copy form-encoded tag set).
-        let existing_tags = match (&resource, &acl_row) {
-            (Resource::Object { key, .. }, Some(row)) => {
-                self.meta
-                    .get_object_tags(&bucket.name, key, &row.version_id)
-                    .await?
-            }
-            _ => Vec::new(),
-        };
         let object_snapshot = if needs_object_meta && matches!(&resource, Resource::Object { .. }) {
             match snapshot_row {
                 Some(row) => AuthorizedObjectSnapshot::Present {
@@ -5985,6 +6181,11 @@ impl S3Service {
         } else {
             AuthorizedObjectSnapshot::NotConsulted
         };
+        // Parse any request-supplied tags so policies conditioned on
+        // s3:ExistingObjectTag/aws:RequestTag evaluate correctly (ARCH 15.6, Medium #5) — the
+        // existing (or overlay-carried) tags were resolved with the version above (audit #33).
+        // The request tags come from the inline `x-amz-tagging` header (a PutObject/copy
+        // form-encoded tag set).
         let request_tags = parse_tagging_header(req.header("x-amz-tagging"));
         let mut context = build_context(req, self.clock.now());
         context.existing_tags = existing_tags;
@@ -6084,6 +6285,87 @@ impl S3Service {
             .collect()
     }
 
+    /// Resolve one object version while observing acknowledged writes still in the overlay.
+    ///
+    /// An absent `version` selects the current version: a pending overlay row is the newest
+    /// acknowledgement, so it wins over the index. A named version is served from the overlay
+    /// only when it names that pending row; otherwise the overlay is folded first so an older
+    /// pending version or tag state is visible in SQLite. Every object lookup goes through here.
+    async fn lookup_version(
+        &self,
+        bucket: &Bucket,
+        key: &ObjectKey,
+        version: Option<&VersionId>,
+    ) -> Result<Option<ObjectVersionRow>> {
+        match version {
+            Some(version_id) => {
+                if let Some((row, _)) = self
+                    .overlay
+                    .as_ref()
+                    .and_then(|overlay| overlay.latest_with_tags(bucket, key))
+                    && row.version_id == *version_id
+                {
+                    return Ok(Some((*row).clone()));
+                }
+                self.drain_overlay().await?;
+                Ok(self.meta.get_version(&bucket.name, key, version_id).await?)
+            }
+            None => {
+                if let Some((row, _)) = self
+                    .overlay
+                    .as_ref()
+                    .and_then(|overlay| overlay.latest_with_tags(bucket, key))
+                {
+                    return Ok(Some((*row).clone()));
+                }
+                Ok(self.meta.current_version(&bucket.name, key).await?)
+            }
+        }
+    }
+
+    /// The tag set for a resolved version: the overlay's carried initial tags while that exact
+    /// row is still pending, otherwise the folded SQLite tag table.
+    async fn object_tags_for_resolved(
+        &self,
+        bucket: &Bucket,
+        key: &ObjectKey,
+        row: &ObjectVersionRow,
+    ) -> Result<Vec<(String, String)>> {
+        if let Some((pending, tags)) = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.latest_with_tags(bucket, key))
+            && pending.id == row.id
+            && pending.version_id == row.version_id
+        {
+            return Ok((*tags).clone());
+        }
+        Ok(self
+            .meta
+            .get_object_tags(&bucket.name, key, &row.version_id)
+            .await?)
+    }
+
+    /// Serialize a tag/ACL mutation with the key's overlay fold: hold the key's stripe and wait
+    /// for that key to fold before resolving and mutating its SQLite row.
+    async fn lock_key_index<'a>(
+        &'a self,
+        bucket: &Bucket,
+        key: &ObjectKey,
+    ) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>> {
+        match &self.overlay {
+            Some(overlay) => {
+                let stripe = overlay.stripe(&bucket.name, key).await;
+                overlay
+                    .wait_key(bucket, key)
+                    .await
+                    .map_err(|error| Error::Internal(error.to_string()))?;
+                Ok(Some(stripe))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Resolve the current (or hidden-by-delete-marker) object version for a read.
     async fn resolve_object(
         &self,
@@ -6093,30 +6375,19 @@ impl S3Service {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
         let named = req.query("versionId").is_some();
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
         let row = if let Some(row) = authorized_snapshot_row(snapshot, named)? {
             row.clone()
         } else {
-            match req.query("versionId") {
-                Some(vid) => {
-                    self.drain_overlay().await?;
-                    self.meta
-                        .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
-                        .await?
-                        .ok_or(Error::NoSuchVersion)?
-                }
-                None => match self
-                    .overlay
-                    .as_ref()
-                    .and_then(|overlay| overlay.latest(&bucket, &key))
-                {
-                    Some(row) => (*row).clone(),
-                    None => self
-                        .meta
-                        .current_version(&bucket.name, &key)
-                        .await?
-                        .ok_or(Error::NoSuchKey)?,
-                },
-            }
+            self.lookup_version(&bucket, &key, version_id.as_ref())
+                .await?
+                .ok_or(if named {
+                    Error::NoSuchVersion
+                } else {
+                    Error::NoSuchKey
+                })?
         };
         if row.is_delete_marker {
             return Err(Error::NoSuchKey);
@@ -6136,12 +6407,15 @@ impl S3Service {
         req: &S3Request,
         snapshot: &AuthorizedObjectSnapshot,
     ) -> Result<ReadTarget> {
-        let named_version = req.query("versionId").is_some();
+        let named = req.query("versionId").is_some();
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
-        if let Some(row) = authorized_snapshot_row(snapshot, named_version)? {
+        let version_id = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        if let Some(row) = authorized_snapshot_row(snapshot, named)? {
             if row.is_delete_marker {
-                return Ok(ReadTarget::DeleteMarker(if named_version {
+                return Ok(ReadTarget::DeleteMarker(if named {
                     // Naming a delete marker's own version is a 405, not a 404.
                     method_not_allowed_marker(req, row)
                 } else {
@@ -6150,44 +6424,24 @@ impl S3Service {
             }
             return Ok(ReadTarget::Object(Box::new(row.clone())));
         }
-        match req.query("versionId") {
-            Some(vid) => {
-                self.drain_overlay().await?;
-                let row = self
-                    .meta
-                    .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
-                    .await?
-                    .ok_or(Error::NoSuchVersion)?;
-                if row.is_delete_marker {
-                    // Naming a delete marker's own version is a 405, not a 404.
-                    return Ok(ReadTarget::DeleteMarker(method_not_allowed_marker(
-                        req, &row,
-                    )));
-                }
-                Ok(ReadTarget::Object(Box::new(row)))
+        let row = self
+            .lookup_version(&bucket, &key, version_id.as_ref())
+            .await?
+            .ok_or(if named {
+                Error::NoSuchVersion
+            } else {
+                Error::NoSuchKey
+            })?;
+        if row.is_delete_marker {
+            if named {
+                // Naming a delete marker's own version is a 405, not a 404.
+                return Ok(ReadTarget::DeleteMarker(method_not_allowed_marker(
+                    req, &row,
+                )));
             }
-            None => {
-                if let Some(row) = self
-                    .overlay
-                    .as_ref()
-                    .and_then(|overlay| overlay.latest(&bucket, &key))
-                {
-                    if row.is_delete_marker {
-                        return Ok(ReadTarget::DeleteMarker(not_found_marker(req, &row)));
-                    }
-                    return Ok(ReadTarget::Object(Box::new((*row).clone())));
-                }
-                let row = self
-                    .meta
-                    .current_version(&bucket.name, &key)
-                    .await?
-                    .ok_or(Error::NoSuchKey)?;
-                if row.is_delete_marker {
-                    return Ok(ReadTarget::DeleteMarker(not_found_marker(req, &row)));
-                }
-                Ok(ReadTarget::Object(Box::new(row)))
-            }
+            return Ok(ReadTarget::DeleteMarker(not_found_marker(req, &row)));
         }
+        Ok(ReadTarget::Object(Box::new(row)))
     }
 }
 

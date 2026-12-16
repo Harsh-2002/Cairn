@@ -929,6 +929,31 @@ ALTER TABLE object_versions ADD COLUMN internal_blake3 TEXT;
 UPDATE storage_protocol SET minimum_reader=3, minimum_writer=3;
 "#,
     },
+    Migration {
+        version: 43,
+        name: "sharded quota projection, import run fencing, multipart listing index",
+        sql: r#"
+-- Sharded per-user quota projection: every shard gets a replica of each user's byte quota so a
+-- bucket write on a nonzero shard can enforce its owner's quota inside its own commit savepoint
+-- (shard 0's authoritative users row is copied to all shards by SetUserQuota fan-out; this
+-- backfills existing quotas on the global shard).
+CREATE TABLE user_quotas (
+    user_id     TEXT PRIMARY KEY,
+    quota_bytes INTEGER NOT NULL
+);
+INSERT INTO user_quotas (user_id, quota_bytes)
+SELECT id, quota_bytes FROM users WHERE quota_bytes IS NOT NULL;
+
+-- Import completion claims carry an opaque per-run token so cancel/resume/complete/reclaim
+-- transitions and progress renewals are fenced and conditional.
+ALTER TABLE import_jobs ADD COLUMN run_token TEXT;
+
+-- Multipart listings and emptiness probes are bucket-scoped and ordered by (key, id); without
+-- this index they scan the whole global upload table and sort active sessions across buckets.
+CREATE INDEX idx_multipart_bucket_status_key_id
+    ON multipart_uploads (bucket_name, status, key, id);
+"#,
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.
@@ -1178,7 +1203,7 @@ mod tests {
             let driver = db.driver();
             run_migrations(driver.as_ref()).await.unwrap();
             run_migrations(driver.as_ref()).await.unwrap();
-            assert_eq!(validate_compatibility(driver.as_ref()).await.unwrap(), 42);
+            assert_eq!(validate_compatibility(driver.as_ref()).await.unwrap(), 43);
             driver.execute_batch(change).await.unwrap();
             driver
                 .execute_batch("INSERT INTO share_capability_sanitation VALUES (1)")
@@ -1289,6 +1314,8 @@ mod tests {
                  -- Minimal v24-era tables needed by later append-only migrations. This fixture is
                  -- intentionally sparse because the test targets share sanitation, but every
                  -- migration after v25 must still be able to advance it to the current schema.
+                 CREATE TABLE users (id TEXT PRIMARY KEY, quota_bytes INTEGER);
+                 CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
                  CREATE TABLE multipart_uploads (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,

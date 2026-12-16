@@ -5983,6 +5983,7 @@ async fn delete_with_activity_commits_the_audit_row_with_the_delete() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6025,6 +6026,7 @@ async fn delete_with_activity_audits_an_idempotent_not_applied_delete() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6077,6 +6079,7 @@ async fn delete_with_activity_ignores_a_duplicate_activity_id() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6139,6 +6142,7 @@ async fn delete_with_activity_records_nothing_for_a_protected_delete() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6169,6 +6173,7 @@ async fn delete_with_activity_rejects_a_non_delete_inner_operation() {
                 "audit-shape",
                 "k",
             )),
+            webhooks: Vec::new(),
         })
         .await;
     assert!(
@@ -6220,6 +6225,7 @@ async fn delete_with_activity_commits_a_delete_marker_and_its_audit_row() {
                 replication: Vec::new(),
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();

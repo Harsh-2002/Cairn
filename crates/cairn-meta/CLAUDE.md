@@ -35,7 +35,7 @@ metadata commit is **the single linearization point of control-plane and multipa
   quiescence resolution, bounded intent recovery and leased cleanup. Validate the normalized
   path/upload/reservation index against each persisted plan; mirror SQL and typed outcomes across
   both metadata crates and the in-memory double.
-- `schema.rs` — migrations: **append-only**, monotonic `version` (latest is 45 — multipart SSE
+- `schema.rs` — migrations: **append-only**, monotonic `version` (latest is 46 — multipart SSE
   columns: `multipart_uploads.sse_requested` v15, `.encrypt_parts` + `multipart_parts.part_dek` v21,
   `.sse_kms_requested`/`sse_kms_key_id`/`sse_bucket_key_enabled` v22; `object_versions.replicated_at`
   + `idx_outbox_bucket_key` v23; bounded import scheduling/history/retention indexes v24; hash-only
@@ -44,7 +44,10 @@ metadata commit is **the single linearization point of control-plane and multipa
   Lock intent, the legacy-intent proof marker, and orphan-lock cleanup v27; lifecycle row identity
   in the partial current-listing covering index v28; exact-token multipart completion ownership
   v29; multipart download filename metadata v39; object TTL expiry and its indexes v40; multipart
-  completed-object part layout for `GET`/`HEAD ?partNumber` v41); never edit an applied migration,
+  completed-object part layout for `GET`/`HEAD ?partNumber` v41; BLAKE3 baseline v42; clustered
+  object_versions v44 and slim current index v45; per-shard `user_quotas` projection,
+  `import_jobs.run_token` claim fence, and `multipart_uploads (bucket_name,status,key,id)` index
+  v46); never edit an applied migration,
   never reorder — add a new one.
 - `model.rs` — SQL row ↔ domain-type conversions; complex fields (compression, ACL, checksums,
   user-metadata) are JSON columns. `engine_err` maps constraint violations → `MetaError::Conflict`.
@@ -54,8 +57,10 @@ metadata commit is **the single linearization point of control-plane and multipa
   is `Some(0)`, so an unguarded empty delimiter would collapse every key into one common prefix and
   return zero objects — the bug that made warp/minio-go's recursive list (always `delimiter=`) fail.
   Normalise it at the S3 handler too; keep both backends' scans identical (async `contract.rs`).
-- `cache.rs` — `CachedMetadataStore`, a decorator that memoises exactly three auth-path reads
-  (`get_bucket`, `get_bucket_config`, `get_account_public_access_block`; F-10). Sharded, byte-budgeted,
+- `cache.rs` — `CachedMetadataStore`, a decorator that memoises the auth-path reads
+  (`get_bucket`, `get_bucket_config`, `get_account_public_access_block`) plus bucket/user quota
+  presence (`get_bucket_quota`, `get_user_quota`) used by the ordinary-write overlay decision
+  (F-10). Sharded, byte-budgeted,
   caches negatives; `submit` invalidates affected entries (when unsure, the whole bucket).
 - `shard.rs` — `ShardedMetadataStore`: bucket-partitioned routing (`CAIRN_META_SHARDS`, default `1`
   = byte-for-byte pass-through). Account-global tables (users, activity, metrics, shares) live on

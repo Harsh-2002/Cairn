@@ -45,10 +45,12 @@ failing an otherwise-successful object copy (the body GET already succeeded). v1
 silently.
 
 ## Notes
-- **Error taxonomy drives retry policy**, exactly like replication: `Retryable` backs off and burns
-  an attempt (terminal after the budget); `Unavailable` (source down: transport error, 5xx, 429)
-  reschedules without burning attempts, so an outage auto-resumes; `Terminal` (4xx, missing object)
-  fails that object immediately — the job continues past it, never aborts the batch.
+- **Error taxonomy drives retry policy**, exactly like replication: `Retryable` (including the
+  whole-object timeout) backs off and burns an attempt; exhaustion marks the bucket `Failed` at the
+  prior page cursor with `objects_failed`/`last_error` so an explicit resume recovers it rather than
+  silently completing. `Unavailable` (source down: transport error, 5xx, 429) reschedules without
+  burning attempts, so an outage auto-resumes. `Terminal` (4xx, missing object) is recorded in
+  `objects_failed` and skipped — the job continues past it and the cursor advances.
 - **Progress is throttled, not per-object.** `ProgressSink::report` is called once per page (not
   once per object), avoiding a write-amplification trap on a bucket with millions of small objects.
   Returning `false` requests cooperative cancellation, honored at the next page boundary.

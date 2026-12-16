@@ -1066,6 +1066,8 @@ pub struct ImportBucketProgressWire {
     pub state: String,
     /// Objects copied.
     pub objects_done: u64,
+    /// Objects recorded failed (terminal or past the retry budget).
+    pub objects_failed: u64,
     /// Objects seen.
     pub objects_total: u64,
     /// Bytes copied.
@@ -1199,6 +1201,7 @@ impl From<&cairn_types::meta::ImportJob> for ImportJobDetail {
                     dest_bucket: b.dest_bucket.clone(),
                     state: import_state_str(b.state).to_owned(),
                     objects_done: b.objects_done,
+                    objects_failed: b.objects_failed,
                     objects_total: b.objects_total,
                     bytes_done: b.bytes_done,
                     bytes_total: b.bytes_total,

@@ -18,10 +18,10 @@
 //! Reads that span buckets (`list_buckets`, `aggregate_counts`, `bucket_counts`, the global tag
 //! browser, the stale-session sweep, the replication peeks) fan out to every shard and merge.
 //! Claiming replication work draws from each shard up to the limit. Replication marks are
-//! idempotent, so they fan out to every shard and only the owning shard's row changes. User quota,
-//! whose total spans buckets on different shards, is necessarily **eventually-consistent** under
-//! sharding (it cannot be enforced inside one shard's write transaction) — a documented relaxation
-//! versus the single-shard store's exact enforcement.
+//! idempotent, so they fan out to every shard and only the owning shard's row changes. A user's
+//! byte quota is projected to every shard on update and at startup, so each bucket shard enforces
+//! its own buckets' bytes against that projection inside its write transaction; the cross-shard
+//! total remains a documented per-shard relaxation versus the single-shard store's exact total.
 
 use crate::SqliteMetadataStore;
 use async_trait::async_trait;
@@ -154,6 +154,26 @@ impl ShardedMetadataStore {
     /// The shard owning a multipart `upload_id` (decoded from its shard prefix).
     fn for_upload(&self, upload: &str) -> &Arc<dyn MetadataStore> {
         &self.shards[decode_upload_shard(upload, self.n())]
+    }
+
+    /// Project every existing user quota from the global shard onto all shards. Run at startup so
+    /// quotas set before sharding was upgraded (or before a shard existed) are enforced there too.
+    ///
+    /// # Errors
+    /// Returns the first metadata read/write failure.
+    pub async fn sync_user_quotas(&self) -> Result<(), MetaError> {
+        if self.n() <= 1 {
+            return Ok(());
+        }
+        for user in self.global().list_users().await? {
+            let quota = self.global().get_user_quota(&user.id).await?;
+            self.submit(Mutation::SetUserQuota {
+                user_id: user.id,
+                quota_bytes: quota,
+            })
+            .await?;
+        }
+        Ok(())
     }
     async fn submit_baseline(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
         use cairn_types::storage_baseline::StorageBaselineTransition as Transition;
@@ -533,6 +553,7 @@ impl MetadataStore for ShardedMetadataStore {
                 operation,
                 index_spool,
                 activity,
+                webhooks,
             } if activity.is_some() && self.shards.len() > 1 => {
                 let bucket = plan.bucket.clone();
                 let activity = activity.expect("guarded by is_some");
@@ -543,6 +564,7 @@ impl MetadataStore for ShardedMetadataStore {
                         operation,
                         index_spool,
                         activity: None,
+                        webhooks,
                     })
                     .await?;
                 if matches!(
@@ -568,6 +590,7 @@ impl MetadataStore for ShardedMetadataStore {
                 operation,
                 index_spool,
                 activity,
+                webhooks,
                 relaxed,
             } if activity.is_some() && self.shards.len() > 1 => {
                 let bucket = plan.bucket.clone();
@@ -579,6 +602,7 @@ impl MetadataStore for ShardedMetadataStore {
                         operation,
                         index_spool,
                         activity: None,
+                        webhooks,
                         relaxed,
                     })
                     .await?;
@@ -598,6 +622,7 @@ impl MetadataStore for ShardedMetadataStore {
             Mutation::DeleteWithActivity {
                 operation,
                 activity,
+                webhooks,
             } => {
                 let bucket = mutation_bucket(&operation).ok_or_else(|| {
                     MetaError::Engine(
@@ -610,6 +635,7 @@ impl MetadataStore for ShardedMetadataStore {
                         .submit(Mutation::DeleteWithActivity {
                             operation,
                             activity,
+                            webhooks,
                         })
                         .await;
                 }
@@ -624,6 +650,11 @@ impl MetadataStore for ShardedMetadataStore {
                         .global()
                         .submit(Mutation::RecordActivity(activity))
                         .await;
+                    if !webhooks.is_empty() {
+                        let _ = shard
+                            .submit(Mutation::EnqueueWebhooks(webhooks))
+                            .await;
+                    }
                 }
                 Ok(outcome)
             }
@@ -636,6 +667,7 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::CreateBucket(_)
             | Mutation::CreateObjectLockBucket(_)
             | Mutation::SetBucketConfig { .. }
+            | Mutation::SetBucketConfigCas { .. }
             | Mutation::UpdateObjectLockConfiguration { .. }
             | Mutation::SetVersioning { .. }
             | Mutation::SetOwnership { .. }
@@ -864,14 +896,33 @@ impl MetadataStore for ShardedMetadataStore {
                 self.global().submit(mutation).await
             }
 
+            // Per-user quota is authoritative on shard 0 but every bucket shard needs the quota
+            // projection to enforce it inside its own commit savepoint (STO-15).
+            Mutation::SetUserQuota { .. } => {
+                let outcome = self.global().submit(mutation.clone()).await?;
+                for shard in self.shards.iter().skip(1) {
+                    shard.submit(mutation.clone()).await?;
+                }
+                Ok(outcome)
+            }
+            // Deleting a user must also clear its quota projection on every shard; the global
+            // apply removes the authoritative row/sessions (the other shards have none).
+            Mutation::DeleteUser(_) => {
+                let outcome = self.global().submit(mutation.clone()).await?;
+                for shard in self.shards.iter().skip(1) {
+                    shard.submit(mutation.clone()).await?;
+                }
+                Ok(outcome)
+            }
+
             // --- account-global mutations: shard 0 ---
             Mutation::SetUserPolicy { .. }
-            | Mutation::SetUserQuota { .. }
             | Mutation::SetAccountPublicAccessBlock(_)
             | Mutation::CreateUser(_)
             | Mutation::UpdateUser(_)
+            | Mutation::PatchUser { .. }
+            | Mutation::RotateUserCredentials { .. }
             | Mutation::DeactivateUser(_)
-            | Mutation::DeleteUser(_)
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
             | Mutation::DeleteSessionCredential { .. }
@@ -1450,7 +1501,9 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         Mutation::CreateBucket(b) => b.name.as_str(),
         Mutation::CreateObjectLockBucket(b) => b.name.as_str(),
         Mutation::DeleteBucket(name) => name.as_str(),
-        Mutation::SetBucketConfig { bucket, .. } => bucket.as_str(),
+        Mutation::SetBucketConfig { bucket, .. } | Mutation::SetBucketConfigCas { bucket, .. } => {
+            bucket.as_str()
+        }
         Mutation::UpdateObjectLockConfiguration { bucket, .. } => bucket.as_str(),
         Mutation::SetVersioning { bucket, .. } => bucket.as_str(),
         Mutation::SetOwnership { bucket, .. } => bucket.as_str(),
@@ -1488,6 +1541,8 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         | Mutation::SetAccountPublicAccessBlock(_)
         | Mutation::CreateUser(_)
         | Mutation::UpdateUser(_)
+        | Mutation::PatchUser { .. }
+        | Mutation::RotateUserCredentials { .. }
         | Mutation::DeactivateUser(_)
         | Mutation::DeleteUser(_)
         | Mutation::CreateSessionCredential(_)

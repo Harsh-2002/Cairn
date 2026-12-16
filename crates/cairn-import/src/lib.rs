@@ -230,6 +230,8 @@ pub struct BucketPlan {
     pub cursor: Option<String>,
     /// Objects already copied in a prior run (for cumulative progress).
     pub objects_done: u64,
+    /// Objects already recorded failed in a prior run.
+    pub objects_failed: u64,
     /// Bytes already copied in a prior run.
     pub bytes_done: u64,
 }
@@ -305,7 +307,25 @@ struct PageTally {
     objects_done: u64,
     bytes_done: u64,
     objects_failed: u64,
+    /// Failures that exhausted the Retryable attempt budget (the page is retryable on resume).
+    retryable_failures: u64,
     last_error: Option<String>,
+    retry_error: Option<String>,
+}
+
+/// Why one object copy failed. Terminal failures are skipped and the page may advance; an
+/// exhausted Retryable budget leaves the bucket failed at the same cursor for an explicit resume.
+enum CopyFailure {
+    Terminal(String),
+    RetryExhausted(String),
+}
+
+impl CopyFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Terminal(message) | Self::RetryExhausted(message) => message,
+        }
+    }
 }
 
 impl ImportEngine {
@@ -348,7 +368,8 @@ impl ImportEngine {
                     source_bucket: p.source_bucket.clone(),
                     dest_bucket: p.dest_bucket.clone(),
                     objects_done: p.objects_done,
-                    objects_total: p.objects_done,
+                    objects_failed: p.objects_failed,
+                    objects_total: p.objects_done + p.objects_failed,
                     bytes_done: p.bytes_done,
                     bytes_total: p.bytes_done,
                     cursor: p.cursor.clone(),
@@ -385,6 +406,7 @@ impl ImportEngine {
         };
         for b in snap.iter() {
             report.objects_copied += b.objects_done;
+            report.objects_failed += b.objects_failed;
             report.bytes_copied += b.bytes_done;
         }
         report
@@ -460,22 +482,39 @@ impl ImportEngine {
                             acc.objects_done += 1;
                             acc.bytes_done += bytes;
                         }
-                        Err(e) => {
+                        Err(failure) => {
                             acc.objects_failed += 1;
-                            acc.last_error = Some(e);
+                            let message = failure.message().to_owned();
+                            acc.last_error = Some(message.clone());
+                            if matches!(failure, CopyFailure::RetryExhausted(_)) {
+                                acc.retryable_failures += 1;
+                                acc.retry_error = Some(message);
+                            }
                         }
                     }
                     acc
                 })
                 .await;
 
-            cursor = page.next_cursor.clone();
+            let retry_exhausted = tally.retryable_failures > 0;
+            if !retry_exhausted {
+                cursor = page.next_cursor.clone();
+            }
             self.advance_bucket(shared, idx, &tally, page_bytes_total, cursor.clone());
+            if retry_exhausted {
+                // A retry-budget failure must never advance past the failed object as if the
+                // page succeeded; leave the bucket Failed at the previous cursor so an explicit
+                // resume replays the page (already-copied objects are idempotent overwrites).
+                self.set_bucket_state(shared, idx, ImportState::Failed);
+            }
 
             // Persist the checkpoint; a `false` return is a cancellation request.
             if !self.report(progress, shared).await {
                 cancelled.store(true, Ordering::SeqCst);
                 self.set_bucket_state(shared, idx, ImportState::Cancelled);
+                break;
+            }
+            if retry_exhausted {
                 break;
             }
 
@@ -497,17 +536,22 @@ impl ImportEngine {
         dest_bucket: &str,
         obj: &RemoteObject,
         global: &Arc<Semaphore>,
-    ) -> Result<u64, String> {
-        let mut attempt = 0u32;
+    ) -> Result<u64, CopyFailure> {
+        // `Unavailable` (source down: transport error / 5xx / 429) reschedules with capped
+        // backoff without consuming the retryable attempt budget, so an outage auto-resumes
+        // instead of silently skipping objects. `Retryable` burns the bounded budget; exhaustion
+        // fails the bucket at the same cursor for an explicit resume. `Terminal` (4xx, missing
+        // object, malformed response) fails that object immediately and is skipped.
+        let mut retry_attempts = 0u32;
+        let mut unavailable_round = 0u32;
         loop {
-            attempt += 1;
             // Acquire for one attempt only. The owned work future is bounded below, and dropping it
             // on timeout drops the RAII permit before any retry backoff. A slow source therefore
             // cannot pin the global budget while sleeping or after cancellation (CAIRN-AUD-019).
             let permit = global
                 .acquire()
                 .await
-                .map_err(|_| "global import semaphore closed".to_owned())?;
+                .map_err(|_| CopyFailure::Terminal("global import semaphore closed".to_owned()))?;
             let attempt_work = async {
                 let mut src = source.get_object(src_bucket, &obj.key).await?;
                 strip_reserved_replica_metadata(&mut src.user_metadata);
@@ -518,7 +562,7 @@ impl ImportEngine {
             let res = match tokio::time::timeout(self.opts.whole_object_timeout, attempt_work).await
             {
                 Ok(result) => result,
-                Err(_) => Err(ImportError::Unavailable(format!(
+                Err(_) => Err(ImportError::Retryable(format!(
                     "object copy timed out after {}s",
                     self.opts.whole_object_timeout.as_secs()
                 ))),
@@ -526,13 +570,23 @@ impl ImportEngine {
             drop(permit);
             match res {
                 Ok(bytes) => return Ok(bytes),
-                Err(ImportError::Terminal(e)) => return Err(e),
-                Err(e) => {
-                    if attempt >= self.opts.max_attempts {
-                        return Err(e.to_string());
+                Err(ImportError::Terminal(e)) => return Err(CopyFailure::Terminal(e)),
+                Err(ImportError::Retryable(e)) => {
+                    retry_attempts += 1;
+                    if retry_attempts >= self.opts.max_attempts {
+                        return Err(CopyFailure::RetryExhausted(e));
                     }
                     tokio::time::sleep(next_backoff(
-                        attempt,
+                        retry_attempts,
+                        self.opts.base_backoff_secs,
+                        self.opts.max_backoff_secs,
+                    ))
+                    .await;
+                }
+                Err(ImportError::Unavailable(_)) => {
+                    unavailable_round = unavailable_round.saturating_add(1);
+                    tokio::time::sleep(next_backoff(
+                        unavailable_round,
                         self.opts.base_backoff_secs,
                         self.opts.max_backoff_secs,
                     ))
@@ -542,24 +596,35 @@ impl ImportEngine {
         }
     }
 
-    /// Retry a listing op on transient/unavailable errors up to the attempt budget.
+    /// Retry a listing op: `Unavailable` reschedules without burning the bounded budget;
+    /// `Retryable` exhausts it; `Terminal` returns immediately.
     async fn with_retry<T, F, Fut>(&self, mut op: F) -> Result<T, ImportError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ImportError>>,
     {
-        let mut attempt = 0u32;
+        let mut retry_attempts = 0u32;
+        let mut unavailable_round = 0u32;
         loop {
-            attempt += 1;
             match op().await {
                 Ok(v) => return Ok(v),
                 Err(ImportError::Terminal(e)) => return Err(ImportError::Terminal(e)),
-                Err(e) => {
-                    if attempt >= self.opts.max_attempts {
-                        return Err(e);
+                Err(ImportError::Retryable(e)) => {
+                    retry_attempts += 1;
+                    if retry_attempts >= self.opts.max_attempts {
+                        return Err(ImportError::Retryable(e));
                     }
                     tokio::time::sleep(next_backoff(
-                        attempt,
+                        retry_attempts,
+                        self.opts.base_backoff_secs,
+                        self.opts.max_backoff_secs,
+                    ))
+                    .await;
+                }
+                Err(ImportError::Unavailable(_)) => {
+                    unavailable_round = unavailable_round.saturating_add(1);
+                    tokio::time::sleep(next_backoff(
+                        unavailable_round,
                         self.opts.base_backoff_secs,
                         self.opts.max_backoff_secs,
                     ))
@@ -602,6 +667,7 @@ impl ImportEngine {
     ) {
         if let Some(b) = shared.lock().unwrap().get_mut(idx) {
             b.objects_done += tally.objects_done;
+            b.objects_failed += tally.objects_failed;
             b.bytes_done += tally.bytes_done;
             // objects_total/bytes_total track everything SEEN so far (a running best-effort total).
             b.objects_total += tally.objects_done + tally.objects_failed;
@@ -609,6 +675,9 @@ impl ImportEngine {
             b.cursor = cursor;
             if tally.last_error.is_some() {
                 b.last_error = tally.last_error.clone();
+            }
+            if let Some(error) = &tally.retry_error {
+                b.last_error = Some(error.clone());
             }
         }
     }

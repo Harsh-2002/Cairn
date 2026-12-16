@@ -40,6 +40,14 @@ waits two seconds after SIGTERM before falling back to SIGKILL with a second two
 - **The web console is a pure presentation layer** over the control plane (ARCH 23) — it holds no privileged
   logic. Every server call goes through the `api` object in `lib/api.ts` (or `lib/s3.ts` for object
   bytes); **never** hand-roll a `fetch` to `/api/v1` in a view.
+- **Unrecognized policy keys are preserved, never normalized away.** `policyToPreset` only recognizes
+  the strict preset `{Version, Statement:[{Effect, Action, Resource}]}` shape; a seeded policy with
+  `Condition`, `Sid`, or any extra document/statement key stays custom and the mount emission returns
+  the parsed seed verbatim (no silent widening on Save).
+- **Route-scoped views reset on target change.** `BucketBrowser`, `MultipartUploads`, and `UserDetail`
+  wrap a route-parameter-keyed page component so dialogs, selections, upload progress, and stale
+  listing refreshes cannot leak across buckets/users; pending confirmations also capture their target
+  bucket/id and in-flight upload completions are ignored after unmount.
 - **Persistent-share links are one-time output.** `share-dialog.tsx` may show/copy the URL returned
   by mint, but list/manage views receive only a stable non-secret share id and must never
   reconstruct `/share/{token}` or offer an existing-link copy action.

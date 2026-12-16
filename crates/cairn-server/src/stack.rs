@@ -442,8 +442,12 @@ async fn open_meta(cfg: &Config) -> Result<OpenedMeta, String> {
                 oracles.push(oracle);
                 handles.push(store);
             }
-            let meta: Arc<dyn MetadataStore> =
-                Arc::new(cairn_meta::ShardedMetadataStore::new(metas));
+            let router = cairn_meta::ShardedMetadataStore::new(metas);
+            router
+                .sync_user_quotas()
+                .await
+                .map_err(|e| format!("sync sharded user quotas: {e}"))?;
+            let meta: Arc<dyn MetadataStore> = Arc::new(router);
             let oracle: Box<dyn ReconcileOracle + Send + Sync> =
                 Box::new(cairn_meta::ShardedReconcileOracle::new(oracles));
             Ok((meta, oracle, handles))

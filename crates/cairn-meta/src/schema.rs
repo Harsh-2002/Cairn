@@ -1108,6 +1108,31 @@ CREATE INDEX idx_object_versions_current ON object_versions (bucket_name, key)
     WHERE is_latest = 1;
 "#,
     },
+    Migration {
+        version: 46,
+        name: "sharded quota projection, import run fencing, multipart listing index",
+        sql: r#"
+-- Sharded per-user quota projection: every shard gets a replica of each user's byte quota so a
+-- bucket write on a nonzero shard can enforce its owner's quota inside its own commit savepoint
+-- (shard 0's authoritative users row is copied to all shards by SetUserQuota fan-out; this
+-- backfills existing quotas on the global shard).
+CREATE TABLE user_quotas (
+    user_id     TEXT PRIMARY KEY,
+    quota_bytes INTEGER NOT NULL
+);
+INSERT INTO user_quotas (user_id, quota_bytes)
+SELECT id, quota_bytes FROM users WHERE quota_bytes IS NOT NULL;
+
+-- Import completion claims carry an opaque per-run token so cancel/resume/complete/reclaim
+-- transitions and progress renewals are fenced and conditional.
+ALTER TABLE import_jobs ADD COLUMN run_token TEXT;
+
+-- Multipart listings and emptiness probes are bucket-scoped and ordered by (key, id); without
+-- this index they scan the whole global upload table and sort active sessions across buckets.
+CREATE INDEX idx_multipart_bucket_status_key_id
+    ON multipart_uploads (bucket_name, status, key, id);
+"#,
+    },
 ];
 
 /// Highest schema version understood by this build.
@@ -2223,6 +2248,8 @@ mod tests {
                  -- Minimal v24-era tables needed by later append-only migrations. This fixture is
                  -- intentionally sparse because the test targets share sanitation, but every
                  -- migration after v25 must still be able to advance it to the current schema.
+                 CREATE TABLE users (id TEXT PRIMARY KEY, quota_bytes INTEGER);
+                 CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
                  CREATE TABLE multipart_uploads (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,
@@ -2731,5 +2758,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(digest, None);
+    }
+
+    #[test]
+    fn v46_multipart_listing_uses_bucket_status_key_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM multipart_uploads
+                 WHERE bucket_name='b' AND status='active' AND key>=''
+                 ORDER BY key, id LIMIT 10",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("idx_multipart_bucket_status_key_id"),
+            "bucket multipart listing must use the bucket index: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "the (key,id) index order must avoid a bucket-wide sort: {plan}"
+        );
+        let run_token: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('import_jobs') WHERE name='run_token'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(run_token, 1);
+        let quota_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='user_quotas'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quota_table, 1);
     }
 }

@@ -2828,6 +2828,7 @@ mod tests {
                         }),
                         index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                         activity: None,
+                        webhooks: Vec::new(),
                     })
                     .await
                     .unwrap(),

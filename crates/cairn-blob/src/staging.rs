@@ -29,7 +29,14 @@ pub(crate) enum Staging {
     Tokio {
         writer: BufWriter<OwnedFile>,
         staging: AnchoredPath,
+        /// Declared ceiling used by finalization to trim any remaining preallocation past EOF.
         release_len: Option<u64>,
+        /// Clamped declared length eligible for incremental placement hints, and how much has
+        /// actually been placed. The header is untrusted, so no blocks are reserved before bytes
+        /// arrive and the reservation only tracks actual bytes (PR-02).
+        prealloc_target: Option<u64>,
+        prealloc_reserved: u64,
+        written: u64,
     },
     #[cfg(feature = "io-uring")]
     Uring(crate::uring::UringStaging),
@@ -50,15 +57,14 @@ impl Staging {
                 ));
             }
         }
-        let release_len = prealloc.filter(|&n| n >= crate::raw_io::HINT_THRESHOLD);
+        let hint_len = prealloc.filter(|&n| n >= crate::raw_io::HINT_THRESHOLD);
+        // Finalization must still trim any reservation; an absent/small hint needs no trim.
+        let release_len = hint_len;
         let path = staging.clone();
         let operation = lease.try_child()?;
         let owner = tokio::task::spawn_blocking(move || {
             let _operation = operation;
             let file = path.create_new().map_err(io_err)?;
-            if let Some(len) = release_len {
-                crate::raw_io::preallocate_sequential(&file, len);
-            }
             Ok::<_, BlobError>(FileOwner::new(file, lease))
         })
         .await
@@ -67,12 +73,51 @@ impl Staging {
             writer: BufWriter::with_capacity(STAGING_WRITE_BUF, OwnedFile::new(owner)),
             staging,
             release_len,
+            prealloc_target: hint_len,
+            prealloc_reserved: 0,
+            written: 0,
         })
     }
 
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), BlobError> {
         match self {
-            Self::Tokio { writer, .. } => writer.write_all(bytes).await.map_err(io_err),
+            Self::Tokio {
+                writer,
+                prealloc_target,
+                prealloc_reserved,
+                written,
+                ..
+            } => {
+                writer.write_all(bytes).await.map_err(io_err)?;
+                *written = written.saturating_add(bytes.len() as u64);
+                // Reserve blocks incrementally, bounded by twice the bytes actually written and
+                // never before the hint threshold. A header-only slow PUT therefore holds no
+                // preallocated blocks, and a legitimate large write still gets contiguous
+                // placement ahead of its stream instead of waiting for post-ENOSPC growth.
+                if let Some(target) = *prealloc_target
+                    && *written >= crate::raw_io::HINT_THRESHOLD
+                {
+                    let want = written
+                        .saturating_mul(2)
+                        .max(crate::raw_io::HINT_THRESHOLD)
+                        .min(target);
+                    if want > *prealloc_reserved {
+                        let extension = want;
+                        // Best-effort placement hint: a filesystem that rejects fallocate must
+                        // never fail the write; actual writes still surface ENOSPC.
+                        let _ = writer
+                            .get_ref()
+                            .owner
+                            .run(move |file| {
+                                crate::raw_io::preallocate_sequential(file, extension);
+                                Ok(())
+                            })
+                            .await;
+                        *prealloc_reserved = want;
+                    }
+                }
+                Ok(())
+            }
             #[cfg(feature = "io-uring")]
             Self::Uring(writer) => writer.write_all(bytes).await,
         }
@@ -151,6 +196,7 @@ impl Staging {
                 mut writer,
                 staging,
                 release_len,
+                ..
             } => {
                 {
                     let flush_timer = timing
@@ -330,6 +376,9 @@ mod tests {
                 ))),
                 staging: AnchoredPath::fixture(&path),
                 release_len: Some(8 * 1024 * 1024),
+                prealloc_target: Some(8 * 1024 * 1024),
+                prealloc_reserved: 0,
+                written: 0,
             };
             let timing = Arc::new(ObjectWriteTimings::default());
             let result = if rename {
@@ -551,5 +600,61 @@ mod tests {
                 "late creation stays covered by the retained journal intent"
             );
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn huge_declared_prealloc_hint_holds_no_blocks_before_bytes_and_writes_succeed() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged");
+        let mut staging = Staging::create(
+            AnchoredPath::fixture(&path),
+            false,
+            Some(5 * 1024 * 1024 * 1024 * 1024), // 5 TiB client-declared length
+            crate::owned_file::test_lease(),
+        )
+        .await
+        .unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), 0);
+        assert_eq!(
+            before.blocks(),
+            0,
+            "an untrusted header-only length must not reserve blocks before bytes arrive"
+        );
+
+        // A tiny legitimate body succeeds and leaves a tiny allocation, not a 5 TiB reservation.
+        staging.write_all(b"small legitimate body").await.unwrap();
+        staging.fsync_in_place().await.unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), b"small legitimate body".len() as u64);
+        assert!(
+            after.blocks() * 512 < 1024 * 1024,
+            "finalized small staging file must not retain a huge preallocation"
+        );
+
+        // A genuine larger stream still receives incremental placement hints ahead of its bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        let mut staging = Staging::create(
+            AnchoredPath::fixture(&path),
+            false,
+            Some(64 * 1024 * 1024),
+            crate::owned_file::test_lease(),
+        )
+        .await
+        .unwrap();
+        let chunk = vec![7u8; 1024 * 1024];
+        for _ in 0..2 {
+            staging.write_all(&chunk).await.unwrap();
+        }
+        let progress = std::fs::metadata(&path).unwrap();
+        assert!(
+            progress.blocks() * 512 < 16 * 1024 * 1024,
+            "incremental preallocation must stay bounded near written bytes"
+        );
+        staging.fsync_in_place().await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2 * 1024 * 1024);
     }
 }

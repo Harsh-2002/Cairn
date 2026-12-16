@@ -113,16 +113,24 @@ resumes automatically from its cursors.
 
 ## 4. Failure handling
 
-- A per-object failure (a transient source error past the retry budget, or a permanent 4xx) is
-  **recorded and skipped** — one poison object never fails the whole job. Re-running (resume) retries
-  from the cursor; a duplicate PUT of an already-copied object simply overwrites identical bytes.
-- A whole-bucket failure (the source bucket is unreachable, or the destination cannot be created)
-  marks that bucket failed with the error in the detail; other buckets still complete.
-- A connection, response-head, body-idle, or whole-object timeout is retryable under the job's
-  attempt policy. Its in-flight permit is released before backoff, so another queued object or job
+- An `Unavailable` source error (transport failure, 5xx, 429) reschedules with capped exponential
+  backoff **without consuming the retry budget**, so a source outage auto-resumes instead of silently
+  skipping objects. Its in-flight permit is released before backoff, so another queued object or job
   can progress while the failed attempt waits.
-- Keys the destination cannot represent (an S3-illegal key the source allowed) are recorded as
-  terminal for that object and skipped.
+- A `Retryable` failure (including a whole-object timeout) backs off and consumes the bounded attempt
+  budget. Exhausting it marks the bucket `failed`, leaves its cursor at the start of the page (already
+  copied objects are idempotent overwrites), and surfaces the error; an explicit **Resume** replays
+  that page and recovers the failed object. A job with any failed bucket finishes `failed`, not
+  `completed`.
+- A `Terminal` failure (a permanent 4xx, a missing object, or a destination-illegal key) is
+  **recorded and skipped** — one poison object never blocks the cursor or aborts the batch; the
+  bucket detail carries `objects_failed` and the most recent error.
+- A whole-bucket failure (for example the destination cannot be created) marks that bucket failed
+  with the error in the detail; other buckets still run, while the job's terminal state is `failed`.
+- Every object failure increments the per-bucket `objects_failed` count persisted in the job detail.
+  Progress and terminal state updates carry the job's current run token, and cancel/resume/claim
+  transitions are conditional, so a cancelled job cannot be overwritten by a stale worker's
+  completion and resuming a running job is rejected.
 - On startup and each persistent import heartbeat, finished job rows older than
   `CAIRN_IMPORT_RETENTION_SECS` (default 7 days) are pruned in bounded batches. Pending/running work
   is never eligible, and a large upgrade backlog drains over later heartbeats without one
@@ -141,3 +149,8 @@ requests. The one-time backfill scans metadata, so startup upgrade time depends 
 it does not read object payloads. Subsequent overview counts read maintained per-bucket totals. The
 migration is append-only and transactional; a failed upgrade must be corrected and retried before
 serving. There is no down migration. Object/version and byte-count API meanings are unchanged.
+
+Schema v46 adds the per-shard `user_quotas` projection (backfilled from the global users row and
+synchronized at startup), the `import_jobs.run_token` fencing column, and the bucket-oriented
+`multipart_uploads (bucket_name, status, key, id)` index. Migrations remain append-only; startup
+sync projects existing user quotas to every shard so nonzero-shard bucket writes enforce them.

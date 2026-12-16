@@ -19,6 +19,7 @@ use cairn_types::object::{
     ObjectRetention, ObjectVersionRow,
 };
 use cairn_types::time::Timestamp;
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
@@ -76,6 +77,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             operation,
             index_spool,
             activity,
+            webhooks,
             relaxed,
         } => {
             plan.validate_object_publication(&operation)?;
@@ -103,6 +105,9 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 if let Some(entry) = activity {
                     insert_activity_best_effort(conn, &entry)?;
                 }
+                for entry in &webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
@@ -114,6 +119,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             operation,
             index_spool,
             activity,
+            webhooks,
         } => {
             plan.validate_publication(&operation)?;
             if !crate::storage::owns_publication(conn, &plan)? {
@@ -137,12 +143,16 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 if let Some(entry) = activity {
                     insert_activity_best_effort(conn, &entry)?;
                 }
+                for entry in &webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
         Mutation::DeleteWithActivity {
             operation,
             activity,
+            webhooks,
         } => {
             // The inner operation is restricted by construction so the audit outcome set below
             // cannot silently accept a non-delete that happens to have a similar result.
@@ -169,6 +179,9 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 // so it must fail the delete instead of acknowledging a transaction whose state is
                 // no longer trustworthy. Mirror `PublishStorageWrite`'s activity handling.
                 insert_activity_best_effort(conn, &activity)?;
+                for entry in &webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
@@ -774,6 +787,43 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::SetBucketConfigCas {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(aspect);
+            let current: Option<String> = conn
+                .prepare_cached("SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2")
+                .map_err(engine_err)?
+                .query_row(params![bucket.as_str(), aspect_s], |r| r.get(0))
+                .optional()
+                .map_err(engine_err)?;
+            let matches = match (&expected, &current) {
+                (None, None) => true,
+                (Some(expected), Some(current)) => expected.0 == *current,
+                _ => false,
+            };
+            if !matches {
+                return Err(MetaError::PreconditionFailed);
+            }
+            match doc {
+                Some(d) => conn.execute(
+                    "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                    params![bucket.as_str(), aspect_s, d.0],
+                ),
+                None => conn.execute(
+                    "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                    params![bucket.as_str(), aspect_s],
+                ),
+            }
+            .map_err(engine_err)?;
+            Ok(MutationOutcome::Ack)
+        }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
             default_retention,
@@ -926,6 +976,23 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 params![user_id.0.as_str(), quota_bytes.map(|q| q as i64)],
             )
             .map_err(engine_err)?;
+            // Every shard keeps a quota projection so a nonzero bucket shard can enforce the
+            // owner's limit inside its own commit savepoint (STO-15).
+            match quota_bytes {
+                Some(quota) => conn
+                    .execute(
+                        "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)
+                         ON CONFLICT(user_id) DO UPDATE SET quota_bytes=excluded.quota_bytes",
+                        params![user_id.0.as_str(), quota as i64],
+                    )
+                    .map_err(engine_err)?,
+                None => conn
+                    .execute(
+                        "DELETE FROM user_quotas WHERE user_id=?1",
+                        params![user_id.0.as_str()],
+                    )
+                    .map_err(engine_err)?,
+            };
             Ok(MutationOutcome::Ack)
         }
         Mutation::RetryFailedReplication { bucket, now } => {
@@ -1185,6 +1252,11 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateUser(rec) => {
+            conn.execute(
+                "DELETE FROM user_quotas WHERE user_id=?1",
+                params![rec.user.id.0.as_str()],
+            )
+            .map_err(engine_err)?;
             let c = model::user_record_columns(&rec);
             conn.execute(
                 "INSERT INTO users
@@ -1234,6 +1306,83 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::PatchUser {
+            user_id,
+            role,
+            is_active,
+            updated_at,
+            expected_updated_at,
+        } => {
+            let rows = match (role, is_active) {
+                (Some(role), Some(active)) => conn
+                    .execute(
+                        "UPDATE users SET role=?1, is_active=?2, updated_at=?3
+                         WHERE id=?4 AND updated_at=?5",
+                        params![
+                            model::role_str(role),
+                            i64::from(active),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (Some(role), None) => conn
+                    .execute(
+                        "UPDATE users SET role=?1, updated_at=?2
+                         WHERE id=?3 AND updated_at=?4",
+                        params![
+                            model::role_str(role),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (None, Some(active)) => conn
+                    .execute(
+                        "UPDATE users SET is_active=?1, updated_at=?2
+                         WHERE id=?3 AND updated_at=?4",
+                        params![
+                            i64::from(active),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (None, None) => return Err(MetaError::PreconditionFailed),
+            };
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RotateUserCredentials {
+            user_id,
+            secret_hash,
+            updated_at,
+            expected_updated_at,
+            expected_secret_hash,
+        } => {
+            let rows = conn
+                .execute(
+                    "UPDATE users SET secret_hash=?1, updated_at=?2
+                     WHERE id=?3 AND updated_at=?4 AND secret_hash=?5",
+                    params![
+                        secret_hash,
+                        updated_at.0,
+                        user_id.0,
+                        expected_updated_at.0,
+                        expected_secret_hash
+                    ],
+                )
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
         Mutation::DeleteUser(id) => {
             // Remove everything that lets the user act, in one commit: their session credentials and
             // the user row itself (which carries the identity policy column). The authenticator's
@@ -1251,6 +1400,8 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             )
             .map_err(engine_err)?;
             conn.execute("DELETE FROM users WHERE id=?1", params![id.0])
+                .map_err(engine_err)?;
+            conn.execute("DELETE FROM user_quotas WHERE user_id=?1", params![id.0])
                 .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
@@ -1324,6 +1475,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         }
         Mutation::UpdateImportJobProgress {
             id,
+            run_token,
             buckets,
             objects_done,
             objects_total,
@@ -1333,25 +1485,31 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             lease_until,
             updated_at,
         } => {
-            // Column-scoped UPDATE (never touches `state`), mirroring the `UpdateUser` posture.
-            conn.execute(
-                "UPDATE import_jobs SET
-                   buckets_json=?2, objects_done=?3, objects_total=?4, bytes_done=?5, bytes_total=?6,
-                   last_error=?7, lease_until=?8, updated_at=?9
-                 WHERE id=?1",
-                params![
-                    id,
-                    model::to_json(&buckets),
-                    objects_done as i64,
-                    objects_total as i64,
-                    bytes_done as i64,
-                    bytes_total as i64,
-                    last_error,
-                    lease_until.map(|t| t.0),
-                    updated_at.0,
-                ],
-            )
-            .map_err(engine_err)?;
+            // Column-scoped UPDATE fenced by the active run token; a stale worker cannot renew
+            // or overwrite a cancelled/resumed job.
+            let rows = conn
+                .execute(
+                    "UPDATE import_jobs SET
+                       buckets_json=?2, objects_done=?3, objects_total=?4, bytes_done=?5, bytes_total=?6,
+                       last_error=?7, lease_until=?8, updated_at=?9
+                     WHERE id=?1 AND state='running' AND run_token=?10",
+                    params![
+                        id,
+                        model::to_json(&buckets),
+                        objects_done as i64,
+                        objects_total as i64,
+                        bytes_done as i64,
+                        bytes_total as i64,
+                        last_error,
+                        lease_until.map(|t| t.0),
+                        updated_at.0,
+                        run_token,
+                    ],
+                )
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetImportJobState {
@@ -1360,19 +1518,45 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             last_error,
             lease_until,
             updated_at,
+            allowed_from,
+            expected_run_token,
+            new_run_token,
         } => {
-            conn.execute(
-                "UPDATE import_jobs SET state=?2, last_error=?3, lease_until=?4, updated_at=?5
-                 WHERE id=?1",
-                params![
-                    id,
-                    model::import_state_str(state),
-                    last_error,
-                    lease_until.map(|t| t.0),
-                    updated_at.0,
-                ],
-            )
-            .map_err(engine_err)?;
+            if allowed_from.is_empty() {
+                return Err(MetaError::PreconditionFailed);
+            }
+            let mut sql = String::from(
+                "UPDATE import_jobs SET state=?1, last_error=?2, lease_until=?3, updated_at=?4, \
+                 run_token=?5 WHERE id=?6 AND state IN (",
+            );
+            let mut values = vec![
+                Value::Text(model::import_state_str(state).to_owned()),
+                last_error.map_or(Value::Null, Value::Text),
+                lease_until.map_or(Value::Null, |t| Value::Integer(t.0)),
+                Value::Integer(updated_at.0),
+                new_run_token.map_or(Value::Null, Value::Text),
+                Value::Text(id),
+            ];
+            let mut next = values.len() + 1;
+            for (i, from) in allowed_from.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("?{next}"));
+                values.push(Value::Text(model::import_state_str(*from).to_owned()));
+                next += 1;
+            }
+            sql.push(')');
+            if let Some(expected) = expected_run_token {
+                sql.push_str(&format!(" AND run_token=?{next}"));
+                values.push(Value::Text(expected));
+            }
+            let rows = conn
+                .execute(&sql, rusqlite::params_from_iter(values))
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::PruneImportJobs { before_ms, limit } => {
@@ -2270,12 +2454,11 @@ fn enforce_bucket_quota(conn: &Connection, row: &ObjectVersionRow) -> R<()> {
 /// markers carry no logical bytes, so they never trip the quota.
 fn enforce_user_quota(conn: &Connection, row: &ObjectVersionRow) -> R<()> {
     let quota: Option<i64> = conn
-        .prepare_cached("SELECT quota_bytes FROM users WHERE id=?1")
+        .prepare_cached("SELECT quota_bytes FROM user_quotas WHERE user_id=?1")
         .map_err(engine_err)?
         .query_row(params![row.owner_id.0.as_str()], |r| r.get(0))
         .optional()
-        .map_err(engine_err)?
-        .flatten();
+        .map_err(engine_err)?;
     let Some(quota) = quota else {
         return Ok(());
     };
@@ -3441,6 +3624,13 @@ mod tests {
             params![id, quota],
         )
         .unwrap();
+        if let Some(quota) = quota {
+            conn.execute(
+                "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)",
+                params![id, quota],
+            )
+            .unwrap();
+        }
     }
 
     fn obj_row_owned(
