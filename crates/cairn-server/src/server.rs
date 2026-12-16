@@ -888,15 +888,21 @@ async fn handle(
 ) -> Result<Response<ResponseBody>, Infallible> {
     let request_id = next_request_id();
     let method = req.method().clone();
+    let method_label = method_label(&method);
     let path = req.uri().path().to_owned();
-    // Capture the raw query before `req` is consumed by the router: the request-metrics operation
-    // classifier needs it to distinguish e.g. `?uploads`/`?partNumber`/`?list-type` sub-resources.
-    let query = req.uri().query().unwrap_or("").to_owned();
+    // Capture the raw query before `req` is consumed by the router only when request metrics need
+    // it; otherwise avoid the per-request allocation (PERF-17).
+    let query = if state.request_metrics_enabled {
+        req.uri().query().unwrap_or("").to_owned()
+    } else {
+        String::new()
+    };
     // Approximate inbound payload size from the declared content-length (the body itself is streamed
     // and never fully buffered here, so the header is the cheapest available proxy).
     let req_bytes = content_length(req.headers());
     // Redact the share token from logs (see `redact_log_path`).
     let log_path = redact_log_path(&path);
+    let route = classify_route(role, &path);
     let span = tracing::info_span!(
         "request",
         request_id = %request_id,
@@ -911,20 +917,9 @@ async fn handle(
     // Load-shed and timeout are the two failures a person is most likely to meet under load, and
     // both answer before the request ever reaches the S3 adapter. Decide here, while the head is
     // still in hand, whether this caller is a browser navigating (ARCH 25.1.1); machine clients keep
-    // the exact plain-text body they have always received.
-    let shed_wants_html = {
-        let hdrs: Vec<(String, String)> = req
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    v.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect();
-        crate::error_page::wants_html_pairs(&method, &hdrs)
-    };
+    // the exact plain-text body they have always received. Negotiated directly on the HeaderMap so
+    // the hot path does not clone every request header (PERF-17).
+    let shed_wants_html = crate::error_page::wants_html_headers(&method, req.headers());
 
     let response = async move {
         // Infra endpoints use a small dedicated budget, independent of saturated S3 traffic but
@@ -974,25 +969,23 @@ async fn handle(
         // S3/management bodies so the produced-bytes and completion outcome are observable too.
         // Infrastructure responses keep their dedicated budget and are left untouched.
         if !infra {
-            let route_label = classify_route(role, &path);
             let (parts, body) = resp.into_parts();
-            resp = Response::from_parts(parts, measured_body(body, method.clone(), route_label));
+            resp = Response::from_parts(parts, measured_body(body, method_label, route));
         }
         let elapsed_dur = start.elapsed();
         let elapsed = elapsed_dur.as_secs_f64();
         // A low-cardinality `route` label (ARCH 26): the request is bucketed into a small fixed set
         // of route classes rather than the raw path, so the time series stay bounded.
-        let route = classify_route(role, &path);
         metrics::counter!(
             "cairn_requests_total",
-            "method" => method.to_string(),
-            "status" => status.as_u16().to_string(),
+            "method" => method_label,
+            "status" => status_label(status),
             "route" => route,
         )
         .increment(1);
         metrics::histogram!(
             "cairn_request_duration_seconds",
-            "method" => method.to_string(),
+            "method" => method_label,
             "route" => route,
         )
         .record(elapsed);
@@ -1036,7 +1029,7 @@ async fn handle(
                 // throughput/duration metrics above so the two views agree.
                 let latency_ms = elapsed_dur.as_millis() as u64;
                 state.stack.request_metrics.record(
-                    &op,
+                    op,
                     &bucket,
                     status.as_u16(),
                     latency_ms,
@@ -1081,7 +1074,7 @@ fn content_length(headers: &hyper::HeaderMap) -> u64 {
 /// a shorter-than-declared transfer is visible rather than silently counted as a full one.
 struct MeasuredBody {
     inner: ResponseBody,
-    method: Method,
+    method: &'static str,
     route: &'static str,
     started: Instant,
     bytes: u64,
@@ -1094,26 +1087,84 @@ impl MeasuredBody {
             return;
         }
         self.finished = true;
-        let method = self.method.to_string();
         metrics::counter!(
             "cairn_response_body_completed_total",
-            "method" => method.clone(),
+            "method" => self.method,
             "route" => self.route,
             "outcome" => outcome,
         )
         .increment(1);
         metrics::counter!(
             "cairn_response_body_bytes_total",
-            "method" => method.clone(),
+            "method" => self.method,
             "route" => self.route,
         )
         .increment(self.bytes);
         metrics::histogram!(
             "cairn_response_body_duration_seconds",
-            "method" => method,
+            "method" => self.method,
             "route" => self.route,
         )
         .record(self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// Low-cardinality method label (standard methods are static; unknown methods collapse to OTHER)
+/// so metrics never allocate per request (PERF-17).
+fn method_label(method: &Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "PUT" => "PUT",
+        "POST" => "POST",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        "PATCH" => "PATCH",
+        "TRACE" => "TRACE",
+        "CONNECT" => "CONNECT",
+        _ => "OTHER",
+    }
+}
+
+/// Low-cardinality status label, static for the status codes Cairn emits (PERF-17).
+fn status_label(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        100 => "100",
+        101 => "101",
+        200 => "200",
+        201 => "201",
+        202 => "202",
+        204 => "204",
+        206 => "206",
+        301 => "301",
+        302 => "302",
+        303 => "303",
+        304 => "304",
+        307 => "307",
+        308 => "308",
+        400 => "400",
+        401 => "401",
+        403 => "403",
+        404 => "404",
+        405 => "405",
+        408 => "408",
+        409 => "409",
+        410 => "410",
+        411 => "411",
+        412 => "412",
+        413 => "413",
+        414 => "414",
+        415 => "415",
+        416 => "416",
+        422 => "422",
+        429 => "429",
+        500 => "500",
+        501 => "501",
+        502 => "502",
+        503 => "503",
+        504 => "504",
+        507 => "507",
+        _ => "other",
     }
 }
 
@@ -1162,7 +1213,7 @@ impl hyper::body::Body for MeasuredBody {
     }
 }
 
-fn measured_body(inner: ResponseBody, method: Method, route: &'static str) -> ResponseBody {
+fn measured_body(inner: ResponseBody, method: &'static str, route: &'static str) -> ResponseBody {
     use http_body_util::BodyExt;
     MeasuredBody {
         inner,
@@ -1207,7 +1258,7 @@ mod measured_body_tests {
     fn counts_produced_bytes_and_marks_completion() {
         let mut body = MeasuredBody {
             inner: full_body(Bytes::from_static(b"hello world")),
-            method: Method::GET,
+            method: "GET",
             route: "object",
             started: Instant::now(),
             bytes: 0,
@@ -1224,7 +1275,7 @@ mod measured_body_tests {
     fn a_dropped_partial_body_is_not_reported_complete() {
         let mut body = MeasuredBody {
             inner: full_body(Bytes::from_static(b"hello world")),
-            method: Method::GET,
+            method: "GET",
             route: "object",
             started: Instant::now(),
             bytes: 0,
@@ -1283,10 +1334,10 @@ pub(crate) fn classify_operation(
     method: &Method,
     path: &str,
     query: &str,
-) -> Option<(String, String)> {
+) -> Option<(&'static str, String)> {
     match adapter::listener_route(role, method, path) {
         adapter::ListenerRoute::Management => {
-            return Some(("Management".to_owned(), String::new()));
+            return Some(("Management", String::new()));
         }
         adapter::ListenerRoute::S3 => {}
         _ => return None,
@@ -1363,7 +1414,7 @@ pub(crate) fn classify_operation(
             _ => "S3",
         }
     };
-    Some((op.to_owned(), bucket))
+    Some((op, bucket))
 }
 
 /// The bucket a request would delete, recognised on either listener so a bucket's in-process
@@ -2251,26 +2302,38 @@ mod delete_label_tests {
         // Management calls are still charted on the console listener.
         assert_eq!(
             classify_operation(ListenerRole::Console, &get, "/api/v1/buckets", ""),
-            Some(("Management".to_owned(), String::new()))
+            Some(("Management", String::new()))
         );
         // On the S3 data-plane listener the same path is a real path-style S3 op, unchanged.
         assert_eq!(
             classify_operation(ListenerRole::Api, &get, "/photos", ""),
-            Some(("ListObjects".to_owned(), "photos".to_owned()))
+            Some(("ListObjects", "photos".to_owned()))
         );
         assert_eq!(
             classify_operation(ListenerRole::Api, &get, "/favicon.svg", ""),
-            Some(("ListObjects".to_owned(), "favicon.svg".to_owned()))
+            Some(("ListObjects", "favicon.svg".to_owned()))
         );
         // Segment lookalikes remain S3 names on data; only the exact versioned namespace is blocked.
         assert_eq!(
             classify_operation(ListenerRole::Api, &get, "/api/v10", ""),
-            Some(("GetObject".to_owned(), "api".to_owned()))
+            Some(("GetObject", "api".to_owned()))
         );
         assert_eq!(
             classify_operation(ListenerRole::Api, &get, "/api/v1/buckets", ""),
-            Some(("Management".to_owned(), String::new()))
+            Some(("Management", String::new()))
         );
+    }
+
+    #[test]
+    fn metric_labels_are_static_and_low_cardinality() {
+        assert_eq!(method_label(&Method::GET), "GET");
+        assert_eq!(
+            method_label(&Method::from_bytes(b"PURGE").unwrap()),
+            "OTHER"
+        );
+        assert_eq!(status_label(StatusCode::OK), "200");
+        assert_eq!(status_label(StatusCode::NOT_FOUND), "404");
+        assert_eq!(status_label(StatusCode::from_u16(299).unwrap()), "other");
     }
 
     #[test]
