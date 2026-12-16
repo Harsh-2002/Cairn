@@ -102,10 +102,32 @@ case "${1:?CI task required}" in
     ;;
   codeql-bundle)
     set -euo pipefail
-    name=codeql-bundle-linux64.tar.zst
+    case "${2:?CodeQL language required}" in
+      actions)
+        name=codeql-bundle-actions-linux64.tar.zst
+        sha256=c6adcfa0f826514a1540ab4b04a0e0f9ce5a8a202f4de239469e89f1bc1a773e
+        ;;
+      javascript-typescript)
+        name=codeql-bundle-javascript-linux64.tar.zst
+        sha256=89ebdf1db6e4ef18e0e7a0112e04f085b5e01b75ac5341121ce75caab654b680
+        ;;
+      python)
+        name=codeql-bundle-python-linux64.tar.zst
+        sha256=b64de518545115d428d2acce0f500bf9e34e29f29f92c782863cce59e4f290e8
+        ;;
+      rust)
+        name=codeql-bundle-rust-linux64.tar.zst
+        sha256=dd26c2b3ac35582b6001b67a55165fc335f9678ca01634bf050688d3f4ed5ed9
+        ;;
+      *)
+        echo "Unknown CodeQL language: ${2}" >&2
+        exit 2
+        ;;
+    esac
     archive="${RUNNER_TEMP}/${name}"
-    gh release download codeql-bundle-v2.26.4 --repo github/codeql-action --pattern "$name" --dir "$RUNNER_TEMP" --clobber
-    printf '%s  %s\n' a9872c9075f85374a8d03546263c6dc01fde50a29baea9fc08dcc6b25cc2efd5 "$archive" | sha256sum -c -
+    gh release download codeql-bundle-v2.27.7 --repo github/codeql-action --pattern "$name" --dir "$RUNNER_TEMP" --clobber
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+    cp "$archive" "${RUNNER_TEMP}/codeql-bundle-linux64.tar.zst"
     ;;
   actionlint)
     # GitHub's unauthenticated release-asset CDN has been returning intermittent 504s; the

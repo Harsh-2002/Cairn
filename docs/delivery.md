@@ -162,7 +162,9 @@ bound to the release commit under Section 31.6. PR test binaries are never promo
 The console is linted, audited and built once per full validation, then its bundle is shared with
 Rust build jobs. The mock-backed browser regressions run as a separate required job in parallel with
 bundle creation. GNU doctests use the same explicit target as Nextest to reuse compiled dependencies.
-Assets are embedded in both debug and release binaries, so the shared
+Hashed Python requirements are cached across conformance jobs. Each CodeQL matrix job fetches only
+its checksum-pinned language bundle. Independent policy checks run in parallel and still gate the
+required result. Assets are embedded in both debug and release binaries, so the shared
 conformance binary runs without the build checkout or a runtime `web/dist` directory. Default
 conformance jobs share one server binary; distinct target,
 feature and coverage builds remain separate. Temporary binaries/bundles expire after one day and
