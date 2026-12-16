@@ -935,6 +935,12 @@ fn classify_status(code: u16, detail: &str) -> ReplicationError {
     }
 }
 
+/// Whether an object uses the multipart delivery path: an explicit source part layout always
+/// replays multipart (regardless of size), while layout-less objects above the single-PUT cap do.
+fn uses_multipart(object: &ReplicatedObject<'_>) -> bool {
+    object.size != 0 && (object.size > SINGLE_PUT_MAX_BYTES || object.multipart_parts.is_some())
+}
+
 impl HttpS3Sink {
     /// PUT a replicated object into the destination bucket resolved for `source_bucket`.
     async fn put_object_routed(
@@ -975,16 +981,18 @@ impl HttpS3Sink {
         let dest_bucket = self.dest_for(source_bucket).to_owned();
 
         // Account live buffers before opening either hash or upload pass. Admission never uses
-        // object size; a many-gigabyte source can transfer through a small bounded reader.
+        // object size; a many-gigabyte source can transfer through a small bounded reader. A
+        // layout-bearing multipart object takes the multipart path (and its 16 MiB completion XML
+        // allocation) even when its size is under SINGLE_PUT_MAX_BYTES, so it must reserve the
+        // same 32 MiB control allowance (RUN-09).
+        let multipart = uses_multipart(&object);
         let buffer_reservation = self
             .runtime
-            .reserve_buffer(object.source.buffer_bytes.saturating_add(
-                if object.size > SINGLE_PUT_MAX_BYTES {
-                    32 * 1024 * 1024
-                } else {
-                    0
-                },
-            ))
+            .reserve_buffer(object.source.buffer_bytes.saturating_add(if multipart {
+                32 * 1024 * 1024
+            } else {
+                0
+            }))
             .await?;
         let lease = ReadBufferLease::new(Arc::new(buffer_reservation));
 
@@ -1076,9 +1084,7 @@ impl HttpS3Sink {
             user_headers.push(("x-amz-tagging".to_owned(), tagging));
         }
 
-        if object.size == 0
-            || (object.size <= SINGLE_PUT_MAX_BYTES && object.multipart_parts.is_none())
-        {
+        if !multipart {
             let payload = signed_range(
                 &object.source,
                 cairn_types::blob::ByteRange {
