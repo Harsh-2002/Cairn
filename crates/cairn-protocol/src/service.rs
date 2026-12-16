@@ -23,9 +23,7 @@ use cairn_types::bucket::{
     Bucket, ConfigAspect, ConfigDoc, ObjectLockConfiguration, ObjectTtlConfig, VersioningState,
 };
 use cairn_types::error::Error;
-use cairn_types::id::{
-    BucketName, MultipartClaimToken, ObjectKey, StoragePath, UploadId, VersionId,
-};
+use cairn_types::id::{BucketName, MultipartClaimToken, ObjectKey, UploadId, VersionId};
 use cairn_types::meta::{
     ClaimOutcome, IfNoneMatch, InitialObjectState, ListPage, ListQuery, MultipartLimits,
     MultipartSession, MultipartTerminalOutcome, Mutation, MutationOutcome, ObjectSummary,
@@ -39,8 +37,8 @@ use cairn_types::object::{
 };
 use cairn_types::sse::{SseDescriptor, SseMode};
 use cairn_types::storage::{
-    ObjectCreationPermit, ObjectMetadataSeed, StorageAdmission, StorageCreationPermit,
-    StorageWriteTarget,
+    ObjectCreationPermit, ObjectMetadataRecord, ObjectMetadataSeed, StorageAdmission,
+    StorageCreationPermit, StorageWriteTarget,
 };
 use cairn_types::time::Timestamp;
 use cairn_types::traits::{AuthorizationEngine, BlobStore, Clock, Crypto, MetadataStore};
@@ -267,14 +265,88 @@ impl S3Service {
         }
     }
 
-    // Every possible alias is already journal-owned. Error paths only hand off the retained
-    // guard; unlink and quota retirement require backend quiescence and exact Writer claims.
-    async fn discard_unsubmitted_object(&self, _path: &StoragePath, guard: &mut StorageWriteGuard) {
-        let _ = guard.enqueue_recovery();
+    /// Durably abandon a staged ordinary object at an error boundary, preserving `error` when the
+    /// exact cleanup debt commits. If abandonment itself fails, surface that failure instead of
+    /// returning a rejection whose staged file could be resurrected by a crash (STO-03).
+    async fn abandon_object_error(&self, guard: &mut StorageWriteGuard, error: Error) -> Error {
+        match guard.abandon_object_durable(&*self.meta, &*self.blob).await {
+            Ok(()) => error,
+            Err(abandon) => {
+                tracing::error!(
+                    %abandon,
+                    original = %error,
+                    "failed to durably abandon rejected staged object"
+                );
+                Error::Internal(format!(
+                    "object rejection could not be made durable: {abandon}"
+                ))
+            }
+        }
     }
 
-    async fn recover_object_write(&self, guard: &mut StorageWriteGuard) {
-        let _ = guard.enqueue_recovery();
+    /// Resolve the commit-time Object Lock intent (explicit grant or bucket default) for the
+    /// durable metadata record. Storing the resolved intent in the existing `lock_intent` field
+    /// lets a rebuild restore the exact lock state even if the bucket default later changes,
+    /// without changing the sidecar format (STO-02).
+    async fn resolved_lock_intent_for_commit(
+        &self,
+        bucket: &BucketName,
+        explicit: ExplicitObjectLockIntent,
+        commit_time: Timestamp,
+    ) -> Result<ExplicitObjectLockIntent> {
+        let config = self.bucket_object_lock_config(bucket).await?;
+        if !config.enabled {
+            return Ok(explicit);
+        }
+        if let Some(retention) = explicit.retention
+            && retention.retain_until <= commit_time
+        {
+            return Err(Error::InvalidArgument(
+                "x-amz-object-lock-retain-until-date must be in the future".to_owned(),
+            ));
+        }
+        let retention = match explicit.retention {
+            Some(retention) => Some(retention),
+            None => match config.default_retention {
+                Some(default) => Some(ObjectRetention {
+                    mode: default.mode,
+                    retain_until: default.retain_until(commit_time).map_err(|error| {
+                        Error::Internal(format!(
+                            "invalid stored Object Lock default retention: {error}"
+                        ))
+                    })?,
+                }),
+                None => None,
+            },
+        };
+        Ok(ExplicitObjectLockIntent {
+            retention,
+            legal_hold: Some(explicit.legal_hold.unwrap_or(false)),
+        })
+    }
+
+    /// Rewrite the staged object's durable metadata record from the final commit row after hash
+    /// validation. This keeps commit-time timestamps, TTL and identity identical between the live
+    /// row and the sidecar/trailer recovered after index loss (STO-01).
+    async fn finalize_object_metadata(
+        &self,
+        guard: &mut StorageWriteGuard,
+        row: &ObjectVersionRow,
+        tags: &[(String, String)],
+        lock_intent: ExplicitObjectLockIntent,
+    ) -> Result<()> {
+        let record = ObjectMetadataRecord::from_existing(row, tags.to_vec(), lock_intent).map_err(
+            |error| Error::Internal(format!("object metadata record build failed: {error}")),
+        )?;
+        let plan = guard
+            .object_plan()
+            .cloned()
+            .ok_or_else(|| Error::Internal("storage write guard has no publication plan".into()))?;
+        let lease = guard.finalize_lease()?;
+        self.blob
+            .finalize_object_metadata(&plan, &record, lease)
+            .await
+            .map_err(Error::from)
     }
 
     async fn discard_unsubmitted_part(&self, guard: &mut StorageWriteGuard) {
@@ -962,7 +1034,7 @@ impl S3Service {
         } else {
             replica_version_id(&req, is_replica).unwrap_or_else(VersionId::generate)
         };
-        let row_id = uuid::Uuid::new_v4().simple().to_string();
+        let row_id = uuid::Uuid::now_v7().simple().to_string();
         // Resolve the object ACL. A normal client PUT honors a canned `x-amz-acl`; an inbound replica
         // instead reproduces the SOURCE grants carried as a base64(JSON) header (ARCH 20.4). Either
         // way `BucketOwnerEnforced` disables object ACLs, so any ACL — client or replicated — is
@@ -1061,16 +1133,17 @@ impl S3Service {
         // plaintext MD5. A genuine mismatch is a post-stage failure, so delete the staged blob first.
         if let Some(want) = &content_md5 {
             let Some(computed) = staged.md5_hex.as_deref() else {
-                self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                    .await;
-                return Err(Error::Internal(
-                    "a single-pass write did not compute its MD5".to_owned(),
-                ));
+                return Err(self
+                    .abandon_object_error(
+                        &mut write_guard,
+                        Error::Internal("a single-pass write did not compute its MD5".to_owned()),
+                    )
+                    .await);
             };
             if hex::decode(computed).ok().as_deref() != Some(want.as_slice()) {
-                self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                    .await;
-                return Err(Error::BadDigest);
+                return Err(self
+                    .abandon_object_error(&mut write_guard, Error::BadDigest)
+                    .await);
             }
         }
 
@@ -1087,9 +1160,9 @@ impl S3Service {
                 })
                 .map(hex::encode);
             if got_hex.as_deref() != Some(want_hex.as_str()) {
-                self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                    .await;
-                return Err(Error::BadDigest);
+                return Err(self
+                    .abandon_object_error(&mut write_guard, Error::BadDigest)
+                    .await);
             }
             // Drop the verification-only checksum so it is not persisted/advertised unless the
             // client explicitly requested a SHA-256 checksum.
@@ -1102,27 +1175,9 @@ impl S3Service {
 
         // Verify any client-supplied x-amz-checksum-* against the computed checksum (21.1).
         if let Err(e) = verify_client_checksums(&req, &staged.checksums) {
-            self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                .await;
-            return Err(e);
+            return Err(self.abandon_object_error(&mut write_guard, e).await);
         }
 
-        // Retention starts when the version is ready to commit, not when a potentially long body
-        // upload began. The Writer resolves the then-current bucket default from this timestamp and
-        // also re-validates explicit retention against it, so time spent staging can neither shorten
-        // default WORM protection nor let an explicit deadline expire before the object is visible.
-        let now = self.clock.now();
-        let expire_at = match ttl_request {
-            Some((spec, max_ttl_secs)) => match spec.resolve(now, max_ttl_secs) {
-                Ok(expires) => Some(expires),
-                Err(error) => {
-                    self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                        .await;
-                    return Err(error);
-                }
-            },
-            None => None,
-        };
         // An inbound replica is a PUT carrying `x-amz-meta-cairn-replica: true` (ARCH 20.4): mark
         // the version a `Replica` so it is never re-replicated, and skip the outbox entirely (loop
         // prevention). `is_replica` was resolved by the authorize-vs-dispatch classifier before the
@@ -1130,40 +1185,6 @@ impl S3Service {
         // version-id handling.
         let replication_status =
             is_replica.then_some(cairn_types::meta::ReplicationStatus::Replica);
-        let row = ObjectVersionRow {
-            id: row_id,
-            bucket: bucket.name.clone(),
-            key: key.clone(),
-            version_id: version_id.clone(),
-            is_latest: true,
-            is_delete_marker: false,
-            size_logical: staged.size_logical,
-            size_physical: staged.size_physical,
-            etag: staged.etag.clone(),
-            content_type,
-            content_encoding: stored_content_encoding(&req),
-            cache_control: header_owned("cache-control"),
-            content_disposition: header_owned("content-disposition"),
-            content_language: header_owned("content-language"),
-            expires: header_owned("expires"),
-            expire_at,
-            storage_path: Some(staged.storage_path.clone()),
-            compression: staged.compression.clone(),
-            storage_class: StorageClass::Standard,
-            cold_locator: None,
-            owner_id: bucket.owner_id.clone(),
-            user_metadata,
-            acl,
-            checksums: staged.checksums.clone(),
-            sse_descriptor: sse_descriptor.clone(),
-            replication_status,
-            internal_blake3: Some(staged.internal_blake3.clone()),
-            internal_sha256: None,
-            replicated_at: None,
-            created_at: now,
-            updated_at: now,
-            multipart_parts: None,
-        };
 
         // An inbound replica must NOT itself enqueue replication (loop prevention, ARCH 20.4);
         // a normal create enqueues when an enabled rule matches the key and the object's inline
@@ -1183,9 +1204,7 @@ impl S3Service {
         let replication = match replication {
             Ok(entries) => entries,
             Err(error) => {
-                self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                    .await;
-                return Err(error);
+                return Err(self.abandon_object_error(&mut write_guard, error).await);
             }
         };
         let enqueued_repl = !replication.is_empty();
@@ -1193,83 +1212,173 @@ impl S3Service {
             timer.complete();
         }
         let publication_timer = sampled.then(|| self.put_timings.start(PutStage::Publication));
-        // An unconditional write to a bucket with no byte quota and no Object Lock can acknowledge
-        // after the file barrier: the row goes into the bounded overlay and folds afterwards. Every
-        // key mutation and LIST drains the overlay first, so the index never acts on a stale view.
-        let overlay_fast = self.overlay.is_some()
-            && precond.is_unconditional()
-            && ttl_request.is_none()
-            && !is_replica
-            && replication.is_empty()
-            && lock_intent.retention.is_none()
-            && lock_intent.legal_hold.is_none()
-            && matches!(self.meta.get_bucket_quota(&bucket.name).await, Ok(None))
-            && matches!(self.meta.get_user_quota(&bucket.owner_id).await, Ok(None))
-            && matches!(
-                self.meta
-                    .get_bucket_config(&bucket.name, ConfigAspect::ObjectLock)
-                    .await,
-                Ok(None)
-            );
-        let row = std::sync::Arc::new(row);
-        let mutation = write_guard.planned_publication(
-            Mutation::PutObjectVersion {
-                row: Box::new((*row).clone()),
-                precondition: precond,
-                initial_state: InitialObjectState {
-                    tags: initial_tags,
-                    lock_intent,
+        let (now, expire_at, publication) = {
+            // Serialize same-key commit ordering and overlay visibility while assigning the final
+            // commit timestamp/row identity and rewriting the durable metadata record.
+            let stripe = match &self.overlay {
+                Some(overlay) => Some(overlay.stripe(&bucket.name, &key).await),
+                None => None,
+            };
+            if let Some(overlay) = &self.overlay
+                && let Err(error) = overlay.wait_key(bucket, &key).await
+            {
+                drop(stripe);
+                return Err(self
+                    .abandon_object_error(&mut write_guard, Error::Internal(error.to_string()))
+                    .await);
+            }
+            // Retention starts when the version is ready to commit, not when a potentially long body
+            // upload began. The Writer resolves the then-current bucket default from this timestamp
+            // and also re-validates explicit retention against it, so time spent staging can neither
+            // shorten default WORM protection nor let an explicit deadline expire before the object
+            // is visible.
+            let now = self.clock.now();
+            let expire_at = match ttl_request {
+                Some((spec, max_ttl_secs)) => match spec.resolve(now, max_ttl_secs) {
+                    Ok(expires) => Some(expires),
+                    Err(error) => {
+                        drop(stripe);
+                        return Err(self.abandon_object_error(&mut write_guard, error).await);
+                    }
                 },
-                replication,
-            },
-            staged.index_spool,
-            Some(Box::new(self.activity_entry(
-                "PutObject",
-                bucket.name.as_str(),
-                Some(key.as_str()),
-                Some(staged.size_logical),
-                Some(staged.etag.as_str()),
-                req.principal.as_ref(),
-                now,
-            ))),
-            overlay_fast,
-        );
-        let publication = if overlay_fast {
-            let overlay = self.overlay.as_ref().expect("checked above");
-            let _stripe = overlay.stripe(&bucket.name, &key).await;
-            let same_bucket = matches!(
-                self.meta.get_bucket(&bucket.name).await,
-                Ok(Some(current))
-                    if current.created_at == bucket.created_at
-                        && current.owner_id == bucket.owner_id
-            );
-            if same_bucket {
-                if let Err(error) = overlay
-                    .acknowledge(bucket, &key, Arc::clone(&row), mutation)
-                    .await
-                {
-                    drop(_stripe);
-                    self.recover_object_write(&mut write_guard).await;
-                    return Err(Error::Internal(error.to_string()));
+                None => None,
+            };
+            let final_row_id = uuid::Uuid::now_v7().simple().to_string();
+            if let Err(error) = write_guard.set_object_row_id(&final_row_id) {
+                drop(stripe);
+                return Err(self.abandon_object_error(&mut write_guard, error).await);
+            }
+            let row = ObjectVersionRow {
+                id: final_row_id,
+                bucket: bucket.name.clone(),
+                key: key.clone(),
+                version_id: version_id.clone(),
+                is_latest: true,
+                is_delete_marker: false,
+                size_logical: staged.size_logical,
+                size_physical: staged.size_physical,
+                etag: staged.etag.clone(),
+                content_type,
+                content_encoding: stored_content_encoding(&req),
+                cache_control: header_owned("cache-control"),
+                content_disposition: header_owned("content-disposition"),
+                content_language: header_owned("content-language"),
+                expires: header_owned("expires"),
+                expire_at,
+                storage_path: Some(staged.storage_path.clone()),
+                compression: staged.compression.clone(),
+                storage_class: StorageClass::Standard,
+                cold_locator: None,
+                owner_id: bucket.owner_id.clone(),
+                user_metadata,
+                acl,
+                checksums: staged.checksums.clone(),
+                sse_descriptor: sse_descriptor.clone(),
+                replication_status,
+                internal_blake3: Some(staged.internal_blake3.clone()),
+                internal_sha256: None,
+                replicated_at: None,
+                created_at: now,
+                updated_at: now,
+                multipart_parts: None,
+            };
+            let resolved_lock_intent = match self
+                .resolved_lock_intent_for_commit(&bucket.name, lock_intent, now)
+                .await
+            {
+                Ok(intent) => intent,
+                Err(error) => {
+                    drop(stripe);
+                    return Err(self.abandon_object_error(&mut write_guard, error).await);
                 }
-                Ok(MutationOutcome::Put {
-                    version_id: version_id.clone(),
-                    superseded: None,
-                })
+            };
+            if let Err(error) = self
+                .finalize_object_metadata(
+                    &mut write_guard,
+                    &row,
+                    &initial_tags,
+                    resolved_lock_intent,
+                )
+                .await
+            {
+                drop(stripe);
+                return Err(self.abandon_object_error(&mut write_guard, error).await);
+            }
+            // An unconditional write to a bucket with no byte quota and no Object Lock can
+            // acknowledge after the file barrier: the row goes into the bounded overlay and folds
+            // afterwards. Every key mutation and LIST drains the overlay first, so the index never
+            // acts on a stale view.
+            let overlay_fast = self.overlay.is_some()
+                && precond.is_unconditional()
+                && ttl_request.is_none()
+                && !is_replica
+                && replication.is_empty()
+                && lock_intent.retention.is_none()
+                && lock_intent.legal_hold.is_none()
+                && matches!(self.meta.get_bucket_quota(&bucket.name).await, Ok(None))
+                && matches!(self.meta.get_user_quota(&bucket.owner_id).await, Ok(None))
+                && matches!(
+                    self.meta
+                        .get_bucket_config(&bucket.name, ConfigAspect::ObjectLock)
+                        .await,
+                    Ok(None)
+                );
+            let row = std::sync::Arc::new(row);
+            let mutation = write_guard.planned_publication(
+                Mutation::PutObjectVersion {
+                    row: Box::new((*row).clone()),
+                    precondition: precond,
+                    initial_state: InitialObjectState {
+                        tags: initial_tags,
+                        lock_intent: resolved_lock_intent,
+                    },
+                    replication,
+                },
+                staged.index_spool,
+                Some(Box::new(self.activity_entry(
+                    "PutObject",
+                    bucket.name.as_str(),
+                    Some(key.as_str()),
+                    Some(staged.size_logical),
+                    Some(staged.etag.as_str()),
+                    req.principal.as_ref(),
+                    now,
+                ))),
+                overlay_fast,
+            );
+            let publication = if overlay_fast {
+                let overlay = self.overlay.as_ref().expect("checked above");
+                let same_bucket = matches!(
+                    self.meta.get_bucket(&bucket.name).await,
+                    Ok(Some(current))
+                        if current.created_at == bucket.created_at
+                            && current.owner_id == bucket.owner_id
+                );
+                if same_bucket {
+                    if let Err(error) = overlay
+                        .acknowledge(bucket, &key, Arc::clone(&row), mutation)
+                        .await
+                    {
+                        drop(stripe);
+                        return Err(self
+                            .abandon_object_error(
+                                &mut write_guard,
+                                Error::Internal(error.to_string()),
+                            )
+                            .await);
+                    }
+                    Ok(MutationOutcome::Put {
+                        version_id: version_id.clone(),
+                        superseded: None,
+                    })
+                } else {
+                    let outcome = self.meta.submit(mutation).await;
+                    outcome
+                }
             } else {
-                drop(_stripe);
                 self.meta.submit(mutation).await
-            }
-        } else if self.overlay.is_some() {
-            let overlay = self.overlay.as_ref().expect("checked above");
-            let _stripe = overlay.stripe(&bucket.name, &key).await;
-            if let Err(error) = overlay.wait_key(bucket, &key).await {
-                self.recover_object_write(&mut write_guard).await;
-                return Err(Error::Internal(error.to_string()));
-            }
-            self.meta.submit(mutation).await
-        } else {
-            self.meta.submit(mutation).await
+            };
+            (now, expire_at, publication)
         };
         if matches!(&publication, Ok(MutationOutcome::Put { .. }))
             && let Some(timer) = publication_timer
@@ -1337,12 +1446,12 @@ impl S3Service {
                 Ok(resp)
             }
             Ok(_) => {
-                self.recover_object_write(&mut write_guard).await;
-                Err(Error::Internal("unexpected put outcome".to_owned()))
+                let error = Error::Internal("unexpected put outcome".to_owned());
+                Err(self.abandon_object_error(&mut write_guard, error).await)
             }
             Err(e) => {
-                self.recover_object_write(&mut write_guard).await;
-                Err(map_object_commit_error(e, lock_intent, now))
+                let error = map_object_commit_error(e, lock_intent, now);
+                Err(self.abandon_object_error(&mut write_guard, error).await)
             }
         }
     }
@@ -2598,7 +2707,7 @@ impl S3Service {
         } else {
             VersionId::null()
         };
-        let row_id = uuid::Uuid::new_v4().simple().to_string();
+        let row_id = uuid::Uuid::now_v7().simple().to_string();
         let claim_token = MultipartClaimToken::generate();
         let prepared = self
             .prepare_storage(
@@ -2957,6 +3066,35 @@ impl S3Service {
                     .collect(),
             ),
         };
+        let resolved_lock_intent = match self
+            .resolved_lock_intent_for_commit(&bucket.name, session.lock_intent, now)
+            .await
+        {
+            Ok(intent) => intent,
+            Err(error) => {
+                return Err(self
+                    .multipart_failure_after_claim(
+                        &upload_id,
+                        &claim_token,
+                        error,
+                        &mut claim_guard,
+                    )
+                    .await);
+            }
+        };
+        if let Err(error) = self
+            .finalize_object_metadata(
+                &mut claim_guard,
+                &row,
+                &session.initial_tags,
+                resolved_lock_intent,
+            )
+            .await
+        {
+            return Err(self
+                .multipart_failure_after_claim(&upload_id, &claim_token, error, &mut claim_guard)
+                .await);
+        }
 
         // Replica completion never consults destination replication configuration or enqueues
         // another hop. The pinned tags and Object Lock intent still commit through the Writer.
@@ -3417,7 +3555,7 @@ impl S3Service {
         } else {
             VersionId::null()
         };
-        let row_id = uuid::Uuid::new_v4().simple().to_string();
+        let row_id = uuid::Uuid::now_v7().simple().to_string();
         // The five optional system response headers (ARCH 13.4) follow the metadata directive too:
         // under COPY they are the source version's stored values, under REPLACE this request's.
         // They were hard-coded `None` before audit 2026-07, so every copy silently lost them.
@@ -3490,14 +3628,30 @@ impl S3Service {
             )
             .await?;
         let staged = self.blob.stage(creation, src_stream, opts).await?;
+        let dest_key_for_event = dest_key.clone();
+        // A copy publishes synchronously while an acknowledged write to the same destination may
+        // still be folding. Take the key's stripe and wait for that row before finalizing metadata,
+        // so the older folded row can never land after this newer one.
+        let overlay_stripe = match &self.overlay {
+            Some(overlay) => {
+                let stripe = overlay.stripe(&dest_bucket.name, &dest_key_for_event).await;
+                if let Err(error) = overlay.wait_key(dest_bucket, &dest_key_for_event).await {
+                    drop(stripe);
+                    return Err(self
+                        .abandon_object_error(&mut write_guard, Error::Internal(error.to_string()))
+                        .await);
+                }
+                Some(stripe)
+            }
+            None => None,
+        };
         let now = self.clock.now();
         let expire_at = match ttl_request {
             Some((spec, max_ttl_secs)) => match spec.resolve(now, max_ttl_secs) {
                 Ok(expires) => Some(expires),
                 Err(error) => {
-                    self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                        .await;
-                    return Err(error);
+                    drop(overlay_stripe);
+                    return Err(self.abandon_object_error(&mut write_guard, error).await);
                 }
             },
             None if carry_source_ttl && dest_ttl_config.is_some() => {
@@ -3505,18 +3659,22 @@ impl S3Service {
                     .expire_at
                     .expect("carry_source_ttl requires a source expire_at");
                 if source_expires <= now {
-                    self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                        .await;
-                    return Err(Error::NoSuchKey);
+                    drop(overlay_stripe);
+                    return Err(self
+                        .abandon_object_error(&mut write_guard, Error::NoSuchKey)
+                        .await);
                 }
                 Some(source_expires)
             }
             None => None,
         };
-
-        let dest_key_for_event = dest_key.clone();
+        let final_row_id = uuid::Uuid::now_v7().simple().to_string();
+        if let Err(error) = write_guard.set_object_row_id(&final_row_id) {
+            drop(overlay_stripe);
+            return Err(self.abandon_object_error(&mut write_guard, error).await);
+        }
         let row = ObjectVersionRow {
-            id: row_id,
+            id: final_row_id,
             bucket: dest_bucket.name.clone(),
             key: dest_key,
             version_id: version_id.clone(),
@@ -3551,6 +3709,23 @@ impl S3Service {
             updated_at: now,
             multipart_parts: None,
         };
+        let resolved_lock_intent = match self
+            .resolved_lock_intent_for_commit(&dest_bucket.name, lock_intent, now)
+            .await
+        {
+            Ok(intent) => intent,
+            Err(error) => {
+                drop(overlay_stripe);
+                return Err(self.abandon_object_error(&mut write_guard, error).await);
+            }
+        };
+        if let Err(error) = self
+            .finalize_object_metadata(&mut write_guard, &row, &dest_tags, resolved_lock_intent)
+            .await
+        {
+            drop(overlay_stripe);
+            return Err(self.abandon_object_error(&mut write_guard, error).await);
+        }
         // A server-side copy writes a brand-new object version on the destination, so it enqueues
         // replication like a PUT (ARCH 20.2). A copy is never itself an inbound replica (replicas
         // arrive as plain PUTs), so no replica gate is needed. Tag-filtered rules match against the
@@ -3568,28 +3743,12 @@ impl S3Service {
         let replication = match replication {
             Ok(entries) => entries,
             Err(error) => {
-                self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                    .await;
-                return Err(error);
+                drop(overlay_stripe);
+                return Err(self.abandon_object_error(&mut write_guard, error).await);
             }
         };
         let enqueued_repl = !replication.is_empty();
-        // A copy publishes synchronously while an acknowledged write to the same destination may
-        // still be folding. Take the key's stripe and wait for that row before submitting, so the
-        // older folded row can never land after this newer one.
-        let _overlay_stripe = match &self.overlay {
-            Some(overlay) => {
-                let stripe = overlay.stripe(&dest_bucket.name, &dest_key_for_event).await;
-                if let Err(error) = overlay.wait_key(dest_bucket, &dest_key_for_event).await {
-                    self.discard_unsubmitted_object(&staged.storage_path, &mut write_guard)
-                        .await;
-                    return Err(Error::Internal(error.to_string()));
-                }
-                Some(stripe)
-            }
-            None => None,
-        };
-        match self
+        let publication = self
             .meta
             .submit(write_guard.planned_publication(
                 Mutation::PutObjectVersion {
@@ -3597,7 +3756,7 @@ impl S3Service {
                     precondition: Precondition::default(),
                     initial_state: InitialObjectState {
                         tags: dest_tags,
-                        lock_intent,
+                        lock_intent: resolved_lock_intent,
                     },
                     replication,
                 },
@@ -3605,8 +3764,9 @@ impl S3Service {
                 None,
                 false,
             ))
-            .await
-        {
+            .await;
+        drop(overlay_stripe);
+        match publication {
             Ok(MutationOutcome::Put { .. }) => {
                 // The exact destination row now owns the staged path. Disarm before any
                 // best-effort post-commit await so cancellation cannot reclaim a live copy.
@@ -3666,12 +3826,12 @@ impl S3Service {
             // Surface the commit's TRUE error (PreconditionFailed, InsufficientStorage, ...) rather
             // than collapsing every failure to Internal(500) (Medium #7).
             Ok(_) => {
-                self.recover_object_write(&mut write_guard).await;
-                Err(Error::Internal("unexpected copy outcome".to_owned()))
+                let error = Error::Internal("unexpected copy outcome".to_owned());
+                Err(self.abandon_object_error(&mut write_guard, error).await)
             }
             Err(e) => {
-                self.recover_object_write(&mut write_guard).await;
-                Err(map_object_commit_error(e, lock_intent, now))
+                let error = map_object_commit_error(e, lock_intent, now);
+                Err(self.abandon_object_error(&mut write_guard, error).await)
             }
         }
     }

@@ -60,8 +60,58 @@ pub(crate) async fn rebuild_missing_object_rows(
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("meta") {
                 report.scanned += 1;
+                let Some(stem) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".meta"))
+                else {
+                    report.failed += 1;
+                    continue;
+                };
+                if !special_object_name(stem) {
+                    report.failed += 1;
+                    tracing::warn!(path = %path.display(), "object metadata sidecar has an invalid name");
+                    continue;
+                }
                 match read_sidecar(&path) {
-                    Ok(record) => records.push(record),
+                    Ok(record) => {
+                        let expected_path = format!("{bucket_name}/{stem}");
+                        if record.bucket.as_str() != bucket_name
+                            || record.storage_path.as_str() != expected_path
+                            || record.is_delete_marker
+                        {
+                            report.failed += 1;
+                            tracing::warn!(
+                                path = %path.display(),
+                                "object metadata sidecar disagrees with its bucket or data path"
+                            );
+                            continue;
+                        }
+                        let data_path = path.with_file_name(stem);
+                        match std::fs::symlink_metadata(&data_path) {
+                            Ok(metadata)
+                                if metadata.file_type().is_file()
+                                    && metadata.len() == record.size_physical => {}
+                            Ok(_) => {
+                                report.failed += 1;
+                                tracing::warn!(
+                                    path = %data_path.display(),
+                                    "object data file length disagrees with its metadata sidecar"
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                report.failed += 1;
+                                tracing::warn!(
+                                    path = %data_path.display(),
+                                    %error,
+                                    "metadata sidecar has no readable data file"
+                                );
+                                continue;
+                            }
+                        }
+                        records.push(record);
+                    }
                     Err(error) => {
                         report.failed += 1;
                         tracing::warn!(path = %path.display(), %error, "unreadable object metadata sidecar");
@@ -75,7 +125,7 @@ pub(crate) async fn rebuild_missing_object_rows(
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !special_object_name(name) {
                 continue;
             }
             let mut companion = path.clone().into_os_string();
@@ -85,7 +135,21 @@ pub(crate) async fn rebuild_missing_object_rows(
             }
             report.scanned += 1;
             match read_inline_record(&path) {
-                Ok(Some(record)) => records.push(record),
+                Ok(Some(record)) => {
+                    let expected_path = format!("{bucket_name}/{name}");
+                    if record.bucket.as_str() != bucket_name
+                        || record.storage_path.as_str() != expected_path
+                        || record.is_delete_marker
+                    {
+                        report.failed += 1;
+                        tracing::warn!(
+                            path = %path.display(),
+                            "inline metadata trailer disagrees with its bucket or data path"
+                        );
+                    } else {
+                        records.push(record);
+                    }
+                }
                 Ok(None) => report.skipped += 1,
                 Err(error) => {
                     report.failed += 1;
@@ -128,6 +192,22 @@ pub(crate) async fn rebuild_missing_object_rows(
             report.skipped += 1;
             continue;
         };
+        // Conservative bucket-incarnation binding without changing the sidecar format: the record
+        // must belong to the current bucket owner and cannot predate the current bucket
+        // incarnation. An old orphan from a deleted/recreated same-name bucket is skipped rather
+        // than published into the new bucket (STO-05).
+        if record.owner_id != bucket.owner_id
+            || record.created_at < bucket.created_at
+            || record.updated_at < bucket.created_at
+        {
+            report.skipped += 1;
+            tracing::warn!(
+                bucket = record.bucket.as_str(),
+                key = record.key.as_str(),
+                "metadata record predates or belongs to another bucket incarnation"
+            );
+            continue;
+        }
         match meta
             .get_version(&record.bucket, &record.key, &record.version_id)
             .await
@@ -230,9 +310,21 @@ fn supersedes(
     (record_updated, record_id) > (existing_updated, existing_id)
 }
 
+/// A flat protocol-3 object/sidecar basename: exactly 32 hex characters.
+fn special_object_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Read an inline object's metadata from the trailer of its data file, if present.
 fn read_inline_record(path: &Path) -> Result<Option<ObjectMetadataRecord>, MetaError> {
     use std::io::{Read, Seek, SeekFrom};
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| MetaError::Engine(error.to_string()))?;
+    if !metadata.file_type().is_file() {
+        return Err(MetaError::Engine(
+            "inline metadata path is not a regular file".into(),
+        ));
+    }
     let mut file =
         std::fs::File::open(path).map_err(|error| MetaError::Engine(error.to_string()))?;
     let len = file
@@ -275,15 +367,25 @@ fn read_inline_record(path: &Path) -> Result<Option<ObjectMetadataRecord>, MetaE
             "inline trailer payload length disagrees with its record".into(),
         ));
     }
+    if len != trailer_payload.saturating_add(suffix_len) {
+        return Err(MetaError::Engine(
+            "inline trailer does not span the exact data file length".into(),
+        ));
+    }
     Ok(Some(record))
 }
 
 pub(crate) fn read_sidecar(path: &Path) -> Result<ObjectMetadataRecord, MetaError> {
-    // Check the bound before reading: a corrupt or hostile sidecar must not make startup allocate
-    // an arbitrarily large buffer just to reject it.
-    let len = std::fs::metadata(path)
-        .map_err(|error| MetaError::Engine(error.to_string()))?
-        .len();
+    // Check the bound and file type before reading: a corrupt or hostile sidecar must not make
+    // startup allocate an arbitrarily large buffer or follow a symlink just to reject it.
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| MetaError::Engine(error.to_string()))?;
+    if !metadata.file_type().is_file() {
+        return Err(MetaError::Engine(
+            "object metadata sidecar is not a regular file".into(),
+        ));
+    }
+    let len = metadata.len();
     if len > cairn_types::storage::OBJECT_METADATA_MAX_BYTES as u64 {
         return Err(MetaError::Engine(
             "object metadata sidecar exceeds its 1 MiB bound".into(),
@@ -423,6 +525,7 @@ fn rebuilt_row(record: &ObjectMetadataRecord) -> ObjectVersionRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn a_newer_generation_supersedes_an_older_row_with_the_same_version() {
@@ -518,15 +621,13 @@ mod tests {
         assert!(rebuilt_row(&legacy).multipart_parts.is_none());
     }
 
-    #[tokio::test]
-    async fn rebuild_restores_a_multipart_row_part_layout_and_object_lock() {
+    async fn rebuild_restores_lock_with(meta: Arc<dyn MetadataStore>) {
         use cairn_types::object::{
             ChecksumAlgorithm, ChecksumSet, ChecksumValue, CompressionDescriptor, ETag,
             ExplicitObjectLockIntent, MultipartPartRecord, ObjectLockMode, ObjectLockState,
             ObjectRetention, StorageClass,
         };
         use cairn_types::storage::{ObjectMetadataRecord, ObjectMetadataSeed};
-        use cairn_types::testing::InMemoryMetadataStore;
         use cairn_types::{
             BucketName, Mutation, MutationOutcome, ObjectKey, OwnershipMode, StoragePath,
             Timestamp, UserId, VersionId, VersioningState,
@@ -541,7 +642,6 @@ mod tests {
             region: "us-east-1".to_owned(),
             compression: None,
         };
-        let meta = InMemoryMetadataStore::new();
         meta.submit(Mutation::CreateObjectLockBucket(Box::new(bucket.clone())))
             .await
             .unwrap();
@@ -632,7 +732,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation).await;
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation).await;
         assert_eq!(report.inserted, 1, "{report:?}");
         let row = meta
             .get_version(&bucket.name, &key, &version_id)
@@ -660,6 +760,17 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rebuild_restores_a_multipart_row_part_layout_and_object_lock() {
+        use cairn_types::testing::InMemoryMetadataStore;
+        rebuild_restores_lock_with(Arc::new(InMemoryMetadataStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn rebuild_restores_object_lock_on_sqlite_backend() {
+        rebuild_restores_lock_with(Arc::new(cairn_meta::open_in_memory().unwrap())).await;
+    }
+
     #[test]
     fn an_implausible_trailer_length_is_skipped_without_allocating() {
         use std::io::Write;
@@ -675,5 +786,266 @@ mod tests {
             .unwrap();
         file.flush().unwrap();
         assert!(read_inline_record(&path).unwrap().is_none());
+    }
+
+    fn simple_record(
+        bucket: &cairn_types::Bucket,
+        key: &str,
+        storage_path: &cairn_types::id::StoragePath,
+        created_at: cairn_types::Timestamp,
+    ) -> ObjectMetadataRecord {
+        use cairn_types::object::{
+            ChecksumSet, CompressionDescriptor, ETag, ExplicitObjectLockIntent,
+            MultipartPartRecord, StorageClass,
+        };
+        use cairn_types::storage::{ObjectMetadataRecord, ObjectMetadataSeed};
+        let seed = ObjectMetadataSeed {
+            bucket: bucket.name.clone(),
+            key: cairn_types::ObjectKey::parse(key).unwrap(),
+            version_id: cairn_types::VersionId::null(),
+            etag: Some(ETag::from_md5_hex("0".repeat(32))),
+            row_id: StorageToken::generate().as_str().to_owned(),
+            is_delete_marker: false,
+            multipart_parts: None::<Vec<MultipartPartRecord>>,
+            content_type: "application/octet-stream".to_owned(),
+            content_encoding: None,
+            cache_control: None,
+            content_disposition: None,
+            content_language: None,
+            expires: None,
+            expire_at: None,
+            storage_class: StorageClass::Standard,
+            owner_id: bucket.owner_id.clone(),
+            user_metadata: Vec::new(),
+            acl: None,
+            stored_checksums: ChecksumSet::none(),
+            checksums: None,
+            sse_descriptor: None,
+            created_at,
+            updated_at: created_at,
+            tags: Vec::new(),
+            lock_intent: ExplicitObjectLockIntent::default(),
+        };
+        let staged = cairn_types::StagedBlob {
+            storage_path: storage_path.clone(),
+            size_logical: 11,
+            size_physical: 11,
+            etag: ETag::from_md5_hex("0".repeat(32)),
+            md5_hex: Some("0".repeat(32)),
+            internal_blake3: "0".repeat(64),
+            internal_sha256: None,
+            checksums: Vec::new(),
+            compression: CompressionDescriptor::Uncompressed,
+            index_spool: IndexSpoolState::NeverCreated,
+        };
+        ObjectMetadataRecord::from_staged(&seed, &staged)
+    }
+
+    #[tokio::test]
+    async fn rebuild_rejects_sidecar_from_previous_bucket_incarnation() {
+        use cairn_types::{
+            Bucket, BucketName, Mutation, ObjectKey, OwnershipMode, StoragePath, Timestamp, UserId,
+            VersioningState,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let old_bucket = Bucket {
+            name: BucketName::parse("reincarnated").unwrap(),
+            owner_id: UserId("old-owner".to_owned()),
+            created_at: Timestamp(0),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let storage_path = StoragePath::from_string(format!(
+            "{}/{}",
+            old_bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let record = simple_record(&old_bucket, "old-key", &storage_path, Timestamp(1));
+        let data_file = dir.path().join(storage_path.as_str());
+        std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+        std::fs::write(&data_file, b"hello world").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{}.meta", storage_path.as_str())),
+            record.encode().unwrap(),
+        )
+        .unwrap();
+
+        let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+        let new_bucket = Bucket {
+            owner_id: UserId("new-owner".to_owned()),
+            created_at: Timestamp(10),
+            ..old_bucket
+        };
+        meta.submit(Mutation::CreateBucket(Box::new(new_bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation).await;
+        assert_eq!(report.inserted, 0, "{report:?}");
+        assert!(
+            meta.get_version(
+                &new_bucket.name,
+                &ObjectKey::parse("old-key").unwrap(),
+                &cairn_types::VersionId::null()
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "an old sidecar must not be published into a recreated bucket"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_chooses_the_later_committed_generation() {
+        use cairn_types::{
+            Bucket, BucketName, Mutation, ObjectKey, OwnershipMode, StoragePath, Timestamp, UserId,
+            VersioningState,
+        };
+        let bucket = Bucket {
+            name: BucketName::parse("generations").unwrap(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(0),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let older_path = StoragePath::from_string(format!(
+            "{}/{}",
+            bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let newer_path = StoragePath::from_string(format!(
+            "{}/{}",
+            bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let mut older = simple_record(&bucket, "same-key", &older_path, Timestamp(10));
+        let mut newer = simple_record(&bucket, "same-key", &newer_path, Timestamp(20));
+        older.updated_at = Timestamp(10);
+        newer.updated_at = Timestamp(20);
+        newer.row_id = format!("{}f", "1".repeat(31));
+        for (path, record) in [(&older_path, &older), (&newer_path, &newer)] {
+            let data_file = dir.path().join(path.as_str());
+            std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+            std::fs::write(&data_file, b"hello world").unwrap();
+            std::fs::write(
+                dir.path().join(format!("{}.meta", path.as_str())),
+                record.encode().unwrap(),
+            )
+            .unwrap();
+        }
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation).await;
+        assert!(report.inserted >= 1, "{report:?}");
+        let row = meta
+            .current_version(&bucket.name, &ObjectKey::parse("same-key").unwrap())
+            .await
+            .unwrap()
+            .expect("rebuilt row");
+        assert_eq!(row.id, newer.row_id, "the newer commit must win");
+        assert_eq!(row.updated_at, Timestamp(20));
+    }
+
+    #[tokio::test]
+    async fn rebuild_rejects_misplaced_or_short_sidecar() {
+        use cairn_types::{
+            Bucket, BucketName, Mutation, ObjectKey, OwnershipMode, StoragePath, Timestamp, UserId,
+            VersioningState,
+        };
+        let bucket = Bucket {
+            name: BucketName::parse("validated-bucket").unwrap(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(0),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+
+        // Misplaced: sidecar named for one file but naming another storage path.
+        let dir = tempfile::tempdir().unwrap();
+        let record_path = StoragePath::from_string(format!(
+            "{}/{}",
+            bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let named_path = StoragePath::from_string(format!(
+            "{}/{}",
+            bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let record = simple_record(&bucket, "misplaced", &record_path, Timestamp(1));
+        let data_file = dir.path().join(named_path.as_str());
+        std::fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+        std::fs::write(&data_file, b"hello world").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{}.meta", named_path.as_str())),
+            record.encode().unwrap(),
+        )
+        .unwrap();
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation).await;
+        assert_eq!(report.inserted, 0, "{report:?}");
+        assert_eq!(report.failed, 1, "{report:?}");
+
+        // Short data file: a sidecar whose declared physical length disagrees with the file.
+        let short_dir = tempfile::tempdir().unwrap();
+        let short_path = StoragePath::from_string(format!(
+            "{}/{}",
+            bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let short_record = simple_record(&bucket, "short", &short_path, Timestamp(1));
+        let short_file = short_dir.path().join(short_path.as_str());
+        std::fs::create_dir_all(short_file.parent().unwrap()).unwrap();
+        std::fs::write(&short_file, b"short").unwrap();
+        std::fs::write(
+            short_dir
+                .path()
+                .join(format!("{}.meta", short_path.as_str())),
+            short_record.encode().unwrap(),
+        )
+        .unwrap();
+        let report =
+            rebuild_missing_object_rows(meta.as_ref(), short_dir.path(), &generation).await;
+        assert_eq!(report.inserted, 0, "{report:?}");
+        assert_eq!(report.failed, 1, "{report:?}");
+        assert!(
+            meta.get_version(
+                &bucket.name,
+                &ObjectKey::parse("short").unwrap(),
+                &cairn_types::VersionId::null()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 }

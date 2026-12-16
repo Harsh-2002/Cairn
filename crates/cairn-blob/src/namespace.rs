@@ -356,6 +356,73 @@ impl AdmittedPaths {
         Self::open_sampled(root, permit, None).await
     }
 
+    /// Reopen the exact admitted names of an existing staged plan (for durable metadata
+    /// finalization after staging validation). Never creates directories or files.
+    pub(crate) async fn open_existing(
+        root: &Path,
+        plan: &StorageWritePlan,
+        lease: StorageIoLease,
+    ) -> Result<Self, BlobError> {
+        plan.validate()
+            .map_err(|error| BlobError::Io(error.to_string()))?;
+        let operation = lease.try_child()?;
+        let root = root.to_owned();
+        let plan = plan.clone();
+        tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            let root: File = open(
+                &root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| io_err(error.into()))?
+            .into();
+            let mut directories = HashMap::from([(String::new(), Arc::new(root))]);
+            let mut staging = None;
+            let mut metadata_file = None;
+            let mut metadata_staging = None;
+            let mut final_file = None;
+            let mut spool = None;
+            for intent in &plan.paths {
+                let path =
+                    open_existing_path(&mut directories, intent.path.as_str()).map_err(io_err)?;
+                match intent.role {
+                    StoragePathRole::Temporary => {
+                        if intent
+                            .path
+                            .as_str()
+                            .rsplit_once('/')
+                            .is_some_and(|(_, name)| name.ends_with(".meta.tmp"))
+                        {
+                            metadata_staging = Some(path);
+                        } else {
+                            staging = Some(path);
+                        }
+                    }
+                    StoragePathRole::Final => final_file = Some(path),
+                    StoragePathRole::IndexSpool => spool = Some(path),
+                    StoragePathRole::ObjectMetadata => metadata_file = Some(path),
+                }
+            }
+            let final_file =
+                final_file.ok_or_else(|| BlobError::Io("missing admitted final path".into()))?;
+            Ok(Self {
+                staging: staging.unwrap_or_else(|| final_file.clone()),
+                metadata_file,
+                metadata_staging,
+                final_file,
+                spool: spool.ok_or_else(|| BlobError::Io("missing admitted spool path".into()))?,
+                storage_path: plan
+                    .final_path()
+                    .map_err(|error| BlobError::Io(error.to_string()))?
+                    .clone(),
+                lease,
+            })
+        })
+        .await
+        .map_err(|error| BlobError::Io(error.to_string()))?
+    }
+
     pub(crate) async fn open_sampled(
         root: &Path,
         permit: impl Into<AdmittedPermit>,
@@ -439,6 +506,36 @@ impl AdmittedPaths {
     }
 }
 
+/// Walk an existing plan path without creating any directory or file.
+fn open_existing_path(
+    directories: &mut HashMap<String, Arc<File>>,
+    relative: &str,
+) -> std::io::Result<AnchoredPath> {
+    let mut components = relative.split('/').peekable();
+    let mut prefix = String::new();
+    let mut parent = directories.get("").expect("anchored root").clone();
+    while let Some(name) = components.next() {
+        if components.peek().is_none() {
+            return Ok(AnchoredPath {
+                parent,
+                name: name.to_owned(),
+            });
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(name);
+        if let Some(directory) = directories.get(&prefix) {
+            parent = directory.clone();
+            continue;
+        }
+        let child = Arc::new(open_directory(&parent, name, false)?);
+        directories.insert(prefix.clone(), child.clone());
+        parent = child;
+    }
+    Err(std::io::Error::other("empty admitted storage path"))
+}
+
 fn prepare_path(
     directories: &mut HashMap<String, Arc<File>>,
     relative: &str,
@@ -470,6 +567,50 @@ fn prepare_path(
         directories.insert(prefix.clone(), parent.clone());
     }
     Err(std::io::Error::other("empty admitted storage path"))
+}
+
+/// Open an existing ordinary object file read/write through the same anchored boundary. Used only
+/// by durable metadata finalization of an in-flight write holding its storage lease.
+pub(crate) fn open_rw_file(root: &Path, path: &StoragePath) -> std::io::Result<File> {
+    let components: Vec<_> = path.as_str().split('/').collect();
+    if components.len() > 4
+        || components
+            .iter()
+            .any(|name| matches!(*name, "" | "." | ".."))
+    {
+        return Err(std::io::Error::other("unsafe storage input path"));
+    }
+    let mut directory: File = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    let device = fstat(&directory)?.st_dev;
+    for (index, name) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        let flags = if last {
+            OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        } else {
+            OFlags::RDONLY
+                | OFlags::NONBLOCK
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::DIRECTORY
+        };
+        let file = open_beneath(&directory, *name, flags, Mode::empty())?;
+        let stat = fstat(&file)?;
+        if stat.st_dev != device
+            || (last && FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile)
+        {
+            return Err(std::io::Error::other("unsupported storage input file"));
+        }
+        if last {
+            return Ok(file);
+        }
+        directory = file;
+    }
+    Err(std::io::Error::other("empty storage input path"))
 }
 
 /// Open a referenced input through the same no-follow, same-filesystem directory boundary.

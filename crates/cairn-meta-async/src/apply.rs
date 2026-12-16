@@ -2271,7 +2271,11 @@ async fn put_version(
     if strict {
         enforce_bucket_quota(driver, &row).await?;
         enforce_user_quota(driver, &row).await?;
-        if replacement_is_protected(
+    }
+    // Quota exemption for an already-acknowledged rebuild publication must never bypass Object
+    // Lock validation or protection (STO-02).
+    if !row.is_delete_marker
+        && replacement_is_protected(
             driver,
             &row.bucket,
             &row.key,
@@ -2280,14 +2284,11 @@ async fn put_version(
             GovernanceBypass::Denied,
         )
         .await?
-        {
-            return Err(MetaError::ObjectProtected);
-        }
+    {
+        return Err(MetaError::ObjectProtected);
     }
     let (initial_tags, lock_state) = if row.is_delete_marker {
         (Vec::new(), ObjectLockState::default())
-    } else if !strict {
-        (initial_state.tags, ObjectLockState::default())
     } else {
         let lock_state = resolve_initial_object_lock(
             driver,
@@ -3540,4 +3541,153 @@ async fn owns_replication_claim(
         "SELECT id FROM replication_outbox WHERE id=?1 AND status='claimed' AND claim_token=?2 AND lease_until>=?3",
         vec![Value::Text(id.to_owned()), Value::Text(token.as_str().to_owned()), Value::Int(now.0)]
     ).await?.is_some())
+}
+
+#[cfg(test)]
+mod publish_object_write_lock_tests {
+    use cairn_types::blob::IndexSpoolState;
+    use cairn_types::bucket::VersioningState;
+    use cairn_types::id::{BucketName, StoragePath, VersionId};
+    use cairn_types::meta::{InitialObjectState, Mutation, MutationOutcome, Precondition};
+    use cairn_types::object::{
+        CompressionDescriptor, ETag, ExplicitObjectLockIntent, ObjectLockMode, ObjectLockState,
+        ObjectRetention, ObjectVersionRow, StorageClass,
+    };
+    use cairn_types::storage::{
+        StorageIntentPath, StoragePathRole, StorageToken, StorageWritePlan, StorageWriteTarget,
+    };
+    use cairn_types::time::Timestamp;
+    use cairn_types::traits::MetadataStore;
+    use cairn_types::{Bucket, ObjectKey as Key, OwnershipMode, UserId as Owner};
+
+    #[tokio::test]
+    async fn relaxed_publish_restores_object_lock_on_libsql() {
+        let meta = crate::open_libsql_in_memory().await.unwrap();
+        let bucket = Bucket {
+            name: BucketName::parse("lock-rebuild").unwrap(),
+            owner_id: Owner("owner".to_owned()),
+            created_at: Timestamp(0),
+            versioning: VersioningState::Enabled,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        meta.submit(Mutation::CreateObjectLockBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+
+        let key = Key::parse("locked").unwrap();
+        let attempt = StorageToken::generate();
+        let id = attempt.as_str().to_owned();
+        let storage_path =
+            StoragePath::from_string(format!("{}/{}", bucket.name.as_str(), id.as_str()));
+        let plan = StorageWritePlan {
+            attempt,
+            generation,
+            bucket: bucket.name.clone(),
+            bucket_owner: Some(bucket.owner_id.clone()),
+            bucket_created_at: Some(bucket.created_at),
+            target: StorageWriteTarget::Object {
+                key: key.clone(),
+                version_id: VersionId::null(),
+                row_id: id.clone(),
+            },
+            paths: vec![
+                StorageIntentPath {
+                    role: StoragePathRole::Temporary,
+                    path: StoragePath::from_string(format!(".staging/{id}.tmp")),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::Temporary,
+                    path: StoragePath::from_string(format!(".staging/{id}.meta.tmp")),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::Final,
+                    path: storage_path.clone(),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::ObjectMetadata,
+                    path: StoragePath::from_string(format!("{}.meta", storage_path.as_str())),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::IndexSpool,
+                    path: StoragePath::from_string(format!(".staging/{id}.index.tmp")),
+                },
+            ],
+        };
+        let row = ObjectVersionRow {
+            id,
+            bucket: bucket.name.clone(),
+            key: key.clone(),
+            version_id: VersionId::null(),
+            is_latest: true,
+            is_delete_marker: false,
+            size_logical: 11,
+            size_physical: 11,
+            etag: ETag::from_md5_hex("0".repeat(32)),
+            content_type: "application/octet-stream".to_owned(),
+            content_encoding: None,
+            cache_control: None,
+            content_disposition: None,
+            content_language: None,
+            expires: None,
+            expire_at: None,
+            storage_path: Some(storage_path),
+            compression: CompressionDescriptor::Uncompressed,
+            storage_class: StorageClass::Standard,
+            cold_locator: None,
+            owner_id: bucket.owner_id.clone(),
+            user_metadata: Vec::new(),
+            acl: None,
+            checksums: Vec::new(),
+            sse_descriptor: None,
+            replication_status: None,
+            internal_blake3: Some("0".repeat(64)),
+            internal_sha256: None,
+            replicated_at: None,
+            created_at: Timestamp(1),
+            updated_at: Timestamp(1),
+            multipart_parts: None,
+        };
+        let expected = ObjectLockState {
+            retention: Some(ObjectRetention {
+                mode: ObjectLockMode::Governance,
+                retain_until: Timestamp(100),
+            }),
+            legal_hold: true,
+        };
+        let outcome = meta
+            .submit(Mutation::PublishObjectWrite {
+                plan: Box::new(plan),
+                operation: Box::new(Mutation::PutObjectVersion {
+                    row: Box::new(row),
+                    precondition: Precondition::default(),
+                    initial_state: InitialObjectState {
+                        tags: Vec::new(),
+                        lock_intent: ExplicitObjectLockIntent {
+                            retention: expected.retention,
+                            legal_hold: Some(true),
+                        },
+                    },
+                    replication: Vec::new(),
+                }),
+                index_spool: IndexSpoolState::NeverCreated,
+                activity: None,
+                relaxed: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, MutationOutcome::Put { .. }));
+        let actual = meta
+            .get_object_lock(&bucket.name, &key, &VersionId::null())
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
 }

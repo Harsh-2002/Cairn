@@ -2127,20 +2127,25 @@ fn put_version(
     if strict {
         enforce_bucket_quota(conn, &row)?;
         enforce_user_quota(conn, &row)?;
-        if replacement_is_protected(
+    }
+    // Quota exemption for an already-acknowledged rebuild publication must never bypass Object
+    // Lock validation or protection: resolve/validate the lock state and enforce replacement
+    // protection on every object publication (STO-02).
+    if !row.is_delete_marker
+        && replacement_is_protected(
             conn,
             &row.bucket,
             &row.key,
             &row.version_id,
             row.created_at,
             GovernanceBypass::Denied,
-        )? {
-            return Err(MetaError::ObjectProtected);
-        }
+        )?
+    {
+        return Err(MetaError::ObjectProtected);
     }
     let (tags, lock_state) = if row.is_delete_marker {
         (Vec::new(), ObjectLockState::default())
-    } else if strict {
+    } else {
         (
             initial_state.tags,
             resolve_initial_object_lock(
@@ -2150,8 +2155,6 @@ fn put_version(
                 row.created_at,
             )?,
         )
-    } else {
-        (initial_state.tags, ObjectLockState::default())
     };
     if row.expire_at.is_some() && lock_state.is_protected(row.created_at) {
         return Err(MetaError::ObjectTtlConflict);

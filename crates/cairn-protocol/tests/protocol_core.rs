@@ -20302,3 +20302,159 @@ async fn put_writes_a_sidecar_that_matches_the_published_row() {
         assert_eq!(data_bytes, b"sidecar identity");
     }
 }
+
+#[tokio::test]
+async fn sidecar_record_carries_final_commit_time_and_row_identity() {
+    let (h, meta, clock) = in_memory_harness_with_clock().await;
+    let create = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("commit-meta"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(create.0, StatusCode::OK);
+    let bucket = BucketName::parse("commit-meta").unwrap();
+    let key = ObjectKey::parse("slow").unwrap();
+    let preflight_time = clock.now();
+    let (request, _) = req(
+        Method::PUT,
+        Some("commit-meta"),
+        Some("slow"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let body_clock = clock.clone();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        body_clock.advance_secs(30);
+        Ok(Bytes::from_static(b"slow upload"))
+    }));
+    let (status, _, _) = drain(send(&h.svc, (request, body)).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("committed row");
+    assert!(
+        row.updated_at > preflight_time,
+        "the live row keeps the commit timestamp after staging"
+    );
+    let storage_path = row.storage_path.clone().expect("storage path");
+    let bytes = std::fs::read(h._dir.path().join(storage_path.as_str())).unwrap();
+    let (record, payload_len) =
+        cairn_types::storage::ObjectMetadataRecord::decode_inline_file(&bytes)
+            .unwrap()
+            .expect("inline protocol-3 record");
+    assert_eq!(payload_len, row.size_physical);
+    assert_eq!(record.row_id, row.id);
+    assert_eq!(record.created_at, row.created_at);
+    assert_eq!(record.updated_at, row.updated_at);
+    assert_eq!(record.expire_at, row.expire_at);
+    assert_eq!(record.updated_at, clock.now());
+}
+
+/// STO-03: a rejected ordinary PUT (post-stage conditional failure) must commit exact cleanup
+/// debt before the error response returns, even when the recovery worker is paused. A crash after
+/// the response can therefore never let startup rebuild resurrect the rejected upload over the
+/// existing object.
+#[tokio::test]
+async fn rejected_conditional_put_durably_abandons_staged_write() {
+    let (mut h, concrete) = in_memory_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("reject-put"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("reject-put"),
+                Some("key"),
+                &[],
+                &[],
+                b"original".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bucket = BucketName::parse("reject-put").unwrap();
+    let key = ObjectKey::parse("key").unwrap();
+    let original = concrete
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("original row");
+
+    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover =
+        Arc::new(move |recovery: StorageWriteRecovery| recovery_tx.send(recovery).is_ok());
+    h.svc = h
+        .svc
+        .clone()
+        .with_storage_runtime(storage_runtime(h.meta.clone(), h.blob.clone(), Some(recover)).await);
+
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("reject-put"),
+                Some("key"),
+                &[],
+                &[("if-none-match", "*")],
+                b"rejected replacement".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    // The recovery callback has not run, yet the exact staged file still exists while its durable
+    // cleanup debt is already committed.
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(1), recovery_rx.recv())
+        .await
+        .expect("rejection must durably abandon and enqueue recovery")
+        .expect("recovery receiver remains open");
+    let abandoned_path = recovery.plan.final_path().unwrap().clone();
+    assert!(
+        h.blob.probe(&abandoned_path).await.is_ok(),
+        "paused worker has not physically unlinked the abandoned file"
+    );
+    let batch = match h
+        .meta
+        .submit(cairn_types::Mutation::ClaimStorageCleanup {
+            generation: recovery.plan.generation.clone(),
+            limit: 64,
+            now: cairn_types::Timestamp(1),
+            lease_secs: 60,
+        })
+        .await
+        .unwrap()
+    {
+        cairn_types::MutationOutcome::StorageCleanupBatch(batch) => batch,
+        other => panic!("unexpected cleanup outcome: {other:?}"),
+    };
+    assert!(
+        batch
+            .iter()
+            .any(|cleanup| cleanup.bucket == bucket && cleanup.path == abandoned_path),
+        "durable cleanup debt must protect the rejected file from rebuild resurrection"
+    );
+    let current = concrete
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("original row remains");
+    assert_eq!(current.id, original.id);
+}

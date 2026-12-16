@@ -182,6 +182,20 @@ pub trait BlobStore: Send + Sync {
         opts: StageOptions,
     ) -> Result<StagedBlob, BlobError>;
 
+    /// Rewrite the already-staged object's durable metadata record (inline trailer for plaintext
+    /// objects, `.meta` sidecar otherwise) with the final commit-time record after staging and
+    /// hash validation, before acknowledgement/publication. The plan must name an existing
+    /// ordinary object write and `record` must identity-match the staged file. Backends without a
+    /// durable metadata record may accept this as a no-op.
+    async fn finalize_object_metadata(
+        &self,
+        _plan: &crate::storage::StorageWritePlan,
+        _record: &crate::storage::ObjectMetadataRecord,
+        _lease: crate::storage::io::StorageIoLease,
+    ) -> Result<(), BlobError> {
+        Ok(())
+    }
+
     /// Reconcile under exclusive maintenance ownership, retaining `lease` through actual I/O.
     /// Streams the filesystem in bounded pages. The oracle protects authoritative references,
     /// unfinished intents and exact cleanup debt; scans never bypass journal retirement.
