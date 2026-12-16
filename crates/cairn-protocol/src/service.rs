@@ -4966,25 +4966,23 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
         let key = req.key.clone().expect("key present");
-        let row = if let Some(row) =
-            authorized_snapshot_row(snapshot, req.query("versionId").is_some())?
-        {
-            row.clone()
-        } else {
-            match req.query("versionId") {
-                // Tag GET/PUT/DELETE operate on the named version when `?versionId` is given, not
-                // always the current one (audit #15) — matching PutObjectAcl's resolution.
-                Some(vid) => self
-                    .meta
-                    .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
-                    .await?
-                    .ok_or(Error::NoSuchVersion)?,
-                None => self
-                    .meta
-                    .current_version(&bucket.name, &key)
-                    .await?
-                    .ok_or(Error::NoSuchKey)?,
-            }
+        if let Some(tags) = authorized_snapshot_tags(snapshot, req.query("versionId").is_some())? {
+            return Ok(S3Response::xml(StatusCode::OK, cairn_xml::tagging(tags))
+                .with_header("x-amz-request-id", &req.request_id));
+        }
+        let row = match req.query("versionId") {
+            // Tag GET/PUT/DELETE operate on the named version when `?versionId` is given, not
+            // always the current one (audit #15) — matching PutObjectAcl's resolution.
+            Some(vid) => self
+                .meta
+                .get_version(&bucket.name, &key, &VersionId::from_string(vid.to_owned()))
+                .await?
+                .ok_or(Error::NoSuchVersion)?,
+            None => self
+                .meta
+                .current_version(&bucket.name, &key)
+                .await?
+                .ok_or(Error::NoSuchKey)?,
         };
         let tags = self
             .meta
@@ -5914,7 +5912,7 @@ impl S3Service {
                 .as_ref()
                 .is_some_and(|p| p.user_policy.is_some())
             || bucket.ownership_mode != cairn_types::authz::OwnershipMode::BucketOwnerEnforced;
-        let mut object_snapshot = AuthorizedObjectSnapshot::NotConsulted;
+        let mut snapshot_row = None;
         let acl_row = if needs_object_meta {
             match &resource {
                 Resource::Service => None,
@@ -5938,10 +5936,7 @@ impl S3Service {
                             None => self.meta.current_version(&bucket.name, key).await?,
                         },
                     };
-                    object_snapshot = match &resolved {
-                        Some(row) => AuthorizedObjectSnapshot::Present(Box::new(row.clone())),
-                        None => AuthorizedObjectSnapshot::Absent,
-                    };
+                    snapshot_row = resolved.clone();
                     resolved
                 }
                 Resource::Bucket(_) => None,
@@ -5978,6 +5973,17 @@ impl S3Service {
                     .await?
             }
             _ => Vec::new(),
+        };
+        let object_snapshot = if needs_object_meta && matches!(&resource, Resource::Object { .. }) {
+            match snapshot_row {
+                Some(row) => AuthorizedObjectSnapshot::Present {
+                    row: Box::new(row),
+                    tags: existing_tags.clone(),
+                },
+                None => AuthorizedObjectSnapshot::Absent,
+            }
+        } else {
+            AuthorizedObjectSnapshot::NotConsulted
         };
         let request_tags = parse_tagging_header(req.header("x-amz-tagging"));
         let mut context = build_context(req, self.clock.now());
@@ -6192,7 +6198,10 @@ impl S3Service {
 enum AuthorizedObjectSnapshot {
     NotConsulted,
     Absent,
-    Present(Box<ObjectVersionRow>),
+    Present {
+        row: Box<ObjectVersionRow>,
+        tags: Vec<(String, String)>,
+    },
 }
 
 /// Resolve a handler target from the authorization snapshot. `None` asks the caller to perform its
@@ -6209,7 +6218,22 @@ fn authorized_snapshot_row(
         } else {
             Error::NoSuchKey
         }),
-        AuthorizedObjectSnapshot::Present(row) => Ok(Some(row.as_ref())),
+        AuthorizedObjectSnapshot::Present { row, .. } => Ok(Some(row.as_ref())),
+    }
+}
+
+fn authorized_snapshot_tags(
+    snapshot: &AuthorizedObjectSnapshot,
+    named_version: bool,
+) -> Result<Option<&[(String, String)]>> {
+    match snapshot {
+        AuthorizedObjectSnapshot::NotConsulted => Ok(None),
+        AuthorizedObjectSnapshot::Absent => Err(if named_version {
+            Error::NoSuchVersion
+        } else {
+            Error::NoSuchKey
+        }),
+        AuthorizedObjectSnapshot::Present { tags, .. } => Ok(Some(tags.as_slice())),
     }
 }
 
