@@ -8,91 +8,61 @@
 // edge case this doesn't cover degrades to readable raw text rather than something wrong.
 
 import { Fragment, type ReactNode } from "react";
-
-const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
+import { parseInline, type InlineNode } from "./markdown-inline";
 
 // --- inline ---------------------------------------------------------------------------------------
 
-function inline(text: string, kp: string): ReactNode[] {
-  const out: ReactNode[] = [];
-  let buf = "";
+function renderInlineNodes(nodes: InlineNode[], kp: string): ReactNode[] {
   let k = 0;
-  const flush = () => {
-    if (buf) {
-      out.push(buf);
-      buf = "";
+  return nodes.map((node) => {
+    switch (node.kind) {
+      case "text":
+        return node.value;
+      case "code":
+        return (
+          <code
+            key={`${kp}-c${k++}`}
+            className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]"
+          >
+            {node.value}
+          </code>
+        );
+      case "image":
+        return (
+          <span key={`${kp}-img${k++}`} className="text-muted-foreground italic">
+            [image: {node.alt || node.src}]
+          </span>
+        );
+      case "link":
+        return (
+          <a
+            key={`${kp}-l${k++}`}
+            href={node.href}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+            className="text-primary underline underline-offset-2 hover:opacity-80"
+          >
+            {renderInlineNodes(node.children, `${kp}-lc${k}`)}
+          </a>
+        );
+      case "strong":
+        return (
+          <strong key={`${kp}-b${k++}`} className="font-semibold">
+            {renderInlineNodes(node.children, `${kp}-bc${k}`)}
+          </strong>
+        );
+      case "em":
+        return (
+          <em key={`${kp}-i${k++}`} className="italic">
+            {renderInlineNodes(node.children, `${kp}-ic${k}`)}
+          </em>
+        );
     }
-  };
-  const push = (node: ReactNode) => {
-    flush();
-    out.push(<Fragment key={`${kp}-${k++}`}>{node}</Fragment>);
-  };
+  });
+}
 
-  for (let i = 0; i < text.length; ) {
-    const rest = text.slice(i);
-
-    // inline code — literal content, highest priority
-    const code = /^`([^`]+)`/.exec(rest);
-    if (code) {
-      push(
-        <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">
-          {code[1]}
-        </code>,
-      );
-      i += code[0].length;
-      continue;
-    }
-
-    // image — never loaded; inert placeholder
-    const img = /^!\[([^\]]*)\]\(([^)]+)\)/.exec(rest);
-    if (img) {
-      push(
-        <span className="text-muted-foreground italic">
-          [image: {img[1] || img[2]}]
-        </span>,
-      );
-      i += img[0].length;
-      continue;
-    }
-
-    // link — safe schemes only; otherwise fall through and render the raw text
-    const link = /^\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
-    if (link && SAFE_LINK.test(link[2])) {
-      push(
-        <a
-          href={link[2]}
-          target="_blank"
-          rel="noopener noreferrer nofollow"
-          className="text-primary underline underline-offset-2 hover:opacity-80"
-        >
-          {inline(link[1], `${kp}-l${k}`)}
-        </a>,
-      );
-      i += link[0].length;
-      continue;
-    }
-
-    // bold
-    const bold = /^(\*\*|__)(.+?)\1/.exec(rest);
-    if (bold) {
-      push(<strong className="font-semibold">{inline(bold[2], `${kp}-b${k}`)}</strong>);
-      i += bold[0].length;
-      continue;
-    }
-
-    // italic (single * or _, not part of a ** run)
-    const em = /^(\*|_)(?!\1)(.+?)\1/.exec(rest);
-    if (em) {
-      push(<em className="italic">{inline(em[2], `${kp}-i${k}`)}</em>);
-      i += em[0].length;
-      continue;
-    }
-
-    buf += text[i];
-    i++;
-  }
-  flush();
-  return out;
+function inline(text: string, kp: string): ReactNode[] {
+  return renderInlineNodes(parseInline(text), kp);
 }
 
 // --- blocks ---------------------------------------------------------------------------------------
