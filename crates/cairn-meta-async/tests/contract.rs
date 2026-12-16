@@ -2847,6 +2847,7 @@ async fn import_jobs_parity() {
             source_bucket: "src".to_owned(),
             dest_bucket: "dst".to_owned(),
             objects_done: done,
+            objects_failed: 0,
             objects_total: 10,
             bytes_done: done * 10,
             bytes_total: 100,

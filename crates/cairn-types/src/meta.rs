@@ -1040,6 +1040,9 @@ pub struct ImportBucketProgress {
     pub dest_bucket: String,
     /// Objects copied so far in this bucket.
     pub objects_done: u64,
+    /// Objects that failed after the attempt budget or terminally (skipped/recorded).
+    #[serde(default)]
+    pub objects_failed: u64,
     /// Objects seen so far (grows as enumeration proceeds; a running best-effort total).
     pub objects_total: u64,
     /// Bytes copied so far in this bucket.

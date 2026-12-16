@@ -2654,6 +2654,7 @@ impl ControlService {
                     m.dest.clone()
                 },
                 objects_done: 0,
+                objects_failed: 0,
                 objects_total: 0,
                 bytes_done: 0,
                 bytes_total: 0,

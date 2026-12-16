@@ -334,17 +334,35 @@ async fn run_one(
         .run(&source, &dest, &plan, &progress)
         .await;
 
-    // Terminal state: cancelled (the sink observed a cancel) or completed. Per-object failures are
-    // recorded in the buckets and never fail the whole job.
+    // Terminal state: cancelled (the sink observed a cancel), failed when any bucket failed
+    // (e.g. a Retryable budget exhaustion left its cursor resumable), otherwise completed.
+    // Per-object Terminal failures are recorded in bucket counters/last_error without hiding a
+    // completed run.
     let now = clock.now();
+    let buckets = match stack.meta.get_import_job_record(&id).await {
+        Ok(Some(record)) => record.buckets,
+        _ => Vec::new(),
+    };
+    let bucket_failure = buckets
+        .iter()
+        .find(|b| b.state == ImportState::Failed)
+        .map(|b| b.last_error.clone());
     let final_state = if report.cancelled {
         ImportState::Cancelled
+    } else if bucket_failure.is_some() {
+        ImportState::Failed
     } else {
         ImportState::Completed
     };
     let _ = stack
         .meta
-        .submit(set_state(&id, final_state, None, None, now))
+        .submit(set_state(
+            &id,
+            final_state,
+            bucket_failure.flatten(),
+            None,
+            now,
+        ))
         .await;
     tracing::info!(
         job = %id, objects = report.objects_copied, bytes = report.bytes_copied,
@@ -368,6 +386,7 @@ async fn build_plan(
                 dest_bucket: b.dest_bucket.clone(),
                 cursor: b.cursor.clone(),
                 objects_done: b.objects_done,
+                objects_failed: b.objects_failed,
                 bytes_done: b.bytes_done,
             })
             .collect());
@@ -383,6 +402,7 @@ async fn build_plan(
             dest_bucket: name,
             cursor: None,
             objects_done: 0,
+            objects_failed: 0,
             bytes_done: 0,
         })
         .collect())

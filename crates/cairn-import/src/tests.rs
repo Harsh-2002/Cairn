@@ -19,10 +19,18 @@ fn body_of(data: Vec<u8>) -> cairn_types::BlobStream {
 
 /// A fake source with a fixed object set per bucket, cursor = a stringified offset. It can be told
 /// to fail `get_object` for a key a number of times (transiently) before succeeding.
+#[derive(Clone, Copy)]
+enum FakeFailure {
+    Retryable,
+    Unavailable,
+    Terminal,
+}
+
 struct FakeSource {
     data: BTreeMap<String, Vec<(String, Vec<u8>)>>,
     page_size: usize,
-    fail_get: StdMutex<BTreeMap<String, u32>>,
+    fail_get: StdMutex<BTreeMap<String, (FakeFailure, u32)>>,
+    fail_list: StdMutex<u32>,
 }
 
 impl FakeSource {
@@ -31,6 +39,7 @@ impl FakeSource {
             data: BTreeMap::new(),
             page_size,
             fail_get: StdMutex::new(BTreeMap::new()),
+            fail_list: StdMutex::new(0),
         }
     }
     fn with_bucket(mut self, name: &str, objects: &[(&str, &[u8])]) -> Self {
@@ -56,6 +65,15 @@ impl SourceReader for FakeSource {
         cursor: Option<&str>,
         _max_keys: u32,
     ) -> Result<ObjectPage, ImportError> {
+        {
+            let mut fails = self.fail_list.lock().unwrap();
+            if *fails > 0 {
+                *fails -= 1;
+                return Err(ImportError::Unavailable(
+                    "scripted source outage while listing".to_owned(),
+                ));
+            }
+        }
         let objs = self
             .data
             .get(bucket)
@@ -80,13 +98,21 @@ impl SourceReader for FakeSource {
     async fn get_object(&self, bucket: &str, key: &str) -> Result<SourceObject, ImportError> {
         {
             let mut fails = self.fail_get.lock().unwrap();
-            if let Some(n) = fails.get_mut(key)
+            if let Some((kind, n)) = fails.get_mut(key)
                 && *n > 0
             {
                 *n -= 1;
-                return Err(ImportError::Retryable(
-                    "scripted transient failure".to_owned(),
-                ));
+                return Err(match kind {
+                    FakeFailure::Retryable => {
+                        ImportError::Retryable("scripted transient failure".to_owned())
+                    }
+                    FakeFailure::Unavailable => {
+                        ImportError::Unavailable("scripted source outage".to_owned())
+                    }
+                    FakeFailure::Terminal => {
+                        ImportError::Terminal("scripted permanent failure".to_owned())
+                    }
+                });
             }
         }
         let objs = self.data.get(bucket).unwrap();
@@ -192,6 +218,7 @@ fn plan(src: &str, dst: &str) -> BucketPlan {
         dest_bucket: dst.to_owned(),
         cursor: None,
         objects_done: 0,
+        objects_failed: 0,
         bytes_done: 0,
     }
 }
@@ -245,7 +272,7 @@ async fn retries_transient_get_failures() {
         .fail_get
         .lock()
         .unwrap()
-        .insert("flaky.txt".to_owned(), 2);
+        .insert("flaky.txt".to_owned(), (FakeFailure::Retryable, 2));
     let dest = RecordingDest::default();
     let report = engine()
         .run(
@@ -271,7 +298,7 @@ async fn gives_up_after_attempt_budget_but_job_continues() {
         .fail_get
         .lock()
         .unwrap()
-        .insert("bad.txt".to_owned(), 99);
+        .insert("bad.txt".to_owned(), (FakeFailure::Retryable, 99));
     let dest = RecordingDest::default();
     let eng = ImportEngine::new(ImportOpts {
         max_attempts: 3,
@@ -287,10 +314,121 @@ async fn gives_up_after_attempt_budget_but_job_continues() {
     let objs = dest.objects.lock().unwrap();
     assert!(objs.contains_key(&("dst".to_owned(), "good.txt".to_owned())));
     assert!(!objs.contains_key(&("dst".to_owned(), "bad.txt".to_owned())));
-    // The bucket records the failure but still completed (one poison object never fails the job).
+    // A Retryable failure past the budget fails the bucket (and stops advancing its cursor) so
+    // the job cannot report success while the object is absent; the good object still landed.
+    let last = progress.snapshots.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last[0].state, ImportState::Failed);
+    assert_eq!(last[0].objects_failed, 1);
+    assert_eq!(report.objects_failed, 1);
+    assert_eq!(last[0].cursor, None, "failed page must remain resumable");
+    assert!(last[0].last_error.is_some());
+}
+
+#[tokio::test]
+async fn unavailable_outage_longer_than_budget_auto_resumes_without_skipping() {
+    let source = FakeSource::new(10).with_bucket("src", &[("flaky.txt", b"payload")]);
+    *source.fail_list.lock().unwrap() = 4;
+    source
+        .fail_get
+        .lock()
+        .unwrap()
+        .insert("flaky.txt".to_owned(), (FakeFailure::Unavailable, 5));
+    let dest = RecordingDest::default();
+    let eng = ImportEngine::new(ImportOpts {
+        max_attempts: 1,
+        base_backoff_secs: 0,
+        max_backoff_secs: 0,
+        ..ImportOpts::default()
+    });
+    let progress = CollectProgress::new();
+    let report = eng
+        .run(&source, &dest, &[plan("src", "dst")], &progress)
+        .await;
+    assert_eq!(report.objects_copied, 1);
+    assert_eq!(report.objects_failed, 0);
+    assert_eq!(
+        dest.objects.lock().unwrap()[&("dst".to_owned(), "flaky.txt".to_owned())],
+        b"payload"
+    );
     let last = progress.snapshots.lock().unwrap().last().unwrap().clone();
     assert_eq!(last[0].state, ImportState::Completed);
+}
+
+#[tokio::test]
+async fn resume_after_retryable_exhaustion_recovers_the_failed_page() {
+    let source = FakeSource::new(10).with_bucket("src", &[("bad.txt", b"x"), ("good.txt", b"yy")]);
+    // Exactly one failure: with max_attempts=1 the first run exhausts the budget for bad.txt;
+    // the explicit resume replays the same cursor and copies it plus the idempotent good object.
+    source
+        .fail_get
+        .lock()
+        .unwrap()
+        .insert("bad.txt".to_owned(), (FakeFailure::Retryable, 1));
+    let dest = RecordingDest::default();
+    let eng = ImportEngine::new(ImportOpts {
+        max_attempts: 1,
+        base_backoff_secs: 0,
+        max_backoff_secs: 0,
+        ..ImportOpts::default()
+    });
+    let progress = CollectProgress::new();
+    let first = eng
+        .run(&source, &dest, &[plan("src", "dst")], &progress)
+        .await;
+    assert_eq!(first.objects_failed, 1);
+    let snapshot = progress.snapshots.lock().unwrap().last().unwrap().clone();
+    assert_eq!(snapshot[0].state, ImportState::Failed);
+    assert_eq!(snapshot[0].cursor, None);
+    assert!(!dest
+        .objects
+        .lock()
+        .unwrap()
+        .contains_key(&("dst".to_owned(), "bad.txt".to_owned())));
+
+    let resumed = BucketPlan {
+        source_bucket: "src".to_owned(),
+        dest_bucket: "dst".to_owned(),
+        cursor: snapshot[0].cursor.clone(),
+        objects_done: snapshot[0].objects_done,
+        objects_failed: snapshot[0].objects_failed,
+        bytes_done: snapshot[0].bytes_done,
+    };
+    let second = eng
+        .run(&source, &dest, &[resumed], &progress)
+        .await;
+    // Failures are cumulative like objects_copied; no new failure was recorded on the resume.
+    assert_eq!(second.objects_failed, 1);
+    let last = progress.snapshots.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last[0].state, ImportState::Completed);
+    let objs = dest.objects.lock().unwrap();
+    assert_eq!(objs[&("dst".to_owned(), "bad.txt".to_owned())], b"x");
+    assert_eq!(objs[&("dst".to_owned(), "good.txt".to_owned())], b"yy");
+}
+
+#[tokio::test]
+async fn terminal_failure_is_recorded_and_skipped_without_blocking_cursor() {
+    let source = FakeSource::new(10).with_bucket("src", &[("gone.txt", b"x"), ("ok.txt", b"y")]);
+    source
+        .fail_get
+        .lock()
+        .unwrap()
+        .insert("gone.txt".to_owned(), (FakeFailure::Terminal, 1));
+    let dest = RecordingDest::default();
+    let progress = CollectProgress::new();
+    let report = engine()
+        .run(&source, &dest, &[plan("src", "dst")], &progress)
+        .await;
+    assert_eq!(report.objects_copied, 1);
+    assert_eq!(report.objects_failed, 1);
+    let last = progress.snapshots.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last[0].state, ImportState::Completed);
+    assert_eq!(last[0].objects_failed, 1);
     assert!(last[0].last_error.is_some());
+    assert!(dest
+        .objects
+        .lock()
+        .unwrap()
+        .contains_key(&("dst".to_owned(), "ok.txt".to_owned())));
 }
 
 #[tokio::test]
