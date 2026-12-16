@@ -16,7 +16,7 @@ use cairn_types::crypto::Nonce;
 use cairn_types::id::UserId;
 use cairn_types::meta::{ImportBucketProgress, ImportJobRecord, ImportState};
 use cairn_types::time::Timestamp;
-use cairn_types::traits::{Clock, Crypto};
+use cairn_types::traits::{Clock, Crypto, MetadataStore};
 use cairn_types::{MAX_IMPORT_JOB_PRUNE_BATCH, Mutation, MutationOutcome};
 use futures_util::StreamExt;
 
@@ -69,7 +69,11 @@ pub async fn import_loop(
     if *shutdown.borrow() {
         return;
     }
-    reclaim_running(&stack, &shutdown).await;
+    // NV-05: retry transient metadata errors during startup reclaim instead of leaving every
+    // orphaned Running job stranded until a manual restart.
+    if !reclaim_running(&stack, &shutdown).await {
+        return;
+    }
     if *shutdown.borrow() {
         return;
     }
@@ -86,6 +90,7 @@ pub async fn import_loop(
     // a timed-out/stalled job cannot monopolize the object slot forever (CAIRN-AUD-019).
     let max_active_jobs = cfg.global_max_inflight.max(2);
     let mut active = futures_util::stream::FuturesUnordered::new();
+    let mut active_ids = std::collections::HashSet::new();
 
     loop {
         if *shutdown.borrow() {
@@ -101,7 +106,15 @@ pub async fn import_loop(
             let Some(id) = claim_next(&stack).await else {
                 break;
             };
-            active.push(run_one(stack.clone(), cfg.clone(), id, global.clone()));
+            active_ids.insert(id.clone());
+            let finished_id = id.clone();
+            let job_stack = stack.clone();
+            let job_cfg = cfg.clone();
+            let job_global = global.clone();
+            active.push(async move {
+                run_one(job_stack, job_cfg, id, job_global).await;
+                finished_id
+            });
         }
 
         if active.is_empty() {
@@ -115,6 +128,7 @@ pub async fn import_loop(
                 _ = notify.notified() => {}
                 _ = heartbeat.tick() => {
                     prune_import_history(&stack, cfg.retention_secs, &shutdown).await;
+                    reclaim_stale_running(&stack, &active_ids).await;
                 }
             }
         } else {
@@ -125,10 +139,13 @@ pub async fn import_loop(
                         return;
                     }
                 }
-                _ = active.next() => {}
+                Some(finished_id) = active.next() => {
+                    active_ids.remove(&finished_id);
+                }
                 _ = notify.notified() => {}
                 _ = heartbeat.tick() => {
                     prune_import_history(&stack, cfg.retention_secs, &shutdown).await;
+                    reclaim_stale_running(&stack, &active_ids).await;
                 }
             }
         }
@@ -137,31 +154,93 @@ pub async fn import_loop(
 
 /// A freshly-started process has no live worker, so any job left `running` is a crash orphan — reset
 /// it to `pending` so it resumes from its stored cursor (mirrors `RecoverClaimedReplication`).
-async fn reclaim_running(stack: &Arc<AppStack>, shutdown: &tokio::sync::watch::Receiver<bool>) {
-    let now = SystemClock::new().now();
+/// Returns `false` only when shutdown was observed; metadata errors are retried with bounded backoff
+/// so a transient failure cannot strand an orphan until a later restart (NV-05).
+async fn reclaim_running(
+    stack: &Arc<AppStack>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let mut backoff = Duration::from_millis(100);
     loop {
         if *shutdown.borrow() {
-            return;
+            return false;
         }
+        let now = SystemClock::new().now();
         let id = match stack.meta.next_import_job_id(ImportState::Running).await {
             Ok(Some(id)) => id,
-            Ok(None) => return,
+            Ok(None) => return true,
             Err(error) => {
-                tracing::warn!(%error, "failed to select orphaned import job");
-                return;
+                tracing::warn!(%error, "failed to select orphaned import job; retrying");
+                if !sleep_or_shutdown(backoff, shutdown).await {
+                    return false;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+                continue;
             }
         };
         if *shutdown.borrow() {
-            return;
+            return false;
         }
         if let Err(error) = stack
             .meta
             .submit(set_state(&id, ImportState::Pending, None, None, now))
             .await
         {
-            tracing::warn!(job = %id, %error, "failed to reclaim orphaned import job");
+            tracing::warn!(job = %id, %error, "failed to reclaim orphaned import job; retrying");
+            if !sleep_or_shutdown(backoff, shutdown).await {
+                return false;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            continue;
+        }
+        backoff = Duration::from_millis(100);
+    }
+}
+
+/// Periodic reaper for Running jobs whose lease expired while no local worker owns them (NV-05).
+/// Active local jobs are skipped; every other expired lease is reset to Pending.
+async fn reclaim_stale_running(
+    stack: &Arc<AppStack>,
+    active_ids: &std::collections::HashSet<String>,
+) {
+    let now = SystemClock::new().now();
+    reclaim_stale_running_in(&*stack.meta, active_ids, now).await;
+}
+
+async fn reclaim_stale_running_in(
+    meta: &dyn MetadataStore,
+    active_ids: &std::collections::HashSet<String>,
+    now: Timestamp,
+) {
+    let ids = match meta.expired_running_import_job_ids(now).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "failed to list stale import job leases");
             return;
         }
+    };
+    for id in ids {
+        if active_ids.contains(&id) {
+            continue;
+        }
+        if let Err(error) = meta
+            .submit(set_state(&id, ImportState::Pending, None, None, now))
+            .await
+        {
+            tracing::warn!(job = %id, %error, "failed to reclaim stale import job lease");
+        }
+    }
+}
+
+async fn sleep_or_shutdown(delay: Duration, shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
+    let mut shutdown = shutdown.clone();
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        changed = shutdown.changed() => !shutdown_observed(changed, &shutdown),
+        _ = tokio::time::sleep(delay) => !*shutdown.borrow(),
     }
 }
 
@@ -444,8 +523,13 @@ impl ProgressSink for DbProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::{retention_cutoff, shutdown_observed};
+    use super::{reclaim_stale_running_in, retention_cutoff, shutdown_observed};
+    use cairn_types::Mutation;
+    use cairn_types::meta::{ImportJobRecord, ImportState};
+    use cairn_types::testing::InMemoryMetadataStore;
     use cairn_types::time::Timestamp;
+    use cairn_types::traits::MetadataStore;
+    use std::collections::HashSet;
 
     #[test]
     fn retention_cutoff_uses_configured_seconds_and_saturates() {
@@ -464,5 +548,64 @@ mod tests {
 
         let change = shutdown_rx.changed().await;
         assert!(shutdown_observed(change, &shutdown_rx));
+    }
+
+    fn job(id: &str, state: ImportState, lease_until: Option<Timestamp>) -> ImportJobRecord {
+        ImportJobRecord {
+            id: id.to_owned(),
+            source_endpoint: "https://source.example".to_owned(),
+            source_region: "us-east-1".to_owned(),
+            access_key_id: "AK".to_owned(),
+            secret_ciphertext: vec![1, 2, 3],
+            secret_nonce: None,
+            ca_cert_pem: None,
+            insecure_skip_verify: false,
+            workers: 1,
+            state,
+            buckets: Vec::new(),
+            objects_done: 0,
+            objects_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            last_error: None,
+            lease_until,
+            created_at: Timestamp(1),
+            updated_at: Timestamp(1),
+        }
+    }
+
+    async fn job_state(meta: &InMemoryMetadataStore, id: &str) -> ImportState {
+        meta.get_import_job_record(id).await.unwrap().unwrap().state
+    }
+
+    #[tokio::test]
+    async fn stale_import_leases_are_reclaimed_except_active_or_live_ones() {
+        let meta = InMemoryMetadataStore::new();
+        let now = Timestamp(1_000_000);
+        let records = [
+            job("expired", ImportState::Running, Some(Timestamp(999_999))),
+            job("active-expired", ImportState::Running, Some(Timestamp(1))),
+            job("live", ImportState::Running, Some(Timestamp(1_000_001))),
+            job("no-lease", ImportState::Running, None),
+            job("pending-expired", ImportState::Pending, Some(Timestamp(1))),
+        ];
+        for record in records {
+            meta.submit(Mutation::CreateImportJob(Box::new(record)))
+                .await
+                .unwrap();
+        }
+        let active = HashSet::from(["active-expired".to_owned()]);
+        reclaim_stale_running_in(&meta, &active, now).await;
+        assert_eq!(job_state(&meta, "expired").await, ImportState::Pending);
+        assert_eq!(
+            job_state(&meta, "active-expired").await,
+            ImportState::Running
+        );
+        assert_eq!(job_state(&meta, "live").await, ImportState::Running);
+        assert_eq!(job_state(&meta, "no-lease").await, ImportState::Running);
+        assert_eq!(
+            job_state(&meta, "pending-expired").await,
+            ImportState::Pending
+        );
     }
 }
