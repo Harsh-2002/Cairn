@@ -198,13 +198,27 @@ export type RecoveredPreset =
   | { recognized: false }
   | { recognized: true; scope: Scope; buckets: string[]; level: Level };
 
+// Extra document/statement keys (Condition, Sid, NotAction, NotResource, Principal, NotPrincipal,
+// Id, ...) change the policy's meaning. The visual builder can only preserve its strict
+// preset shape, so any extra key must make the document "custom" and leave the seed untouched.
+const PRESET_DOC_KEYS = new Set(["Version", "Statement"]);
+const PRESET_STATEMENT_KEYS = new Set(["Effect", "Action", "Resource"]);
+const isStringOrStringArray = (value: unknown): boolean =>
+  typeof value === "string" ||
+  (Array.isArray(value) && value.every((item) => typeof item === "string"));
+
 // Best-effort recovery of a preset from a doc. Returns { recognized, scope, buckets, level }.
 export function policyToPreset(doc: PolicyDoc | null | undefined): RecoveredPreset {
   const fail: RecoveredPreset = { recognized: false };
   if (!doc || !Array.isArray(doc.Statement) || doc.Statement.length !== 1)
     return fail;
+  if (Object.keys(doc).some((key) => !PRESET_DOC_KEYS.has(key))) return fail;
   const s = doc.Statement[0]!;
+  if (typeof s !== "object" || s === null || Array.isArray(s)) return fail;
+  if (Object.keys(s).some((key) => !PRESET_STATEMENT_KEYS.has(key))) return fail;
   if (s.Effect !== "Allow") return fail;
+  if (!isStringOrStringArray(s.Action) || !isStringOrStringArray(s.Resource))
+    return fail;
   const actions = asArray(s.Action);
   const resources = asArray(s.Resource);
 
@@ -231,6 +245,26 @@ export function policyToPreset(doc: PolicyDoc | null | undefined): RecoveredPres
   if (buckets.length && sameSet(resources, bucketResources(buckets)))
     return { recognized: true, scope: "specific", buckets, level };
   return fail;
+}
+
+// The policy a freshly-mounted builder emits before any user edit. A recognized preset is
+// rendered from the model; an unrecognized/custom document (including one carrying Condition or
+// Sid) is validated and returned verbatim so mounting and saving never widens or strips it.
+export function initialPolicyDoc(
+  seed: PolicyDoc | null | undefined,
+): PolicyDoc | null {
+  if (!seed) return presetToPolicy();
+  const preset = policyToPreset(seed);
+  if (!preset.recognized) {
+    const v = validate(pretty(seed));
+    return v.ok && grantsAccess(v.doc) ? v.doc : null;
+  }
+  const doc = presetToPolicy({
+    scope: preset.scope,
+    buckets: preset.buckets,
+    level: preset.level,
+  });
+  return grantsAccess(doc) ? doc : null;
 }
 
 // A one-line human summary of a policy for a confirm/echo, e.g. "Read-only · all buckets" or
