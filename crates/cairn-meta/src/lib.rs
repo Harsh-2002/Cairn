@@ -208,7 +208,9 @@ pub fn open(db_path: &Path, opts: &OpenOptions) -> Result<SqliteMetadataStore, M
     Ok(SqliteMetadataStore {
         writer,
         pool,
-        read_permits: Arc::new(tokio::sync::Semaphore::new(opts.read_pool_size.max(1) as usize)),
+        read_permits: Arc::new(tokio::sync::Semaphore::new(
+            opts.read_pool_size.max(1) as usize
+        )),
         db_path: Some(db_path.to_owned()),
     })
 }
@@ -515,11 +517,7 @@ mod tests {
                 .await,
             Ok(MutationOutcome::Ack)
         ));
-        let creds = store
-            .user_by_bearer_key("key-1")
-            .await
-            .unwrap()
-            .unwrap();
+        let creds = store.user_by_bearer_key("key-1").await.unwrap().unwrap();
         assert_eq!(creds.secret_hash, "new-hash");
         // Column-scoped rotation did not reactivate the user.
         assert!(

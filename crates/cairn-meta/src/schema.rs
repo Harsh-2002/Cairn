@@ -2248,6 +2248,8 @@ mod tests {
                  -- Minimal v24-era tables needed by later append-only migrations. This fixture is
                  -- intentionally sparse because the test targets share sanitation, but every
                  -- migration after v25 must still be able to advance it to the current schema.
+                 CREATE TABLE users (id TEXT PRIMARY KEY, quota_bytes INTEGER);
+                 CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
                  CREATE TABLE multipart_uploads (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,

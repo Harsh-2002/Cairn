@@ -135,6 +135,10 @@ pub enum Mutation {
         /// Best-effort activity committed only when this publication applies. A failed insert
         /// never fails the object; a multi-shard router submits it separately to the global shard.
         activity: Option<Box<ActivityEntry>>,
+        /// Event-notification outbox entries committed in the same savepoint when this
+        /// publication applies, so notification-enabled PUT/Copy/Complete do not await a separate
+        /// outbox commit (PERF-08).
+        webhooks: Vec<WebhookEntry>,
     },
     /// Publish a planned ordinary object write that was never journaled through
     /// `Storage { Reserve }`. Inside one savepoint the Writer re-establishes the current
@@ -146,6 +150,8 @@ pub enum Mutation {
         operation: Box<Mutation>,
         index_spool: crate::blob::IndexSpoolState,
         activity: Option<Box<ActivityEntry>>,
+        /// Event-notification outbox entries committed with the acknowledged row fold.
+        webhooks: Vec<WebhookEntry>,
         /// The acknowledged write already proved no byte quota, no Object Lock configuration and
         /// no precondition, so the fold may skip those checks (a quota or lock configured after
         /// acknowledgement must never reject or mutate an acknowledged object).
@@ -268,6 +274,8 @@ pub enum Mutation {
         operation: Box<Mutation>,
         /// The activity row committed with the delete when it applies.
         activity: Box<ActivityEntry>,
+        /// Event-notification outbox entries committed with the delete when it applies.
+        webhooks: Vec<WebhookEntry>,
     },
     /// Create a multipart session, enforcing the active-session limits atomically with the insert.
     CreateMultipart {

@@ -165,6 +165,7 @@ async fn bench(shards: usize, buckets: usize, conc: usize, secs: f64) -> f64 {
                         }),
                         index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                         activity: None,
+                        webhooks: Vec::new(),
                     })
                     .await
                     .expect("protocol-2 metadata publication failed");

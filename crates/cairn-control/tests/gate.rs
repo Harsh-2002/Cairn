@@ -4049,7 +4049,6 @@ async fn import_cancel_claim_resume_races_are_conditional_and_fenced() {
         .unwrap();
 }
 
-
 /// STO-17 regression: two concurrent target additions are read-modify-write CAS loops. The
 /// first CAS is paused while the second completes; releasing the first misses its stale witness,
 /// re-reads the new document, and preserves both targets.
@@ -4158,7 +4157,10 @@ async fn control_target_edit_cas_preserves_concurrent_rewrap_document() {
     let bucket = BucketName::parse("repl-cas-rewrap").unwrap();
     let original = h
         .meta
-        .get_bucket_config(&bucket, cairn_types::bucket::ConfigAspect::ReplicationTargets)
+        .get_bucket_config(
+            &bucket,
+            cairn_types::bucket::ConfigAspect::ReplicationTargets,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -4179,13 +4181,20 @@ async fn control_target_edit_cas_preserves_concurrent_rewrap_document() {
     assert_eq!(added.status, StatusCode::CREATED);
     let final_doc = h
         .meta
-        .get_bucket_config(&bucket, cairn_types::bucket::ConfigAspect::ReplicationTargets)
+        .get_bucket_config(
+            &bucket,
+            cairn_types::bucket::ConfigAspect::ReplicationTargets,
+        )
         .await
         .unwrap()
         .unwrap();
     let final_value: serde_json::Value = serde_json::from_str(&final_doc.0).unwrap();
     let targets = final_value.as_array().unwrap();
-    assert_eq!(targets.len(), 2, "the concurrent add must not clobber the rewrap");
+    assert_eq!(
+        targets.len(),
+        2,
+        "the concurrent add must not clobber the rewrap"
+    );
     assert_eq!(
         targets[0]["region"], "rewrapped-by-active-key",
         "the rewrap's document change must survive the control CAS retry"
@@ -4196,7 +4205,6 @@ async fn control_target_edit_cas_preserves_concurrent_rewrap_document() {
             .any(|t| t["dest_bucket"].as_str() == Some("new"))
     );
 }
-
 
 async fn seed_member(h: &Harness, id: &str) -> UserId {
     let user_id = UserId(id.to_owned());
@@ -4265,10 +4273,7 @@ async fn concurrent_credential_rotations_keep_the_winning_hash_and_reject_the_lo
         )
         .await;
     assert_eq!(second.status, StatusCode::OK);
-    let second_secret = json(&second)["bearer_secret"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let second_secret = json(&second)["bearer_secret"].as_str().unwrap().to_owned();
 
     h.meta.release_user_rotate();
     let first = first.await.unwrap();

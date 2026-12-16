@@ -78,6 +78,7 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
             operation,
             index_spool,
             activity,
+            webhooks,
             relaxed,
         } => {
             plan.validate_object_publication(&operation)?;
@@ -108,6 +109,9 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                 if let Some(entry) = activity {
                     insert_activity_best_effort(driver, &entry).await?;
                 }
+                for entry in &webhooks {
+                    enqueue_webhook(driver, entry).await?;
+                }
             }
             Ok(outcome)
         }
@@ -119,6 +123,7 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
             operation,
             index_spool,
             activity,
+            webhooks,
         } => {
             plan.validate_publication(&operation)?;
             if !crate::storage::owns_publication(driver, &plan).await? {
@@ -142,12 +147,16 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                 if let Some(entry) = activity {
                     insert_activity_best_effort(driver, &entry).await?;
                 }
+                for entry in &webhooks {
+                    enqueue_webhook(driver, entry).await?;
+                }
             }
             Ok(outcome)
         }
         Mutation::DeleteWithActivity {
             operation,
             activity,
+            webhooks,
         } => {
             // The inner operation is restricted by construction so the audit outcome set below
             // cannot silently accept a non-delete that happens to have a similar result.
@@ -173,6 +182,9 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                 // error must fail the delete rather than acknowledge a transaction whose state is
                 // no longer trustworthy. Mirror `PublishStorageWrite`'s activity handling.
                 insert_activity_best_effort(driver, &activity).await?;
+                for entry in &webhooks {
+                    enqueue_webhook(driver, entry).await?;
+                }
             }
             Ok(outcome)
         }
@@ -1151,6 +1163,30 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     ],
                 )
                 .await?;
+            // Mirror the SQLite backend's quota projection so both engines enforce and observe
+            // exactly the same owner limit.
+            match quota_bytes {
+                Some(quota) => {
+                    driver
+                        .execute(
+                            "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)
+                             ON CONFLICT(user_id) DO UPDATE SET quota_bytes=excluded.quota_bytes",
+                            vec![
+                                Value::Text(user_id.0.as_str().to_owned()),
+                                Value::Int(quota as i64),
+                            ],
+                        )
+                        .await?;
+                }
+                None => {
+                    driver
+                        .execute(
+                            "DELETE FROM user_quotas WHERE user_id=?1",
+                            vec![Value::Text(user_id.0.as_str().to_owned())],
+                        )
+                        .await?;
+                }
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::RetryFailedReplication { bucket, now } => {
@@ -1359,6 +1395,12 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
         Mutation::CreateUser(rec) => {
             driver
                 .execute(
+                    "DELETE FROM user_quotas WHERE user_id=?1",
+                    vec![Value::Text(rec.user.id.0.clone())],
+                )
+                .await?;
+            driver
+                .execute(
                     "INSERT INTO users
                      (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
                       sigv4_secret_ciphertext, sigv4_secret_nonce, role, is_active, created_at, updated_at)
@@ -1490,7 +1532,16 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 )
                 .await?;
             driver
-                .execute("DELETE FROM users WHERE id=?1", vec![Value::Text(id.0)])
+                .execute(
+                    "DELETE FROM users WHERE id=?1",
+                    vec![Value::Text(id.0.clone())],
+                )
+                .await?;
+            driver
+                .execute(
+                    "DELETE FROM user_quotas WHERE user_id=?1",
+                    vec![Value::Text(id.0)],
+                )
                 .await?;
             Ok(MutationOutcome::Ack)
         }
@@ -2538,7 +2589,7 @@ async fn enforce_bucket_quota(driver: &dyn AsyncSqlDriver, row: &ObjectVersionRo
 async fn enforce_user_quota(driver: &dyn AsyncSqlDriver, row: &ObjectVersionRow) -> R<()> {
     let quota: Option<i64> = query_one(
         driver,
-        "SELECT quota_bytes FROM users WHERE id=?1",
+        "SELECT quota_bytes FROM user_quotas WHERE user_id=?1",
         vec![Value::Text(row.owner_id.0.clone())],
     )
     .await?

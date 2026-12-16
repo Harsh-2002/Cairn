@@ -489,6 +489,7 @@ pub async fn assert_storage_baseline_authority(meta: &dyn MetadataStore) {
                 operation: Box::new(put(row)),
                 index_spool: crate::blob::IndexSpoolState::Materialized,
                 activity: None,
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();

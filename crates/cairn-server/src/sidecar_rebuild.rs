@@ -352,6 +352,7 @@ async fn publish_rebuilt(
             // A rebuild must restore an acknowledged row; full checks could reject it if a quota
             // was configured after the acknowledgement.
             relaxed: true,
+            webhooks: Vec::new(),
         })
         .await?
     {

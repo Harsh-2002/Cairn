@@ -379,11 +379,13 @@ async fn resume_after_retryable_exhaustion_recovers_the_failed_page() {
     let snapshot = progress.snapshots.lock().unwrap().last().unwrap().clone();
     assert_eq!(snapshot[0].state, ImportState::Failed);
     assert_eq!(snapshot[0].cursor, None);
-    assert!(!dest
-        .objects
-        .lock()
-        .unwrap()
-        .contains_key(&("dst".to_owned(), "bad.txt".to_owned())));
+    assert!(
+        !dest
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&("dst".to_owned(), "bad.txt".to_owned()))
+    );
 
     let resumed = BucketPlan {
         source_bucket: "src".to_owned(),
@@ -393,9 +395,7 @@ async fn resume_after_retryable_exhaustion_recovers_the_failed_page() {
         objects_failed: snapshot[0].objects_failed,
         bytes_done: snapshot[0].bytes_done,
     };
-    let second = eng
-        .run(&source, &dest, &[resumed], &progress)
-        .await;
+    let second = eng.run(&source, &dest, &[resumed], &progress).await;
     // Failures are cumulative like objects_copied; no new failure was recorded on the resume.
     assert_eq!(second.objects_failed, 1);
     let last = progress.snapshots.lock().unwrap().last().unwrap().clone();
@@ -424,11 +424,12 @@ async fn terminal_failure_is_recorded_and_skipped_without_blocking_cursor() {
     assert_eq!(last[0].state, ImportState::Completed);
     assert_eq!(last[0].objects_failed, 1);
     assert!(last[0].last_error.is_some());
-    assert!(dest
-        .objects
-        .lock()
-        .unwrap()
-        .contains_key(&("dst".to_owned(), "ok.txt".to_owned())));
+    assert!(
+        dest.objects
+            .lock()
+            .unwrap()
+            .contains_key(&("dst".to_owned(), "ok.txt".to_owned()))
+    );
 }
 
 #[tokio::test]

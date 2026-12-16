@@ -2150,7 +2150,8 @@ impl ControlService {
                 Err(resp) => return resp,
             };
 
-            let removes_admin_access = req.is_active == Some(false) || new_role == Some(Role::Member);
+            let removes_admin_access =
+                req.is_active == Some(false) || new_role == Some(Role::Member);
             if removes_admin_access {
                 if principal.is_some_and(|p| p.user_id == user_id) {
                     return ControlResponse::bad_request(
@@ -2173,9 +2174,7 @@ impl ControlService {
                     };
                     let other_active_admins = users
                         .iter()
-                        .filter(|u| {
-                            u.role == Role::Administrator && u.is_active && u.id != user_id
-                        })
+                        .filter(|u| u.role == Role::Administrator && u.is_active && u.id != user_id)
                         .count();
                     if other_active_admins == 0 {
                         return ControlResponse::bad_request(
@@ -2219,10 +2218,7 @@ impl ControlService {
                 Err(e) => return ControlResponse::error_internal(&e.to_string()),
             }
         }
-        ControlResponse::error(
-            StatusCode::CONFLICT,
-            "user changed concurrently; retry",
-        )
+        ControlResponse::error(StatusCode::CONFLICT, "user changed concurrently; retry")
     }
 
     /// `DELETE /users/{id}`: permanently delete a user — its record (and identity policy), its
@@ -2839,8 +2835,8 @@ impl ControlService {
     /// boundary. The transition is a CAS from the observed live state, so a concurrent claim
     /// cannot be overwritten by a stale cancel and vice versa.
     async fn cancel_import(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
-        use cairn_types::meta::ImportState;
         use cairn_types::MetaError;
+        use cairn_types::meta::ImportState;
         for _ in 0..8 {
             let job = match self.meta.get_import_job(id).await {
                 Ok(Some(job)) => job,
@@ -2893,8 +2889,8 @@ impl ControlService {
     /// worker. A Running job is refused (never spawn a second active run); a concurrent state
     /// change makes the CAS retry against the freshly observed state.
     async fn resume_import(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
-        use cairn_types::meta::ImportState;
         use cairn_types::MetaError;
+        use cairn_types::meta::ImportState;
         for _ in 0..8 {
             let job = match self.meta.get_import_job(id).await {
                 Ok(Some(job)) => job,

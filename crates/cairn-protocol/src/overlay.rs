@@ -29,6 +29,9 @@ struct Latest {
     tags: Arc<Vec<(String, String)>>,
 }
 
+/// A pending row plus its acknowledged initial tag set.
+pub type LatestWithTags = (Arc<ObjectVersionRow>, Arc<Vec<(String, String)>>);
+
 /// One acknowledged write waiting for its index fold.
 struct FoldItem {
     bucket: BucketName,
@@ -141,11 +144,7 @@ impl Overlay {
 
     /// The newest acknowledged row and its initial tags for a key that is not yet folded.
     #[must_use]
-    pub fn latest_with_tags(
-        &self,
-        bucket: &Bucket,
-        key: &ObjectKey,
-    ) -> Option<(Arc<ObjectVersionRow>, Arc<Vec<(String, String)>>)> {
+    pub fn latest_with_tags(&self, bucket: &Bucket, key: &ObjectKey) -> Option<LatestWithTags> {
         self.latest
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

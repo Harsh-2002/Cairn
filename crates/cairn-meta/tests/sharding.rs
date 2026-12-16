@@ -684,6 +684,7 @@ async fn n3_delete_with_activity_deletes_on_bucket_shard_and_audits_globally() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -768,6 +769,7 @@ async fn n2_delete_with_activity_records_nothing_for_a_protected_delete() {
                 name,
                 "locked",
             )),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();

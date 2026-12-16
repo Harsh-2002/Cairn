@@ -4163,6 +4163,7 @@ async fn delete_with_activity_parity() {
                     bypass: GovernanceBypass::Denied,
                 }),
                 activity: Box::new(entry.clone()),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4198,6 +4199,7 @@ async fn delete_with_activity_parity() {
                     bypass: GovernanceBypass::Denied,
                 }),
                 activity: Box::new(entry.clone()),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4216,6 +4218,7 @@ async fn delete_with_activity_parity() {
                     "delete-activity",
                     "object",
                 )),
+                webhooks: Vec::new(),
             })
             .await;
         assert!(
@@ -4274,6 +4277,7 @@ async fn delete_with_activity_protected_parity() {
                     "delete-activity-worm",
                     "locked",
                 )),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();

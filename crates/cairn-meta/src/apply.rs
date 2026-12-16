@@ -19,8 +19,8 @@ use cairn_types::object::{
     ObjectRetention, ObjectVersionRow,
 };
 use cairn_types::time::Timestamp;
-use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 type R<T> = Result<T, MetaError>;
@@ -77,6 +77,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             operation,
             index_spool,
             activity,
+            webhooks,
             relaxed,
         } => {
             plan.validate_object_publication(&operation)?;
@@ -104,6 +105,9 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 if let Some(entry) = activity {
                     insert_activity_best_effort(conn, &entry)?;
                 }
+                for entry in &webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
@@ -115,6 +119,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             operation,
             index_spool,
             activity,
+            webhooks,
         } => {
             plan.validate_publication(&operation)?;
             if !crate::storage::owns_publication(conn, &plan)? {
@@ -138,12 +143,16 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 if let Some(entry) = activity {
                     insert_activity_best_effort(conn, &entry)?;
                 }
+                for entry in &webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
         Mutation::DeleteWithActivity {
             operation,
             activity,
+            webhooks,
         } => {
             // The inner operation is restricted by construction so the audit outcome set below
             // cannot silently accept a non-delete that happens to have a similar result.
@@ -170,6 +179,9 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 // so it must fail the delete instead of acknowledging a transaction whose state is
                 // no longer trustworthy. Mirror `PublishStorageWrite`'s activity handling.
                 insert_activity_best_effort(conn, &activity)?;
+                for entry in &webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
@@ -786,9 +798,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             }
             let aspect_s = config_aspect_str(aspect);
             let current: Option<String> = conn
-                .prepare_cached(
-                    "SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
-                )
+                .prepare_cached("SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2")
                 .map_err(engine_err)?
                 .query_row(params![bucket.as_str(), aspect_s], |r| r.get(0))
                 .optional()
@@ -1358,11 +1368,8 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .map_err(engine_err)?;
             conn.execute("DELETE FROM users WHERE id=?1", params![id.0])
                 .map_err(engine_err)?;
-            conn.execute(
-                "DELETE FROM user_quotas WHERE user_id=?1",
-                params![id.0],
-            )
-            .map_err(engine_err)?;
+            conn.execute("DELETE FROM user_quotas WHERE user_id=?1", params![id.0])
+                .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateSessionCredential(rec) => {
@@ -3581,6 +3588,13 @@ mod tests {
             params![id, quota],
         )
         .unwrap();
+        if let Some(quota) = quota {
+            conn.execute(
+                "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)",
+                params![id, quota],
+            )
+            .unwrap();
+        }
     }
 
     fn obj_row_owned(

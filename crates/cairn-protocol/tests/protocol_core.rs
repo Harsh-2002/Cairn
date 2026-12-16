@@ -284,6 +284,7 @@ async fn seed_plaintext_part(
         }),
         index_spool: cairn_types::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     })
     .await
     .unwrap();
@@ -395,7 +396,8 @@ async fn overlay_harness_with_authz(
             .await
             .unwrap(),
     );
-    let (runtime, recovery_slots) = storage_runtime_with_slots(dyn_meta.clone(), blob.clone()).await;
+    let (runtime, recovery_slots) =
+        storage_runtime_with_slots(dyn_meta.clone(), blob.clone()).await;
     let overlay = Overlay::start(dyn_meta.clone(), 64);
     let svc = S3Service::new(
         dyn_meta.clone(),
@@ -475,9 +477,7 @@ async fn claim_race_harness() -> (
     )
 }
 
-async fn wait_multipart_claim_admit_hanging(
-    meta: &cairn_types::testing::InMemoryMetadataStore,
-) {
+async fn wait_multipart_claim_admit_hanging(meta: &cairn_types::testing::InMemoryMetadataStore) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !meta.multipart_claim_admit_is_hanging() {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -487,9 +487,7 @@ async fn wait_multipart_claim_admit_hanging(
     .expect("the completion claim must reach the admission gate");
 }
 
-async fn wait_publish_object_write_hanging(
-    meta: &cairn_types::testing::InMemoryMetadataStore,
-) {
+async fn wait_publish_object_write_hanging(meta: &cairn_types::testing::InMemoryMetadataStore) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !meta.publish_object_write_is_hanging() {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -547,14 +545,7 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
     let (st, _, body) = drain(
         send(
             &h.svc,
-            req(
-                Method::GET,
-                Some("ovb"),
-                Some("fresh"),
-                &[],
-                &[],
-                vec![],
-            ),
+            req(Method::GET, Some("ovb"), Some("fresh"), &[], &[], vec![]),
         )
         .await,
     )
@@ -579,7 +570,10 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let tagging = String::from_utf8(tagging).unwrap();
-    assert!(tagging.contains("<Key>env</Key><Value>staging</Value>"), "{tagging}");
+    assert!(
+        tagging.contains("<Key>env</Key><Value>staging</Value>"),
+        "{tagging}"
+    );
 
     // Server-side copy and UploadPartCopy resolve the overlay source row and carried tags.
     let (st, _, _) = drain(
@@ -601,14 +595,7 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
     let (st, _, body) = drain(
         send(
             &h.svc,
-            req(
-                Method::GET,
-                Some("ovb"),
-                Some("copied"),
-                &[],
-                &[],
-                vec![],
-            ),
+            req(Method::GET, Some("ovb"), Some("copied"), &[], &[], vec![]),
         )
         .await,
     )
@@ -632,7 +619,11 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
         .await,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "UploadPartCopy must resolve the overlay source");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "UploadPartCopy must resolve the overlay source"
+    );
 
     // Tag and ACL mutations serialize behind the pending fold, then target the exact new row.
     let svc_tag = h.svc.clone();
@@ -669,8 +660,14 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
         .status
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(!tag_task.is_finished(), "tagging must wait for the pending fold");
-    assert!(!acl_task.is_finished(), "ACL mutation must wait for the pending fold");
+    assert!(
+        !tag_task.is_finished(),
+        "tagging must wait for the pending fold"
+    );
+    assert!(
+        !acl_task.is_finished(),
+        "ACL mutation must wait for the pending fold"
+    );
     meta.release_publish_object_write();
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(5), tag_task)
@@ -687,7 +684,10 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
         StatusCode::OK
     );
     let row = meta
-        .current_version(&BucketName::parse("ovb").unwrap(), &ObjectKey::parse("fresh").unwrap())
+        .current_version(
+            &BucketName::parse("ovb").unwrap(),
+            &ObjectKey::parse("fresh").unwrap(),
+        )
         .await
         .unwrap()
         .expect("the PUT row is now folded");
@@ -712,7 +712,10 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
     )
     .await;
     let tagging = String::from_utf8(tagging).unwrap();
-    assert!(tagging.contains("<Key>env</Key><Value>prod</Value>"), "{tagging}");
+    assert!(
+        tagging.contains("<Key>env</Key><Value>prod</Value>"),
+        "{tagging}"
+    );
 
     // Deleting tags also serializes behind a pending overwrite.
     meta.hang_next_publish_object_write();
@@ -750,7 +753,10 @@ async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
         .status
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(!del_task.is_finished(), "tag deletion must wait for the pending fold");
+    assert!(
+        !del_task.is_finished(),
+        "tag deletion must wait for the pending fold"
+    );
     meta.release_publish_object_write();
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(5), del_task)
@@ -10844,6 +10850,7 @@ async fn sse_kms_tampered_descriptor_fails_closed() {
             }),
             index_spool: cairn_types::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -20673,11 +20680,7 @@ async fn complete_multipart_rereads_authoritative_parts_under_claim_after_replac
     assert_eq!(st, StatusCode::OK);
     let old_etag = header(&headers, "etag").unwrap().to_owned();
     let upload = UploadId::from_string(upload_id.clone());
-    let old_path = meta
-        .list_parts(&upload, 0, 10)
-        .await
-        .unwrap()
-        .items[0]
+    let old_path = meta.list_parts(&upload, 0, 10).await.unwrap().items[0]
         .storage_path
         .clone();
 
@@ -20744,11 +20747,8 @@ async fn complete_multipart_rereads_authoritative_parts_under_claim_after_replac
         "replacing the part must enqueue cleanup debt for the superseded path"
     );
     for cleanup in batch {
-        let (_, lease) = StorageIoWatch::new(
-            cleanup.id.clone(),
-            cleanup.generation.clone(),
-            Arc::new(()),
-        );
+        let (_, lease) =
+            StorageIoWatch::new(cleanup.id.clone(), cleanup.generation.clone(), Arc::new(()));
         h.blob.cleanup_storage(&cleanup, lease).await.unwrap();
         let _ = h
             .meta
@@ -20901,4 +20901,203 @@ async fn multipart_request_reads_session_once() {
         before + 1,
         "UploadPart must reuse the pre-authorization session read"
     );
+}
+
+/// PERF-08 regression: activity and webhook outbox entries co-commit with PUT/Copy/Delete/
+/// CompleteMultipart publication (no separate FULL audit or EnqueueWebhooks commits), and a
+/// 1,000-key DeleteObjects-style batch submits one accumulated EnqueueWebhooks batch.
+#[tokio::test]
+async fn notification_and_activity_co_commit_and_bulk_webhooks_batch_once() {
+    let (h, meta) = in_memory_harness().await;
+    let now = cairn_types::Timestamp::from_secs(2_000_000_000);
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("perf8"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    set_notifications(
+        &h.meta,
+        "perf8",
+        vec![endpoint(
+            "all",
+            &["s3:ObjectCreated:*", "s3:ObjectRemoved:*"],
+            None,
+        )],
+    )
+    .await;
+
+    let webhook_submits = meta.webhook_batch_submits();
+    let activity_submits = meta.activity_submits();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf8"),
+                Some("obj"),
+                &[],
+                &[],
+                b"payload".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf8"),
+                Some("copy"),
+                &[],
+                &[("x-amz-copy-source", "/perf8/obj")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::DELETE, Some("perf8"), Some("obj"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // CompleteMultipartUpload notification + activity also co-commit.
+    let (upload_id, etag) = start_upload_with_part(&h, "perf8", "mp").await;
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("perf8"),
+                Some("mp"),
+                &[("uploadId", upload_id.as_str())],
+                &[],
+                complete.into_bytes(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    assert_eq!(
+        meta.webhook_batch_submits(),
+        webhook_submits,
+        "PUT/Copy/Delete/Complete webhooks must co-commit, not submit EnqueueWebhooks"
+    );
+    assert_eq!(
+        meta.activity_submits(),
+        activity_submits,
+        "PUT/Copy/Delete/Complete activity must co-commit, not submit RecordActivity"
+    );
+    let due = h.meta.list_due_webhooks(100, now).await.unwrap();
+    let events: Vec<_> = due
+        .iter()
+        .map(|e| format!("{:?}:{}", e.event, e.key.as_str()))
+        .collect();
+    assert!(
+        events.iter().any(|e| e.contains("ObjectCreatedPut:obj")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.contains("ObjectCreatedCopy:copy")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.contains("ObjectRemovedDelete:obj")),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("CompleteMultipartUpload:mp")),
+        "{events:?}"
+    );
+    let activity = h.meta.list_activity(100).await.unwrap();
+    for action in [
+        "PutObject",
+        "CopyObject",
+        "DeleteObject",
+        "CompleteMultipartUpload",
+    ] {
+        assert!(
+            activity.iter().any(|a| a.action == action),
+            "co-committed activity missing {action}: {activity:?}"
+        );
+    }
+
+    for key in ["d1", "d2", "d3"] {
+        drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("perf8"),
+                    Some(key),
+                    &[],
+                    &[],
+                    b"x".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+    }
+    let webhook_submits = meta.webhook_batch_submits();
+    let activity_submits = meta.activity_submits();
+    let delete_body = b"<Delete><Object><Key>d1</Key></Object><Object><Key>d2</Key></Object><Object><Key>d3</Key></Object></Delete>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("perf8"),
+                None,
+                &[("delete", "")],
+                &[],
+                delete_body,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        meta.webhook_batch_submits(),
+        webhook_submits + 1,
+        "bulk delete must accumulate all matching webhooks into one EnqueueWebhooks commit"
+    );
+    assert_eq!(
+        meta.activity_submits(),
+        activity_submits + 1,
+        "bulk delete keeps its single aggregate RecordActivity"
+    );
+    let due = h.meta.list_due_webhooks(100, now).await.unwrap();
+    for key in ["d1", "d2", "d3"] {
+        assert!(
+            due.iter().any(|e| {
+                e.key.as_str() == key
+                    && matches!(
+                        e.event,
+                        cairn_types::notification::EventKind::ObjectRemovedDelete
+                    )
+            }),
+            "missing bulk delete notification for {key}"
+        );
+    }
 }

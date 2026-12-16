@@ -330,11 +330,23 @@ async fn run_one(
         Ok(pt) => match String::from_utf8(pt.to_vec()) {
             Ok(s) => s,
             Err(_) => {
-                return fail_job(&stack, &id, &run_token, "source secret is not valid UTF-8".to_owned()).await;
+                return fail_job(
+                    &stack,
+                    &id,
+                    &run_token,
+                    "source secret is not valid UTF-8".to_owned(),
+                )
+                .await;
             }
         },
         Err(e) => {
-            return fail_job(&stack, &id, &run_token, format!("unsealing source secret failed: {e}")).await;
+            return fail_job(
+                &stack,
+                &id,
+                &run_token,
+                format!("unsealing source secret failed: {e}"),
+            )
+            .await;
         }
     };
 
@@ -350,7 +362,13 @@ async fn run_one(
     }) {
         Ok(s) => s,
         Err(e) => {
-            return fail_job(&stack, &id, &run_token, format!("building source client: {e}")).await;
+            return fail_job(
+                &stack,
+                &id,
+                &run_token,
+                format!("building source client: {e}"),
+            )
+            .await;
         }
     };
 

@@ -51,6 +51,9 @@ use std::sync::Arc;
 type Result<T> = std::result::Result<T, Error>;
 
 /// The S3 data-plane service, using the canonical trait spine for every operation.
+/// The assembly inputs derived from a validated requested-part list.
+type MultipartCompletionParts = (Vec<PartRef>, Vec<String>, Vec<Option<ChecksumValue>>);
+
 #[derive(Clone)]
 pub struct S3Service {
     meta: Arc<dyn MetadataStore>,
@@ -642,9 +645,7 @@ impl S3Service {
                 self.complete_multipart(req, body, &bucket, upload_session)
                     .await
             }
-            Method::GET if req.has_query("uploadId") => {
-                self.list_parts(&req, upload_session).await
-            }
+            Method::GET if req.has_query("uploadId") => self.list_parts(&req, upload_session).await,
             Method::DELETE if req.has_query("uploadId") => {
                 self.abort_multipart(&req, upload_session).await
             }
@@ -1240,6 +1241,17 @@ impl S3Service {
         } else {
             Vec::new()
         };
+        let notification_config = self.load_notification_config(&bucket.name).await;
+        let put_webhooks = self.event_webhooks(
+            notification_config.as_ref(),
+            &bucket.name,
+            &key,
+            &version_id,
+            EventKind::ObjectCreatedPut,
+            Some(staged.size_logical),
+            Some(staged.etag.as_str()),
+            now,
+        );
         let row = std::sync::Arc::new(row);
         let mutation = write_guard.planned_publication(
             Mutation::PutObjectVersion {
@@ -1261,6 +1273,7 @@ impl S3Service {
                 req.principal.as_ref(),
                 now,
             ))),
+            put_webhooks,
             overlay_fast,
         );
         let publication = if overlay_fast {
@@ -1309,20 +1322,10 @@ impl S3Service {
                 if enqueued_repl {
                     self.pulse_replication();
                 }
-                // Emit an ObjectCreated:Put event notification (best-effort).
-                let notification_timer =
-                    sampled.then(|| self.put_timings.start(PutStage::Notification));
-                self.emit_events(
-                    &bucket.name,
-                    &key,
-                    &version_id,
-                    EventKind::ObjectCreatedPut,
-                    Some(staged.size_logical),
-                    Some(staged.etag.as_str()),
-                    now,
-                )
-                .await;
-                if let Some(timer) = notification_timer {
+                // The ObjectCreated:Put notification outbox entries were co-committed in the
+                // publication transaction; no separate notification await remains here.
+                if let Some(timer) = sampled.then(|| self.put_timings.start(PutStage::Notification))
+                {
                     timer.complete();
                 }
                 let mut resp = S3Response::status(StatusCode::OK)
@@ -1588,6 +1591,7 @@ impl S3Service {
         // A copy kept for event-notification emission, since `key` is moved into the mutation below.
         let event_key = key.clone();
         let now = self.clock.now();
+        let notification_config = self.load_notification_config(&bucket.name).await;
         // An inbound replicated delete-marker propagation carries the loop-prevention marker; the
         // marker it creates must NOT itself be re-enqueued for replication (ARCH 20.4), which
         // matters for two-way replication where the destination bucket also has a rule.
@@ -1615,6 +1619,16 @@ impl S3Service {
                 .await?
                 .is_some_and(|row| row.is_delete_marker);
             let event_version = version_id.clone();
+            let delete_webhooks = self.event_webhooks(
+                notification_config.as_ref(),
+                &bucket.name,
+                &event_key,
+                &event_version,
+                EventKind::ObjectRemovedDelete,
+                None,
+                None,
+                now,
+            );
             let outcome = self
                 .meta
                 .submit(Mutation::DeleteWithActivity {
@@ -1637,6 +1651,7 @@ impl S3Service {
                         req.principal.as_ref(),
                         now,
                     )),
+                    webhooks: delete_webhooks,
                 })
                 .await;
             match outcome {
@@ -1649,16 +1664,6 @@ impl S3Service {
                 }
                 Err(error) => return Err(error.into()),
             }
-            self.emit_events(
-                &bucket.name,
-                &event_key,
-                &event_version,
-                EventKind::ObjectRemovedDelete,
-                None,
-                None,
-                now,
-            )
-            .await;
             // Mirror the delete-marker-CREATING branch below: name the version acted on, and say
             // whether it was a marker.
             return Ok(S3Response::status(StatusCode::NO_CONTENT)
@@ -1685,6 +1690,16 @@ impl S3Service {
                             replication: Vec::new(),
                         })
                         .await?;
+                    self.emit_events(
+                        &bucket.name,
+                        &event_key,
+                        &marker_id,
+                        EventKind::ObjectRemovedDeleteMarkerCreated,
+                        None,
+                        None,
+                        now,
+                    )
+                    .await;
                 } else {
                     let replication = self
                         .replication_outbox(
@@ -1696,6 +1711,16 @@ impl S3Service {
                         )
                         .await?;
                     let enqueued_repl = !replication.is_empty();
+                    let marker_webhooks = self.event_webhooks(
+                        notification_config.as_ref(),
+                        &bucket.name,
+                        &event_key,
+                        &marker_id,
+                        EventKind::ObjectRemovedDeleteMarkerCreated,
+                        None,
+                        None,
+                        now,
+                    );
                     self.meta
                         .submit(Mutation::DeleteWithActivity {
                             operation: Box::new(Mutation::CreateDeleteMarker {
@@ -1717,22 +1742,13 @@ impl S3Service {
                                 req.principal.as_ref(),
                                 now,
                             )),
+                            webhooks: marker_webhooks,
                         })
                         .await?;
                     if enqueued_repl {
                         self.pulse_replication();
                     }
                 }
-                self.emit_events(
-                    &bucket.name,
-                    &event_key,
-                    &marker_id,
-                    EventKind::ObjectRemovedDeleteMarkerCreated,
-                    None,
-                    None,
-                    now,
-                )
-                .await;
                 if is_replica {
                     // An inbound replica marker is applied through the version-preserving
                     // `PutObjectVersion` upsert, which has no co-committed activity field: keep
@@ -1768,6 +1784,16 @@ impl S3Service {
                         &[],
                     )
                     .await?;
+                let marker_webhooks = self.event_webhooks(
+                    notification_config.as_ref(),
+                    &bucket.name,
+                    &event_key,
+                    &VersionId::null(),
+                    EventKind::ObjectRemovedDeleteMarkerCreated,
+                    None,
+                    None,
+                    now,
+                );
                 let outcome = self
                     .meta
                     .submit(Mutation::DeleteWithActivity {
@@ -1790,6 +1816,7 @@ impl S3Service {
                             req.principal.as_ref(),
                             now,
                         )),
+                        webhooks: marker_webhooks,
                     })
                     .await;
                 match outcome {
@@ -1802,16 +1829,6 @@ impl S3Service {
                     }
                     Err(error) => return Err(error.into()),
                 }
-                self.emit_events(
-                    &bucket.name,
-                    &event_key,
-                    &VersionId::null(),
-                    EventKind::ObjectRemovedDeleteMarkerCreated,
-                    None,
-                    None,
-                    now,
-                )
-                .await;
                 Ok(S3Response::status(StatusCode::NO_CONTENT)
                     .with_header("x-amz-delete-marker", "true")
                     .with_header("x-amz-request-id", &req.request_id))
@@ -1820,6 +1837,16 @@ impl S3Service {
                 let bypass = self
                     .governance_bypass_capability(req, bucket, &key, &VersionId::null())
                     .await?;
+                let delete_webhooks = self.event_webhooks(
+                    notification_config.as_ref(),
+                    &bucket.name,
+                    &event_key,
+                    &VersionId::null(),
+                    EventKind::ObjectRemovedDelete,
+                    None,
+                    None,
+                    now,
+                );
                 let outcome = self
                     .meta
                     .submit(Mutation::DeleteWithActivity {
@@ -1842,6 +1869,7 @@ impl S3Service {
                             req.principal.as_ref(),
                             now,
                         )),
+                        webhooks: delete_webhooks,
                     })
                     .await;
                 match outcome {
@@ -1855,16 +1883,6 @@ impl S3Service {
                     }
                     Err(error) => return Err(error.into()),
                 }
-                self.emit_events(
-                    &bucket.name,
-                    &event_key,
-                    &VersionId::null(),
-                    EventKind::ObjectRemovedDelete,
-                    None,
-                    None,
-                    now,
-                )
-                .await;
                 Ok(S3Response::status(StatusCode::NO_CONTENT)
                     .with_header("x-amz-request-id", &req.request_id))
             }
@@ -2085,8 +2103,7 @@ impl S3Service {
         // Scope BEFORE staging: `Mutation::RecordPart` SUPERSEDES any existing part at this number,
         // so an unscoped id lets a caller overwrite a part of another key's live upload. Staying
         // ahead of `stage_part` also means a rejected request stages nothing to reclaim.
-        let session = self
-            .scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
+        let session = self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
         let sampled = self.put_timings.sample();
         let total_timer = sampled.then(|| self.put_timings.start(PutStage::Total));
         let declared_size = declared_multipart_size(&req, self.max_object_size)?;
@@ -2236,6 +2253,7 @@ impl S3Service {
                 },
                 staged.index_spool,
                 None,
+                Vec::new(),
             ))
             .await
         {
@@ -2299,8 +2317,7 @@ impl S3Service {
         // Same scoping rule as `upload_part`, and for the same reason: the recorded part supersedes
         // whatever sat at this number, so an unscoped id splices attacker-chosen bytes into another
         // key's upload. Must stay ahead of the `stage_part` below.
-        let session = self
-            .scoped_multipart(&upload_id, &dest_bucket.name, &key, preloaded)?;
+        let session = self.scoped_multipart(&upload_id, &dest_bucket.name, &key, preloaded)?;
 
         // Resolve the copy source object version (reusing the copy-source parser and the
         // copy-source-if-* precondition checks shared with CopyObject).
@@ -2467,6 +2484,7 @@ impl S3Service {
                 },
                 staged.index_spool,
                 None,
+                Vec::new(),
             ))
             .await
         {
@@ -2510,7 +2528,7 @@ impl S3Service {
         requested: &[(u16, String)],
         stored: &std::collections::HashMap<u16, cairn_types::meta::PartRecord>,
         session: &MultipartSession,
-    ) -> Result<(Vec<PartRef>, Vec<String>, Vec<Option<ChecksumValue>>)> {
+    ) -> Result<MultipartCompletionParts> {
         let mut refs = Vec::with_capacity(requested.len());
         let mut part_md5s = Vec::with_capacity(requested.len());
         let mut part_checksums = Vec::with_capacity(requested.len());
@@ -2581,8 +2599,8 @@ impl S3Service {
         // ultimately GC'd object: a silently-lost acknowledged write (audit 2026-07).
         // Capture the session here: `encrypt_parts` (pinned at initiate) tells the pre-claim loop
         // whether each part carries a sealed DEK to open before assembly (ARCH 27, Increment 3a).
-        let scoped = self
-            .scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
+        let had_preloaded_session = preloaded.is_some();
+        let scoped = self.scoped_multipart(&upload_id, &bucket.name, &key, preloaded)?;
 
         // Validate the requested parts against what was uploaded BEFORE claiming the session, so a
         // part-validation failure (the common client error: wrong ETag, gap, out-of-order, or an
@@ -2616,9 +2634,28 @@ impl S3Service {
         // Pre-claim validation keeps common client errors (wrong ETag, gap, out-of-order,
         // undersized part, inconsistent checksums) retryable on the active session. The
         // authoritative snapshot is rebuilt again under the completion claim below.
-        let (_, _, pre_checksums) =
-            self.multipart_completion_parts(&requested, &stored, &scoped)?;
-        let _ = plan_multipart_checksum(&req, &pre_checksums)?;
+        let (_, _, pre_checksums) = match self
+            .multipart_completion_parts(&requested, &stored, &scoped)
+        {
+            Ok(parts) => parts,
+            Err(error) => {
+                // The pre-auth session snapshot can be stale after a long body drain: an
+                // Abort that committed before validation removed the session and its parts, so
+                // report NoSuchUpload instead of blaming the requested parts. The live-upload
+                // error path still leaves the session active and retryable.
+                if had_preloaded_session && self.meta.get_multipart(&upload_id).await?.is_none() {
+                    return Err(Error::NoSuchUpload);
+                }
+                return Err(error);
+            }
+        };
+        let pre_checksum = plan_multipart_checksum(&req, &pre_checksums);
+        if let Err(error) = pre_checksum {
+            if had_preloaded_session && self.meta.get_multipart(&upload_id).await?.is_none() {
+                return Err(Error::NoSuchUpload);
+            }
+            return Err(error);
+        }
         let is_replica = scoped.replica_intent.is_some();
         if is_replica && bucket.versioning != VersioningState::Enabled {
             return Err(Error::InvalidRequest(
@@ -2691,11 +2728,7 @@ impl S3Service {
         // bytes/layout. Validation failures here release the claim through recovery.
         let stored: std::collections::HashMap<u16, cairn_types::meta::PartRecord> =
             match self.meta.list_parts(&upload_id, 0, 10_000).await {
-                Ok(page) => page
-                    .items
-                    .into_iter()
-                    .map(|p| (p.part_number, p))
-                    .collect(),
+                Ok(page) => page.items.into_iter().map(|p| (p.part_number, p)).collect(),
                 Err(error) => {
                     return Err(self
                         .multipart_failure_after_claim(
@@ -3096,6 +3129,26 @@ impl S3Service {
             }
             None => None,
         };
+        let complete_activity = self.activity_entry(
+            "CompleteMultipartUpload",
+            bucket.name.as_str(),
+            Some(key.as_str()),
+            Some(staged.size_logical),
+            Some(etag.as_str()),
+            req.principal.as_ref(),
+            now,
+        );
+        let notification_config = self.load_notification_config(&bucket.name).await;
+        let complete_webhooks = self.event_webhooks(
+            notification_config.as_ref(),
+            &bucket.name,
+            &key,
+            &version_id,
+            EventKind::ObjectCreatedCompleteMultipartUpload,
+            Some(staged.size_logical),
+            Some(etag.as_str()),
+            now,
+        );
         match self
             .meta
             .submit(claim_guard.publication(
@@ -3107,7 +3160,8 @@ impl S3Service {
                     replication,
                 },
                 staged.index_spool,
-                None,
+                Some(Box::new(complete_activity)),
+                complete_webhooks,
             ))
             .await
         {
@@ -3121,27 +3175,8 @@ impl S3Service {
                 if enqueued_repl {
                     self.pulse_replication();
                 }
-                // Emit an ObjectCreated:CompleteMultipartUpload event (best-effort).
-                self.emit_events(
-                    &bucket.name,
-                    &key,
-                    &version_id,
-                    EventKind::ObjectCreatedCompleteMultipartUpload,
-                    Some(staged.size_logical),
-                    Some(etag.as_str()),
-                    now,
-                )
-                .await;
-                // Audit the mutation (ARCH 26.3, best-effort).
-                self.audit(
-                    "CompleteMultipartUpload",
-                    bucket.name.as_str(),
-                    Some(key.as_str()),
-                    Some(staged.size_logical),
-                    Some(etag.as_str()),
-                    req.principal.as_ref(),
-                )
-                .await;
+                // Completion activity and event notifications were co-committed in the
+                // publication savepoint.
                 let location = format!("/{}/{}", bucket.name.as_str(), key.as_str());
                 // The object-level checksum (if any) rides both the result body and the response
                 // headers, with the type derived from the value (COMPOSITE = the `-N` suffix).
@@ -3682,6 +3717,26 @@ impl S3Service {
             }
             None => None,
         };
+        let copy_activity = self.activity_entry(
+            "CopyObject",
+            dest_bucket.name.as_str(),
+            Some(dest_key_for_event.as_str()),
+            Some(staged.size_logical),
+            Some(staged.etag.as_str()),
+            req.principal.as_ref(),
+            now,
+        );
+        let notification_config = self.load_notification_config(&dest_bucket.name).await;
+        let copy_webhooks = self.event_webhooks(
+            notification_config.as_ref(),
+            &dest_bucket.name,
+            &dest_key_for_event,
+            &version_id,
+            EventKind::ObjectCreatedCopy,
+            Some(staged.size_logical),
+            Some(staged.etag.as_str()),
+            now,
+        );
         match self
             .meta
             .submit(write_guard.planned_publication(
@@ -3695,7 +3750,8 @@ impl S3Service {
                     replication,
                 },
                 staged.index_spool,
-                None,
+                Some(Box::new(copy_activity)),
+                copy_webhooks,
                 false,
             ))
             .await
@@ -3708,27 +3764,8 @@ impl S3Service {
                 if enqueued_repl {
                     self.pulse_replication();
                 }
-                // Emit an ObjectCreated:Copy event for the destination (best-effort).
-                self.emit_events(
-                    &dest_bucket.name,
-                    &dest_key_for_event,
-                    &version_id,
-                    EventKind::ObjectCreatedCopy,
-                    Some(staged.size_logical),
-                    Some(staged.etag.as_str()),
-                    now,
-                )
-                .await;
-                // Audit the mutation against the destination (ARCH 26.3, best-effort).
-                self.audit(
-                    "CopyObject",
-                    dest_bucket.name.as_str(),
-                    Some(dest_key_for_event.as_str()),
-                    Some(staged.size_logical),
-                    Some(staged.etag.as_str()),
-                    req.principal.as_ref(),
-                )
-                .await;
+                // The destination activity and ObjectCreated:Copy webhook entries were
+                // co-committed inside the publication savepoint.
                 let body = cairn_xml::copy_object_result(&staged.etag, now);
                 let mut resp = S3Response::xml(StatusCode::OK, body)
                     .with_header("x-amz-request-id", &req.request_id);
@@ -3817,6 +3854,7 @@ impl S3Service {
             deleted: Option<(String, Option<String>, bool, Option<String>)>,
             error: Option<(String, String, String)>,
             repl_enqueued: bool,
+            webhooks: Vec<WebhookEntry>,
         }
         // Share one resolution across marker entries, but keep permanent version deletes
         // independent of replication availability. Each key still authorizes before exposing errors.
@@ -3827,6 +3865,9 @@ impl S3Service {
         } else {
             Ok(None)
         };
+        // Read the notification config once for the whole batch and accumulate all matching
+        // webhook entries into one outbox mutation instead of up to 1,000 submits.
+        let notification_config = self.load_notification_config(&bucket.name).await;
         let mut group_of: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut groups: Vec<Vec<(usize, String, Option<String>)>> = Vec::new();
@@ -3840,11 +3881,13 @@ impl S3Service {
         let process_key = |key_s: String, version: Option<String>| {
             let bucket = &bucket;
             let replication_config = &replication_config;
+            let notification_config = &notification_config;
             async move {
                 let mut out = KeyOutcome {
                     deleted: None,
                     error: None,
                     repl_enqueued: false,
+                    webhooks: Vec::new(),
                 };
                 let Ok(key) = ObjectKey::parse(&key_s) else {
                     out.error = Some((
@@ -4050,7 +4093,8 @@ impl S3Service {
                             Some(v) => VersionId::from_string(v.clone()),
                             None => VersionId::null(),
                         };
-                        self.emit_events(
+                        out.webhooks = self.event_webhooks(
+                            notification_config.as_ref(),
                             &bucket.name,
                             &event_key,
                             &ev,
@@ -4058,8 +4102,7 @@ impl S3Service {
                             None,
                             None,
                             now,
-                        )
-                        .await;
+                        );
                         if !quiet {
                             out.deleted = Some((key_s, version, false, None));
                         }
@@ -4069,7 +4112,8 @@ impl S3Service {
                             Some(v) => VersionId::from_string(v.clone()),
                             None => VersionId::null(),
                         };
-                        self.emit_events(
+                        out.webhooks = self.event_webhooks(
+                            notification_config.as_ref(),
                             &bucket.name,
                             &event_key,
                             &ev,
@@ -4077,14 +4121,14 @@ impl S3Service {
                             None,
                             None,
                             now,
-                        )
-                        .await;
+                        );
                         if !quiet {
                             out.deleted = Some((key_s, version, false, None));
                         }
                     }
                     Ok(MutationOutcome::DeleteMarker { version_id: mv, .. }) => {
-                        self.emit_events(
+                        out.webhooks = self.event_webhooks(
+                            notification_config.as_ref(),
                             &bucket.name,
                             &event_key,
                             &mv,
@@ -4092,8 +4136,7 @@ impl S3Service {
                             None,
                             None,
                             now,
-                        )
-                        .await;
+                        );
                         if !quiet {
                             // S3 surfaces a marker insert with DeleteMarker=true and the marker
                             // id in DeleteMarkerVersionId; the request's VersionId stays empty.
@@ -4173,8 +4216,10 @@ impl S3Service {
         // Whether any key enqueued a delete-marker replication entry; if so we pulse the worker once
         // after the batch, mirroring the single-object DELETE's event-driven wake.
         let mut any_repl_enqueued = false;
+        let mut pending_webhooks = Vec::new();
         for out in outcomes {
             any_repl_enqueued |= out.repl_enqueued;
+            pending_webhooks.extend(out.webhooks);
             if let Some(d) = out.deleted {
                 deleted.push(d);
             }
@@ -4185,6 +4230,15 @@ impl S3Service {
         // Event-driven drain: a single wake covers every delete marker enqueued in this batch.
         if any_repl_enqueued {
             self.pulse_replication();
+        }
+        // One outbox mutation for the whole batch instead of one per deleted key.
+        if !pending_webhooks.is_empty()
+            && let Err(error) = self
+                .meta
+                .submit(Mutation::EnqueueWebhooks(pending_webhooks))
+                .await
+        {
+            tracing::warn!(bucket = %bucket.name.as_str(), %error, "batch event notification enqueue failed (best-effort)");
         }
         // Audit the batch as ONE aggregate entry (ARCH 26.3, best-effort): a per-key entry inside the
         // bounded-concurrent fan-out would multiply writer submits on the hot delete path, so record a
@@ -4798,9 +4852,7 @@ impl S3Service {
             } else {
                 Error::NoSuchKey
             })?;
-        let tags = self
-            .object_tags_for_resolved(&bucket, &key, &row)
-            .await?;
+        let tags = self.object_tags_for_resolved(&bucket, &key, &row).await?;
         Ok(S3Response::xml(StatusCode::OK, cairn_xml::tagging(&tags))
             .with_header("x-amz-request-id", &req.request_id))
     }
@@ -5507,32 +5559,30 @@ impl S3Service {
             .await;
     }
 
-    /// Emit event notifications for an object event (ARCH 20-style). Reads the bucket's webhook
-    /// configuration (one cached read; a no-op for buckets without notifications), matches each
-    /// endpoint by event + prefix/suffix, renders the S3-event-record JSON, and enqueues a delivery
-    /// entry per match. Best-effort: a notification failure never fails the object operation.
-    #[allow(clippy::too_many_arguments)]
-    async fn emit_events(
-        &self,
-        bucket: &BucketName,
-        key: &ObjectKey,
-        version_id: &VersionId,
-        event: EventKind,
-        size: Option<u64>,
-        etag: Option<&str>,
-        now: cairn_types::Timestamp,
-    ) {
-        if let Err(e) = self
-            .try_emit_events(bucket, key, version_id, event, size, etag, now)
+    /// Read the bucket's notification config once (best-effort). A read/parse failure is logged
+    /// and treated as no endpoints so notifications never fail an object operation.
+    async fn load_notification_config(&self, bucket: &BucketName) -> Option<NotificationConfig> {
+        match self
+            .meta
+            .get_bucket_config(bucket, ConfigAspect::Notification)
             .await
         {
-            tracing::warn!(bucket = %bucket.as_str(), key = ?key.as_str(), error = ?e, "event notification enqueue failed (best-effort)");
+            Ok(Some(doc)) => {
+                Some(serde_json::from_str::<NotificationConfig>(&doc.0).unwrap_or_default())
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(bucket = %bucket.as_str(), %error, "notification configuration read failed (best-effort)");
+                None
+            }
         }
     }
 
+    /// Build the webhook-outbox entries for one object event from an already-loaded config.
     #[allow(clippy::too_many_arguments)]
-    async fn try_emit_events(
+    fn event_webhooks(
         &self,
+        config: Option<&NotificationConfig>,
         bucket: &BucketName,
         key: &ObjectKey,
         version_id: &VersionId,
@@ -5540,17 +5590,12 @@ impl S3Service {
         size: Option<u64>,
         etag: Option<&str>,
         now: cairn_types::Timestamp,
-    ) -> Result<()> {
-        let config = match self
-            .meta
-            .get_bucket_config(bucket, ConfigAspect::Notification)
-            .await?
-        {
-            Some(doc) => serde_json::from_str::<NotificationConfig>(&doc.0).unwrap_or_default(),
-            None => return Ok(()),
+    ) -> Vec<WebhookEntry> {
+        let Some(config) = config else {
+            return Vec::new();
         };
         if config.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let mut entries = Vec::new();
         for ep in &config.endpoints {
@@ -5587,10 +5632,40 @@ impl S3Service {
                 lease_until: None,
             });
         }
-        if !entries.is_empty() {
-            self.meta.submit(Mutation::EnqueueWebhooks(entries)).await?;
+        entries
+    }
+
+    /// Emit event notifications for an object event (ARCH 20-style), reading the bucket's
+    /// webhook configuration once and submitting one outbox batch. Best-effort: a notification
+    /// failure never fails the object operation.
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_events(
+        &self,
+        bucket: &BucketName,
+        key: &ObjectKey,
+        version_id: &VersionId,
+        event: EventKind,
+        size: Option<u64>,
+        etag: Option<&str>,
+        now: cairn_types::Timestamp,
+    ) {
+        let config = self.load_notification_config(bucket).await;
+        let entries = self.event_webhooks(
+            config.as_ref(),
+            bucket,
+            key,
+            version_id,
+            event,
+            size,
+            etag,
+            now,
+        );
+        if entries.is_empty() {
+            return;
         }
-        Ok(())
+        if let Err(error) = self.meta.submit(Mutation::EnqueueWebhooks(entries)).await {
+            tracing::warn!(bucket = %bucket.as_str(), key = ?key.as_str(), %error, "event notification enqueue failed (best-effort)");
+        }
     }
 
     // --- helpers ---
@@ -5876,10 +5951,7 @@ impl S3Service {
                     return Ok(Some((*row).clone()));
                 }
                 self.drain_overlay().await?;
-                Ok(self
-                    .meta
-                    .get_version(&bucket.name, key, version_id)
-                    .await?)
+                Ok(self.meta.get_version(&bucket.name, key, version_id).await?)
             }
             None => {
                 if let Some((row, _)) = self

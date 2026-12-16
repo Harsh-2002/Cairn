@@ -495,6 +495,8 @@ pub struct InMemoryMetadataStore {
     import_cancel_release: AtomicBool,
     import_cancel_waker: Mutex<Option<std::task::Waker>>,
     get_multipart_calls: AtomicU64,
+    webhook_batch_submits: AtomicU64,
+    activity_submits: AtomicU64,
     hang_next_bucket_config_cas: AtomicBool,
     bucket_config_cas_hanging: AtomicBool,
     bucket_config_cas_release: AtomicBool,
@@ -652,6 +654,19 @@ impl InMemoryMetadataStore {
     #[must_use]
     pub fn multipart_session_reads(&self) -> u64 {
         self.get_multipart_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of standalone `EnqueueWebhooks` mutations submitted (co-committed webhooks do not
+    /// increment this).
+    #[must_use]
+    pub fn webhook_batch_submits(&self) -> u64 {
+        self.webhook_batch_submits.load(Ordering::Acquire)
+    }
+
+    /// Number of standalone `RecordActivity` mutations submitted.
+    #[must_use]
+    pub fn activity_submits(&self) -> u64 {
+        self.activity_submits.load(Ordering::Acquire)
     }
 
     /// Hold the next import-cancel state transition before it is applied, to interleave a
@@ -1043,6 +1058,12 @@ impl MetadataStore for InMemoryMetadataStore {
     }
 
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+        if matches!(&mutation, Mutation::EnqueueWebhooks(_)) {
+            self.webhook_batch_submits.fetch_add(1, Ordering::AcqRel);
+        }
+        if matches!(&mutation, Mutation::RecordActivity(_)) {
+            self.activity_submits.fetch_add(1, Ordering::AcqRel);
+        }
         if matches!(
             &mutation,
             Mutation::Storage {
@@ -1121,9 +1142,7 @@ impl MetadataStore for InMemoryMetadataStore {
                 state: ImportState::Cancelled,
                 ..
             }
-        ) && self
-            .hang_next_import_cancel
-            .swap(false, Ordering::AcqRel)
+        ) && self.hang_next_import_cancel.swap(false, Ordering::AcqRel)
         {
             self.import_cancel_hanging.store(true, Ordering::Release);
             futures_util::future::poll_fn(|cx| {
@@ -2489,6 +2508,7 @@ impl State {
                 operation,
                 index_spool,
                 activity,
+                webhooks,
                 // The double keeps full checks: its tests do not exercise the relaxed fold.
                 relaxed: _,
             } => {
@@ -2506,6 +2526,11 @@ impl State {
                     {
                         st.activity.push(*entry);
                     }
+                    for entry in webhooks {
+                        if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
+                            st.webhook_outbox.push(entry);
+                        }
+                    }
                 }
                 Ok(outcome)
             }
@@ -2517,6 +2542,7 @@ impl State {
                 operation,
                 index_spool,
                 activity,
+                webhooks,
             } => {
                 plan.validate_publication(&operation)?;
                 if !storage::owns_publication(st, &plan)? {
@@ -2537,12 +2563,18 @@ impl State {
                     {
                         st.activity.push(*entry);
                     }
+                    for entry in webhooks {
+                        if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
+                            st.webhook_outbox.push(entry);
+                        }
+                    }
                 }
                 Ok(outcome)
             }
             Mutation::DeleteWithActivity {
                 operation,
                 activity,
+                webhooks,
             } => {
                 if !matches!(
                     operation.as_ref(),
@@ -2564,6 +2596,18 @@ impl State {
                     .any(|existing| existing.id == activity.id)
                 {
                     st.activity.push(*activity);
+                }
+                if matches!(
+                    &outcome,
+                    MutationOutcome::Deleted { .. }
+                        | MutationOutcome::DeleteNotApplied
+                        | MutationOutcome::DeleteMarker { .. }
+                ) {
+                    for entry in webhooks {
+                        if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
+                            st.webhook_outbox.push(entry);
+                        }
+                    }
                 }
                 Ok(outcome)
             }
@@ -3643,7 +3687,9 @@ impl State {
                 let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
                     return Err(MetaError::PreconditionFailed);
                 };
-                if record.user.updated_at != expected_updated_at || (role.is_none() && is_active.is_none()) {
+                if record.user.updated_at != expected_updated_at
+                    || (role.is_none() && is_active.is_none())
+                {
                     return Err(MetaError::PreconditionFailed);
                 }
                 if let Some(role) = role {
@@ -3710,7 +3756,8 @@ impl State {
                     .get(&id)
                     .filter(|j| j.state == ImportState::Running)
                     .is_some_and(|_| {
-                        st.import_run_tokens.get(&id).map(String::as_str) == Some(run_token.as_str())
+                        st.import_run_tokens.get(&id).map(String::as_str)
+                            == Some(run_token.as_str())
                     });
                 if !current {
                     return Err(MetaError::PreconditionFailed);

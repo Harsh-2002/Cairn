@@ -1685,6 +1685,7 @@ async fn delete_with_activity_double_commits_once_and_dedupes() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1717,6 +1718,7 @@ async fn delete_with_activity_double_commits_once_and_dedupes() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1739,6 +1741,7 @@ async fn delete_with_activity_double_commits_once_and_dedupes() {
                 actor: None,
                 at: Timestamp(9),
             }),
+            webhooks: Vec::new(),
         })
         .await;
     assert!(

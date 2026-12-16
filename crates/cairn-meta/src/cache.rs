@@ -1629,22 +1629,24 @@ mod tests {
         seed_bucket(&counting, &name).await;
         let user_id = UserId("quota-user".into());
         counting
-            .submit(Mutation::CreateUser(Box::new(cairn_types::meta::UserRecord {
-                user: cairn_types::meta::User {
-                    id: user_id.clone(),
-                    display_name: "Quota User".into(),
-                    access_key_id: "quota-key".into(),
-                    sigv4_access_key_id: None,
-                    role: cairn_types::auth::Role::Member,
-                    is_active: true,
-                    quota_bytes: None,
-                    created_at: Timestamp(1),
-                    updated_at: Timestamp(1),
+            .submit(Mutation::CreateUser(Box::new(
+                cairn_types::meta::UserRecord {
+                    user: cairn_types::meta::User {
+                        id: user_id.clone(),
+                        display_name: "Quota User".into(),
+                        access_key_id: "quota-key".into(),
+                        sigv4_access_key_id: None,
+                        role: cairn_types::auth::Role::Member,
+                        is_active: true,
+                        quota_bytes: None,
+                        created_at: Timestamp(1),
+                        updated_at: Timestamp(1),
+                    },
+                    bearer_secret_hash: "hash".into(),
+                    sigv4_secret_ciphertext: None,
+                    sigv4_secret_nonce: None,
                 },
-                bearer_secret_hash: "hash".into(),
-                sigv4_secret_ciphertext: None,
-                sigv4_secret_nonce: None,
-            })))
+            )))
             .await
             .unwrap();
 
@@ -1674,10 +1676,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            cache.get_user_quota(&user_id).await.unwrap(),
-            Some(8192)
-        );
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), Some(8192));
         assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 2);
 
         cache
