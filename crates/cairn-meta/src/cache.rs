@@ -1,12 +1,13 @@
 //! A read-through cache decorator for the hot, read-mostly config reads consulted on the
 //! authorization path (ARCH 11.5 / finding F-10).
 //!
-//! [`CachedMetadataStore`] wraps any [`MetadataStore`] and memoises exactly three lookups —
-//! [`get_bucket`](MetadataStore::get_bucket),
-//! [`get_bucket_config`](MetadataStore::get_bucket_config), and
-//! [`get_account_public_access_block`](MetadataStore::get_account_public_access_block) — that
-//! every authorized request reconsults. Every other trait method forwards straight to the
-//! inner store untouched. Writes flow through [`submit`](MetadataStore::submit), which the
+//! [`CachedMetadataStore`] wraps any [`MetadataStore`] and memoises only the hot lookups every
+//! authorized request reconsults — [`get_bucket`](MetadataStore::get_bucket),
+//! [`get_bucket_config`](MetadataStore::get_bucket_config),
+//! [`get_account_public_access_block`](MetadataStore::get_account_public_access_block), and the
+//! quota-presence checks [`get_bucket_quota`](MetadataStore::get_bucket_quota) /
+//! [`get_user_quota`](MetadataStore::get_user_quota) used by the ordinary-write overlay decision.
+//! Every other trait method forwards straight to the inner store untouched. Writes flow through [`submit`](MetadataStore::submit), which the
 //! decorator inspects to invalidate exactly the entries a mutation could have changed (when in
 //! doubt it invalidates the whole affected bucket — correctness over precision).
 //!
@@ -192,6 +193,10 @@ pub struct CachedMetadataStore {
     bucket: ShardedCache<BucketName, Option<Arc<Bucket>>>,
     /// `get_bucket_config` cache, keyed by `(bucket, aspect)`.
     config: ShardedCache<(BucketName, ConfigAspect), CachedConfig>,
+    /// `get_bucket_quota` cache, keyed by bucket name (present or absent).
+    bucket_quota: ShardedCache<BucketName, Option<u64>>,
+    /// `get_user_quota` cache, keyed by user id (present or absent).
+    user_quota: ShardedCache<UserId, Option<u64>>,
     /// `get_account_public_access_block` cache (a single account-wide value). The whole
     /// [`PublicAccessBlock`] is four booleans, so it packs into the low 8 bits (bit 0 = "present",
     /// bits 1-4 = the flags) of a lock-free `AtomicU64` whose high bits carry the `account_bpa_gen`
@@ -270,19 +275,25 @@ impl CachedMetadataStore {
     /// `inner` with no memoisation and no invalidation bookkeeping.
     #[must_use]
     pub fn new(inner: Arc<dyn MetadataStore>, budget_bytes: u64) -> Self {
-        // Split the byte budget across the two byte-counted caches. The account-BPA slot is a
+        // Split the byte budget across the four byte-counted caches. The account-BPA slot is a
         // single small `Copy` value, so it is not charged against the budget.
-        let half = budget_bytes / 2;
-        let bucket_budget = if budget_bytes == 0 { 0 } else { half.max(1) };
-        let config_budget = if budget_bytes == 0 {
+        let quarter = budget_bytes / 4;
+        let bucket_budget = if budget_bytes == 0 { 0 } else { quarter.max(1) };
+        let config_budget = if budget_bytes == 0 { 0 } else { quarter.max(1) };
+        let bucket_quota_budget = if budget_bytes == 0 { 0 } else { quarter.max(1) };
+        let user_quota_budget = if budget_bytes == 0 {
             0
         } else {
-            (budget_bytes - half).max(1)
+            budget_bytes
+                .saturating_sub(quarter.saturating_mul(3))
+                .max(1)
         };
         Self {
             inner,
             bucket: ShardedCache::new(bucket_budget),
             config: ShardedCache::new(config_budget),
+            bucket_quota: ShardedCache::new(bucket_quota_budget),
+            user_quota: ShardedCache::new(user_quota_budget),
             account_bpa: AtomicU64::new(0),
             account_bpa_gen: AtomicU64::new(0),
             enabled: budget_bytes != 0,
@@ -368,8 +379,16 @@ impl CachedMetadataStore {
     fn invalidate_bucket(&self, bucket: &BucketName) {
         self.bump_generation();
         self.bucket.invalidate(bucket);
+        self.bucket_quota.invalidate(bucket);
         let b = bucket.clone();
         self.config.invalidate_matching(move |(name, _)| name == &b);
+    }
+
+    /// Drop one user's cached quota presence. Any user row create/delete/update can change the
+    /// quota answer; invalidating conservatively keeps quota enforcement exact.
+    fn invalidate_user_quota(&self, user: &UserId) {
+        self.bump_generation();
+        self.user_quota.invalidate(user);
     }
 
     /// Invalidate one specific config aspect of a bucket (and the bucket row, cheaply, since a
@@ -436,10 +455,20 @@ impl CachedMetadataStore {
             // --- the account-wide public-access-block singleton ---
             Mutation::SetAccountPublicAccessBlock(_) => self.invalidate_account_bpa(),
 
+            // --- user quota presence ---
+            Mutation::SetUserQuota { user_id, .. } => {
+                self.invalidate_user_quota(user_id);
+            }
+            Mutation::CreateUser(rec) | Mutation::UpdateUser(rec) => {
+                self.invalidate_user_quota(&rec.user.id);
+            }
+            Mutation::DeactivateUser(id) | Mutation::DeleteUser(id) => {
+                self.invalidate_user_quota(id);
+            }
+
             // --- mutations that never touch cached config reads: nothing to do here ---
             // (the user-identity mutations below are handled for the auth cache by
-            // `note_user_mutation`, which bumps the shared auth epoch; the config cache holds no
-            // user rows, so they are no-ops for *this* cache).
+            // `note_user_mutation`, which bumps the shared auth epoch).
             Mutation::PutObjectVersion { .. }
             | Mutation::ResolveObjectWrite { .. }
             | Mutation::CreateDeleteMarker { .. }
@@ -459,14 +488,9 @@ impl CachedMetadataStore {
             | Mutation::CompleteMultipart { .. }
             | Mutation::AbortMultipart(_)
             | Mutation::SetUserPolicy { .. }
-            | Mutation::SetUserQuota { .. }
             | Mutation::PutObjectTags { .. }
             | Mutation::DeleteObjectTags { .. }
             | Mutation::SetObjectAcl { .. }
-            | Mutation::CreateUser(_)
-            | Mutation::UpdateUser(_)
-            | Mutation::DeactivateUser(_)
-            | Mutation::DeleteUser(_)
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
             | Mutation::DeleteSessionCredential { .. }
@@ -830,11 +854,29 @@ impl MetadataStore for CachedMetadataStore {
     }
 
     async fn get_bucket_quota(&self, bucket: &BucketName) -> Result<Option<u64>, MetaError> {
-        self.inner.get_bucket_quota(bucket).await
+        if let Some(cached) = self.bucket_quota.get(bucket) {
+            self.hit();
+            return Ok(cached);
+        }
+        self.miss();
+        let gen_before = self.generation();
+        let fetched = self.inner.get_bucket_quota(bucket).await?;
+        self.bucket_quota
+            .put_checked(bucket.clone(), fetched, 16, gen_before, &self.generation);
+        Ok(fetched)
     }
 
     async fn get_user_quota(&self, user: &UserId) -> Result<Option<u64>, MetaError> {
-        self.inner.get_user_quota(user).await
+        if let Some(cached) = self.user_quota.get(user) {
+            self.hit();
+            return Ok(cached);
+        }
+        self.miss();
+        let gen_before = self.generation();
+        let fetched = self.inner.get_user_quota(user).await?;
+        self.user_quota
+            .put_checked(user.clone(), fetched, 16, gen_before, &self.generation);
+        Ok(fetched)
     }
 
     async fn user_by_bearer_key(
@@ -1039,6 +1081,8 @@ mod tests {
         get_bucket: AtomicU64,
         get_config: AtomicU64,
         get_bpa: AtomicU64,
+        get_bucket_quota: AtomicU64,
+        get_user_quota: AtomicU64,
         // When `bpa_gated` is set, `get_account_public_access_block` signals `bpa_entered` and then
         // parks on `bpa_release`, letting a test interleave an invalidation mid-read.
         bpa_gated: std::sync::atomic::AtomicBool,
@@ -1054,6 +1098,8 @@ mod tests {
                 get_bucket: AtomicU64::new(0),
                 get_config: AtomicU64::new(0),
                 get_bpa: AtomicU64::new(0),
+                get_bucket_quota: AtomicU64::new(0),
+                get_user_quota: AtomicU64::new(0),
                 bpa_gated: std::sync::atomic::AtomicBool::new(false),
                 bpa_entered: tokio::sync::Notify::new(),
                 bpa_release: tokio::sync::Notify::new(),
@@ -1267,10 +1313,12 @@ mod tests {
             self.inner.list_failed_webhooks(limit).await
         }
         async fn get_bucket_quota(&self, bucket: &BucketName) -> Result<Option<u64>, MetaError> {
+            self.get_bucket_quota.fetch_add(1, Ordering::Relaxed);
             self.inner.get_bucket_quota(bucket).await
         }
 
         async fn get_user_quota(&self, user: &UserId) -> Result<Option<u64>, MetaError> {
+            self.get_user_quota.fetch_add(1, Ordering::Relaxed);
             self.inner.get_user_quota(user).await
         }
         async fn user_by_bearer_key(
@@ -1565,6 +1613,72 @@ mod tests {
             2,
             "must have re-read inner after invalidation"
         );
+    }
+
+    #[tokio::test]
+    async fn quota_presence_caches_and_invalidates_on_quota_and_user_changes() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("quota-bucket");
+        seed_bucket(&counting, &name).await;
+        let user_id = UserId("quota-user".into());
+        counting
+            .submit(Mutation::CreateUser(Box::new(cairn_types::meta::UserRecord {
+                user: cairn_types::meta::User {
+                    id: user_id.clone(),
+                    display_name: "Quota User".into(),
+                    access_key_id: "quota-key".into(),
+                    sigv4_access_key_id: None,
+                    role: cairn_types::auth::Role::Member,
+                    is_active: true,
+                    quota_bytes: None,
+                    created_at: Timestamp(1),
+                    updated_at: Timestamp(1),
+                },
+                bearer_secret_hash: "hash".into(),
+                sigv4_secret_ciphertext: None,
+                sigv4_secret_nonce: None,
+            })))
+            .await
+            .unwrap();
+
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        assert_eq!(cache.get_bucket_quota(&name).await.unwrap(), None);
+        assert_eq!(cache.get_bucket_quota(&name).await.unwrap(), None);
+        assert_eq!(counting.get_bucket_quota.load(Ordering::Relaxed), 1);
+
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), None);
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), None);
+        assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 1);
+
+        cache
+            .submit(Mutation::SetBucketQuota {
+                bucket: name.clone(),
+                quota_bytes: Some(4096),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cache.get_bucket_quota(&name).await.unwrap(), Some(4096));
+        assert_eq!(counting.get_bucket_quota.load(Ordering::Relaxed), 2);
+
+        cache
+            .submit(Mutation::SetUserQuota {
+                user_id: user_id.clone(),
+                quota_bytes: Some(8192),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.get_user_quota(&user_id).await.unwrap(),
+            Some(8192)
+        );
+        assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 2);
+
+        cache
+            .submit(Mutation::DeleteUser(user_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), None);
+        assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 3);
     }
 
     /// (c) `budget_bytes == 0` is a pure pass-through: every read hits inner, nothing is cached.
