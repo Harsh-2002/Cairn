@@ -304,6 +304,46 @@ pub trait MetadataStore: Send + Sync {
         name: &BucketName,
         aspect: ConfigAspect,
     ) -> Result<Option<ConfigDoc>, MetaError>;
+    /// Get the bucket's policy as a typed [`Policy`](crate::Policy). The default parses the raw
+    /// config document; the read-through metadata cache overrides this with a typed cached form
+    /// invalidated in lockstep with the config aspect.
+    async fn get_bucket_policy(
+        &self,
+        name: &BucketName,
+    ) -> Result<Option<crate::Policy>, MetaError> {
+        let Some(doc) = self.get_bucket_config(name, ConfigAspect::Policy).await? else {
+            return Ok(None);
+        };
+        crate::policy::parse_policy(&doc.0)
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket policy: {error}")))
+    }
+    /// Get the bucket's ACL as a typed [`Acl`](crate::Acl), or `None` when unset.
+    async fn get_bucket_acl(&self, name: &BucketName) -> Result<Option<crate::Acl>, MetaError> {
+        let Some(doc) = self.get_bucket_config(name, ConfigAspect::Acl).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&doc.0)
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket ACL: {error}")))
+    }
+    /// Get the bucket-level Block Public Access configuration, or `None` when unset.
+    async fn get_bucket_public_access_block(
+        &self,
+        name: &BucketName,
+    ) -> Result<Option<PublicAccessBlock>, MetaError> {
+        let Some(doc) = self
+            .get_bucket_config(name, ConfigAspect::PublicAccessBlock)
+            .await?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(&doc.0).map(Some).map_err(|error| {
+            MetaError::Engine(format!(
+                "invalid stored public access block config: {error}"
+            ))
+        })
+    }
     /// Get the account-wide Block Public Access singleton.
     async fn get_account_public_access_block(&self) -> Result<PublicAccessBlock, MetaError>;
     /// Whether the bucket has no current objects (for delete).

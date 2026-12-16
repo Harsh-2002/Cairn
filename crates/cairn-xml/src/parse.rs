@@ -728,10 +728,18 @@ pub fn parse_cors_configuration(body: &[u8]) -> Result<Vec<CorsRule>, Error> {
             Sax::Text(text) => {
                 if in_rule && let Some(field) = &cur_field {
                     match field.as_slice() {
-                        b"AllowedOrigin" => rule.allowed_origins.push(text.into_owned()),
-                        b"AllowedMethod" => rule.allowed_methods.push(text.into_owned()),
-                        b"AllowedHeader" => rule.allowed_headers.push(text.into_owned()),
-                        b"ExposeHeader" => rule.expose_headers.push(text.into_owned()),
+                        b"AllowedOrigin" | b"AllowedMethod" | b"AllowedHeader"
+                        | b"ExposeHeader" => {
+                            if !cairn_types::header::is_valid_header_value(&text) {
+                                return Err(malformed());
+                            }
+                            match field.as_slice() {
+                                b"AllowedOrigin" => rule.allowed_origins.push(text.into_owned()),
+                                b"AllowedMethod" => rule.allowed_methods.push(text.into_owned()),
+                                b"AllowedHeader" => rule.allowed_headers.push(text.into_owned()),
+                                _ => rule.expose_headers.push(text.into_owned()),
+                            }
+                        }
                         b"MaxAgeSeconds" => {
                             rule.max_age_seconds =
                                 Some(text.trim().parse::<u32>().map_err(|_| malformed())?);
@@ -813,6 +821,9 @@ pub fn parse_server_side_encryption_configuration(
                 } else if name == b"KMSMasterKeyID" {
                     let id = buf.trim();
                     if !id.is_empty() {
+                        if !cairn_types::header::is_valid_header_value(id) {
+                            return Err(malformed());
+                        }
                         kms_key_id = Some(id.to_owned());
                     }
                 } else if name == b"BucketKeyEnabled" {
@@ -829,6 +840,10 @@ pub fn parse_server_side_encryption_configuration(
         Some(a) if a.eq_ignore_ascii_case("aws:kms") => "aws:kms".to_owned(),
         _ => return Err(malformed()),
     };
+    if sse_algorithm == "AES256" && kms_key_id.is_some() {
+        // A KMS key id with AES256 is contradictory; reject instead of silently dropping it.
+        return Err(malformed());
+    }
     Ok(ServerSideEncryptionRule {
         sse_algorithm,
         kms_master_key_id: kms_key_id,

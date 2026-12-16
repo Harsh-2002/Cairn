@@ -1108,6 +1108,23 @@ CREATE INDEX idx_object_versions_current ON object_versions (bucket_name, key)
     WHERE is_latest = 1;
 "#,
     },
+    Migration {
+        version: 46,
+        name: "replication and webhook outbox claim/predecessor indexes",
+        sql: r#"
+-- Ordering check for a key's per-target predecessor: equality on (bucket, key, target_arn),
+-- range on the uuidv7 version_id, and status is carried in the index to stay covering.
+CREATE INDEX idx_outbox_predecessor
+    ON replication_outbox (bucket_name, key, target_arn, version_id, status);
+-- Claim order: equality on status then priority DESC, next_attempt_at ASC (lease_until covers
+-- the claimed-expiry branch). Split claim queries consume each status in index order instead of
+-- sorting every due row in a temp B-tree.
+CREATE INDEX idx_outbox_claim_due
+    ON replication_outbox (status, priority DESC, next_attempt_at, lease_until);
+CREATE INDEX idx_events_outbox_claim_due
+    ON events_outbox (status, priority DESC, next_attempt_at, lease_until);
+"#,
+    },
 ];
 
 /// Highest schema version understood by this build.
@@ -2314,10 +2331,43 @@ mod tests {
                  PRAGMA foreign_keys=ON;",
             )
             .unwrap();
-            conn.execute_batch("CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
+            conn.execute_batch(
+                "CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
                      versions INTEGER NOT NULL DEFAULT 0, logical_bytes INTEGER NOT NULL DEFAULT 0,
                      physical_bytes INTEGER NOT NULL DEFAULT 0);
-                 CREATE TABLE replication_outbox (id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_until INTEGER);").unwrap();
+                 CREATE TABLE replication_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     operation TEXT NOT NULL,
+                     rule_id TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER,
+                     target_arn TEXT,
+                     enqueued_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE events_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     event_type TEXT NOT NULL,
+                     endpoint_id TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER
+                 );",
+            )
+            .unwrap();
             run_migrations(&conn).unwrap();
 
             assert!(!column_exists(&conn, "object_shares", "token"));

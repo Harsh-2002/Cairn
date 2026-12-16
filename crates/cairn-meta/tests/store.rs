@@ -5190,6 +5190,168 @@ async fn object_lock_blocks_null_replacement_and_rolls_back_atomic_put_failure()
 }
 
 #[tokio::test]
+async fn compare_and_set_bucket_config_rejects_stale_writes_and_applies_current_ones() {
+    let store = cairn_meta::open_in_memory().unwrap();
+    let bucket = BucketName::parse("cas-config").unwrap();
+    let aspect = ConfigAspect::ReplicationTargets;
+    // Create from unset only when the caller saw it unset.
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("not-unset".to_owned())),
+                doc: Some(ConfigDoc("clobber".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: None,
+                doc: Some(ConfigDoc("v1".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    // A stale expected snapshot must not overwrite a concurrent editor's value.
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("stale".to_owned())),
+                doc: Some(ConfigDoc("v2".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("v1".to_owned()))
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("v1".to_owned())),
+                doc: Some(ConfigDoc("v2".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("v2".to_owned()))
+    );
+    // Clearing has the same compare-and-set contract.
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("v1".to_owned())),
+                doc: None,
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("v2".to_owned())),
+                doc: None,
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn claim_replication_batch_merges_priority_order_across_pending_and_expired_claims() {
+    let store = cairn_meta::open_in_memory().unwrap();
+    let claim_bucket = BucketName::parse("claim-order").unwrap();
+    store
+        .submit(Mutation::CreateBucket(Box::new(bucket("claim-order"))))
+        .await
+        .unwrap();
+    let entry = |id: &str, priority: i64, next_attempt_at: i64| OutboxEntry {
+        claim_token: None,
+        id: id.to_owned(),
+        bucket: claim_bucket.clone(),
+        key: ObjectKey::parse(id).unwrap(),
+        version_id: VersionId::from_string(format!("v-{id}")),
+        operation: ReplicationOp::ObjectCreate,
+        rule_id: "rule".to_owned(),
+        target_arn: None,
+        attempts: 0,
+        next_attempt_at: Timestamp(next_attempt_at),
+        status: ReplicationStatus::Pending,
+        last_error: None,
+        priority,
+        lease_until: None,
+        enqueued_at: Timestamp(0),
+    };
+    // High-priority entry claimed at now=0 gets a 300s lease; the others stay pending.
+    store
+        .submit(Mutation::EnqueueReplication(Box::new(entry(
+            "high", 100, 0,
+        ))))
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_replication_batch(1, Timestamp(0))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "high");
+    store
+        .submit(Mutation::EnqueueReplication(Box::new(entry("mid", 5, 10))))
+        .await
+        .unwrap();
+    store
+        .submit(Mutation::EnqueueReplication(Box::new(entry("low", 1, 5))))
+        .await
+        .unwrap();
+
+    // At now=400s the previously claimed entry's lease is expired and due again; the two status
+    // branches are merged in priority DESC / next_attempt_at ASC order and limited to 2.
+    let claimed = store
+        .claim_replication_batch(2, Timestamp(400_000))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = claimed.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["high", "mid"]);
+    // `low` remains pending/unclaimed.
+    let remaining = store
+        .claim_replication_batch(10, Timestamp(400_000))
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "low");
+}
+
+#[tokio::test]
 async fn multipart_completion_resolves_current_default_and_commits_tags_and_lock() {
     let store = cairn_meta::open_in_memory().unwrap();
     let fixture = store.begin_fixture().await.unwrap();

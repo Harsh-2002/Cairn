@@ -385,6 +385,18 @@ fn requester_is_authenticated(requester: &RequesterClass) -> bool {
     )
 }
 
+/// Whether an ACL contains any grant to a public group (`AllUsers` or `AuthenticatedUsers`).
+/// Used by Block Public Access write-time enforcement (`BlockPublicAcls`) and its warnings.
+#[must_use]
+pub fn acl_grants_public(acl: &Acl) -> bool {
+    acl.grants.iter().any(|grant| {
+        matches!(
+            grant.grantee,
+            Grantee::AllUsers | Grantee::AuthenticatedUsers
+        )
+    })
+}
+
 /// Whether the given policy (already parsed) contains any statement that grants public access:
 /// an `Allow` whose principal is the `*` wildcard, or a `NotPrincipal` form (which excludes only
 /// named users and therefore still covers anonymous requesters). Exposed for the management

@@ -117,17 +117,16 @@ pub async fn open_libsql(
     // mode (the rusqlite store likewise opens one write connection + an r2d2 read pool on the file).
     let db = Builder::new_local(db_path).build().await.map_err(map)?;
 
-    // The single write connection, owned by the writer task. Mirrors the rusqlite store:
-    // wal_autocheckpoint=0 hands all checkpointing to the background TRUNCATE loop (gated by the
-    // server's W3 validation), journal_size_limit caps the WAL footprint, analysis_limit bounds the
-    // periodic optimize.
+    // The single write connection, owned by the writer task. The server runs no external WAL
+    // checkpointer for libSQL, so keep SQLite's built-in autocheckpoint enabled (default
+    // 1000 pages) rather than disabling it with `wal_autocheckpoint=0`; journal_size_limit caps
+    // the on-disk WAL footprint after checkpoints and analysis_limit bounds the periodic optimize.
     let write_conn = db.connect().map_err(map)?;
     schema::validate_compatibility(&LibsqlDriver::new(write_conn.clone())).await?;
     write_conn
         .execute_batch(&format!(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous={};
-             PRAGMA wal_autocheckpoint=0;
              PRAGMA journal_size_limit={};
              PRAGMA analysis_limit=400;",
             if opts.synchronous_full {

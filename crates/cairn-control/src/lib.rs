@@ -19,4 +19,6 @@
 mod service;
 mod wire;
 
-pub use service::{ControlResponse, ControlService, SystemInfo, UpdateStatus};
+pub use service::{
+    ControlResponse, ControlService, ControlTaskShutdownReport, SystemInfo, UpdateStatus,
+};

@@ -58,9 +58,16 @@ SHA-256. Assembled objects written before the sidecar existed can be backfilled 
 a BLAKE3 baseline and keeps v1/v2 for legacy rows. Startup rebuild walks the bucket directories, reads each trailer or
 sidecar,
 validates it against its data file, and inserts missing index rows before readiness; it never
-invents or deletes rows (Section 8.5). When the index already holds a row for the same version, the
-rebuild keeps the newer generation — commit time first, then the UUIDv7 row id — and republishes it,
-so a lost index tail can never revert an acknowledged overwrite to the previous object.
+invents or deletes rows (Section 8.5). A missing historical version is restored with `is_latest`
+false whenever a newer version is already current, so it cannot demote that version. When the index
+already holds a row for the same version, the rebuild keeps the newer generation — commit time
+first, then the UUIDv7 row id — and republishes it, so a lost index tail can never revert an
+acknowledged overwrite to the previous object. The durable record carries the same resolved TTL
+deadline (including relative writes and copied TTLs) that the live row receives. A corrupt or
+mismatched sidecar/trailer is reported and skipped during rebuild, and startup reconciliation runs
+at margin zero before serving, so unreferenced bytes associated with an unreadable sidecar can be
+reclaimed unless an operator intervenes; this fail-closed versus quarantine behaviour remains a
+documented policy decision (STO-20/NV-01).
 
 On a reflink-capable filesystem, a completed multipart object whose every part is known-plaintext
 and whose completion applies no compression or encryption may share the part files' extents instead

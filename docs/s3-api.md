@@ -132,18 +132,21 @@ expires.
 
 The header is the Storj-compatible `X-Amz-Meta-Object-Expires`. It accepts a headed relative
 duration (`+2h`, `+1.5h`, `+2h45m`, `+7d`, `+1w`) or an RFC3339 UTC timestamp
-(`2026-11-01T00:00:00Z`). Relative values are anchored at the object's commit timestamp; absolute
-values must still be in the future then. The default ceiling is 365 days and the server allows
-1 hour through 10 years.
+(`2026-11-01T00:00:00Z`). Relative values are anchored at the write's admission timestamp and
+resolved before staging so the durable metadata record and the live index row carry the same
+deadline; absolute values must still be in the future when staged. The default ceiling is 365 days
+and the server allows 1 hour through 10 years.
 
 The deadline is stored on the object version. Once it passes, GET/HEAD return 404 (or
-`NoSuchVersion` for a named version), listings omit the version, and a background sweep reclaims
-the bytes. In a versioning-enabled bucket a due current version becomes a delete marker; a due
+`NoSuchVersion` for a named version), listings omit the version, `GetObjectAttributes`, ACL/tagging
+and Object Lock metadata paths hide it, `CopyObject`/`UploadPartCopy` reject it as a missing source,
+and a background sweep reclaims the bytes. In a versioning-enabled bucket a due current version becomes a delete marker; a due
 noncurrent version is permanently removed. An object with a TTL cannot be protected by Object Lock
 and a locked version cannot receive a TTL.
 
 `CopyObject` with the default `COPY` metadata directive carries the absolute deadline into an
-opted-in destination; `REPLACE` clears it unless the copy request supplies a new header. Multipart
+opted-in destination; a destination without TTL configured drops it from both the row and the
+durable sidecar; `REPLACE` clears it unless the copy request supplies a new header. Multipart
 uploads pin the header at initiation and resolve it at completion. Replication carries the
 absolute deadline: another Cairn destination with TTL enabled enforces it, while a generic S3
 destination stores the header as ordinary user metadata and needs its own lifecycle configuration.

@@ -915,6 +915,56 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             }
             Ok(MutationOutcome::Ack)
         }
+        Mutation::CompareAndSetBucketConfig {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(aspect);
+            let current = query_one(
+                driver,
+                "SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                vec![
+                    Value::Text(bucket.as_str().to_owned()),
+                    Value::Text(aspect_s.to_owned()),
+                ],
+            )
+            .await?
+            .map(|row| row.get_text(0));
+            if current != expected.map(|d| d.0) {
+                return Ok(MutationOutcome::BucketConfigCompareAndSet { applied: false });
+            }
+            match doc {
+                Some(d) => {
+                    driver
+                        .execute(
+                            "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                                Value::Text(d.0),
+                            ],
+                        )
+                        .await?;
+                }
+                None => {
+                    driver
+                        .execute(
+                            "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            Ok(MutationOutcome::BucketConfigCompareAndSet { applied: true })
+        }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
             default_retention,
@@ -2539,24 +2589,27 @@ async fn upsert_version_inner(
     // Mirrors cairn-meta: a replica carries the source's (uuidv7-ordered) version id and is latest
     // only if its id is the max for the key, so an older/re-delivered replica never demotes a newer
     // version. A normal write keeps last-write-is-latest. MAX runs AFTER the same-id delete above.
-    let becomes_latest =
-        if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
-            let m = query_one(
-                driver,
-                "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
-                vec![
-                    Value::Text(row.bucket.as_str().to_owned()),
-                    Value::Text(row.key.as_str().to_owned()),
-                ],
-            )
-            .await?;
-            match m.and_then(|r| r.get_opt_text(0)) {
-                Some(maxv) => row.version_id.as_str() >= maxv.as_str(),
-                None => true,
-            }
-        } else {
-            true
-        };
+    let becomes_latest = if !row.is_latest {
+        // Explicit historical insertion (sidecar rebuild of a missing older version) must not
+        // demote the existing current version. Live writers always pass `is_latest: true`.
+        false
+    } else if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
+        let m = query_one(
+            driver,
+            "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
+            vec![
+                Value::Text(row.bucket.as_str().to_owned()),
+                Value::Text(row.key.as_str().to_owned()),
+            ],
+        )
+        .await?;
+        match m.and_then(|r| r.get_opt_text(0)) {
+            Some(maxv) => row.version_id.as_str() >= maxv.as_str(),
+            None => true,
+        }
+    } else {
+        true
+    };
     if becomes_latest {
         demote_latest(driver, &row.bucket, &row.key).await?;
     }
@@ -3407,16 +3460,7 @@ async fn claim_replication_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let id_rows = driver
-        .query(
-            "SELECT id FROM replication_outbox
-             WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-               AND next_attempt_at <= ?1
-             ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            vec![Value::Int(now.0), Value::Int(i64::from(limit))],
-        )
-        .await?;
-    let ids: Vec<String> = id_rows.iter().map(|r| r.get_text(0)).collect();
+    let ids = claim_due_outbox_ids(driver, "replication_outbox", now, limit).await?;
     let mut claimed = Vec::with_capacity(ids.len());
     for id in &ids {
         let token = cairn_types::id::ReplicationClaimToken::generate();
@@ -3439,6 +3483,48 @@ async fn claim_replication_batch(
         claimed.push(model::outbox_from_row(&row)?);
     }
     Ok(MutationOutcome::ReplicationBatch(claimed))
+}
+
+/// Select up to `limit` due ids from a replication/webhook outbox table in claim priority order
+/// by reading each active status in index order and merging the two sorted candidate lists.
+async fn claim_due_outbox_ids(
+    driver: &dyn AsyncSqlDriver,
+    table: &str,
+    now: Timestamp,
+    limit: u32,
+) -> R<Vec<String>> {
+    if !matches!(table, "replication_outbox" | "events_outbox") {
+        return Err(MetaError::Engine(
+            "claim_due_outbox_ids called for an unknown outbox table".to_owned(),
+        ));
+    }
+    let mut candidates: Vec<(String, i64, i64)> = Vec::new();
+    for sql in [
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='pending' AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='claimed' AND lease_until < ?1 AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+    ] {
+        let rows = driver
+            .query(&sql, vec![Value::Int(now.0), Value::Int(i64::from(limit))])
+            .await?;
+        for row in rows {
+            candidates.push((row.get_text(0), row.get_i64(1), row.get_i64(2)));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    candidates.truncate(limit as usize);
+    Ok(candidates.into_iter().map(|(id, _, _)| id).collect())
 }
 
 async fn enqueue_webhook(driver: &dyn AsyncSqlDriver, e: &cairn_types::WebhookEntry) -> R<()> {
@@ -3474,16 +3560,7 @@ async fn claim_webhook_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let id_rows = driver
-        .query(
-            "SELECT id FROM events_outbox
-             WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-               AND next_attempt_at <= ?1
-             ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            vec![Value::Int(now.0), Value::Int(i64::from(limit))],
-        )
-        .await?;
-    let ids: Vec<String> = id_rows.iter().map(|r| r.get_text(0)).collect();
+    let ids = claim_due_outbox_ids(driver, "events_outbox", now, limit).await?;
     let mut claimed = Vec::with_capacity(ids.len());
     for id in &ids {
         driver

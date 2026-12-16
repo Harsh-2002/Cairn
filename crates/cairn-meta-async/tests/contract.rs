@@ -4270,3 +4270,106 @@ async fn delete_with_activity_protected_parity() {
         );
     }
 }
+
+/// Audit NV-06: conditional bucket-config writes share the same compare-and-set semantics on
+/// libSQL as SQLite, so replication-target RMW editors cannot overwrite concurrent changes.
+#[tokio::test]
+async fn libsql_compare_and_set_bucket_config_matches_sqlite_semantics() {
+    let store = cairn_meta_async::open_libsql_in_memory().await.unwrap();
+    let bucket = BucketName::parse("cas-libsql").unwrap();
+    let aspect = ConfigAspect::ReplicationTargets;
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: None,
+                doc: Some(ConfigDoc("old".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("stale".to_owned())),
+                doc: Some(ConfigDoc("clobber".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("old".to_owned()))
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("old".to_owned())),
+                doc: Some(ConfigDoc("new".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("new".to_owned()))
+    );
+}
+
+/// Audit STO-16: the libSQL backend sets no `wal_autocheckpoint=0`, so SQLite's built-in
+/// autocheckpoint bounds the WAL without the (sqlite-only) server checkpointer loop.
+#[tokio::test]
+async fn libsql_file_store_autocheckpoints_wal_without_external_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("libsql-autocheckpoint.db");
+    let store = cairn_meta_async::open_libsql(
+        &db_path,
+        &cairn_meta_async::OpenOptions {
+            read_pool_size: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bucket = BucketName::parse("autockpt").unwrap();
+    store
+        .submit(Mutation::CreateBucket(Box::new(Bucket {
+            name: bucket.clone(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(1),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        })))
+        .await
+        .unwrap();
+    // Each commit rewrites a ~32 KiB config document, producing multiple WAL frames. With inline
+    // autocheckpoint left at libSQL's default the WAL is checkpointed/reset repeatedly; with
+    // `wal_autocheckpoint=0` (the pre-fix setting) it grows monotonically past the bound below.
+    let pad = "x".repeat(32 * 1024);
+    for seq in 0..600 {
+        store
+            .submit(Mutation::SetBucketConfig {
+                bucket: bucket.clone(),
+                aspect: ConfigAspect::Tagging,
+                doc: Some(ConfigDoc(format!("{seq}:{pad}"))),
+            })
+            .await
+            .unwrap();
+    }
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_bytes < 16 * 1024 * 1024,
+        "libSQL WAL grew to {wal_bytes} bytes without checkpointing (inline autocheckpoint disabled?)"
+    );
+}

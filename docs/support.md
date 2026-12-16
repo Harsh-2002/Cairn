@@ -31,7 +31,7 @@ third-party certification. The measured evidence is in
 - **Backup/restore** per [`backup-restore.md`](backup-restore.md), with the data directory and
   SQLite database kept together on the same filesystem.
 - **Upgrade:** forward upgrade is supported from the last published release. The previous release
-  `v2026.09.13` (schema v39, protocol 2) was upgraded to the current schema v45/protocol 3 and
+  `v2026.09.13` (schema v39, protocol 2) was upgraded to the current schema v46/protocol 3 and
   verified by `conformance/upgrade_drill.py` (clustered table, Object Lock retention/legal-hold
   preservation, zero foreign-key violations, exact old-object reads and old-binary refusal). The
   release policy has since retired that release, so the drill now runs in CI against the latest

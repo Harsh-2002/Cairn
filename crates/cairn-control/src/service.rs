@@ -26,7 +26,7 @@ use cairn_types::time::Timestamp;
 use cairn_types::traits::{BlobStore, Clock, Crypto, MetadataStore};
 use http::{Method, StatusCode};
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// The bound on a single management-API listing page, and the batch size used when paging a
@@ -227,6 +227,28 @@ pub struct ControlService {
     ssrf_guard: cairn_net::GuardConfig,
     /// Network deadlines for the one-shot import source probe.
     import_timeouts: cairn_import::ImportTimeouts,
+    /// Retained handles for control-plane background tasks (forced replication resync). The
+    /// server joins these on shutdown instead of leaving them detached.
+    background_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+/// Shutdown result for control-plane background tasks joined by [`ControlService::stop_background_tasks`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ControlTaskShutdownReport {
+    /// Tasks that finished within the grace window.
+    pub completed: usize,
+    /// Tasks aborted because they exceeded the grace window.
+    pub cancelled: usize,
+    /// Tasks that panicked or failed.
+    pub failed: usize,
+}
+
+impl ControlTaskShutdownReport {
+    /// Whether every tracked control background task finished cleanly.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.cancelled == 0 && self.failed == 0
+    }
 }
 
 impl std::fmt::Debug for ControlService {
@@ -255,7 +277,67 @@ impl ControlService {
             root_access_key: None,
             ssrf_guard: cairn_net::GuardConfig::default(),
             import_timeouts: cairn_import::ImportTimeouts::default(),
+            background_tasks: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Spawn a control-plane background task while retaining its join handle for shutdown.
+    fn spawn_background_task<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.background_tasks.lock().unwrap();
+        // Drop handles for already-finished tasks so repeated resync requests do not grow the
+        // retained set without bound.
+        tasks.retain(|handle| !handle.is_finished());
+        tasks.push(tokio::spawn(task));
+    }
+
+    /// Join all retained control-plane background tasks, aborting any that outrun `grace`.
+    /// Called by the server shutdown path so a forced replication resync cannot run past the
+    /// final writer checkpoint and be silently truncated when the runtime drops.
+    pub async fn stop_background_tasks(
+        &self,
+        grace: std::time::Duration,
+    ) -> ControlTaskShutdownReport {
+        let mut handles = std::mem::take(&mut *self.background_tasks.lock().unwrap());
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut report = ControlTaskShutdownReport::default();
+        let mut index = 0;
+        while index < handles.len() {
+            match tokio::time::timeout_at(deadline, &mut handles[index]).await {
+                Ok(Ok(())) => {
+                    report.completed += 1;
+                    index += 1;
+                }
+                Ok(Err(_)) => {
+                    report.failed += 1;
+                    index += 1;
+                }
+                Err(_) => {
+                    for handle in &handles[index..] {
+                        handle.abort();
+                    }
+                    for handle in &mut handles[index..] {
+                        match handle.await {
+                            Ok(()) => report.completed += 1,
+                            Err(error) if error.is_cancelled() => report.cancelled += 1,
+                            Err(_) => report.failed += 1,
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if !report.is_complete() {
+            tracing::warn!(
+                completed = report.completed,
+                cancelled = report.cancelled,
+                failed = report.failed,
+                "control background tasks did not all finish cleanly during shutdown"
+            );
+        }
+        report
     }
 
     /// Attach a callback that wakes the background import worker (mirrors `with_replication_wake`).
@@ -1758,8 +1840,21 @@ impl ControlService {
             Ok(s) => s,
             Err(_) => return ControlResponse::bad_request("policy must be valid UTF-8 JSON"),
         };
-        if let Err(e) = cairn_authz::parse_policy(policy_json) {
-            return ControlResponse::bad_request(&format!("invalid policy: {e}"));
+        let policy = match cairn_authz::parse_policy(policy_json) {
+            Ok(policy) => policy,
+            Err(e) => return ControlResponse::bad_request(&format!("invalid policy: {e}")),
+        };
+        if cairn_authz::policy_grants_public(&policy) {
+            let bpa = match self.effective_public_access_block(&bucket_name).await {
+                Ok(bpa) => bpa,
+                Err(e) => return ControlResponse::error_internal(&e),
+            };
+            if bpa.block_public_policy {
+                return ControlResponse::error(
+                    StatusCode::FORBIDDEN,
+                    "Block Public Access prevents storing a public bucket policy",
+                );
+            }
         }
 
         if let Err(e) = self
@@ -1811,6 +1906,31 @@ impl ControlService {
         )
         .await;
         ControlResponse::no_content()
+    }
+
+    /// Effective Block Public Access settings for `bucket` (account OR bucket-level toggles).
+    async fn effective_public_access_block(
+        &self,
+        bucket: &BucketName,
+    ) -> Result<cairn_types::authz::PublicAccessBlock, String> {
+        let account = self
+            .meta
+            .get_account_public_access_block()
+            .await
+            .map_err(|e| e.to_string())?;
+        let bucket_bpa = self
+            .meta
+            .get_bucket_public_access_block(bucket)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        Ok(cairn_types::authz::PublicAccessBlock {
+            block_public_acls: account.block_public_acls || bucket_bpa.block_public_acls,
+            ignore_public_acls: account.ignore_public_acls || bucket_bpa.ignore_public_acls,
+            block_public_policy: account.block_public_policy || bucket_bpa.block_public_policy,
+            restrict_public_buckets: account.restrict_public_buckets
+                || bucket_bpa.restrict_public_buckets,
+        })
     }
 
     /// Parse a bucket name and confirm the bucket exists, mapping the two failure modes to the
@@ -2576,37 +2696,59 @@ impl ControlService {
     // -----------------------------------------------------------------------------------
 
     /// Read and parse a bucket's stored `ReplicationTargets` config-aspect document into the typed
+    /// target list plus the raw document snapshot used as the CAS witness. An unset aspect parses
+    /// to an empty list.
+    async fn load_replication_targets_snapshot(
+        &self,
+        bucket: &BucketName,
+    ) -> Result<(Vec<RemoteTarget>, Option<ConfigDoc>), ControlResponse> {
+        let doc = self
+            .meta
+            .get_bucket_config(bucket, ConfigAspect::ReplicationTargets)
+            .await
+            .map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
+        let bytes = doc.as_ref().map(|d| d.0.as_bytes()).unwrap_or_default();
+        let targets =
+            parse_targets(bytes).map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
+        Ok((targets, doc))
+    }
+
+    /// Read and parse a bucket's stored `ReplicationTargets` config-aspect document into the typed
     /// target list. An unset aspect parses to an empty list. Maps a store/parse failure to a
     /// `500` error response.
     async fn load_replication_targets(
         &self,
         bucket: &BucketName,
     ) -> Result<Vec<RemoteTarget>, ControlResponse> {
-        let doc = self
-            .meta
-            .get_bucket_config(bucket, ConfigAspect::ReplicationTargets)
-            .await
-            .map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
-        let bytes = doc.map(|d| d.0).unwrap_or_default();
-        parse_targets(bytes.as_bytes()).map_err(|e| ControlResponse::error_internal(&e.to_string()))
+        Ok(self.load_replication_targets_snapshot(bucket).await?.0)
     }
 
-    /// Serialize the target set and store it back as the bucket's `ReplicationTargets` aspect.
-    async fn store_replication_targets(
+    /// Compare-and-set the bucket's `ReplicationTargets` aspect against the snapshot the editor
+    /// read. Returns `Ok(false)` on a concurrent change (caller retries with a fresh read) so a
+    /// runtime key-rewrap or another editor is never overwritten by a stale target list.
+    async fn compare_and_set_replication_targets(
         &self,
         bucket: &BucketName,
+        expected: Option<ConfigDoc>,
         targets: &[RemoteTarget],
-    ) -> Result<(), ControlResponse> {
+    ) -> Result<bool, ControlResponse> {
         let doc = serialize_targets(targets);
-        self.meta
-            .submit(Mutation::SetBucketConfig {
+        match self
+            .meta
+            .submit(Mutation::CompareAndSetBucketConfig {
                 bucket: bucket.clone(),
                 aspect: ConfigAspect::ReplicationTargets,
+                expected,
                 doc: Some(ConfigDoc(doc)),
             })
             .await
-            .map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
-        Ok(())
+            .map_err(|e| ControlResponse::error_internal(&e.to_string()))?
+        {
+            MutationOutcome::BucketConfigCompareAndSet { applied } => Ok(applied),
+            other => Err(ControlResponse::error_internal(&format!(
+                "unexpected replication-target config outcome: {other:?}"
+            ))),
+        }
     }
 
     /// `POST /imports`: create an S3 import job. The source secret is sealed under the master key and
@@ -2908,13 +3050,33 @@ impl ControlService {
         };
         let arn = target.arn.clone();
 
-        let mut targets = match self.load_replication_targets(&bucket_name).await {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        };
-        targets.push(target);
-        if let Err(resp) = self.store_replication_targets(&bucket_name, &targets).await {
-            return resp;
+        // Conditional read-modify-write: retry on concurrent config change instead of blindly
+        // overwriting a peer edit or a runtime key-rewrap re-seal (NV-06).
+        let mut applied = false;
+        for _ in 0..8 {
+            let (mut targets, snapshot) =
+                match self.load_replication_targets_snapshot(&bucket_name).await {
+                    Ok(snapshot) => snapshot,
+                    Err(resp) => return resp,
+                };
+            targets.push(target.clone());
+            match self
+                .compare_and_set_replication_targets(&bucket_name, snapshot, &targets)
+                .await
+            {
+                Ok(true) => {
+                    applied = true;
+                    break;
+                }
+                Ok(false) => continue,
+                Err(resp) => return resp,
+            }
+        }
+        if !applied {
+            return ControlResponse::error(
+                StatusCode::CONFLICT,
+                "replication targets changed concurrently; retry",
+            );
         }
 
         self.record_activity(
@@ -2972,16 +3134,43 @@ impl ControlService {
         // The ARN arrives as a single path segment; it may have been percent-encoded by the
         // client (it contains colons), so decode before matching.
         let arn = percent_decode(arn);
-        let mut targets = match self.load_replication_targets(&bucket_name).await {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        };
-        if resolve_target(&targets, &arn).is_none() {
-            return ControlResponse::not_found();
+        // Conditional read-modify-write with retry (NV-06): a concurrent target edit or runtime
+        // key-rewrap re-seal invalidates our snapshot and is picked up on the next attempt.
+        let mut applied = false;
+        let mut first_attempt = true;
+        for _ in 0..8 {
+            let (mut targets, snapshot) =
+                match self.load_replication_targets_snapshot(&bucket_name).await {
+                    Ok(snapshot) => snapshot,
+                    Err(resp) => return resp,
+                };
+            if resolve_target(&targets, &arn).is_none() {
+                if first_attempt {
+                    return ControlResponse::not_found();
+                }
+                // A concurrent delete already removed it; the requested state holds.
+                applied = true;
+                break;
+            }
+            first_attempt = false;
+            targets.retain(|t| t.arn != arn);
+            match self
+                .compare_and_set_replication_targets(&bucket_name, snapshot, &targets)
+                .await
+            {
+                Ok(true) => {
+                    applied = true;
+                    break;
+                }
+                Ok(false) => continue,
+                Err(resp) => return resp,
+            }
         }
-        targets.retain(|t| t.arn != arn);
-        if let Err(resp) = self.store_replication_targets(&bucket_name, &targets).await {
-            return resp;
+        if !applied {
+            return ControlResponse::error(
+                StatusCode::CONFLICT,
+                "replication targets changed concurrently; retry",
+            );
         }
 
         self.record_activity(
@@ -3142,7 +3331,7 @@ impl ControlService {
         let bucket = bucket_name.clone();
         let wake = self.replication_wake.clone();
         let actor = principal.map(|p| p.access_key_id.clone());
-        tokio::spawn(async move {
+        self.spawn_background_task(async move {
             if force {
                 requeue_all(&meta, &clock, &bucket, only_encrypted, actor).await;
                 // The requeued entries are due immediately; wake the worker so the repair starts
@@ -3882,5 +4071,101 @@ mod resync_incident_tests {
             );
             assert_eq!(e.actor.as_deref(), Some("AKIAOPERATOR"));
         }
+    }
+
+    /// RUN-06: control-plane background work (forced resync) is retained and joined under the
+    /// shutdown supervisor; an overrunning task is aborted and awaited rather than detached.
+    #[tokio::test]
+    async fn background_task_registry_joins_completed_and_cancels_overruns_on_shutdown() {
+        use super::{ControlService, SystemInfo};
+        use cairn_types::testing::{InMemoryBlobStore, StubCrypto};
+        use cairn_types::traits::{BlobStore, Crypto, MetadataStore};
+        use std::time::Duration;
+
+        let svc = ControlService::new(
+            Arc::new(InMemoryMetadataStore::new()) as Arc<dyn MetadataStore>,
+            Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStore>,
+            Arc::new(StubCrypto) as Arc<dyn Crypto>,
+            Arc::new(TestClock::default()) as Arc<dyn Clock>,
+            SystemInfo {
+                version: "test".to_owned(),
+                api_addr: "127.0.0.1:7373".to_owned(),
+                console_addr: "off".to_owned(),
+                api_public_url: None,
+                console_public_url: None,
+                tls: false,
+                data_dir: std::env::temp_dir(),
+                started_at: std::time::Instant::now(),
+                update_status: Default::default(),
+            },
+        );
+        svc.spawn_background_task(std::future::pending::<()>());
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            svc.stop_background_tasks(Duration::from_millis(20)),
+        )
+        .await
+        .expect("shutdown join must not hang on an overrunning task");
+        assert_eq!(report.cancelled, 1);
+        assert!(!report.is_complete());
+
+        svc.spawn_background_task(async {});
+        let report = svc.stop_background_tasks(Duration::from_secs(1)).await;
+        assert_eq!(report.completed, 1);
+        assert!(report.is_complete());
+    }
+
+    /// NV-06: replication-target edits use the conditional writer mutation against the snapshot
+    /// they read; a stale snapshot is rejected instead of clobbering a concurrent change.
+    #[tokio::test]
+    async fn replication_target_edit_cas_rejects_stale_snapshot() {
+        use super::{ControlService, SystemInfo};
+        use cairn_types::bucket::{ConfigAspect, ConfigDoc};
+        use cairn_types::testing::{InMemoryBlobStore, StubCrypto};
+        use cairn_types::traits::{BlobStore, Crypto, MetadataStore};
+
+        let meta = Arc::new(InMemoryMetadataStore::new());
+        let svc = ControlService::new(
+            meta.clone() as Arc<dyn MetadataStore>,
+            Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStore>,
+            Arc::new(StubCrypto) as Arc<dyn Crypto>,
+            Arc::new(TestClock::default()) as Arc<dyn Clock>,
+            SystemInfo {
+                version: "test".to_owned(),
+                api_addr: "127.0.0.1:7373".to_owned(),
+                console_addr: "off".to_owned(),
+                api_public_url: None,
+                console_public_url: None,
+                tls: false,
+                data_dir: std::env::temp_dir(),
+                started_at: std::time::Instant::now(),
+                update_status: Default::default(),
+            },
+        );
+        let bucket = BucketName::parse("cas-targets").unwrap();
+        assert!(
+            svc.compare_and_set_replication_targets(&bucket, None, &[])
+                .await
+                .unwrap(),
+            "unset aspect matches expected None"
+        );
+        assert!(
+            !svc.compare_and_set_replication_targets(&bucket, None, &[])
+                .await
+                .unwrap(),
+            "stale None snapshot must not overwrite the stored document"
+        );
+        assert_eq!(
+            meta.get_bucket_config(&bucket, ConfigAspect::ReplicationTargets)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("[]".to_owned()))
+        );
+        assert!(
+            svc.compare_and_set_replication_targets(&bucket, Some(ConfigDoc("[]".to_owned())), &[])
+                .await
+                .unwrap(),
+            "matching snapshot applies"
+        );
     }
 }

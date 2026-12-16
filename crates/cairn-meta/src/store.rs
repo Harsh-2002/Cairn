@@ -1047,7 +1047,7 @@ impl MetadataStore for SqliteMetadataStore {
                 ),
                 None => ("SELECT * FROM buckets ORDER BY name", vec![]),
             };
-            let mut stmt = conn.prepare(sql).map_err(engine_err)?;
+            let mut stmt = conn.prepare_cached(sql).map_err(engine_err)?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bind), model::bucket_from_row)
                 .map_err(engine_err)?;
@@ -1322,13 +1322,11 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> Result<Option<MultipartSession>, MetaError> {
         let id = upload.as_str().to_owned();
         self.with_read(move |conn| {
-            conn.query_row(
-                "SELECT * FROM multipart_uploads WHERE id=?1",
-                params![id],
-                model::multipart_from_row,
-            )
-            .optional()
-            .map_err(engine_err)
+            conn.prepare_cached("SELECT * FROM multipart_uploads WHERE id=?1")
+                .map_err(engine_err)?
+                .query_row(params![id], model::multipart_from_row)
+                .optional()
+                .map_err(engine_err)
         })
         .await
     }
@@ -1522,11 +1520,11 @@ impl MetadataStore for SqliteMetadataStore {
         );
         self.with_read(move |conn| {
             let s: Option<String> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT replication_status FROM object_versions WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
-                    params![b, k, v],
-                    |r| r.get(0),
                 )
+                .map_err(engine_err)?
+                .query_row(params![b, k, v], |r| r.get(0))
                 .optional()
                 .map_err(engine_err)?
                 .flatten();
@@ -1560,13 +1558,13 @@ impl MetadataStore for SqliteMetadataStore {
             // is worse. Scoped to the entry's own target (`target_arn IS ?4` is null-safe so the
             // legacy unstamped/env path matches NULL), so a slow target never blocks a healthy one.
             let exists: bool = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM replication_outbox \
                      WHERE bucket_name=?1 AND key=?2 AND version_id<?3 AND target_arn IS ?4 \
                      AND status NOT IN ('completed','failed'))",
-                    params![b, k, v, t],
-                    |r| r.get(0),
                 )
+                .map_err(engine_err)?
+                .query_row(params![b, k, v, t], |r| r.get(0))
                 .map_err(engine_err)?;
             Ok(exists)
         })
@@ -1646,7 +1644,7 @@ impl MetadataStore for SqliteMetadataStore {
             let mut counts = ReplicationCounts::default();
             // Totals by status — one indexed GROUP BY. `?1 IS NULL` makes the bucket filter optional.
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT status, COUNT(*) FROM replication_outbox \
                      WHERE status IN ('pending','claimed','failed') \
                        AND (?1 IS NULL OR bucket_name = ?1) GROUP BY status",
@@ -1670,16 +1668,16 @@ impl MetadataStore for SqliteMetadataStore {
             // Completed rows are retained for the retention window but are not active work.
             // Count them on the status index instead of scanning the whole outbox.
             counts.completed = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT COUNT(*) FROM replication_outbox \
                      WHERE status='completed' AND (?1 IS NULL OR bucket_name = ?1)",
-                    params![b],
-                    |r| r.get::<_, i64>(0),
                 )
+                .map_err(engine_err)?
+                .query_row(params![b], |r| r.get::<_, i64>(0))
                 .map_err(engine_err)? as u64;
             // Per-target waiting/active/failed breakdown (idle targets are dropped below).
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT target_arn, \
                      SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), \
                      SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), \
@@ -1890,7 +1888,7 @@ impl MetadataStore for SqliteMetadataStore {
     async fn list_users(&self) -> Result<Vec<User>, MetaError> {
         self.with_read(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT * FROM users ORDER BY created_at")
+                .prepare_cached("SELECT * FROM users ORDER BY created_at")
                 .map_err(engine_err)?;
             stmt.query_map([], model::user_from_row)
                 .map_err(engine_err)?
@@ -1928,7 +1926,7 @@ impl MetadataStore for SqliteMetadataStore {
             let fetch = i64::from(limit) + 1;
             let jobs = if let Some(cursor) = query.cursor {
                 let mut stmt = conn
-                    .prepare(&format!(
+                    .prepare_cached(&format!(
                         "SELECT {COLS} FROM import_jobs \
                          WHERE created_at < ?1 OR (created_at = ?1 AND id < ?2) \
                          ORDER BY created_at DESC, id DESC LIMIT ?3"
@@ -1943,7 +1941,7 @@ impl MetadataStore for SqliteMetadataStore {
                 .map_err(engine_err)?
             } else {
                 let mut stmt = conn
-                    .prepare(&format!(
+                    .prepare_cached(&format!(
                         "SELECT {COLS} FROM import_jobs \
                          ORDER BY created_at DESC, id DESC LIMIT ?1"
                     ))
