@@ -14,8 +14,8 @@ use cairn_types::meta::{Mutation, MutationOutcome};
 use cairn_types::object::ObjectVersionRow;
 use cairn_types::traits::MetadataStore;
 use cairn_types::{Bucket, BucketName, ObjectKey, Timestamp};
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// The bucket incarnation an acknowledged row belongs to. A bucket deleted and re-created under
@@ -51,6 +51,11 @@ enum QueueItem {
 /// acknowledgement of the same key.
 const STRIPES: usize = 256;
 
+/// A retained fold that exhausted its retries. The exact row identity is tracked so a barrier fails
+/// closed while any retained row remains instead of relying on a transient counter delta across the
+/// barrier.
+type FailedFold = (BucketName, ObjectKey, String);
+
 /// The overlay itself.
 pub struct Overlay {
     latest: RwLock<HashMap<(BucketName, ObjectKey), Latest>>,
@@ -58,7 +63,7 @@ pub struct Overlay {
     stripes: Box<[tokio::sync::Mutex<()>]>,
     /// Rows whose fold exhausted its retries. A retained row is still served from `latest`, so a
     /// barrier that covers it must report failure instead of pretending the index is complete.
-    failed: std::sync::atomic::AtomicU64,
+    failed: Mutex<HashSet<FailedFold>>,
 }
 
 impl std::fmt::Debug for Overlay {
@@ -79,7 +84,7 @@ impl Overlay {
                 .map(|_| tokio::sync::Mutex::new(()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            failed: std::sync::atomic::AtomicU64::new(0),
+            failed: Mutex::new(HashSet::new()),
         });
         let fold = Arc::downgrade(&overlay);
         tokio::spawn(async move {
@@ -93,7 +98,13 @@ impl Overlay {
     /// other key's writes.
     pub async fn wait_key(&self, bucket: &Bucket, key: &ObjectKey) -> Result<(), MetaError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while self.latest(bucket, key).is_some() {
+        while let Some(row) = self.latest(bucket, key) {
+            if self.has_failed(&bucket.name, key, &row.id) {
+                return Err(MetaError::Engine(
+                    "object index fold failed for this key; the index is incomplete until the next rebuild"
+                        .into(),
+                ));
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(MetaError::Engine(
                     "object index fold did not catch up for this key within 30s".into(),
@@ -102,6 +113,20 @@ impl Overlay {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         Ok(())
+    }
+
+    fn has_failed(&self, bucket: &BucketName, key: &ObjectKey, row_id: &str) -> bool {
+        self.failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&(bucket.clone(), key.clone(), row_id.to_owned()))
+    }
+
+    fn failed_is_empty(&self) -> bool {
+        self.failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 
     /// The key's stripe, held across the acknowledgement or a drain.
@@ -142,13 +167,23 @@ impl Overlay {
     }
 
     /// Acknowledge `row` and queue its fold. The caller holds the key's stripe.
+    ///
+    /// The queue slot is reserved before the in-memory row is inserted: if this future is cancelled
+    /// (or the fold queue is closed) while waiting for capacity, `latest` is never updated and no
+    /// ghost row can be served for an acknowledgement that never queued its fold. Once the permit is
+    /// held, insertion and send are synchronous and cannot be cancelled between them.
     pub async fn acknowledge(
         &self,
         bucket: &Bucket,
         key: &ObjectKey,
         row: Arc<ObjectVersionRow>,
         mutation: Mutation,
-    ) {
+    ) -> Result<(), MetaError> {
+        let permit = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_| MetaError::Engine("object index fold queue is closed".into()))?;
         self.latest
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -159,7 +194,6 @@ impl Overlay {
                     row: Arc::clone(&row),
                 },
             );
-        self.record_pending();
         let item = QueueItem::Write(Box::new(FoldItem {
             bucket: bucket.name.clone(),
             key: key.clone(),
@@ -167,21 +201,16 @@ impl Overlay {
             mutation,
             enqueued_at: Instant::now(),
         }));
-        if self.tx.send(item).await.is_err() {
-            // The fold task is gone; the write stays in the overlay and the startup rebuild
-            // repairs the index. Never fail an already-durable acknowledgement for this.
-            tracing::error!(
-                bucket = bucket.name.as_str(),
-                key = key.as_str(),
-                "object index fold queue is closed"
-            );
-        }
+        permit.send(item);
+        self.record_pending();
+        Ok(())
     }
 
     /// Wait until every acknowledged write has been folded. Mutations and LIST call this before
-    /// consulting the index so they never act on a stale view.
+    /// consulting the index so they never act on a stale view. Any retained fold failure fails the
+    /// barrier closed: a row left in `latest` after retry exhaustion is not in the index, so a caller
+    /// must not proceed as if the index were complete.
     pub async fn drain(&self) -> Result<(), MetaError> {
-        let failed_before = self.failed.load(std::sync::atomic::Ordering::Acquire);
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.tx.send(QueueItem::Barrier(Barrier(tx))).await.is_err() {
             return Err(MetaError::Engine(
@@ -196,12 +225,21 @@ impl Overlay {
             )),
         };
         outcome?;
-        if self.failed.load(std::sync::atomic::Ordering::Acquire) != failed_before {
+        if !self.failed_is_empty() {
             return Err(MetaError::Engine(
                 "object index fold failed; the index is incomplete until the next rebuild".into(),
             ));
         }
         Ok(())
+    }
+
+    fn mark_failed(&self, bucket: &BucketName, key: &ObjectKey, row_id: &str) {
+        let mut failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        failed.insert((bucket.clone(), key.clone(), row_id.to_owned()));
+        metrics::gauge!("cairn_overlay_failed").set(failed.len() as f64);
     }
 
     fn forget(&self, bucket: &BucketName, key: &ObjectKey, row_id: &str) {
@@ -216,6 +254,10 @@ impl Overlay {
             latest.remove(&(bucket.clone(), key.clone()));
         }
         drop(latest);
+        self.failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(bucket.clone(), key.clone(), row_id.to_owned()));
         self.record_pending();
     }
 }
@@ -231,14 +273,13 @@ impl Overlay {
 /// as they arrive, so one slow row never delays the rows behind it, and the Writer always has queued
 /// work to coalesce into its next commit.
 ///
-/// Submission order is still strict FIFO, which the index depends on for same-key overwrites:
-/// `FuturesUnordered`'s ready queue is a FIFO MPSC queue, so a freshly pushed future is polled (and
-/// therefore sends its mutation) before every later one, and the Writer's bounded channel hands out
-/// permits through a FIFO-fair semaphore, so even a send that parks under backpressure cannot be
-/// overtaken. One task plus one channel is what makes that hold.
+/// Same-key folds are serialized: later writes to a key wait in a bounded deferred queue while an
+/// earlier fold for that key is in flight or retrying, so a transient failure and retry of A can
+/// never commit after a later B for the same key. Different keys still fold concurrently within the
+/// bounded window.
 ///
-/// A barrier stops admission, waits for the window to empty, and only then reports, so nothing
-/// queued after it can fold before it completes.
+/// A barrier stops admission, waits for every prior write (in-flight and deferred) to settle, and
+/// only then reports, so nothing queued after it can fold before it completes.
 async fn fold_loop(
     meta: Arc<dyn MetadataStore>,
     overlay: std::sync::Weak<Overlay>,
@@ -248,44 +289,130 @@ async fn fold_loop(
     use futures_util::stream::FuturesUnordered;
 
     let mut inflight: FuturesUnordered<Fold> = FuturesUnordered::new();
-    let mut barriers: std::collections::VecDeque<Barrier> = std::collections::VecDeque::new();
+    let mut active_keys: HashSet<(BucketName, ObjectKey)> = HashSet::new();
+    let mut deferred: VecDeque<FoldItem> = VecDeque::new();
+    let mut barriers: VecDeque<Barrier> = VecDeque::new();
     let mut closed = false;
     loop {
         if let Some(barrier) = barriers.pop_front() {
-            while let Some((item, attempts, result)) = inflight.next().await {
-                settle(&meta, &overlay, &mut inflight, item, attempts, result).await;
+            while !inflight.is_empty() || !deferred.is_empty() {
+                launch_ready(&meta, &mut inflight, &mut active_keys, &mut deferred);
+                if let Some((item, attempts, result)) = inflight.next().await {
+                    settle(
+                        &meta,
+                        &overlay,
+                        &mut inflight,
+                        &mut active_keys,
+                        item,
+                        attempts,
+                        result,
+                    )
+                    .await;
+                } else {
+                    // Every deferred item must belong to an active key, and an active key must have
+                    // an in-flight fold. If no fold is left, no prior write remains.
+                    deferred.clear();
+                    break;
+                }
             }
             let _ = barrier.0.send(Ok(()));
             continue;
         }
         if closed {
-            if let Some((item, attempts, result)) = inflight.next().await {
-                settle(&meta, &overlay, &mut inflight, item, attempts, result).await;
-                continue;
+            while !inflight.is_empty() || !deferred.is_empty() {
+                launch_ready(&meta, &mut inflight, &mut active_keys, &mut deferred);
+                if let Some((item, attempts, result)) = inflight.next().await {
+                    settle(
+                        &meta,
+                        &overlay,
+                        &mut inflight,
+                        &mut active_keys,
+                        item,
+                        attempts,
+                        result,
+                    )
+                    .await;
+                } else {
+                    deferred.clear();
+                    break;
+                }
             }
             return;
         }
-        if inflight.len() >= MAX_IN_FLIGHT {
+        if inflight.len() + deferred.len() >= MAX_IN_FLIGHT {
             let (item, attempts, result) = inflight
                 .next()
                 .await
                 .expect("in-flight window is not empty");
-            settle(&meta, &overlay, &mut inflight, item, attempts, result).await;
+            settle(
+                &meta,
+                &overlay,
+                &mut inflight,
+                &mut active_keys,
+                item,
+                attempts,
+                result,
+            )
+            .await;
+            launch_ready(&meta, &mut inflight, &mut active_keys, &mut deferred);
             continue;
         }
         tokio::select! {
             biased;
             // Harvest first: a completed fold frees a slot and keeps the window moving.
             Some((item, attempts, result)) = inflight.next(), if !inflight.is_empty() => {
-                settle(&meta, &overlay, &mut inflight, item, attempts, result).await;
+                settle(
+                    &meta,
+                    &overlay,
+                    &mut inflight,
+                    &mut active_keys,
+                    item,
+                    attempts,
+                    result,
+                )
+                .await;
+                launch_ready(&meta, &mut inflight, &mut active_keys, &mut deferred);
             }
             maybe = rx.recv() => match maybe {
-                Some(QueueItem::Write(item)) => inflight.push(submit(&meta, *item, 0)),
+                Some(QueueItem::Write(item)) => {
+                    deferred.push_back(*item);
+                    launch_ready(&meta, &mut inflight, &mut active_keys, &mut deferred);
+                }
                 Some(QueueItem::Barrier(barrier)) => barriers.push_back(barrier),
                 None => closed = true,
             },
         }
     }
+}
+
+/// Submit deferred writes whose key has no earlier fold in flight, up to the bounded window. Stops
+/// reading the bounded channel while the window is full; deferred entries are bounded by the
+/// in-flight window and channel capacity.
+fn launch_ready(
+    meta: &Arc<dyn MetadataStore>,
+    inflight: &mut futures_util::stream::FuturesUnordered<Fold>,
+    active_keys: &mut HashSet<(BucketName, ObjectKey)>,
+    deferred: &mut VecDeque<FoldItem>,
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut remaining = VecDeque::new();
+    while let Some(item) = deferred.pop_front() {
+        if inflight.len() >= MAX_IN_FLIGHT {
+            remaining.push_back(item);
+            remaining.extend(deferred.drain(..));
+            break;
+        }
+        let key = (item.bucket.clone(), item.key.clone());
+        if active_keys.contains(&key) {
+            remaining.push_back(item);
+        } else {
+            active_keys.insert(key);
+            inflight.push(submit(meta, item, 0));
+        }
+    }
+    *deferred = remaining;
 }
 
 /// Rows submitted but not yet acknowledged. Large enough to keep the Writer's own 256-row batch
@@ -308,15 +435,18 @@ fn submit(meta: &Arc<dyn MetadataStore>, item: FoldItem, attempts: u32) -> Fold 
     Box::pin(async move { (item, attempts, meta.submit(mutation).await) })
 }
 
-/// Apply one fold outcome: forget the overlay row on success, or requeue a bounded retry.
+/// Apply one fold outcome: forget the overlay row on success, or requeue a bounded retry. A key
+/// stays active while its fold is retrying so later same-key writes cannot overtake it.
 async fn settle(
     meta: &Arc<dyn MetadataStore>,
     overlay: &std::sync::Weak<Overlay>,
     inflight: &mut futures_util::stream::FuturesUnordered<Fold>,
+    active_keys: &mut HashSet<(BucketName, ObjectKey)>,
     item: FoldItem,
     attempts: u32,
     result: Result<MutationOutcome, MetaError>,
 ) {
+    let key = (item.bucket.clone(), item.key.clone());
     let forget = match result {
         Ok(MutationOutcome::StoragePublicationNotApplied) => {
             // A vanished bucket can never apply, and neither can a row from a previous incarnation
@@ -349,6 +479,7 @@ async fn settle(
         if let Some(overlay) = overlay.upgrade() {
             overlay.forget(&item.bucket, &item.key, &item.row_id);
         }
+        active_keys.remove(&key);
         metrics::histogram!("cairn_overlay_fold_seconds")
             .record(item.enqueued_at.elapsed().as_secs_f64());
         return;
@@ -358,10 +489,9 @@ async fn settle(
         return;
     }
     if let Some(overlay) = overlay.upgrade() {
-        overlay
-            .failed
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        overlay.mark_failed(&item.bucket, &item.key, &item.row_id);
     }
+    active_keys.remove(&key);
     metrics::counter!("cairn_overlay_fold_failures_total").increment(1);
     tracing::error!(
         bucket = item.bucket.as_str(),
@@ -373,7 +503,13 @@ async fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_types::blob::IndexSpoolState;
+    use cairn_types::id::StoragePath;
+    use cairn_types::meta::{InitialObjectState, Precondition};
     use cairn_types::object::{CompressionDescriptor, ETag, MultipartPartRecord, StorageClass};
+    use cairn_types::storage::{
+        StorageIntentPath, StoragePathRole, StorageToken, StorageWritePlan, StorageWriteTarget,
+    };
     use cairn_types::testing::InMemoryMetadataStore;
     use cairn_types::{
         Bucket, ObjectVersionRow, OwnershipMode, Timestamp, UserId, VersionId, VersioningState,
@@ -460,5 +596,246 @@ mod tests {
             .unwrap()
             .remove(&(bucket.name.clone(), key_b.clone()));
         overlay.wait_key(&bucket, &key_b).await.unwrap();
+    }
+
+    async fn journaled_store(bucket: &Bucket) -> (Arc<InMemoryMetadataStore>, StorageToken) {
+        let meta = Arc::new(InMemoryMetadataStore::new());
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+        (meta, generation)
+    }
+
+    fn publication(
+        bucket: &Bucket,
+        key: &ObjectKey,
+        row: ObjectVersionRow,
+        generation: &StorageToken,
+    ) -> (Mutation, Arc<ObjectVersionRow>) {
+        let attempt = StorageToken::generate();
+        let storage_path =
+            StoragePath::from_string(format!("{}/{}", bucket.name.as_str(), attempt.as_str()));
+        let mut row = row;
+        row.storage_path = Some(storage_path.clone());
+        let row = Arc::new(row);
+        let id = attempt.as_str();
+        let paths = vec![
+            StorageIntentPath {
+                role: StoragePathRole::Temporary,
+                path: StoragePath::from_string(format!(".staging/{id}.tmp")),
+            },
+            StorageIntentPath {
+                role: StoragePathRole::Temporary,
+                path: StoragePath::from_string(format!(".staging/{id}.meta.tmp")),
+            },
+            StorageIntentPath {
+                role: StoragePathRole::Final,
+                path: storage_path.clone(),
+            },
+            StorageIntentPath {
+                role: StoragePathRole::ObjectMetadata,
+                path: StoragePath::from_string(format!("{}.meta", storage_path.as_str())),
+            },
+            StorageIntentPath {
+                role: StoragePathRole::IndexSpool,
+                path: StoragePath::from_string(format!(".staging/{id}.index.tmp")),
+            },
+        ];
+        let plan = StorageWritePlan {
+            attempt,
+            generation: generation.clone(),
+            bucket: bucket.name.clone(),
+            bucket_owner: Some(bucket.owner_id.clone()),
+            bucket_created_at: Some(bucket.created_at),
+            target: StorageWriteTarget::Object {
+                key: key.clone(),
+                version_id: row.version_id.clone(),
+                row_id: row.id.clone(),
+            },
+            paths,
+        };
+        let mutation = Mutation::PublishObjectWrite {
+            plan: Box::new(plan),
+            operation: Box::new(Mutation::PutObjectVersion {
+                row: Box::new((*row).clone()),
+                precondition: Precondition::default(),
+                initial_state: InitialObjectState::default(),
+                replication: Vec::new(),
+            }),
+            index_spool: IndexSpoolState::NeverCreated,
+            activity: None,
+            relaxed: false,
+        };
+        (mutation, row)
+    }
+
+    #[tokio::test]
+    async fn cancelled_acknowledge_does_not_insert_a_ghost_row() {
+        let bucket = bucket();
+        let key = ObjectKey::parse("key").unwrap();
+        let (meta, generation) = journaled_store(&bucket).await;
+        meta.hang_next_publish_object_ack();
+        let overlay = Overlay::start(meta.clone(), 1);
+
+        let make_row = |suffix: char| {
+            let mut row = row(&bucket, &key);
+            row.id = format!("{}{}", suffix, "0".repeat(31));
+            row
+        };
+        let (m1, r1) = publication(&bucket, &key, make_row('1'), &generation);
+        overlay.acknowledge(&bucket, &key, r1, m1).await.unwrap();
+        // Wait for the first fold to reach the hanging acknowledgement, freeing the channel slot.
+        for _ in 0..1000 {
+            if meta.publish_object_ack_is_hanging() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(meta.publish_object_ack_is_hanging());
+
+        // Start a barrier that awaits the hanging first fold directly, so the fold loop stops
+        // reading the bounded queue. The second acknowledgement fills the capacity-one channel and
+        // the third parks awaiting a slot.
+        let barrier_task = tokio::spawn({
+            let overlay = overlay.clone();
+            async move { overlay.drain().await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let (m2, r2) = publication(&bucket, &key, make_row('2'), &generation);
+        overlay
+            .acknowledge(&bucket, &key, r2.clone(), m2)
+            .await
+            .unwrap();
+        assert_eq!(overlay.latest(&bucket, &key).unwrap().id, r2.id);
+
+        // Capacity is one and the fold loop is parked on the barrier, so the third
+        // acknowledgement parks awaiting a queue slot and is cancelled before it can send.
+        let (m3, r3) = publication(&bucket, &key, make_row('3'), &generation);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            overlay.acknowledge(&bucket, &key, r3, m3),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "third acknowledgement must wait for capacity"
+        );
+        barrier_task.abort();
+        assert_eq!(
+            overlay.latest(&bucket, &key).unwrap().id,
+            r2.id,
+            "a cancelled acknowledgement must not leave a phantom row"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_fold_failure_fails_every_later_drain() {
+        let bucket = bucket();
+        let key = ObjectKey::parse("stuck").unwrap();
+        let (meta, generation) = journaled_store(&bucket).await;
+        meta.fail_publish_object_writes_for_key("stuck", 100);
+        let overlay = Overlay::start(meta.clone(), 8);
+        let row = row(&bucket, &key);
+        let (mutation, row) = publication(&bucket, &key, row, &generation);
+        overlay
+            .acknowledge(&bucket, &key, row.clone(), mutation)
+            .await
+            .unwrap();
+        // The first barrier covers the retries; after retry exhaustion the row is retained.
+        assert!(overlay.drain().await.is_err());
+        assert_eq!(overlay.latest(&bucket, &key).unwrap().id, row.id);
+        // A later barrier must still fail closed rather than reporting a complete index.
+        assert!(overlay.drain().await.is_err());
+        assert!(overlay.wait_key(&bucket, &key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn retained_fold_failure_refuses_bucket_delete() {
+        use crate::request::S3Request;
+        use crate::service::S3Service;
+        use cairn_types::auth::ClientSource;
+        use cairn_types::testing::{AllowAll, InMemoryBlobStore, TestClock};
+
+        let bucket = bucket();
+        let key = ObjectKey::parse("stuck").unwrap();
+        let (meta, generation) = journaled_store(&bucket).await;
+        meta.fail_publish_object_writes_for_key("stuck", 100);
+        let overlay = Overlay::start(meta.clone(), 8);
+        let (mutation, row) = publication(&bucket, &key, row(&bucket, &key), &generation);
+        overlay
+            .acknowledge(&bucket, &key, row, mutation)
+            .await
+            .unwrap();
+        assert!(overlay.drain().await.is_err());
+
+        let svc = S3Service::new(
+            meta.clone(),
+            Arc::new(InMemoryBlobStore::new()),
+            Arc::new(AllowAll),
+            Arc::new(TestClock::default()),
+            Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+            "us-east-1".to_owned(),
+            1024,
+        )
+        .with_overlay(overlay);
+        let request = S3Request {
+            method: http::Method::DELETE,
+            bucket: Some(bucket.name.clone()),
+            key: None,
+            query: Vec::new(),
+            headers: Vec::new(),
+            principal: None,
+            source: ClientSource::Direct("127.0.0.1".parse().unwrap()),
+            secure: true,
+            request_id: "test".to_owned(),
+        };
+        let response = svc
+            .handle(request, Box::pin(futures_util::stream::empty()))
+            .await;
+        assert_eq!(response.status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            meta.get_bucket(&bucket.name).await.unwrap().is_some(),
+            "a bucket with an acknowledged-but-unfolded row must not be deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn fold_retry_does_not_reorder_same_key_writes() {
+        let bucket = bucket();
+        let key = ObjectKey::parse("ordered").unwrap();
+        let (meta, generation) = journaled_store(&bucket).await;
+        meta.fail_publish_object_writes_for_key("ordered", 1);
+        let overlay = Overlay::start(meta.clone(), 8);
+        let mut row_a = row(&bucket, &key);
+        row_a.id = format!("{}a", "1".repeat(31));
+        let mut row_b = row(&bucket, &key);
+        row_b.id = format!("{}b", "1".repeat(31));
+        let (mutation_a, row_a) = publication(&bucket, &key, row_a, &generation);
+        let (mutation_b, row_b) = publication(&bucket, &key, row_b, &generation);
+        overlay
+            .acknowledge(&bucket, &key, row_a.clone(), mutation_a)
+            .await
+            .unwrap();
+        overlay
+            .acknowledge(&bucket, &key, row_b.clone(), mutation_b)
+            .await
+            .unwrap();
+        overlay.drain().await.unwrap();
+        let current = meta
+            .current_version(&bucket.name, &key)
+            .await
+            .unwrap()
+            .expect("published row");
+        assert_eq!(
+            current.id, row_b.id,
+            "B, acknowledged after A, must remain the final row after A's retry"
+        );
     }
 }

@@ -1244,9 +1244,14 @@ impl S3Service {
                         && current.owner_id == bucket.owner_id
             );
             if same_bucket {
-                overlay
+                if let Err(error) = overlay
                     .acknowledge(bucket, &key, Arc::clone(&row), mutation)
-                    .await;
+                    .await
+                {
+                    drop(_stripe);
+                    self.recover_object_write(&mut write_guard).await;
+                    return Err(Error::Internal(error.to_string()));
+                }
                 Ok(MutationOutcome::Put {
                     version_id: version_id.clone(),
                     superseded: None,

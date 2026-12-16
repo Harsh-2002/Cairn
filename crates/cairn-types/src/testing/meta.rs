@@ -473,6 +473,11 @@ pub struct InMemoryMetadataStore {
     hang_next_replication_config_read: AtomicBool,
     replication_config_read_hanging: AtomicBool,
     fail_next_object_put_ack: AtomicBool,
+    /// Test-only fault injection for ordinary object publication folds: key (or `*` for any key)
+    /// to remaining failures returning `MetaError::OutOfSpace`.
+    fail_publish_object_writes: Mutex<HashMap<String, u32>>,
+    hang_next_publish_object_ack: AtomicBool,
+    publish_object_ack_hanging: AtomicBool,
     fail_next_part_record_ack: AtomicBool,
     hang_next_part_record_ack: AtomicBool,
     part_record_ack_hanging: AtomicBool,
@@ -494,6 +499,30 @@ impl InMemoryMetadataStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fail the next `count` ordinary object publication folds for `key` (or every key when `key`
+    /// is `"*"`) with `MetaError::OutOfSpace`, without applying them.
+    pub fn fail_publish_object_writes_for_key(&self, key: &str, count: u32) {
+        self.fail_publish_object_writes
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), count);
+    }
+
+    /// Apply the next publish outcome, then suspend its acknowledgement until the waiting task is
+    /// dropped (used to fill the bounded overlay fold queue deterministically).
+    pub fn hang_next_publish_object_ack(&self) {
+        self.publish_object_ack_hanging
+            .store(false, Ordering::Release);
+        self.hang_next_publish_object_ack
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether a publish acknowledgement is suspended at the injected barrier.
+    #[must_use]
+    pub fn publish_object_ack_is_hanging(&self) -> bool {
+        self.publish_object_ack_hanging.load(Ordering::Acquire)
     }
 
     /// Commit the next physical admission, then lose its acknowledgement before a caller can
@@ -891,6 +920,26 @@ impl MetadataStore for InMemoryMetadataStore {
     }
 
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+        if let Mutation::PublishObjectWrite { operation, .. } = &mutation
+            && let Mutation::PutObjectVersion { row, .. } = operation.as_ref()
+        {
+            let mut failures = self.fail_publish_object_writes.lock().unwrap();
+            let mut fail = false;
+            if let Some(remaining) = failures.get_mut(row.key.as_str()) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    fail = true;
+                }
+            } else if let Some(remaining) = failures.get_mut("*")
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                fail = true;
+            }
+            if fail {
+                return Err(MetaError::OutOfSpace);
+            }
+        }
         if matches!(
             &mutation,
             Mutation::Storage {
@@ -929,6 +978,11 @@ impl MetadataStore for InMemoryMetadataStore {
             }
             return Ok(outcome);
         }
+        let is_publish_object_put = matches!(
+            &mutation,
+            Mutation::PublishObjectWrite { operation, .. }
+                if matches!(operation.as_ref(), Mutation::PutObjectVersion { .. })
+        );
         let outcome = {
             let mut committed = self.state.lock().unwrap();
             let mut transaction = committed.clone();
@@ -966,6 +1020,15 @@ impl MetadataStore for InMemoryMetadataStore {
             && self.fail_next_object_put_ack.swap(false, Ordering::AcqRel)
         {
             return Err(MetaError::Engine("object put acknowledgement lost".into()));
+        }
+        if is_publish_object_put
+            && self
+                .hang_next_publish_object_ack
+                .swap(false, Ordering::AcqRel)
+        {
+            self.publish_object_ack_hanging
+                .store(true, Ordering::Release);
+            return std::future::pending().await;
         }
         if matches!(
             &outcome,
