@@ -763,6 +763,23 @@ fn round_trip_tagging() {
 }
 
 #[test]
+fn tagging_preserves_significant_whitespace_and_empty_values() {
+    let body = "<Tagging><TagSet>\
+        <Tag><Key> lead </Key><Value> trail </Value></Tag>\
+        <Tag><Key>empty</Key><Value></Value></Tag>\
+        <Tag><Key>self-closing</Key><Value/></Tag>\
+        </TagSet></Tagging>";
+    assert_eq!(
+        parse_tagging(body.as_bytes()).unwrap(),
+        vec![
+            (" lead ".to_owned(), " trail ".to_owned()),
+            ("empty".to_owned(), String::new()),
+            ("self-closing".to_owned(), String::new()),
+        ]
+    );
+}
+
+#[test]
 fn text_split_across_cdata_is_coalesced() {
     // Audit #24: character data split across text/CDATA chunks must coalesce into the full value,
     // not collapse to only the last chunk.
@@ -928,6 +945,14 @@ fn round_trip_delete() {
             ("b".to_owned(), Some("v1".to_owned()))
         ]
     );
+}
+
+#[test]
+fn audit_delete_key_preserves_significant_whitespace() {
+    let body = "<Delete><Object><Key> x </Key></Object></Delete>";
+    let (quiet, objects) = parse_delete(body.as_bytes()).unwrap();
+    assert!(!quiet);
+    assert_eq!(objects, vec![(" x ".to_owned(), None)]);
 }
 
 #[test]

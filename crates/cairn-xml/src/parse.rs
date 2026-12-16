@@ -51,18 +51,24 @@ where
     // structural event. quick-xml splits an element's character data into multiple events around
     // CDATA boundaries and the like, so emitting each chunk separately made handlers that store the
     // "current" text keep only the LAST chunk — corrupting keys/ETags and splitting CORS origins
-    // across chunks (audit #24). Buffering yields exactly one Text event per contiguous text run,
-    // preserving the prior "emit a Text whenever character data was seen" semantics.
+    // across chunks (audit #24). Character data is preserved verbatim: trimming is a per-element
+    // policy (scalar tokens trim themselves), never the driver's, because S3 keys and tag values
+    // may legitimately begin or end with whitespace. Leaf elements with no character data still
+    // emit an explicit empty `Sax::Text` before their close, so `<Value/>` and `<Value></Value>`
+    // are distinguishable from a missing `<Value>` element.
     let mut text_buf: Option<String> = None;
+    let mut content_stack: Vec<bool> = Vec::new();
     macro_rules! flush_text {
         () => {
             if let Some(text) = text_buf.take() {
-                // quick-xml 0.41 splits references out of surrounding text. Trim the complete
-                // logical run, not each fragment, so `a &amp; b` remains `a & b`.
-                let text = text.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
-                if !text.is_empty() {
-                    on_event(Sax::Text(std::borrow::Cow::Owned(text.to_owned())))?;
-                }
+                on_event(Sax::Text(std::borrow::Cow::Owned(text)))?;
+            }
+        };
+    }
+    macro_rules! mark_content {
+        () => {
+            if let Some(has_content) = content_stack.last_mut() {
+                *has_content = true;
             }
         };
     }
@@ -70,17 +76,23 @@ where
         match reader.read_event().map_err(|_| malformed())? {
             Event::Start(e) => {
                 flush_text!();
+                mark_content!();
                 depth += 1;
                 on_event(Sax::Open(local(e.name())))?;
+                content_stack.push(false);
             }
             Event::Empty(e) => {
-                // A self-closing tag is an open immediately followed by a close.
+                // A self-closing tag is an open immediately followed by a close, with an explicit
+                // empty text run.
                 flush_text!();
+                mark_content!();
                 let name = local(e.name());
                 on_event(Sax::Open(name.clone()))?;
+                on_event(Sax::Text(std::borrow::Cow::Borrowed("")))?;
                 on_event(Sax::Close(name))?;
             }
             Event::Text(t) => {
+                mark_content!();
                 let text = t.decode().map_err(|_| malformed())?;
                 text_buf.get_or_insert_with(String::new).push_str(&text);
             }
@@ -88,6 +100,7 @@ where
             // event. Resolve only XML's predefined entities and numeric references; an
             // undeclared/custom entity is malformed just as it was before the upgrade.
             Event::GeneralRef(r) => {
+                mark_content!();
                 let buf = text_buf.get_or_insert_with(String::new);
                 if let Some(ch) = r.resolve_char_ref().map_err(|_| malformed())? {
                     buf.push(ch);
@@ -99,6 +112,7 @@ where
                 }
             }
             Event::CData(t) => {
+                mark_content!();
                 let text = t.decode().map_err(|_| malformed())?;
                 text_buf.get_or_insert_with(String::new).push_str(&text);
             }
@@ -106,6 +120,9 @@ where
                 // quick-xml's check_end_names guarantees this matches the open, but guard
                 // against an underflow regardless.
                 flush_text!();
+                if !content_stack.pop().unwrap_or(true) {
+                    on_event(Sax::Text(std::borrow::Cow::Borrowed("")))?;
+                }
                 depth = depth.checked_sub(1).ok_or_else(malformed)?;
                 on_event(Sax::Close(local(e.name())))?;
             }
@@ -230,7 +247,7 @@ pub fn parse_list_objects_v2(
                     } else if field == b"IsTruncated" {
                         is_truncated = text.trim().eq_ignore_ascii_case("true");
                     } else if field == b"NextContinuationToken" {
-                        next_token = Some(text.into_owned());
+                        next_token = Some(text.trim().to_owned());
                     }
                 }
             }
@@ -276,7 +293,7 @@ pub fn parse_list_all_my_buckets(body: &[u8]) -> Result<Vec<String>, Error> {
                     && let Some(f) = &cur_field
                     && f == b"Name"
                 {
-                    name = Some(text.into_owned());
+                    name = Some(text.trim().to_owned());
                 }
             }
             Sax::Close(n) => {
@@ -728,10 +745,10 @@ pub fn parse_cors_configuration(body: &[u8]) -> Result<Vec<CorsRule>, Error> {
             Sax::Text(text) => {
                 if in_rule && let Some(field) = &cur_field {
                     match field.as_slice() {
-                        b"AllowedOrigin" => rule.allowed_origins.push(text.into_owned()),
-                        b"AllowedMethod" => rule.allowed_methods.push(text.into_owned()),
-                        b"AllowedHeader" => rule.allowed_headers.push(text.into_owned()),
-                        b"ExposeHeader" => rule.expose_headers.push(text.into_owned()),
+                        b"AllowedOrigin" => rule.allowed_origins.push(text.trim().to_owned()),
+                        b"AllowedMethod" => rule.allowed_methods.push(text.trim().to_owned()),
+                        b"AllowedHeader" => rule.allowed_headers.push(text.trim().to_owned()),
+                        b"ExposeHeader" => rule.expose_headers.push(text.trim().to_owned()),
                         b"MaxAgeSeconds" => {
                             rule.max_age_seconds =
                                 Some(text.trim().parse::<u32>().map_err(|_| malformed())?);
