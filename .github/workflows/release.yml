@@ -117,7 +117,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.13.18"
       - name: Install checksum-pinned Zig
@@ -130,7 +130,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL -o "$wheel" "$ZIG_WHEEL_URL"
           printf '%s  %s\n' "$ZIG_WHEEL_SHA256" "$wheel" | sha256sum -c -
           python -m pip install --no-deps --no-index "$wheel"
-      - uses: taiki-e/install-action@065d6a08a14e61e89fb0a4c10eecdbdef39c7d8e
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
         with:
           tool: cargo-zigbuild@0.23.0
           checksum: true
@@ -198,7 +198,7 @@ jobs:
           got="$(./dist/cairn-linux-amd64 --version | awk '{print $NF}')"
           [ "$got" = "$WANT" ] \
             || { echo "::error::baked-in version '$got' != release tag '$WANT'"; exit 1; }
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cairn-binary-${{ matrix.arch }}
           path: dist/
@@ -215,7 +215,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: cairn-binary-*
           path: rel
@@ -298,7 +298,7 @@ jobs:
               cairn-linux-amd64.provenance.json cairn-linux-arm64.provenance.json \
               RELEASE-COMMIT RELEASE-VERSION > RELEASE-MANIFEST.sha256
           )
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cairn-release-unsigned
           path: |
@@ -320,7 +320,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: cairn-binary-*
           path: artifacts
@@ -355,12 +355,12 @@ jobs:
           ENTRYPOINT ["/usr/local/bin/cairn"]
           CMD ["serve"]
           DOCKER
-      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
           version: v0.35.0
           driver-opts: image=moby/buildkit@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
       - name: Build the multi-architecture OCI archive without registry authority
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: ctx
           file: ctx/Dockerfile
@@ -429,13 +429,13 @@ jobs:
               cairn-image.tar.sha256 IMAGE-DIGEST IMAGE-NAME RELEASE-COMMIT RELEASE-VERSION \
               cairn-image.provenance.json > IMAGE-METADATA.sha256
           )
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cairn-image-archive
           path: image/
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cairn-image-metadata
           path: |
@@ -459,7 +459,7 @@ jobs:
       candidate: ${{ steps.stage.outputs.candidate }}
       digest: ${{ steps.stage.outputs.digest }}
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cairn-image-archive
           path: image
@@ -563,7 +563,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cairn-image-metadata
           path: image
@@ -656,7 +656,7 @@ jobs:
           IMAGE: ${{ needs.verify-ci.outputs.image }}
         run: |
           "${RUNNER_TEMP}/cosign" sign --yes "${IMAGE}@${DIGEST}"
-      - uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-name: ${{ needs.verify-ci.outputs.image }}
           subject-digest: ${{ needs.stage-image.outputs.digest }}
@@ -674,15 +674,15 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cairn-release-unsigned
           path: rel
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: cairn-binary-*
           path: built
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cairn-image-metadata
           path: image
@@ -814,13 +814,13 @@ jobs:
           printf '%s  %s\n' "$COSIGN_LINUX_AMD64_SHA256" "${RUNNER_TEMP}/cosign" | sha256sum -c -
           chmod +x "${RUNNER_TEMP}/cosign"
       - name: Attest the amd64 binary with its unprivileged-build predicate
-        uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: rel/cairn-linux-amd64
           predicate-type: https://slsa.dev/provenance/v1
           predicate-path: rel/cairn-linux-amd64.provenance.json
       - name: Attest the arm64 binary with its unprivileged-build predicate
-        uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: rel/cairn-linux-arm64
           predicate-type: https://slsa.dev/provenance/v1
@@ -839,7 +839,7 @@ jobs:
             cairn-linux-amd64.cosign.bundle cairn-linux-arm64.cosign.bundle \
             SHA256SUMS.cosign.bundle IMAGE-DIGEST RELEASE-COMMIT RELEASE-VERSION \
             > PUBLISH-MANIFEST.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cairn-release-signed
           path: |
@@ -867,7 +867,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cairn-release-signed
           path: rel
@@ -1226,7 +1226,7 @@ jobs:
     permissions:
       packages: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: cairn-image-metadata
           path: image

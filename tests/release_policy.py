@@ -703,7 +703,7 @@ for job in (
     if job in blocks and "uses: actions/attest@" in blocks[job][1]:
         fail(RELEASE, blocks[job][0], "attestation authority is isolated to signing jobs")
 
-if release.count("uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763") != 3:
+if release.count("uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6") != 3:
     fail(RELEASE, 1, "expected three full-commit-pinned SLSA attestation steps")
 if release.count("predicate-type: https://slsa.dev/provenance/v1") != 3:
     fail(RELEASE, 1, "every attestation must consume an unprivileged-build SLSA v1 predicate")

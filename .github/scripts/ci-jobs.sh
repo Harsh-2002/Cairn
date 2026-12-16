@@ -102,10 +102,42 @@ case "${1:?CI task required}" in
     ;;
   codeql-bundle)
     set -euo pipefail
-    name=codeql-bundle-linux64.tar.zst
+    case "${2:?CodeQL language required}" in
+      actions)
+        name=codeql-bundle-actions-linux64.tar.zst
+        sha256=c6adcfa0f826514a1540ab4b04a0e0f9ce5a8a202f4de239469e89f1bc1a773e
+        ;;
+      javascript-typescript)
+        name=codeql-bundle-javascript-linux64.tar.zst
+        sha256=89ebdf1db6e4ef18e0e7a0112e04f085b5e01b75ac5341121ce75caab654b680
+        ;;
+      python)
+        name=codeql-bundle-python-linux64.tar.zst
+        sha256=b64de518545115d428d2acce0f500bf9e34e29f29f92c782863cce59e4f290e8
+        ;;
+      rust)
+        name=codeql-bundle-rust-linux64.tar.zst
+        sha256=dd26c2b3ac35582b6001b67a55165fc335f9678ca01634bf050688d3f4ed5ed9
+        ;;
+      *)
+        echo "Unknown CodeQL language: ${2}" >&2
+        exit 2
+        ;;
+    esac
     archive="${RUNNER_TEMP}/${name}"
-    gh release download codeql-bundle-v2.26.4 --repo github/codeql-action --pattern "$name" --dir "$RUNNER_TEMP" --clobber
-    printf '%s  %s\n' a9872c9075f85374a8d03546263c6dc01fde50a29baea9fc08dcc6b25cc2efd5 "$archive" | sha256sum -c -
+    gh release download codeql-bundle-v2.27.7 --repo github/codeql-action --pattern "$name" --dir "$RUNNER_TEMP" --clobber
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+    cp "$archive" "${RUNNER_TEMP}/codeql-bundle-linux64.tar.zst"
+    ;;
+  cargo-fuzz)
+    set -euo pipefail
+    name=cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz
+    archive="${RUNNER_TEMP}/${name}"
+    gh release download 0.13.2 --repo rust-fuzz/cargo-fuzz --pattern "$name" --dir "$RUNNER_TEMP" --clobber
+    printf '%s  %s\n' b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c "$archive" | sha256sum -c -
+    mkdir -p "${HOME}/.cargo/bin"
+    tar -xzf "$archive" -C "${HOME}/.cargo/bin" cargo-fuzz
+    "${HOME}/.cargo/bin/cargo-fuzz" --version
     ;;
   actionlint)
     # GitHub's unauthenticated release-asset CDN has been returning intermittent 504s; the

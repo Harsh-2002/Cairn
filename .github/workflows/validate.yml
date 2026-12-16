@@ -42,8 +42,6 @@ jobs:
   docs:
     name: documentation
     runs-on: ubuntu-24.04
-    needs:
-    - policy
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -56,15 +54,13 @@ jobs:
   web-bundle:
     name: shared console bundle
     if: ${{ inputs.profile == 'full' }}
-    needs:
-    - policy
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: 26.13.0
         cache: npm
@@ -74,7 +70,7 @@ jobs:
     - run: npm audit --prefix web --omit=dev --audit-level=moderate
     - run: npm audit --prefix web --audit-level=high
     - run: npm run build --prefix web
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: web-dist
         path: web/dist
@@ -83,8 +79,6 @@ jobs:
   web-regressions:
     name: console browser regressions
     if: ${{ inputs.profile == 'full' }}
-    needs:
-    - policy
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -92,7 +86,7 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: 26.13.0
         cache: npm
@@ -112,7 +106,7 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         build-web: 'false'
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
@@ -147,7 +141,7 @@ jobs:
         web-artifact: web-dist
     - run: cargo build --bin cairn
     - run: strip target/debug/cairn
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: cairn-bin
         path: target/debug/cairn
@@ -171,8 +165,6 @@ jobs:
       run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-jobs.sh" rust-audit-1
     - run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-jobs.sh" rust-audit-2
     if: ${{ inputs.profile == 'full' }}
-    needs:
-    - policy
   installer:
     name: installer lint + generation regressions
     runs-on: ubuntu-24.04
@@ -184,8 +176,6 @@ jobs:
     - run: shellcheck -s sh install.sh tests/install.sh
     - run: sh tests/install.sh
     if: ${{ inputs.profile == 'full' }}
-    needs:
-    - policy
   lint:
     name: fmt + clippy
     runs-on: ubuntu-24.04
@@ -225,7 +215,7 @@ jobs:
       with:
         targets: ${{ matrix.target }}
         web-artifact: web-dist
-    - uses: taiki-e/install-action@065d6a08a14e61e89fb0a4c10eecdbdef39c7d8e
+    - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
       with:
         tool: cargo-nextest@0.9.140
         checksum: true
@@ -246,14 +236,14 @@ jobs:
         ref: ${{ inputs.revision }}
         persist-credentials: false
     - name: Free disk space
-      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
       with:
-        tool-cache: false
+        preinstalled-runtimes: false
         large-packages: false
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - uses: taiki-e/install-action@065d6a08a14e61e89fb0a4c10eecdbdef39c7d8e
+    - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
       with:
         tool: cargo-nextest@0.9.140
         checksum: true
@@ -272,14 +262,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Drive Cairn with the AWS SDK (real SigV4 + aws-chunked streaming, the F-5 path)
       run: BIN=target/debug/cairn PY=python3 bash conformance/run.sh
@@ -294,14 +286,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: An unparseable bucket/key must never re-route to the bucket or root handler
       run: BIN=target/debug/cairn PY=python3 bash conformance/routing.sh
@@ -316,14 +310,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Delimiter/CommonPrefixes, real token-fed pagination loops, delete markers + undelete
       run: BIN=target/debug/cairn PY=python3 bash conformance/listing.sh
@@ -338,14 +334,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: "Low-level create/upload-part/complete \u2014 exact NoSuchUpload/InvalidPart/InvalidPartOrder/EntityTooSmall, and a terminating ListMultipartUploads loop"
       run: BIN=target/debug/cairn PY=python3 bash conformance/multipart.sh
@@ -360,14 +358,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: System headers + aws-chunked normalization, copy directives, exact 206/416 ranges, encoded keys, DeleteObjects
       run: BIN=target/debug/cairn PY=python3 bash conformance/objects.sh
@@ -382,14 +382,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Name validation, DeleteBucket 204/409/404, every subresource PUT->GET->DELETE (bucket survives), real CORS preflight
       run: BIN=target/debug/cairn PY=python3 bash conformance/buckets.sh
@@ -404,14 +406,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Cross-tenant AccessDenied (before NoSuchKey), SigV4 failure modes, presigned expiry, Block Public Access
       run: BIN=target/debug/cairn PY=python3 bash conformance/authz.sh
@@ -426,14 +430,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: "Prove the scanner ACTS \u2014 expires only matching keys, stays in its bucket, ignores Disabled, delete-marker on versioned"
       run: BIN=target/debug/cairn PY=python3 bash conformance/lifecycle.sh
@@ -448,14 +454,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Assert checksums are computed, stored, and echoed on PUT/GET/HEAD (ARCH 21.1)
       run: BIN=target/debug/cairn PY=python3 bash conformance/checksums.sh
@@ -470,14 +478,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Assert SSE-S3/aws:kms/at-rest/mandatory/multipart wire contract + on-disk ciphertext + fail-closed (ARCH 27)
       run: BIN=target/debug/cairn PY=python3 bash conformance/encryption.sh
@@ -492,14 +502,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Corrupt a blob (plaintext / at-rest / SSE-S3 / compressed); assert the scrub detects each
       run: BIN=target/debug/cairn PY=python3 bash conformance/scrub.sh
@@ -514,14 +526,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: COMPLIANCE/GOVERNANCE retention + legal hold enforced via the AWS SDK
       run: BIN=target/debug/cairn PY=python3 bash conformance/object_lock.sh
@@ -536,14 +550,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Event-notification delivery + HMAC signing (management web console listener on)
       run: BIN=target/debug/cairn PY=python3 bash conformance/notifications.sh
@@ -558,14 +574,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Mint + enforce scoped session credentials over a real SDK (management web console listener on)
       run: BIN=target/debug/cairn PY=python3 bash conformance/sts.sh
@@ -580,14 +598,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: A real SDK STS client mints + consumes creds via the AWS-STS XML form POST
       run: BIN=target/debug/cairn PY=python3 bash conformance/sts_xml.sh
@@ -602,7 +622,7 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
@@ -622,19 +642,21 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
-    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: 26.13.0
         cache: npm
         cache-dependency-path: web/package-lock.json
     - run: npm ci --prefix web
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - run: bash .github/scripts/ci-jobs.sh console-browser
     if: ${{ inputs.profile == 'full' }}
@@ -648,7 +670,7 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
@@ -667,7 +689,7 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
@@ -690,14 +712,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Upgrade to v44, assert clustered shape/locks, refusal and rollback
       env:
@@ -715,9 +739,11 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - run: cargo build --bin cairn --features fast-io
     - name: Full boto3 lifecycle through the sendfile fast path
@@ -740,7 +766,7 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
@@ -758,12 +784,12 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
     - name: Add a key, re-wrap stored secrets onto it, retire the old key (sharded); assert the fail-closed retire-gate
@@ -779,16 +805,18 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
     - name: Persistent share tokens + SigV4 presigned URLs, end to end
       run: BIN=target/debug/cairn bash conformance/share.sh
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Download filenames, GET/HEAD overrides and encrypted byte preservation
       run: BIN=target/debug/cairn python3 conformance/downloads.py
@@ -803,12 +831,12 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
     - name: Race N clients on one key (create / CAS / last-writer); assert atomic, no corruption
@@ -842,7 +870,7 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
     - name: Crash at every blob-commit seam (PutObject + multipart); assert reconcile reclaims each orphan
@@ -861,14 +889,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: "Two-node replication soak \u2014 sustained PUTs, byte-identical verify, RSS leak check"
       run: BIN=target/debug/cairn PY=python3 DURATION=90 bash conformance/soak.sh
@@ -884,14 +914,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Break replication on purpose (target down, source SIGKILL, rapid overwrite); assert no data loss
       run: BIN=target/debug/cairn PY=python3 bash conformance/replication_chaos.sh
@@ -907,7 +939,7 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
@@ -928,14 +960,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: A/B plaintext vs encrypted under warp; assert byte-exact crypto + stability
       run: BIN=target/debug/cairn PY=python3 DURATION=8s CONCURRENT=8 bash conformance/stress_encrypted.sh
@@ -953,14 +987,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Barrier-fire concurrent multipart Completes; assert byte-exact + fail-closed + races
       run: BIN=target/debug/cairn PY=python3 bash conformance/stress_multipart.sh
@@ -976,14 +1012,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Drive the limit + abuse paths concurrently; assert exact codes and no bypass
       run: BIN=target/debug/cairn PY=python3 bash conformance/stress_adversarial.sh
@@ -999,14 +1037,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Replicate under constant load across a master-key boundary; assert byte-exact + drain
       run: BIN=target/debug/cairn PY=python3 bash conformance/stress_replication.sh
@@ -1022,14 +1062,16 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
+        cache: pip
+        cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - name: Hold a mixed-feature workload constant; assert correctness + no steady-state climb
       run: BIN=target/debug/cairn PY=python3 bash conformance/soak_features.sh
@@ -1045,12 +1087,12 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: cairn-bin
         path: target/debug
     - run: chmod +x target/debug/cairn
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
     - name: Out-of-space 507 on a constrained FS, huge-object round-trip, many objects paginated
@@ -1064,18 +1106,18 @@ jobs:
       with:
         ref: ${{ inputs.revision }}
         persist-credentials: false
-    - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
       with:
         toolchain: nightly-2026-07-28
-    - name: Install cargo-fuzz
-      run: cargo install cargo-fuzz --version 0.13.2 --locked
+    - name: Install pinned cargo-fuzz
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-jobs.sh" cargo-fuzz
     - name: Fuzz smoke (nightly build)
       env:
         RUSTUP_TOOLCHAIN: nightly-2026-07-28
       run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-jobs.sh" fuzz-smoke
     if: ${{ inputs.profile == 'full' }}
-    needs:
-    - policy
   benches:
     name: benchmarks compile
     runs-on: ubuntu-24.04
@@ -1100,21 +1142,21 @@ jobs:
         ref: ${{ inputs.revision }}
         persist-credentials: false
     - name: Free disk space
-      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
       with:
-        tool-cache: false
+        preinstalled-runtimes: false
         large-packages: false
     - uses: ./.github/actions/setup
       with:
         components: llvm-tools-preview
         web-artifact: web-dist
-    - uses: taiki-e/install-action@065d6a08a14e61e89fb0a4c10eecdbdef39c7d8e
+    - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
       with:
         tool: cargo-llvm-cov@0.8.7
         checksum: true
         fallback: none
     - run: cargo llvm-cov --workspace --lcov --output-path lcov.info
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: coverage
         path: lcov.info
@@ -1195,9 +1237,9 @@ jobs:
         ref: ${{ inputs.revision }}
         persist-credentials: false
     - name: Free disk space for multipart staging and MinIO replicas
-      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
       with:
-        tool-cache: false
+        preinstalled-runtimes: false
         large-packages: false
     - uses: ./.github/actions/setup
       with:
@@ -1212,8 +1254,6 @@ jobs:
     - web-bundle
   codeql:
     if: ${{ inputs.profile == 'full' }}
-    needs:
-    - policy
     uses: ./.github/workflows/codeql.yml
     with:
       revision: ${{ inputs.revision }}
