@@ -550,6 +550,7 @@ async fn publish_rebuilt(
         bucket: bucket.name.clone(),
         bucket_owner: Some(bucket.owner_id.clone()),
         bucket_created_at: Some(bucket.created_at),
+        bucket_incarnation_id: Some(bucket.incarnation_id.clone()),
         target: StorageWriteTarget::Object {
             key: record.key.clone(),
             version_id: record.version_id.clone(),
@@ -770,6 +771,7 @@ mod tests {
             name: BucketName::parse("rebuilt-bucket").unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -924,6 +926,7 @@ mod tests {
             name: BucketName::parse("rebuild-versioned").unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -1063,6 +1066,7 @@ mod tests {
             name: BucketName::parse("rebuild-corrupt").unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -1201,6 +1205,7 @@ mod tests {
             name: BucketName::parse("reincarnated").unwrap(),
             owner_id: UserId("old-owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Unversioned,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -1225,6 +1230,7 @@ mod tests {
         let new_bucket = Bucket {
             owner_id: UserId("new-owner".to_owned()),
             created_at: Timestamp(10),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             ..old_bucket
         };
         meta.submit(Mutation::CreateBucket(Box::new(new_bucket.clone())))
@@ -1265,6 +1271,7 @@ mod tests {
             name: BucketName::parse("generations").unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Unversioned,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -1329,6 +1336,7 @@ mod tests {
             name: BucketName::parse("validated-bucket").unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Unversioned,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -1423,6 +1431,7 @@ mod tests {
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
             compression: None,
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
         };
         let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
         meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
@@ -1503,6 +1512,7 @@ mod tests {
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
             compression: None,
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
         };
         let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
         meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
@@ -1608,6 +1618,7 @@ mod tests {
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
             compression: None,
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
         };
         let bucket_dir = dir.path().join(bucket.name.as_str());
         std::fs::create_dir_all(&bucket_dir).unwrap();

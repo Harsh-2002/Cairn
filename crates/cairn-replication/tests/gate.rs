@@ -97,6 +97,7 @@ async fn begin_replication_fixture(meta: &InMemoryMetadataStore) -> PublicationF
         name: bucket(),
         owner_id: UserId("owner".to_owned()),
         created_at: Timestamp(0),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: cairn_types::VersioningState::Enabled,
         ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),

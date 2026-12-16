@@ -1653,6 +1653,7 @@ mod sharding_tests {
             name: BucketName::parse(name).unwrap(),
             owner_id: UserId("o".to_owned()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),

@@ -264,13 +264,24 @@ fn reserve(
     {
         return Ok(StorageAdmission::NotApplied);
     }
-    if let Some(expected) = &plan.bucket_owner
-        && st
-            .buckets
-            .get(bucket.as_str())
-            .is_none_or(|bucket| &bucket.owner_id != expected)
-    {
-        return Ok(StorageAdmission::NotApplied);
+    if let Some(current) = st.buckets.get(bucket.as_str()) {
+        if let Some(expected) = &plan.bucket_owner
+            && &current.owner_id != expected
+        {
+            return Ok(StorageAdmission::NotApplied);
+        }
+        if let Some(expected) = &plan.bucket_incarnation_id {
+            if !current.incarnation_id.is_well_formed() {
+                return Err(invalid("bucket row has an invalid incarnation_id"));
+            }
+            if expected != &current.incarnation_id {
+                return Ok(StorageAdmission::NotApplied);
+            }
+        } else if let Some(expected) = plan.bucket_created_at
+            && current.created_at != expected
+        {
+            return Ok(StorageAdmission::NotApplied);
+        }
     }
     if let StorageWriteTarget::Part { upload_id, .. }
     | StorageWriteTarget::Completion { upload_id, .. } = &plan.target
@@ -516,14 +527,14 @@ pub(super) fn object_publication_allowed(st: &State, plan: &StorageWritePlan) ->
     let Some(bucket_row) = bucket_row else {
         return Ok(false);
     };
-    let owner = plan
-        .bucket_owner
-        .as_ref()
-        .ok_or_else(|| invalid("object publication requires a bucket owner"))?;
-    let created_at = plan
-        .bucket_created_at
-        .ok_or_else(|| invalid("object publication requires a bucket incarnation"))?;
-    if bucket_row.owner_id != *owner || bucket_row.created_at != created_at {
+    if !bucket_row.incarnation_id.is_well_formed() {
+        return Err(invalid("bucket row has an invalid incarnation_id"));
+    }
+    if !plan.bucket_incarnation_matches(
+        &bucket_row.incarnation_id,
+        &bucket_row.owner_id,
+        bucket_row.created_at,
+    )? {
         return Ok(false);
     }
     if st.storage.intents.contains_key(&plan.attempt) {

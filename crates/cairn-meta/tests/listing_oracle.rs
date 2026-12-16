@@ -204,7 +204,7 @@ proptest! {
             let store = cairn_meta::open_in_memory().unwrap();
             let fixture = store.begin_fixture().await.unwrap();
             let bucket = BucketName::parse("bkt").unwrap();
-            store.submit(Mutation::CreateBucket(Box::new(Bucket { name: bucket.clone(), owner_id: UserId("owner".into()), created_at: Timestamp(1), versioning: VersioningState::Enabled, ownership_mode: OwnershipMode::BucketOwnerEnforced, region: "us-east-1".into(), compression: None }))).await.unwrap();
+            store.submit(Mutation::CreateBucket(Box::new(Bucket { name: bucket.clone(), owner_id: UserId("owner".into()), created_at: Timestamp(1), incarnation_id: cairn_types::BucketIncarnationId::generate(), versioning: VersioningState::Enabled, ownership_mode: OwnershipMode::BucketOwnerEnforced, region: "us-east-1".into(), compression: None }))).await.unwrap();
             for k in &keys {
                 store.submit_fixture(&fixture, put(row(&bucket, k))).await.unwrap();
             }

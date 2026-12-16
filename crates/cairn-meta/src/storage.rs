@@ -3,7 +3,7 @@
 
 use cairn_types::MetaError;
 use cairn_types::blob::IndexSpoolState;
-use cairn_types::id::{BucketName, StoragePath};
+use cairn_types::id::{BucketIncarnationId, BucketName, StoragePath, UserId};
 use cairn_types::meta::MutationOutcome;
 use cairn_types::storage::{
     StorageAdmission, StorageCleanup, StorageMutation, StoragePathRole, StorageToken,
@@ -346,16 +346,29 @@ pub fn reserve(
     {
         return Ok(StorageAdmission::NotApplied);
     }
-    let bucket_owner = q(
+    let bucket_row = q(
         db,
-        "SELECT owner_id FROM buckets WHERE name=?1",
+        "SELECT owner_id,created_at,incarnation_id FROM buckets WHERE name=?1",
         vec![text(bucket.as_str())],
     )?;
-    let Some(bucket_owner) = bucket_owner.first() else {
+    let Some(bucket_row) = bucket_row.first() else {
         return Ok(StorageAdmission::NotApplied);
     };
     if let Some(expected) = &plan.bucket_owner
-        && string(bucket_owner, 0)? != expected.0
+        && string(bucket_row, 0)? != expected.0
+    {
+        return Ok(StorageAdmission::NotApplied);
+    }
+    if let Some(expected) = &plan.bucket_incarnation_id {
+        let current = BucketIncarnationId::from_string(string(bucket_row, 2)?.to_owned());
+        if !current.is_well_formed() {
+            return Err(invalid("bucket row has an invalid incarnation_id"));
+        }
+        if expected != &current {
+            return Ok(StorageAdmission::NotApplied);
+        }
+    } else if let Some(expected) = plan.bucket_created_at
+        && integer(bucket_row, 1)? != expected.0
     {
         return Ok(StorageAdmission::NotApplied);
     }
@@ -458,8 +471,9 @@ fn referenced(db: &DB, path: &StoragePath) -> R<bool> {
 
 /// Whether an ordinary object plan may publish in this savepoint. It replaces the admission fence
 /// the request used to carry: the generation is current, the bucket is the exact authorized
-/// incarnation (owner and creation time), no intent exists for the attempt, and every planned
-/// alias is free of authoritative references, intent ownership and cleanup debt.
+/// incarnation (immutable id, or owner+creation time only for a legacy plan without one), no
+/// intent exists for the attempt, and every planned alias is free of authoritative references,
+/// intent ownership and cleanup debt.
 pub fn object_publication_allowed(db: &DB, plan: &StorageWritePlan) -> R<bool> {
     crate::baseline::ensure_unheld(db)?;
     if !current(db, &plan.generation)? {
@@ -467,20 +481,19 @@ pub fn object_publication_allowed(db: &DB, plan: &StorageWritePlan) -> R<bool> {
     }
     let bucket_row = q(
         db,
-        "SELECT owner_id,created_at FROM buckets WHERE name=?1",
+        "SELECT incarnation_id,owner_id,created_at FROM buckets WHERE name=?1",
         vec![text(plan.bucket.as_str())],
     )?;
     let Some(bucket_row) = bucket_row.first() else {
         return Ok(false);
     };
-    let owner = plan
-        .bucket_owner
-        .as_ref()
-        .ok_or_else(|| invalid("object publication requires a bucket owner"))?;
-    let created_at = plan
-        .bucket_created_at
-        .ok_or_else(|| invalid("object publication requires a bucket incarnation"))?;
-    if string(bucket_row, 0)? != owner.0 || integer(bucket_row, 1)? != created_at.0 {
+    let current_incarnation = BucketIncarnationId::from_string(string(bucket_row, 0)?.to_owned());
+    if !current_incarnation.is_well_formed() {
+        return Err(invalid("bucket row has an invalid incarnation_id"));
+    }
+    let current_owner = UserId(string(bucket_row, 1)?.to_owned());
+    let current_created_at = Timestamp(integer(bucket_row, 2)?);
+    if !plan.bucket_incarnation_matches(&current_incarnation, &current_owner, current_created_at)? {
         return Ok(false);
     }
     if !q(
@@ -1079,6 +1092,7 @@ mod tests {
                 name: bucket.clone(),
                 owner_id: cairn_types::UserId::generate(),
                 created_at: Timestamp(0),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: cairn_types::VersioningState::Unversioned,
                 ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),

@@ -472,6 +472,62 @@ async fn admin_bucket_lifecycle() {
 }
 
 #[tokio::test]
+async fn control_create_delete_recreate_mints_a_new_bucket_incarnation_id() {
+    let h = harness().await;
+    let a = admin();
+    let name = BucketName::parse("reincarnate").unwrap();
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets",
+            &[],
+            Some(&a),
+            Bytes::from_static(br#"{"name":"reincarnate"}"#),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let first = h
+        .meta
+        .get_bucket(&name)
+        .await
+        .unwrap()
+        .expect("first bucket");
+    assert!(first.incarnation_id.is_well_formed());
+    assert_eq!(first.created_at, h.clock.now());
+    let resp = h
+        .svc
+        .handle(
+            &Method::DELETE,
+            "/buckets/reincarnate",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets",
+            &[],
+            Some(&a),
+            Bytes::from_static(br#"{"name":"reincarnate"}"#),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let second = h
+        .meta
+        .get_bucket(&name)
+        .await
+        .unwrap()
+        .expect("recreated bucket");
+    assert_eq!(second.created_at, first.created_at);
+    assert_ne!(second.incarnation_id, first.incarnation_id);
+}
+
+#[tokio::test]
 async fn force_delete_removes_unprotected_bucket_and_blobs() {
     let h = harness().await;
     let a = admin();

@@ -26,6 +26,15 @@ use serde::Deserialize;
 
 type R<T> = Result<T, MetaError>;
 
+fn validate_bucket_incarnation(bucket: &cairn_types::bucket::Bucket) -> R<()> {
+    if !bucket.incarnation_id.is_well_formed() {
+        return Err(MetaError::Engine(
+            "bucket creation requires a canonical incarnation id".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply a mutation, returning its typed outcome or a typed error.
 pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcome> {
     match m {
@@ -779,12 +788,13 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             }))
         }
         Mutation::CreateBucket(b) => {
+            validate_bucket_incarnation(&b)?;
             // `compression_policy` is the spec column name (ARCH 34.1); `quota_bytes` defaults to
             // NULL (unlimited) since the frozen `Bucket` domain type carries no quota field.
             driver
                 .execute(
-                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy, incarnation_id)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     vec![
                         Value::Text(b.name.as_str().to_owned()),
                         Value::Text(b.owner_id.0.clone()),
@@ -793,19 +803,21 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         Value::Text(model::ownership_str(b.ownership_mode).to_owned()),
                         Value::Text(b.region.clone()),
                         opt_text(b.compression.as_ref().map(to_json)),
+                        Value::Text(b.incarnation_id.as_str().to_owned()),
                     ],
                 )
                 .await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateObjectLockBucket(b) => {
+            validate_bucket_incarnation(&b)?;
             if b.versioning != VersioningState::Enabled {
                 return Err(MetaError::InvalidBucketState);
             }
             driver
                 .execute(
-                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy, incarnation_id)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     vec![
                         Value::Text(b.name.as_str().to_owned()),
                         Value::Text(b.owner_id.0.clone()),
@@ -814,6 +826,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         Value::Text(model::ownership_str(b.ownership_mode).to_owned()),
                         Value::Text(b.region.clone()),
                         opt_text(b.compression.as_ref().map(to_json)),
+                        Value::Text(b.incarnation_id.as_str().to_owned()),
                     ],
                 )
                 .await?;
@@ -3915,6 +3928,7 @@ mod publish_object_write_lock_tests {
             name: BucketName::parse("lock-rebuild").unwrap(),
             owner_id: Owner("owner".to_owned()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -3942,6 +3956,7 @@ mod publish_object_write_lock_tests {
             bucket: bucket.name.clone(),
             bucket_owner: Some(bucket.owner_id.clone()),
             bucket_created_at: Some(bucket.created_at),
+            bucket_incarnation_id: Some(bucket.incarnation_id.clone()),
             target: StorageWriteTarget::Object {
                 key: key.clone(),
                 version_id: VersionId::null(),

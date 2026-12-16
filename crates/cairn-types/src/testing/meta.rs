@@ -3348,7 +3348,17 @@ impl State {
                 Ok(MutationOutcome::MultipartTerminal(outcome))
             }
             Mutation::CreateBucket(bucket) => {
-                if st.buckets.contains_key(bucket.name.as_str()) {
+                if !bucket.incarnation_id.is_well_formed() {
+                    return Err(MetaError::Engine(
+                        "bucket creation requires a canonical incarnation id".into(),
+                    ));
+                }
+                if st.buckets.contains_key(bucket.name.as_str())
+                    || st
+                        .buckets
+                        .values()
+                        .any(|existing| existing.incarnation_id == bucket.incarnation_id)
+                {
                     return Err(MetaError::Conflict);
                 }
                 st.buckets.insert(bucket.name.as_str().to_owned(), *bucket);
@@ -3358,7 +3368,17 @@ impl State {
                 if bucket.versioning != VersioningState::Enabled {
                     return Err(MetaError::InvalidBucketState);
                 }
-                if st.buckets.contains_key(bucket.name.as_str()) {
+                if !bucket.incarnation_id.is_well_formed() {
+                    return Err(MetaError::Engine(
+                        "bucket creation requires a canonical incarnation id".into(),
+                    ));
+                }
+                if st.buckets.contains_key(bucket.name.as_str())
+                    || st
+                        .buckets
+                        .values()
+                        .any(|existing| existing.incarnation_id == bucket.incarnation_id)
+                {
                     return Err(MetaError::Conflict);
                 }
                 let name = bucket.name.as_str().to_owned();
@@ -4428,6 +4448,7 @@ mod tests {
                 name: bucket.clone(),
                 owner_id: UserId::generate(),
                 created_at: Timestamp::EPOCH,
+                incarnation_id: crate::BucketIncarnationId::generate(),
                 versioning: VersioningState::Unversioned,
                 ownership_mode: crate::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),
@@ -4517,6 +4538,7 @@ mod tests {
                 name: bucket.clone(),
                 owner_id: UserId::generate(),
                 created_at: Timestamp::EPOCH,
+                incarnation_id: crate::BucketIncarnationId::generate(),
                 versioning: VersioningState::Unversioned,
                 ownership_mode: crate::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),
@@ -4591,6 +4613,7 @@ mod tests {
                 name: bucket.clone(),
                 owner_id: UserId::generate(),
                 created_at: Timestamp::EPOCH,
+                incarnation_id: crate::BucketIncarnationId::generate(),
                 versioning: VersioningState::Unversioned,
                 ownership_mode: crate::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),

@@ -172,3 +172,8 @@ Both preserve HOLD. Full startup scans and flat protocol-2 writes remain mandato
 reads. Authority pages cover every historical object row and live part, including orphan-parent
 errors. Path-owner reads fan out across all shards and retain deleted bucket/upload attribution;
 only genuinely ownerless staging paths use the stable `cairn-storage-orphans` route.
+
+Schema v48 adds `buckets.incarnation_id`, an immutable unique 32-hex UUID (existing rows backfilled
+uniquely, non-empty, fresh at every create). Bucket reads reject malformed/empty ids; bucket-row
+admission, publication and overlay fold checks compare the exact id for new plans, while legacy
+serialized plans without the field retain only the conservative owner+creation-time fallback.

@@ -236,15 +236,7 @@ impl S3Service {
             .storage_runtime
             .as_ref()
             .ok_or_else(|| Error::Internal("storage write runtime is unavailable".into()))?;
-        runtime
-            .prepare(
-                &*self.blob,
-                bucket.name.clone(),
-                bucket.owner_id.clone(),
-                bucket.created_at,
-                target,
-            )
-            .await
+        runtime.prepare(&*self.blob, bucket, target).await
     }
 
     /// Plan an ordinary object write without a Writer round-trip. The retained guard abandons the
@@ -835,19 +827,19 @@ impl S3Service {
             }
         };
         let _bucket_fence = self.fence.write_bucket(name.as_str()).await;
-        let bucket = Bucket {
-            name: name.clone(),
-            owner_id: principal.user_id.clone(),
-            created_at: self.clock.now(),
-            versioning: if object_lock {
+        let bucket = Bucket::new(
+            name.clone(),
+            principal.user_id.clone(),
+            self.clock.now(),
+            if object_lock {
                 VersioningState::Enabled
             } else {
                 VersioningState::Unversioned
             },
-            ownership_mode: cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
-            region: self.region.clone(),
-            compression: None,
-        };
+            cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
+            self.region.clone(),
+            None,
+        );
         let mutation = if object_lock {
             Mutation::CreateObjectLockBucket(Box::new(bucket))
         } else {
@@ -1329,9 +1321,7 @@ impl S3Service {
             let _bucket_fence = self.fence.read_bucket(bucket.name.as_str()).await;
             let _user_fence = self.fence.read_user(bucket.owner_id.0.as_str()).await;
             match self.meta.get_bucket(&bucket.name).await {
-                Ok(Some(current))
-                    if current.created_at == bucket.created_at
-                        && current.owner_id == bucket.owner_id => {}
+                Ok(Some(current)) if current.incarnation_id == bucket.incarnation_id => {}
                 _ => {
                     return Err(self
                         .abandon_object_error(&mut write_guard, Error::NoSuchBucket)
@@ -1493,9 +1483,7 @@ impl S3Service {
                 let overlay = self.overlay.as_ref().expect("checked above");
                 let same_bucket = matches!(
                     self.meta.get_bucket(&bucket.name).await,
-                    Ok(Some(current))
-                        if current.created_at == bucket.created_at
-                            && current.owner_id == bucket.owner_id
+                    Ok(Some(current)) if current.incarnation_id == bucket.incarnation_id
                 );
                 if !same_bucket {
                     drop(stripe);
@@ -9219,6 +9207,7 @@ mod object_part_tests {
             name: BucketName::parse("bucket").unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),

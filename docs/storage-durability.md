@@ -11,22 +11,25 @@ Cairn guarantees that after a crash during normal operation, on restart it conve
 ### 8.2 The commit sequence
 
 Every physical object or part write starts with a bounded, immutable storage plan: attempt and
-server-generation tokens, the exact target identity, the authorized bucket owner and creation time,
-and every possible temporary, final and index spool filename. Multipart parts and assemblies are
+server-generation tokens, the exact target identity, the authorized bucket owner, creation time and
+immutable incarnation id, and every possible temporary, final and index spool filename. Multipart
+parts and assemblies are
 still durably admitted before creation: the reservation or exact-token completion claim and the
 storage plan commit in one Writer savepoint, and a matching typed `StorageCreationPermit` and
 `StorageIoLease` are mandatory at `stage_part` and `assemble`.
 
 An ordinary object plan is not journaled before creation. The request consumes a move-only
 `ObjectCreationPermit`, and its single publication savepoint re-establishes the current generation,
-the exact bucket incarnation (owner and creation time), the absence of an intent for the attempt,
+the exact bucket incarnation (the immutable id, or the conservative owner+creation-time snapshot
+only for a legacy serialized plan without that field), the absence of an intent for the attempt,
 and that every planned path is free of authoritative references, intent ownership and cleanup debt.
 A plan that fails any fence returns `StoragePublicationNotApplied` and its files are reclaimed by
 the recovery scan. A cancelled request abandons the plan only after proven backend quiescence; the
 resulting exact cleanup debt makes a late publication of that attempt impossible. Bucket
 delete/recreate is serialized by the same Writer: a delete that commits first makes the publication
 fail, and a publication that commits first makes the delete report the bucket non-empty. A
-same-owner recreation is refused by the creation-time comparison even though the name is equal.
+same-owner, same-millisecond recreation is refused by the immutable incarnation-id comparison even
+though the name and creation time are equal.
 
 Object publication then follows one ordered sequence, and the order is the durability design.
 
@@ -45,6 +48,7 @@ Compressed and encrypted objects keep a `<uuid>.meta` sidecar beside the data fi
 container trailer must stay last; the sidecar is written, fsynced and renamed with the data file and
 
 covered by the same coalesced destination-directory barrier, then finalized from the commit row after
+
 the publication decision as described above. Multipart parts keep neither. A completed multipart
 object writes the same `<uuid>.meta` sidecar for every encoding, so startup rebuild can restore its
 row, its BLAKE3 baseline and its part layout; `?partNumber` therefore survives index loss for objects
@@ -65,8 +69,10 @@ record (a staged record is reported as a conflict and left untouched). Startup r
 bucket directories, reads each trailer or sidecar, skips staged/uncommitted records as expected skips
 (not failures), rejects symlinks/non-regular files and records whose bucket/path basename, exact data
 length or trailer span disagree, conservatively rejects records from a previous bucket incarnation
-(different owner or record timestamp predating the current bucket), and inserts missing index rows
-before readiness; it never invents or deletes rows (Section 8.5). Metadata backend read/write errors
+(different owner or record timestamp predating the current bucket; the sidecar format intentionally
+remains without an incarnation id and the rebuild publication binds the current incarnation id at its
+savepoint), and inserts missing index rows before readiness; it never invents or deletes rows
+(Section 8.5). Metadata backend read/write errors
 abort startup rather than becoming silent skips. A missing historical version is restored with
 `is_latest` false whenever a newer version is current, so it cannot demote that version. Rebuild
 always resolves and validates Object Lock state and replacement protection even for the quota-exempt

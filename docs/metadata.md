@@ -130,7 +130,9 @@ consumed by the blob layer (Section 12.1).
 
 An ordinary PUT/Copy plan is not journaled. It is consumed as an `ObjectCreationPermit` and fenced
 by `PublishObjectWrite`, which in one savepoint checks the current generation, the authorized
-bucket owner and creation time, that no intent exists for the attempt, and that every planned path
+bucket incarnation (the exact immutable `incarnation_id` for new plans; the conservative
+owner+creation-time snapshot only for a legacy serialized plan without it), that no intent exists
+for the attempt, and that every planned path
 is free of object/part references, intent ownership and cleanup debt before applying the object
 upsert. The same savepoint records exact cleanup debt for every planned path that remains
 unreferenced. An abandoned plan is resolved only after proven I/O quiescence through
@@ -172,13 +174,15 @@ check drain the whole overlay.
 `DeleteObject` and each distinct key in `DeleteObjects` use the per-key wait, so an unrelated key's
 slow fold no longer stalls a delete. The fold task submits rows in FIFO order through the
 Writer and retries a failed row a bounded number of times. An entry belongs to the bucket
-incarnation that acknowledged it: the overlay compares both the bucket creation timestamp and owner
-id, so a bucket deleted and re-created under the same name or owner never serves the previous
+incarnation that acknowledged it: the overlay compares the bucket's immutable `incarnation_id`,
+a durable unique 32-hex UUID minted at bucket creation and never rewritten (migration v48 in
+SQLite, v45 in libSQL/Turso; existing rows are backfilled uniquely). A bucket deleted and
+re-created under the same name, owner, or millisecond therefore never serves the previous
 incarnation's row, and a fold that can no longer apply is forgotten instead of retried forever.
-Names alone are not an identity; a same-millisecond recreation by the same owner still requires a
-durable immutable bucket-incarnation UUID in the metadata schema (tracked as a follow-up with
-STO-19). A barrier reports failure if a fold failed while it was draining. Startup runs the index
-rebuild after migrations and before readiness.
+Object publication and admission compare the same exact id; storage plans serialized before the
+field existed recover through the conservative owner+creation-time fallback, while new plans
+always carry and require the exact id. A barrier reports failure if a fold failed while it was
+draining. Startup runs the index rebuild after migrations and before readiness.
 
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current
 generation, exact persisted intent and normalized ownership index, and the cancellation flag.

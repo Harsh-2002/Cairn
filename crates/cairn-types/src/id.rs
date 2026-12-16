@@ -87,6 +87,53 @@ impl fmt::Display for BucketName {
     }
 }
 
+/// An immutable bucket-incarnation identifier. Every bucket row gets a fresh UUIDv7 hex id at
+/// creation; deleting and re-creating a bucket under the same name produces a different id even
+/// at the same timestamp and owner (STO-19).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BucketIncarnationId(String);
+
+impl BucketIncarnationId {
+    /// Mint a fresh time-ordered bucket-incarnation id.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(uuid::Uuid::now_v7().simple().to_string())
+    }
+
+    /// Construct from a stored/wire value without minting.
+    #[must_use]
+    pub fn from_string(s: String) -> Self {
+        Self(s)
+    }
+
+    /// Whether this is a non-empty 32-character lowercase hex UUID as stored by Cairn.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        self.0.len() == 32
+            && self
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    /// The borrowed string form.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BucketIncarnationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BucketIncarnationId({})", self.0)
+    }
+}
+impl fmt::Display for BucketIncarnationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A validated S3 object key.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectKey(String);

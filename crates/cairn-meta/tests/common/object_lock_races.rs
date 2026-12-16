@@ -81,6 +81,7 @@ pub async fn assert_writer_lock_races(store: Arc<dyn MetadataStore>, bucket_labe
             name: bucket.clone(),
             owner_id: UserId("race-owner".to_owned()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),

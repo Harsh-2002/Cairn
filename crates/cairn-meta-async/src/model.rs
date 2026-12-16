@@ -9,7 +9,9 @@ use cairn_types::MetaError;
 use cairn_types::auth::Role;
 use cairn_types::authz::{Acl, OwnershipMode};
 use cairn_types::bucket::{Bucket, CompressionPolicy, VersioningState};
-use cairn_types::id::{BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId};
+use cairn_types::id::{
+    BucketIncarnationId, BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId,
+};
 use cairn_types::meta::{
     ActivityEntry, ImportJob, ImportJobRecord, ImportJobSummary, ImportState, MultipartCleanup,
     MultipartReservation, MultipartSession, MultipartStatus, ObjectSummary, OutboxEntry,
@@ -34,8 +36,8 @@ pub const OBJECT_VERSION_COLS: &str = "id, bucket_name, key, version_id, is_late
      multipart_parts, internal_blake3";
 
 /// `buckets` columns in mapper order.
-pub const BUCKET_COLS: &str =
-    "name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy";
+pub const BUCKET_COLS: &str = "name, owner_id, created_at, versioning_state, ownership_mode, \
+     region, compression_policy, incarnation_id";
 
 /// `multipart_uploads` columns in mapper order.
 pub const MULTIPART_COLS: &str = "id, bucket_name, key, content_type, status, owner_id, \
@@ -297,10 +299,17 @@ pub fn bucket_from_row(row: &Row) -> Result<Bucket, MetaError> {
         Some(s) => Some(json_col(&s)?),
         None => None,
     };
+    let incarnation_id = BucketIncarnationId::from_string(row.get_text(7));
+    if !incarnation_id.is_well_formed() {
+        return Err(MetaError::Engine(
+            "bucket row has an invalid incarnation_id".into(),
+        ));
+    }
     Ok(Bucket {
         name: BucketName::parse(&row.get_text(0)).unwrap_or_else(|_| unreachable_bucket()),
         owner_id: UserId(row.get_text(1)),
         created_at: Timestamp(row.get_i64(2)),
+        incarnation_id,
         versioning: versioning_from(&row.get_text(3)),
         ownership_mode: ownership_from(&row.get_text(4)),
         region: row.get_text(5),

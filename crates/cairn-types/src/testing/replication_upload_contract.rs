@@ -304,6 +304,7 @@ pub async fn assert_replication_upload_journal(meta: &dyn MetadataStore, bucket:
         name: removed.clone(),
         owner_id: crate::id::UserId::generate(),
         created_at: Timestamp(0),
+        incarnation_id: crate::BucketIncarnationId::generate(),
         versioning: crate::bucket::VersioningState::Unversioned,
         ownership_mode: crate::authz::OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),

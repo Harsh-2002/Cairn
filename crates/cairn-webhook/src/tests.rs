@@ -56,6 +56,7 @@ async fn setup(meta: &InMemoryMetadataStore, endpoints: Vec<WebhookEndpoint>) {
         name: bucket_name(),
         owner_id: UserId("o".into()),
         created_at: Timestamp::from_secs(0),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: cairn_types::bucket::VersioningState::Enabled,
         ownership_mode: cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".into(),

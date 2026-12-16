@@ -31,6 +31,7 @@ fn bucket(name: &str, versioning: VersioningState) -> Bucket {
         name: BucketName::parse(name).unwrap(),
         owner_id: UserId("owner".to_owned()),
         created_at: Timestamp(1),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),

@@ -1593,6 +1593,7 @@ mod tests {
             name: name.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp::from_secs(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Unversioned,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1605,6 +1606,29 @@ mod tests {
             .submit(Mutation::CreateBucket(Box::new(make_bucket(name))))
             .await
             .expect("create bucket");
+    }
+
+    #[tokio::test]
+    async fn delete_and_recreate_invalidates_cached_bucket_incarnation() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("cache-reincarnate");
+        seed_bucket(&counting, &name).await;
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        let first = cache.get_bucket(&name).await.unwrap().unwrap();
+        cache
+            .submit(Mutation::DeleteBucket(name.clone()))
+            .await
+            .unwrap();
+        assert!(cache.get_bucket(&name).await.unwrap().is_none());
+        let mut next = make_bucket(&name);
+        next.incarnation_id = cairn_types::BucketIncarnationId::generate();
+        cache
+            .submit(Mutation::CreateBucket(Box::new(next.clone())))
+            .await
+            .unwrap();
+        let recreated = cache.get_bucket(&name).await.unwrap().unwrap();
+        assert_eq!(recreated.incarnation_id, next.incarnation_id);
+        assert_ne!(recreated.incarnation_id, first.incarnation_id);
     }
 
     #[tokio::test]

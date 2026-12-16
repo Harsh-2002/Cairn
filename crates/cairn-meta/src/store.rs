@@ -2599,6 +2599,7 @@ mod listing_batch_tests {
                 name: bucket.clone(),
                 owner_id: UserId::generate(),
                 created_at: Timestamp(1),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".to_owned(),
@@ -2845,8 +2846,9 @@ mod listing_batch_tests {
         crate::schema::run_migrations(&conn).unwrap();
         conn.execute(
             "INSERT INTO buckets
-             (name, owner_id, created_at, versioning_state, ownership_mode, region)
-             VALUES ('b', 'owner', 1, 'unversioned', 'bucket_owner_enforced', 'us-east-1')",
+             (name, owner_id, created_at, versioning_state, ownership_mode, region, incarnation_id)
+             VALUES ('b', 'owner', 1, 'unversioned', 'bucket_owner_enforced', 'us-east-1',
+                     '0123456789abcdef0123456789abcdef')",
             [],
         )
         .unwrap();

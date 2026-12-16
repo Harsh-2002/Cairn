@@ -2,7 +2,9 @@
 //! file handles. Only an acknowledged admission can turn a fresh plan into a creation permit.
 
 use crate::authz::Acl;
-use crate::id::{BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId};
+use crate::id::{
+    BucketIncarnationId, BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId,
+};
 use crate::object::{
     ChecksumSet, ChecksumValue, CompressionDescriptor, ETag, ExplicitObjectLockIntent,
     MultipartPartRecord, ObjectVersionRow, StorageClass, UserMetadata,
@@ -249,17 +251,23 @@ pub struct StorageWritePlan {
     pub attempt: StorageToken,
     pub generation: StorageToken,
     pub bucket: BucketName,
-    /// Owner recorded from the bucket snapshot the request was authorized against. Admission or
-    /// publication refuses a plan whose name now resolves to a different owner (a delete/recreate
-    /// race across tenants). `None` for recovery plans, where the admission already exists.
+    /// Owner recorded from the bucket snapshot the request was authorized against. New plans
+    /// also bind [`Self::bucket_incarnation_id`]; this owner (with the creation time) remains the
+    /// conservative fallback for legacy plans and is still checked for admission routing.
+    /// `None` for recovery plans, where the admission already exists.
     #[serde(default)]
     pub bucket_owner: Option<UserId>,
-    /// Bucket incarnation the request was authorized against. A same-name delete/recreate by the
-    /// same owner is still a different bucket, so an ordinary object publication compares this
-    /// value as well as the owner. `None` for plans recovered from an older journal, where the
-    /// comparison is skipped.
+    /// Creation time recorded from the authorized bucket snapshot. Used only as the conservative
+    /// fallback alongside `bucket_owner` for a legacy serialized plan without an incarnation id;
+    /// `None` for plans recovered from an older journal.
     #[serde(default)]
     pub bucket_created_at: Option<Timestamp>,
+    /// Immutable bucket-incarnation identity authorized for this plan (STO-19). New plans always
+    /// carry `Some(id)` and admission/publication require an exact id match; a legacy plan
+    /// serialized before this field existed decodes as `None` and falls back to the conservative
+    /// owner+created_at comparison only.
+    #[serde(default)]
+    pub bucket_incarnation_id: Option<BucketIncarnationId>,
     pub target: StorageWriteTarget,
     pub paths: Vec<StorageIntentPath>,
 }
@@ -398,6 +406,29 @@ impl StorageWritePlan {
         } else {
             Err(invalid("storage publication target mismatch"))
         }
+    }
+
+    /// Whether this plan's authorized bucket snapshot still matches the current bucket row. A plan
+    /// carrying the immutable [`BucketIncarnationId`] requires exact id equality and never falls
+    /// back to owner/creation time. Only a legacy plan without that field uses the conservative
+    /// owner+created_at comparison.
+    pub fn bucket_incarnation_matches(
+        &self,
+        incarnation_id: &BucketIncarnationId,
+        owner_id: &UserId,
+        created_at: Timestamp,
+    ) -> Result<bool, MetaError> {
+        if let Some(expected) = &self.bucket_incarnation_id {
+            return Ok(expected == incarnation_id);
+        }
+        let owner = self
+            .bucket_owner
+            .as_ref()
+            .ok_or_else(|| invalid("object publication requires a bucket owner"))?;
+        let expected_created_at = self
+            .bucket_created_at
+            .ok_or_else(|| invalid("object publication requires a bucket incarnation"))?;
+        Ok(owner == owner_id && expected_created_at == created_at)
     }
 
     /// Publication of an ordinary object write that was never journaled: only an exact object
@@ -991,12 +1022,13 @@ impl ObjectMetadataRecord {
 pub struct PlannedStorageWrite(StorageWritePlan);
 
 impl PlannedStorageWrite {
-    /// Bind the authorized bucket snapshot (owner and incarnation) to this plan. Ordinary object
-    /// publication re-establishes both inside its own savepoint.
+    /// Bind the authorized bucket snapshot (owner, creation time and immutable incarnation id) to
+    /// this plan. Ordinary object publication re-establishes all three inside its own savepoint.
     #[must_use]
-    pub fn with_bucket_snapshot(mut self, owner: UserId, created_at: Timestamp) -> Self {
-        self.0.bucket_owner = Some(owner);
-        self.0.bucket_created_at = Some(created_at);
+    pub fn with_bucket_snapshot(mut self, bucket: &crate::Bucket) -> Self {
+        self.0.bucket_owner = Some(bucket.owner_id.clone());
+        self.0.bucket_created_at = Some(bucket.created_at);
+        self.0.bucket_incarnation_id = Some(bucket.incarnation_id.clone());
         self
     }
 }
@@ -1074,6 +1106,7 @@ impl PlannedStorageWrite {
             bucket,
             bucket_owner: None,
             bucket_created_at: None,
+            bucket_incarnation_id: None,
             target,
             paths: Vec::new(),
         };
@@ -1731,6 +1764,48 @@ mod tests {
         let mut rerouted = plan.clone();
         rerouted.bucket = BucketName::parse("other-bucket").unwrap();
         assert!(rerouted.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_serialized_plans_fall_back_only_without_an_incarnation_id() {
+        let mut plan = object_plan().plan().clone();
+        plan.bucket_owner = Some(UserId("owner".into()));
+        plan.bucket_created_at = Some(Timestamp(5));
+        let mut legacy_json = serde_json::to_value(&plan).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("bucket_incarnation_id");
+        let legacy: StorageWritePlan = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.bucket_incarnation_id.is_none());
+        let current = BucketIncarnationId::generate();
+        let owner = UserId("owner".into());
+        assert!(
+            legacy
+                .bucket_incarnation_matches(&current, &owner, Timestamp(5))
+                .unwrap()
+        );
+        assert!(
+            !legacy
+                .bucket_incarnation_matches(&current, &owner, Timestamp(6))
+                .unwrap(),
+            "a legacy plan's conservative fallback still compares creation time"
+        );
+
+        let mut bound = legacy;
+        bound.bucket_incarnation_id = Some(current.clone());
+        assert!(
+            bound
+                .bucket_incarnation_matches(&current, &owner, Timestamp(5))
+                .unwrap()
+        );
+        let other = BucketIncarnationId::generate();
+        assert!(
+            !bound
+                .bucket_incarnation_matches(&other, &owner, Timestamp(5))
+                .unwrap(),
+            "a plan carrying an incarnation id must never fall back to owner+created_at"
+        );
     }
 
     #[test]

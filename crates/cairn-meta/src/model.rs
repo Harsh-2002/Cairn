@@ -4,7 +4,9 @@
 use cairn_types::auth::Role;
 use cairn_types::authz::{Acl, OwnershipMode};
 use cairn_types::bucket::{Bucket, CompressionPolicy, VersioningState};
-use cairn_types::id::{BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId};
+use cairn_types::id::{
+    BucketIncarnationId, BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId,
+};
 use cairn_types::meta::{
     ActivityEntry, ImportJob, ImportJobRecord, ImportJobSummary, ImportState, MultipartCleanup,
     MultipartReservation, MultipartSession, MultipartStatus, ObjectSummary, OutboxEntry,
@@ -324,11 +326,20 @@ pub fn bucket_from_row(row: &Row) -> rusqlite::Result<Bucket> {
             Some(s) => Some(json_col(&s)?),
             None => None,
         };
+    let incarnation_id = BucketIncarnationId::from_string(row.get("incarnation_id")?);
+    if !incarnation_id.is_well_formed() {
+        return Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "incarnation_id".to_owned(),
+            Type::Text,
+        ));
+    }
     Ok(Bucket {
         name: BucketName::parse(&row.get::<_, String>("name")?)
             .unwrap_or_else(|_| unreachable_bucket()),
         owner_id: UserId(row.get("owner_id")?),
         created_at: Timestamp(row.get("created_at")?),
+        incarnation_id,
         versioning: versioning_from(&row.get::<_, String>("versioning_state")?),
         ownership_mode: ownership_from(&row.get::<_, String>("ownership_mode")?),
         region: row.get("region")?,

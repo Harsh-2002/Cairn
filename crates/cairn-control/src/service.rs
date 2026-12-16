@@ -885,19 +885,19 @@ impl ControlService {
         let owner_id = UserId("admin".to_owned());
         // Object Lock can only be turned on at creation and forces versioning Enabled (a WORM
         // guarantee is meaningless without it), mirroring the S3 create path.
-        let bucket = Bucket {
-            name: name.clone(),
+        let bucket = Bucket::new(
+            name.clone(),
             owner_id,
-            created_at: self.clock.now(),
-            versioning: if req.object_lock {
+            self.clock.now(),
+            if req.object_lock {
                 VersioningState::Enabled
             } else {
                 VersioningState::Unversioned
             },
-            ownership_mode: cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
-            region: "us-east-1".to_owned(),
-            compression: None,
-        };
+            cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
+            "us-east-1".to_owned(),
+            None,
+        );
 
         let mutation = if req.object_lock {
             Mutation::CreateObjectLockBucket(Box::new(bucket))
