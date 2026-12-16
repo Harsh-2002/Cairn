@@ -52,9 +52,9 @@ regime — bounded by disk/network, not the writer.
   `CAIRN_MULTIPART_MAX_ACTIVE_UPLOADS_PER_PRINCIPAL`, and
   `CAIRN_MULTIPART_MAX_PARTS_PER_UPLOAD`. Declared part bytes, replacement cleanup debt, and
   terminal-session cleanup remain charged against normal bucket/principal byte quota until their
-  files are removed. Per-bucket admission remains exact on its owning shard; like ordinary user
-  byte quota, a principal spanning buckets on multiple metadata shards has only per-shard
-  enforcement.
+  files are removed. Per-bucket admission remains exact on its owning shard; user byte quotas are projected to every
+  shard on update and at startup, so a principal spanning buckets on multiple metadata shards is
+  enforced per shard (each shard counts its own bucket bytes) rather than globally atomically.
 - **Per-bucket object count:** there is no hard cap, but list/copy/tag operations are index-backed
   SQLite queries — latency grows with the number of versions under a bucket/prefix. For very large
   buckets, paginate listings (the API is always paged) and prefer prefix-scoped queries. If a single
@@ -76,8 +76,9 @@ when:
 Trade-offs to accept:
 
 - **Per-user quota becomes eventually-consistent.** A user's byte quota can span buckets on different
-  shards, so it is checked per-shard rather than atomically — fine for rate-limiting, not for strict
-  accounting. Single-shard (the default) keeps quotas exact.
+  shards, so each shard enforces its projected copy against that shard's own bucket bytes rather
+  than atomically across shards — fine for rate-limiting, not for strict global accounting.
+  Single-shard (the default) keeps quotas exact.
 - **Cross-shard reads fan out and merge** (list-buckets, account aggregates, tag browsing) — a small
   constant cost.
 - **No re-sharding.** Pick N for your 12–24-month ceiling; to change it, migrate to a new node.

@@ -108,7 +108,7 @@ all-version semantics. Sharded reads sum the corresponding per-shard results.
 
 ### 11.5 The metadata cache
 
-A concurrent, sharded, size-bounded cache fronts the store for hot reads of bucket metadata and of the small configuration documents consulted on every request, such as a bucket's policy and ACL and CORS and public-access-block settings. Object-version metadata is intentionally not cached; current-version, version, and listing reads go straight through to the read-connection pool. The cache holds reference-counted values, so a hit returns a cheap shared handle rather than copying the record, which removes both the global-lock contention and the per-hit allocation churn of a naive global cache (F-10). It is sized by an approximate byte budget and can be disabled. After any write transaction commits, the writer invalidates the specific entries the transaction affected, and bucket-configuration changes invalidate the relevant configuration entries so the next request sees the new policy or ACL immediately; because the cache holds only hot entries rather than the whole keyspace, even invalidating all object entries of a deleted bucket is bounded work. The cache is a decorator over the store interface, so it composes with any metadata backend and can be tested independently.
+A concurrent, sharded, size-bounded cache fronts the store for hot reads of bucket metadata and of the small configuration documents consulted on every request, such as a bucket's policy and ACL and CORS and public-access-block settings, plus the bucket/user quota-presence lookups used by the ordinary-write overlay decision (invalidated on every quota or user-row mutation). Object-version metadata is intentionally not cached; current-version, version, and listing reads go straight through to the read-connection pool. The cache holds reference-counted values, so a hit returns a cheap shared handle rather than copying the record, which removes both the global-lock contention and the per-hit allocation churn of a naive global cache (F-10). It is sized by an approximate byte budget and can be disabled. After any write transaction commits, the writer invalidates the specific entries the transaction affected, and bucket-configuration changes invalidate the relevant configuration entries so the next request sees the new policy or ACL immediately; because the cache holds only hot entries rather than the whole keyspace, even invalidating all object entries of a deleted bucket is bounded work. The cache is a decorator over the store interface, so it composes with any metadata backend and can be tested independently.
 
 ### 11.6 Transactions, group commit, and conditional logic
 
@@ -155,8 +155,12 @@ data file and the index spool — not five. Legacy protocol-2 plans remain decod
 intents can still be recovered. Section 8.2 defines the ordering.
 
 An acknowledged row is visible immediately: GET/HEAD read the newest row from a bounded in-memory
-overlay keyed by (bucket, key) before the index. Every key mutation takes that key's stripe and
-waits for its pending fold; both listings and the bucket-emptiness check drain the whole overlay.
+overlay keyed by (bucket, key) before the index. The overlay carries the acknowledged version's
+initial tag set too: all current and named-version lookups (copy/UploadPartCopy sources, tag and
+ACL reads, and tag-conditioned authorization) observe it rather than stale index rows. Every key
+mutation takes that key's stripe and waits for its pending fold; tag/ACL mutations serialize behind
+that fold so they target the exact authoritative row, and both listings and the bucket-emptiness
+check drain the whole overlay.
 `DeleteObject` and each distinct key in `DeleteObjects` use the per-key wait, so an unrelated key's
 slow fold no longer stalls a delete. The fold task submits rows in FIFO order through the
 Writer and retries a failed row a bounded number of times. An entry belongs to the bucket
@@ -172,10 +176,12 @@ An absent, stale or cancelled owner returns `StoragePublicationNotApplied`. Dire
 publication preserves the original preconditions, tags, Object Lock and outbox behavior; its
 savepoint commits those effects, consumes the intent and records cleanup for unreferenced planned
 paths, except an index-spool alias the caller reports it never opened. A successful publication may
-also carry the operator activity row: it commits in the same savepoint, a duplicate activity id is
-ignored because the audit intent is already satisfied, and any other activity error fails the
-publication instead of acknowledging a transaction whose state is no longer trustworthy. A
-multi-shard router submits the row to the global shard after publication. A single-object DELETE
+also carry the operator activity row and event-notification outbox entries: both commit in the same
+savepoint, duplicate activity ids are ignored because the audit intent is already satisfied, and any
+other activity error fails the publication instead of acknowledging a transaction whose state is no
+longer trustworthy. A multi-shard router submits the activity row to the global shard after
+publication while webhook entries stay on the bucket shard; a bulk DeleteObjects accumulates all
+matching webhook entries into one EnqueueWebhooks mutation instead of one per key. A single-object DELETE
 uses the same rule through `DeleteWithActivity`: the inner `DeleteVersion` or `CreateDeleteMarker`
 and its activity row commit in one savepoint, so a single-shard node needs one FULL commit and
 never acknowledges a delete from a transaction whose activity insert failed; with more than one
@@ -201,7 +207,11 @@ authorize physical deletion or quota release. Immutable row identity and attempt
 paths prevent delayed recovery from confusing a replacement with its predecessor.
 
 Multipart completion still claims `active -> completing` under a fresh persisted token, Abort
-removes only `active`, and release/final completion require the exact token. The final claim check,
+removes only `active`, and release/final completion require the exact token. Completion validates
+cheaply before claiming, then re-reads the authoritative part rows under the claim before assembly;
+a replacement that committed between the pre-claim check and the claim records cleanup debt for its
+predecessor, and the claimed authoritative snapshot ensures cleanup cannot unlink an old part under
+assembly or publish superseded part bytes. The final claim check,
 Object Lock resolution, object upsert, session retirement and staging accounting share the
 publication savepoint. Abort or claim release cannot remove storage ownership while its backend
 I/O remains live. Terminal and superseded part bytes retain their v26 charge until every linked
