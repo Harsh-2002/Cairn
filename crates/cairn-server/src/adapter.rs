@@ -205,7 +205,13 @@ fn control_observes_objects(method: &Method, subpath: &str) -> bool {
     let parts: Vec<&str> = subpath.trim_matches('/').split('/').collect();
     matches!(
         (method, parts.as_slice()),
-        (&Method::GET, ["buckets", _, "objects"])
+        // Aggregate/overview roll-ups and per-bucket detail totals read object-index state.
+        (&Method::GET, ["overview"])
+            | (&Method::GET, ["overview", "buckets"])
+            | (&Method::GET, ["tags"])
+            | (&Method::GET, ["tags", "objects"])
+            | (&Method::GET, ["buckets", _])
+            | (&Method::GET, ["buckets", _, "objects"])
             | (&Method::DELETE, ["buckets", _, "objects"])
             | (&Method::DELETE, ["buckets", _])
     )
@@ -866,14 +872,29 @@ fn web_asset_response(
     bytes: Vec<u8>,
     api_origin: Option<&str>,
 ) -> Response<ResponseBody> {
-    let connect_src = match api_origin {
-        Some(origin) => format!("connect-src 'self' {origin}"),
-        None => "connect-src 'self' https: http:".to_owned(),
+    // Object previews (image/video/audio/PDF) live on the distinct API data origin, so the data
+    // origin belongs in img-src/media-src/frame-src as well as connect-src. Without an explicit
+    // public URL keep the historical scheme-wide fallback used by connect-src. Scripts/objects/
+    // base/frame-ancestors stay strictly locked down.
+    let (connect_src, media_src, frame_src, img_extra) = match api_origin {
+        Some(origin) => (
+            format!("connect-src 'self' {origin}"),
+            format!("media-src 'self' {origin}"),
+            format!("frame-src 'self' {origin}"),
+            origin.to_owned(),
+        ),
+        None => (
+            "connect-src 'self' https: http:".to_owned(),
+            "media-src 'self' https: http:".to_owned(),
+            "frame-src 'self' https: http:".to_owned(),
+            "https: http:".to_owned(),
+        ),
     };
     let csp = format!(
         "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; \
          form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data: blob:; font-src 'self' data:; {connect_src}"
+         img-src 'self' data: blob: {img_extra}; font-src 'self' data:; {media_src}; \
+         {frame_src}; {connect_src}"
     );
     Response::builder()
         .status(200)
@@ -891,7 +912,10 @@ fn web_asset_response(
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         )
         .header("cross-origin-opener-policy", "same-origin")
-        .header("cross-origin-embedder-policy", "require-corp")
+        // Credentialless COEP still gives the console cross-origin isolation while allowing the
+        // signed (cookie-less) API-origin media/PDF preview responses to load without needing a
+        // CORP header on every S3 object response.
+        .header("cross-origin-embedder-policy", "credentialless")
         .header("cross-origin-resource-policy", "same-origin")
         .header("strict-transport-security", "max-age=31536000")
         .body(full_body(Bytes::from(bytes)))
@@ -2498,9 +2522,10 @@ fn render(resp: S3Response) -> Response<ResponseBody> {
     for (k, v) in resp.headers {
         builder = builder.header(k, v);
     }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
+    match builder.body(body) {
+        Ok(response) => response,
+        Err(_) => render_fallback(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 /// Render an [`S3Response`], swapping the machine-readable error body for a human-readable HTML
@@ -2630,29 +2655,35 @@ mod tests {
     #[test]
     fn console_object_routes_drain_the_acknowledged_write_overlay() {
         use super::control_observes_objects;
-        // Object-paging and deleting routes see rows that may still be folding.
-        assert!(control_observes_objects(
-            &http::Method::GET,
-            "buckets/photos/objects"
-        ));
-        assert!(control_observes_objects(
-            &http::Method::DELETE,
-            "buckets/photos/objects"
-        ));
-        assert!(control_observes_objects(
-            &http::Method::DELETE,
-            "buckets/photos"
-        ));
-        // Everything else keeps its current cost and does not wait for the fold.
-        assert!(!control_observes_objects(
-            &http::Method::GET,
-            "buckets/photos"
-        ));
-        assert!(!control_observes_objects(&http::Method::GET, "overview"));
-        assert!(!control_observes_objects(
-            &http::Method::GET,
-            "buckets/photos/objects/shares"
-        ));
+        // Object-paging, overview, bucket detail, tag browsing and deleting routes all derive from
+        // object-index rows that may still be folding, so every one drains the overlay first.
+        for (method, path) in [
+            (http::Method::GET, "buckets/photos/objects"),
+            (http::Method::DELETE, "buckets/photos/objects"),
+            (http::Method::DELETE, "buckets/photos"),
+            (http::Method::GET, "buckets/photos"),
+            (http::Method::GET, "overview"),
+            (http::Method::GET, "overview/buckets"),
+            (http::Method::GET, "tags"),
+            (http::Method::GET, "tags/objects"),
+        ] {
+            assert!(
+                control_observes_objects(&method, path),
+                "{method} {path} must drain the overlay"
+            );
+        }
+        // Routes that do not read object rows keep their path free of an overlay barrier.
+        for (method, path) in [
+            (http::Method::GET, "buckets"),
+            (http::Method::GET, "buckets/photos/config"),
+            (http::Method::GET, "buckets/photos/objects/shares"),
+            (http::Method::GET, "system"),
+        ] {
+            assert!(
+                !control_observes_objects(&method, path),
+                "{method} {path} does not read object rows"
+            );
+        }
     }
 
     use super::*;
@@ -3022,9 +3053,35 @@ mod tests {
                 .headers()
                 .get("cross-origin-embedder-policy")
                 .unwrap(),
-            "require-corp"
+            "credentialless"
         );
         assert!(response.headers().get("permissions-policy").is_some());
+
+        // With an explicit API origin the media/PDF preview directives name exactly that origin
+        // while the injection-sensitive directives remain locked to 'self'/'none'.
+        let response = web_asset_response(
+            "text/html".to_owned(),
+            b"console".to_vec(),
+            Some("https://api.example.test"),
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        for directive in [
+            "img-src 'self' data: blob: https://api.example.test",
+            "media-src 'self' https://api.example.test",
+            "frame-src 'self' https://api.example.test",
+            "connect-src 'self' https://api.example.test",
+            "script-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}: {csp}");
+        }
     }
 
     #[test]
@@ -3514,6 +3571,21 @@ mod tests {
         // Three source chunks must surface as three distinct data frames: proof the body streams
         // rather than collecting everything into a single buffer first.
         assert_eq!(frames, 3, "each source chunk must be its own frame");
+    }
+
+    #[test]
+    fn render_rejects_invalid_response_headers_as_server_error_not_empty_ok() {
+        let resp = S3Response {
+            status: StatusCode::OK,
+            headers: vec![("x-test".to_owned(), "bad\r\nX-Injected: yes".to_owned())],
+            body: S3Body::Bytes(Bytes::from_static(b"body")),
+        };
+        let rendered = render(resp);
+        assert_eq!(
+            rendered.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "an invalid header value must not downgrade to a 200 empty response"
+        );
     }
 
     /// The session cookie round-trips a Bearer token through base64url, and a missing/garbled cookie

@@ -372,8 +372,9 @@ async fn run_one(
         }
     };
 
-    let plan = match build_plan(&source, &record).await {
-        Ok(p) => p,
+    let plan = match build_plan(&source, &record, &stack, &id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return, // cancelled while listing the source; state is already Cancelled
         Err(e) => return fail_job(&stack, &id, &run_token, e).await,
     };
 
@@ -447,37 +448,57 @@ async fn run_one(
 async fn build_plan(
     source: &HttpS3Source,
     record: &ImportJobRecord,
-) -> Result<Vec<BucketPlan>, String> {
+    stack: &AppStack,
+    job_id: &str,
+) -> Result<Option<Vec<BucketPlan>>, String> {
     if !record.buckets.is_empty() {
-        return Ok(record
-            .buckets
-            .iter()
-            .filter(|b| b.state != ImportState::Completed)
-            .map(|b| BucketPlan {
-                source_bucket: b.source_bucket.clone(),
-                dest_bucket: b.dest_bucket.clone(),
-                cursor: b.cursor.clone(),
-                objects_done: b.objects_done,
-                objects_failed: b.objects_failed,
-                bytes_done: b.bytes_done,
-            })
-            .collect());
+        return Ok(Some(
+            record
+                .buckets
+                .iter()
+                .filter(|b| b.state != ImportState::Completed)
+                .map(|b| BucketPlan {
+                    source_bucket: b.source_bucket.clone(),
+                    dest_bucket: b.dest_bucket.clone(),
+                    cursor: b.cursor.clone(),
+                    objects_done: b.objects_done,
+                    objects_failed: b.objects_failed,
+                    bytes_done: b.bytes_done,
+                })
+                .collect(),
+        ));
     }
-    let buckets = source
-        .list_buckets()
-        .await
-        .map_err(|e| format!("listing source buckets: {e}"))?;
-    Ok(buckets
-        .into_iter()
-        .map(|name| BucketPlan {
-            source_bucket: name.clone(),
-            dest_bucket: name,
-            cursor: None,
-            objects_done: 0,
-            objects_failed: 0,
-            bytes_done: 0,
-        })
-        .collect())
+    // The source listing is bounded by the HTTP source's own whole-object deadline, while this
+    // select also observes an operator cancellation promptly so a hung listing cannot pin a job
+    // slot or delay cancellation. `Ok(None)` leaves the job's Cancelled row untouched.
+    let listing = source.list_buckets();
+    tokio::pin!(listing);
+    let buckets = loop {
+        tokio::select! {
+            result = &mut listing => break result.map_err(|e| format!("listing source buckets: {e}"))?,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                if matches!(
+                    stack.meta.get_import_job(job_id).await,
+                    Ok(Some(job)) if job.state == ImportState::Cancelled
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    Ok(Some(
+        buckets
+            .into_iter()
+            .map(|name| BucketPlan {
+                source_bucket: name.clone(),
+                dest_bucket: name,
+                cursor: None,
+                objects_done: 0,
+                objects_failed: 0,
+                bytes_done: 0,
+            })
+            .collect(),
+    ))
 }
 
 /// The principal import writes as: the root administrator (so imported buckets are root-owned and the
@@ -537,6 +558,13 @@ impl ProgressSink for DbProgress {
         !matches!(
             self.stack.meta.get_import_job(&self.job_id).await,
             Ok(Some(j)) if j.state == ImportState::Cancelled
+        )
+    }
+
+    async fn cancellation_requested(&self) -> bool {
+        matches!(
+            self.stack.meta.get_import_job(&self.job_id).await,
+            Ok(Some(job)) if job.state == ImportState::Cancelled
         )
     }
 }

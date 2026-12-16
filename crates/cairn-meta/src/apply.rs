@@ -824,6 +824,38 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::CompareAndSetBucketConfig {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(aspect);
+            let current: Option<String> = conn
+                .prepare_cached("SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2")
+                .map_err(engine_err)?
+                .query_row(params![bucket.as_str(), aspect_s], |r| r.get(0))
+                .optional()
+                .map_err(engine_err)?;
+            if current != expected.map(|d| d.0) {
+                return Ok(MutationOutcome::BucketConfigCompareAndSet { applied: false });
+            }
+            match doc {
+                Some(d) => conn.execute(
+                    "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                    params![bucket.as_str(), aspect_s, d.0],
+                ),
+                None => conn.execute(
+                    "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                    params![bucket.as_str(), aspect_s],
+                ),
+            }
+            .map_err(engine_err)?;
+            Ok(MutationOutcome::BucketConfigCompareAndSet { applied: true })
+        }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
             default_retention,
@@ -2585,21 +2617,24 @@ fn upsert_version_inner(conn: &Connection, mut row: ObjectVersionRow) -> R<Optio
     // Replicas only occur in versioned buckets, so every id compared here is a uuidv7 hex (the
     // unversioned `null` sentinel is never a replica), and `MAX(version_id)` runs AFTER the same-id
     // delete above, so it reflects the other versions a re-delivery must not jump ahead of.
-    let becomes_latest =
-        if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
-            let max_other: Option<String> = conn
-                .prepare_cached(
-                    "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
-                )
-                .map_err(engine_err)?
-                .query_row(params![row.bucket.as_str(), row.key.as_str()], |r| r.get(0))
-                .optional()
-                .map_err(engine_err)?
-                .flatten();
-            max_other.is_none_or(|m| row.version_id.as_str() >= m.as_str())
-        } else {
-            true
-        };
+    let becomes_latest = if !row.is_latest {
+        // An explicit historical insertion (sidecar rebuild of a missing older version) must not
+        // demote the existing current version. Live writers always pass `is_latest: true`.
+        false
+    } else if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
+        let max_other: Option<String> = conn
+            .prepare_cached(
+                "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
+            )
+            .map_err(engine_err)?
+            .query_row(params![row.bucket.as_str(), row.key.as_str()], |r| r.get(0))
+            .optional()
+            .map_err(engine_err)?
+            .flatten();
+        max_other.is_none_or(|m| row.version_id.as_str() >= m.as_str())
+    } else {
+        true
+    };
     if becomes_latest {
         demote_latest(conn, &row.bucket, &row.key)?;
     }
@@ -3413,38 +3448,80 @@ fn claim_replication_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let ids: Vec<String> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id FROM replication_outbox
-                 WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-                   AND next_attempt_at <= ?1
-                 ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            )
-            .map_err(engine_err)?;
-        stmt.query_map(params![now.0, i64::from(limit)], |r| r.get::<_, String>(0))
-            .map_err(engine_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(engine_err)?
-    };
+    let ids = claim_due_outbox_ids(conn, "replication_outbox", now, limit)?;
     let mut claimed = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let token = cairn_types::id::ReplicationClaimToken::generate();
-        conn.execute(
+    let mut update = conn
+        .prepare_cached(
             "UPDATE replication_outbox SET claim_token=?3, status='claimed', lease_until=?2 WHERE id=?1",
-            params![id, lease_until, token.as_str()],
         )
         .map_err(engine_err)?;
-        let entry = conn
-            .query_row(
-                "SELECT * FROM replication_outbox WHERE id=?1",
-                params![id],
-                model::outbox_from_row,
-            )
+    let mut select = conn
+        .prepare_cached("SELECT * FROM replication_outbox WHERE id=?1")
+        .map_err(engine_err)?;
+    for id in &ids {
+        let token = cairn_types::id::ReplicationClaimToken::generate();
+        update
+            .execute(params![id, lease_until, token.as_str()])
+            .map_err(engine_err)?;
+        let entry = select
+            .query_row(params![id], model::outbox_from_row)
             .map_err(engine_err)?;
         claimed.push(entry);
     }
     Ok(MutationOutcome::ReplicationBatch(claimed))
+}
+
+/// Select up to `limit` due ids from a replication/webhook outbox table in claim priority order.
+///
+/// Each active status is read in its own ordered query so SQLite walks the supporting
+/// `(status, priority DESC, next_attempt_at, lease_until)` index instead of collecting every due
+/// row through an OR and sorting all of them in a temp B-tree; the two already-sorted candidate
+/// lists are merged and truncated in memory.
+fn claim_due_outbox_ids(
+    conn: &Connection,
+    table: &str,
+    now: Timestamp,
+    limit: u32,
+) -> R<Vec<String>> {
+    if !matches!(table, "replication_outbox" | "events_outbox") {
+        return Err(MetaError::Engine(
+            "claim_due_outbox_ids called for an unknown outbox table".to_owned(),
+        ));
+    }
+    let mut candidates: Vec<(String, i64, i64)> = Vec::new();
+    for sql in [
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='pending' AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='claimed' AND lease_until < ?1 AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+    ] {
+        let mut stmt = conn.prepare_cached(&sql).map_err(engine_err)?;
+        let rows = stmt
+            .query_map(params![now.0, i64::from(limit)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(engine_err)?;
+        for row in rows {
+            candidates.push(row.map_err(engine_err)?);
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    candidates.truncate(limit as usize);
+    Ok(candidates.into_iter().map(|(id, _, _)| id).collect())
 }
 
 /// Idempotently insert one webhook-outbox entry (INSERT OR IGNORE on the deterministic id).
@@ -3483,33 +3560,20 @@ fn claim_webhook_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let ids: Vec<String> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id FROM events_outbox
-                 WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-                   AND next_attempt_at <= ?1
-                 ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            )
-            .map_err(engine_err)?;
-        stmt.query_map(params![now.0, i64::from(limit)], |r| r.get::<_, String>(0))
-            .map_err(engine_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(engine_err)?
-    };
+    let ids = claim_due_outbox_ids(conn, "events_outbox", now, limit)?;
     let mut claimed = Vec::with_capacity(ids.len());
-    for id in &ids {
-        conn.execute(
-            "UPDATE events_outbox SET status='claimed', lease_until=?2 WHERE id=?1",
-            params![id, lease_until],
-        )
+    let mut update = conn
+        .prepare_cached("UPDATE events_outbox SET status='claimed', lease_until=?2 WHERE id=?1")
         .map_err(engine_err)?;
-        let entry = conn
-            .query_row(
-                "SELECT * FROM events_outbox WHERE id=?1",
-                params![id],
-                model::webhook_from_row,
-            )
+    let mut select = conn
+        .prepare_cached("SELECT * FROM events_outbox WHERE id=?1")
+        .map_err(engine_err)?;
+    for id in &ids {
+        update
+            .execute(params![id, lease_until])
+            .map_err(engine_err)?;
+        let entry = select
+            .query_row(params![id], model::webhook_from_row)
             .map_err(engine_err)?;
         claimed.push(entry);
     }

@@ -356,22 +356,25 @@ impl State {
         // A replica carries the source's (uuidv7-ordered) version id, which may be older than a
         // version already here; it is latest only if its id is the max for the key (mirrors the SQL
         // store's replica-scoped ordering). A normal write keeps last-write-is-latest.
-        let becomes_latest =
-            if row.replication_status == Some(crate::meta::ReplicationStatus::Replica) {
-                let max_other = self
-                    .versions
-                    .keys()
-                    .filter(|(b, k, v)| {
-                        b == row.bucket.as_str()
-                            && k == row.key.as_str()
-                            && v.as_str() != row.version_id.as_str()
-                    })
-                    .map(|(_, _, v)| v.as_str())
-                    .max();
-                max_other.is_none_or(|m| row.version_id.as_str() >= m)
-            } else {
-                true
-            };
+        let becomes_latest = if !row.is_latest {
+            // Explicit historical insertion (sidecar rebuild of a missing older version) must not
+            // demote the existing current version. Live writers always pass `is_latest: true`.
+            false
+        } else if row.replication_status == Some(crate::meta::ReplicationStatus::Replica) {
+            let max_other = self
+                .versions
+                .keys()
+                .filter(|(b, k, v)| {
+                    b == row.bucket.as_str()
+                        && k == row.key.as_str()
+                        && v.as_str() != row.version_id.as_str()
+                })
+                .map(|(_, _, v)| v.as_str())
+                .max();
+            max_other.is_none_or(|m| row.version_id.as_str() >= m)
+        } else {
+            true
+        };
         if becomes_latest {
             self.demote_all(row.bucket.as_str(), row.key.as_str());
         }
@@ -480,6 +483,8 @@ pub struct InMemoryMetadataStore {
     fail_publish_object_writes: Mutex<HashMap<String, u32>>,
     hang_next_publish_object_ack: AtomicBool,
     publish_object_ack_hanging: AtomicBool,
+    hang_next_object_put_ack: AtomicBool,
+    object_put_ack_hanging: AtomicBool,
     fail_next_part_record_ack: AtomicBool,
     hang_next_part_record_ack: AtomicBool,
     part_record_ack_hanging: AtomicBool,
@@ -785,6 +790,20 @@ impl InMemoryMetadataStore {
     /// and preserve its live blob rather than eagerly unlinking it.
     pub fn fail_next_object_put_ack(&self) {
         self.fail_next_object_put_ack.store(true, Ordering::Release);
+    }
+
+    /// Apply the next successful object-version put, then leave its acknowledgement pending
+    /// forever. Used to hold an overlay fold in flight while proving unrelated keys do not wait
+    /// on the global overlay drain (PERF-05).
+    pub fn hang_next_object_put_ack(&self) {
+        self.object_put_ack_hanging.store(false, Ordering::Release);
+        self.hang_next_object_put_ack.store(true, Ordering::Release);
+    }
+
+    /// Whether the injected object-put acknowledgement reached its permanent pending point.
+    #[must_use]
+    pub fn object_put_ack_is_hanging(&self) -> bool {
+        self.object_put_ack_hanging.load(Ordering::Acquire)
     }
 
     /// Apply the next successful part record, then return an acknowledgement error.
@@ -1291,10 +1310,14 @@ impl MetadataStore for InMemoryMetadataStore {
             }
         }
         // Fault injection follows the entire savepoint, including physical intent/debt changes.
-        if matches!(&outcome, MutationOutcome::Put { .. })
-            && self.fail_next_object_put_ack.swap(false, Ordering::AcqRel)
-        {
-            return Err(MetaError::Engine("object put acknowledgement lost".into()));
+        if matches!(&outcome, MutationOutcome::Put { .. }) {
+            if self.hang_next_object_put_ack.swap(false, Ordering::AcqRel) {
+                self.object_put_ack_hanging.store(true, Ordering::Release);
+                return std::future::pending().await;
+            }
+            if self.fail_next_object_put_ack.swap(false, Ordering::AcqRel) {
+                return Err(MetaError::Engine("object put acknowledgement lost".into()));
+            }
         }
         if is_publish_object_put
             && self
@@ -3411,6 +3434,30 @@ impl State {
                     }
                 }
                 Ok(MutationOutcome::Ack)
+            }
+            Mutation::CompareAndSetBucketConfig {
+                bucket,
+                aspect,
+                expected,
+                doc,
+            } => {
+                if aspect == ConfigAspect::ObjectLock {
+                    return Err(MetaError::InvalidBucketState);
+                }
+                let k = (bucket.as_str().to_owned(), aspect);
+                let current = st.config.get(&k).map(|d| d.0.clone());
+                if current != expected.map(|d| d.0) {
+                    return Ok(MutationOutcome::BucketConfigCompareAndSet { applied: false });
+                }
+                match doc {
+                    Some(d) => {
+                        st.config.insert(k, d);
+                    }
+                    None => {
+                        st.config.remove(&k);
+                    }
+                }
+                Ok(MutationOutcome::BucketConfigCompareAndSet { applied: true })
             }
             Mutation::UpdateObjectLockConfiguration {
                 bucket,

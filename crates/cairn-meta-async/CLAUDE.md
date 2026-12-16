@@ -26,9 +26,11 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   completion claim ownership tokens v29; multipart download filename metadata v39; object TTL
   expiry and its indexes v40; multipart completed-object part layout for `GET`/`HEAD ?partNumber`
   v41; BLAKE3 internal integrity baselines, sidecar v3 and storage protocol floor 3 v42;
-  sharded quota projection, import run fencing and multipart bucket index v43). It deliberately
-  stops short of the SQLite-only `WITHOUT ROWID` clustered layout (v44–v45) and libSQL keeps its
-  v28 partial `latest_cover` for O(1) current-version access.
+  sharded quota projection, import run fencing and multipart bucket index v43; replication/webhook
+  outbox predecessor and claim-order indexes v44). It deliberately stops short of the SQLite-only
+  `WITHOUT ROWID` clustered layout (v44–v45) and libSQL keeps its v28 partial `latest_cover` for
+  O(1) current-version access; the outbox indexes are shared because they are not
+  SQLite-layout-specific.
   Turso
   builders deliberately enable its experimental VACUUM support
   so a pending v25 sanitation marker can compact the local database before readers open.

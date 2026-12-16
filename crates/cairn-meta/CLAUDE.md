@@ -47,8 +47,8 @@ metadata commit is **the single linearization point of control-plane and multipa
   completed-object part layout for `GET`/`HEAD ?partNumber` v41; BLAKE3 baseline v42; clustered
   object_versions v44 and slim current index v45; per-shard `user_quotas` projection,
   `import_jobs.run_token` claim fence, and `multipart_uploads (bucket_name,status,key,id)` index
-  v46); never edit an applied migration,
-  never reorder — add a new one.
+  v46; replication/webhook outbox predecessor and claim-order indexes v47); never edit an applied
+  migration, never reorder — add a new one.
 - `model.rs` — SQL row ↔ domain-type conversions; complex fields (compression, ACL, checksums,
   user-metadata) are JSON columns. `engine_err` maps constraint violations → `MetaError::Conflict`.
 - `range.rs` — `successor`/`prefix_upper_bound` for the listing range seek (UTF-8 byte order);

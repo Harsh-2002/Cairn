@@ -420,6 +420,20 @@ pub enum Mutation {
         /// The replacement document, or None to delete.
         doc: Option<ConfigDoc>,
     },
+    /// Compare-and-set a bucket configuration aspect: apply `doc` only when the stored document
+    /// currently equals `expected` (both `None` means the aspect is unset). Used by control-plane
+    /// replication-target read-modify-write editors so a concurrent change (such as the runtime
+    /// key-rewrap CAS) cannot be overwritten; callers retry on `BucketConfigCompareAndSet { applied: false }`.
+    CompareAndSetBucketConfig {
+        /// The bucket.
+        bucket: BucketName,
+        /// Which aspect.
+        aspect: ConfigAspect,
+        /// The stored document observed before the edit, or None for an unset aspect.
+        expected: Option<ConfigDoc>,
+        /// The replacement document, or None to clear the aspect.
+        doc: Option<ConfigDoc>,
+    },
     /// Update the default retention of an already Object-Lock-enabled bucket.
     ///
     /// This specialized mutation deliberately repairs malformed/disabled legacy configuration
@@ -1089,6 +1103,11 @@ pub enum MutationOutcome {
     },
     /// Rows deleted by one bounded [`Mutation::PruneImportJobs`] transaction.
     ImportJobsPruned(u64),
+    /// Whether a conditional bucket-config write applied; `false` means the stored document did
+    /// not match the caller's expected snapshot and nothing changed.
+    BucketConfigCompareAndSet {
+        applied: bool,
+    },
     /// A generic acknowledgement for mutations with no specific return value.
     Ack,
 }

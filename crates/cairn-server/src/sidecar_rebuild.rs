@@ -434,8 +434,15 @@ async fn publish_rebuilt(
         },
         paths,
     };
-    plan.validate_object_publication(&rebuilt_operation(record))?;
-    let row = rebuilt_row(record);
+    // Rebuilding a missing historical version must not promote it over the current one: derive
+    // current visibility from version-id ordering against whatever row the index already reports.
+    let is_latest = match meta.current_version(&record.bucket, &record.key).await {
+        Ok(Some(current)) => record.version_id.as_str() >= current.version_id.as_str(),
+        Ok(None) => true,
+        Err(error) => return Err(error),
+    };
+    plan.validate_object_publication(&rebuilt_operation(record, is_latest))?;
+    let row = rebuilt_row(record, is_latest);
     let operation = Mutation::PutObjectVersion {
         row: Box::new(row),
         precondition: Precondition::default(),
@@ -468,9 +475,9 @@ async fn publish_rebuilt(
     }
 }
 
-fn rebuilt_operation(record: &ObjectMetadataRecord) -> Mutation {
+fn rebuilt_operation(record: &ObjectMetadataRecord, is_latest: bool) -> Mutation {
     Mutation::PutObjectVersion {
-        row: Box::new(rebuilt_row(record)),
+        row: Box::new(rebuilt_row(record, is_latest)),
         precondition: Precondition::default(),
         initial_state: InitialObjectState {
             tags: record.tags.clone(),
@@ -480,14 +487,15 @@ fn rebuilt_operation(record: &ObjectMetadataRecord) -> Mutation {
     }
 }
 
-fn rebuilt_row(record: &ObjectMetadataRecord) -> ObjectVersionRow {
+fn rebuilt_row(record: &ObjectMetadataRecord, is_latest: bool) -> ObjectVersionRow {
     ObjectVersionRow {
         id: record.row_id.clone(),
         bucket: record.bucket.clone(),
         key: record.key.clone(),
         version_id: record.version_id.clone(),
-        // `put_version` recomputes current-version visibility against the other rows.
-        is_latest: true,
+        // Explicit current visibility from version ordering; `put_version` honors a historical
+        // (`false`) insertion without demoting the existing current version.
+        is_latest,
         is_delete_marker: false,
         size_logical: record.size_logical,
         size_physical: record.size_physical,
@@ -605,7 +613,7 @@ mod tests {
         let record = ObjectMetadataRecord::from_staged(&seed, &staged);
         assert_eq!(record.format_version, OBJECT_METADATA_V3_FORMAT_VERSION);
 
-        let row = rebuilt_row(&record);
+        let row = rebuilt_row(&record, true);
         assert_eq!(row.multipart_parts.as_deref(), Some(parts.as_slice()));
         assert_eq!(
             row.internal_blake3.as_deref(),
@@ -619,7 +627,7 @@ mod tests {
         legacy.multipart_parts = None;
         legacy.internal_blake3 = None;
         legacy.internal_sha256 = Some("0".repeat(64));
-        assert!(rebuilt_row(&legacy).multipart_parts.is_none());
+        assert!(rebuilt_row(&legacy, true).multipart_parts.is_none());
     }
 
     async fn rebuild_restores_lock_with(meta: Arc<dyn MetadataStore>) {
@@ -770,6 +778,202 @@ mod tests {
     #[tokio::test]
     async fn rebuild_restores_object_lock_on_sqlite_backend() {
         rebuild_restores_lock_with(Arc::new(cairn_meta::open_in_memory().unwrap())).await;
+    }
+
+    /// Rebuilding a missing OLDER version must not promote it over the newer current version in
+    /// the index (audit STO-11). Uses production SQLite, not only the in-memory double.
+    #[tokio::test]
+    async fn rebuilding_a_missing_historical_version_does_not_make_it_current() {
+        use cairn_types::object::{
+            ChecksumSet, CompressionDescriptor, ETag, ExplicitObjectLockIntent, StorageClass,
+        };
+        use cairn_types::storage::{ObjectMetadataRecord, ObjectMetadataSeed};
+        use cairn_types::{
+            BucketName, Mutation, MutationOutcome, ObjectKey, OwnershipMode, StoragePath,
+            Timestamp, UserId, VersionId, VersioningState,
+        };
+
+        let bucket = cairn_types::Bucket {
+            name: BucketName::parse("rebuild-versioned").unwrap(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(0),
+            versioning: VersioningState::Enabled,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let meta = cairn_meta::open_in_memory().unwrap();
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        assert_eq!(
+            meta.submit(Mutation::BeginStorageGeneration {
+                generation: generation.clone(),
+            })
+            .await
+            .unwrap(),
+            MutationOutcome::Ack
+        );
+        let key = ObjectKey::parse("history.bin").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let build_record = |version: &str| {
+            let id = VersionId::from_string(version.to_owned());
+            let storage_path = StoragePath::from_string(format!(
+                "{}/{}",
+                bucket.name.as_str(),
+                StorageToken::generate().as_str()
+            ));
+            let seed = ObjectMetadataSeed {
+                bucket: bucket.name.clone(),
+                key: key.clone(),
+                version_id: id.clone(),
+                etag: Some(ETag::from_md5_hex("0".repeat(32))),
+                row_id: StorageToken::generate().as_str().to_owned(),
+                is_delete_marker: false,
+                multipart_parts: None,
+                content_type: "application/octet-stream".to_owned(),
+                content_encoding: None,
+                cache_control: None,
+                content_disposition: None,
+                content_language: None,
+                expires: None,
+                expire_at: None,
+                storage_class: StorageClass::Standard,
+                owner_id: UserId("owner".to_owned()),
+                user_metadata: Vec::new(),
+                acl: None,
+                stored_checksums: ChecksumSet::none(),
+                checksums: None,
+                sse_descriptor: None,
+                created_at: Timestamp(1),
+                updated_at: Timestamp(2),
+                tags: Vec::new(),
+                lock_intent: ExplicitObjectLockIntent::default(),
+            };
+            let staged = cairn_types::StagedBlob {
+                storage_path: storage_path.clone(),
+                size_logical: 11,
+                size_physical: 11,
+                etag: ETag::from_md5_hex("0".repeat(32)),
+                md5_hex: Some("0".repeat(32)),
+                internal_blake3: "0".repeat(64),
+                internal_sha256: None,
+                checksums: Vec::new(),
+                compression: CompressionDescriptor::Uncompressed,
+                index_spool: IndexSpoolState::NeverCreated,
+            };
+            let record = ObjectMetadataRecord::from_staged(&seed, &staged);
+            (id, storage_path, record)
+        };
+
+        // Publish the newer version first so it is the current row in the index.
+        let (newer_id, newer_path, newer_record) = build_record("v2");
+        let newer_data = dir.path().join(newer_path.as_str());
+        std::fs::create_dir_all(newer_data.parent().unwrap()).unwrap();
+        std::fs::write(&newer_data, b"hello world").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{}.meta", newer_path.as_str())),
+            newer_record.encode().unwrap(),
+        )
+        .unwrap();
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation).await;
+        assert_eq!(report.inserted, 1, "{report:?}");
+
+        // Now add the sidecar for an older version whose index row is missing.
+        let (older_id, older_path, older_record) = build_record("v1");
+        let older_data = dir.path().join(older_path.as_str());
+        std::fs::write(&older_data, b"hello world").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{}.meta", older_path.as_str())),
+            older_record.encode().unwrap(),
+        )
+        .unwrap();
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation).await;
+        assert_eq!(report.inserted, 1, "{report:?}");
+
+        let older = meta
+            .get_version(&bucket.name, &key, &older_id)
+            .await
+            .unwrap()
+            .expect("older version restored");
+        let newer = meta
+            .get_version(&bucket.name, &key, &newer_id)
+            .await
+            .unwrap()
+            .expect("newer version remains");
+        assert!(
+            !older.is_latest,
+            "historical version must not become current"
+        );
+        assert!(newer.is_latest, "newer version must remain current");
+        assert_eq!(
+            meta.current_version(&bucket.name, &key)
+                .await
+                .unwrap()
+                .expect("current row")
+                .id,
+            newer_record.row_id
+        );
+    }
+
+    /// Policy baseline for STO-20/NV-01: an unreadable sidecar/trailer is reported as failed and
+    /// skipped, while startup proceeds to its separate margin-zero reconciliation (which may
+    /// reclaim unreferenced bytes). Choosing fail-closed startup or quarantine instead is an owner
+    /// decision; this test pins the current observable rebuild result until then.
+    #[tokio::test]
+    async fn unreadable_sidecar_is_reported_failed_and_never_invented() {
+        use cairn_types::{
+            BucketName, Mutation, MutationOutcome, ObjectKey, OwnershipMode, Timestamp, UserId,
+            VersioningState,
+        };
+        let bucket = cairn_types::Bucket {
+            name: BucketName::parse("rebuild-corrupt").unwrap(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(0),
+            versioning: VersioningState::Enabled,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let meta = cairn_meta::open_in_memory().unwrap();
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        assert_eq!(
+            meta.submit(Mutation::BeginStorageGeneration {
+                generation: generation.clone(),
+            })
+            .await
+            .unwrap(),
+            MutationOutcome::Ack
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let name = StorageToken::generate();
+        let bucket_dir = dir.path().join(bucket.name.as_str());
+        std::fs::create_dir_all(&bucket_dir).unwrap();
+        let data_path = bucket_dir.join(name.as_str());
+        std::fs::write(&data_path, b"payload bytes").unwrap();
+        std::fs::write(
+            bucket_dir.join(format!("{}.meta", name.as_str())),
+            b"{not valid metadata json",
+        )
+        .unwrap();
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation).await;
+        assert_eq!(
+            report.failed, 1,
+            "unreadable sidecar must be reported: {report:?}"
+        );
+        assert_eq!(report.inserted, 0, "rebuild must never invent a row");
+        assert!(data_path.exists(), "rebuild itself deletes nothing");
+        assert!(
+            meta.current_version(&bucket.name, &ObjectKey::parse(name.as_str()).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

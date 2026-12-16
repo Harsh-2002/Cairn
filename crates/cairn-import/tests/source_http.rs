@@ -345,3 +345,68 @@ async fn reserved_replica_metadata_headers_are_not_imported_as_user_metadata() {
     );
     assert_eq!(drain(obj.body).await, b"body");
 }
+
+/// A source that trickles listing chunks fast enough to keep resetting the idle deadline must
+/// still be cut off by the absolute whole-body deadline, so it cannot pin an import job forever.
+#[tokio::test]
+async fn trickling_listing_body_hits_total_deadline_despite_idle_resets() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\
+                          Transfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                loop {
+                    // Faster than the 100ms idle window, so only the total deadline can fire.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if stream.write_all(b"1\r\nx\r\n").await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+    let source = source_with_timeouts(
+        &authority,
+        ImportTimeouts {
+            connect: Duration::from_secs(1),
+            response_head: Duration::from_secs(1),
+            body_idle: Duration::from_millis(100),
+            whole_object: Duration::from_millis(250),
+        },
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), source.list_buckets())
+        .await
+        .expect("listing total deadline must return")
+        .expect_err("trickling listing must fail closed");
+    assert!(
+        matches!(&error, ImportError::Unavailable(_)),
+        "listing deadline classification: {error}"
+    );
+    assert!(
+        error.to_string().contains("deadline exceeded"),
+        "expected total deadline error, got: {error}"
+    );
+    server.abort();
+}

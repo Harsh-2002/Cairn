@@ -1857,6 +1857,61 @@ async fn policy_put_validates_and_get_round_trips() {
     assert_eq!(resp.status, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn control_policy_write_rejects_public_policy_when_block_public_policy_is_enabled() {
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "polbpa").await;
+    h.meta
+        .submit(Mutation::SetBucketConfig {
+            bucket: BucketName::parse("polbpa").unwrap(),
+            aspect: cairn_types::bucket::ConfigAspect::PublicAccessBlock,
+            doc: Some(cairn_types::bucket::ConfigDoc(
+                r#"{"block_public_acls":false,"ignore_public_acls":false,"block_public_policy":true,"restrict_public_buckets":false}"#.to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    let public = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::polbpa/*"}]}"#;
+    let resp = h
+        .svc
+        .handle(
+            &Method::PUT,
+            "/buckets/polbpa/policy",
+            &[],
+            Some(&a),
+            Bytes::from_static(public),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    // The rejected public policy was not stored.
+    let resp = h
+        .svc
+        .handle(
+            &Method::GET,
+            "/buckets/polbpa/config",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert!(json(&resp)["policy"].is_null());
+
+    // A non-public policy remains allowed under BlockPublicPolicy.
+    let scoped = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"bob"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::polbpa/*"}]}"#;
+    let resp = h
+        .svc
+        .handle(
+            &Method::PUT,
+            "/buckets/polbpa/policy",
+            &[],
+            Some(&a),
+            Bytes::from_static(scoped),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+}
+
 /// Create a user via the API and return (id, access_key_id).
 async fn create_member(h: &Harness, a: &Principal) -> (String, String) {
     let resp = h
@@ -3906,7 +3961,6 @@ async fn quota_change_waits_for_inflight_object_publication_fence() {
         Some(1)
     );
 }
-
 
 /// RUN-02 regression: cancel vs claim is a CAS, not an unconditional overwrite. Cancel reads
 /// Pending, a concurrent claim moves the job to Running and installs a run token, cancel's stale

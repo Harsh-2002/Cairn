@@ -203,6 +203,19 @@ impl S3Service {
         Ok(())
     }
 
+    /// Wait until this key's acknowledged-but-unfolded row has folded (if any), without stalling on
+    /// unrelated keys. Used by versioned point reads/copies and version-scoped authorization where
+    /// the index may be missing a just-written version for this key.
+    async fn wait_overlay_key(&self, bucket: &Bucket, key: &ObjectKey) -> Result<()> {
+        if let Some(overlay) = &self.overlay {
+            overlay
+                .wait_key(bucket, key)
+                .await
+                .map_err(|error| Error::Internal(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Drain fixed-label sampled PUT response-path timings for the metrics task.
     pub fn drain_put_timings(&self) -> Vec<PutTiming> {
         self.put_timings.drain()
@@ -661,18 +674,29 @@ impl S3Service {
         let req_version = req
             .query("versionId")
             .map(|v| VersionId::from_string(v.to_owned()));
+        let resource = Resource::Object {
+            bucket: bucket.name.clone(),
+            key,
+        };
         let object_snapshot = self
             .authorize(
                 &req,
                 &bucket,
                 action,
-                Resource::Object {
-                    bucket: bucket.name.clone(),
-                    key,
-                },
+                resource.clone(),
                 req_version.as_ref(),
             )
             .await?;
+        // Inline ACL / Object Lock / tag headers on a normal write are metadata mutating actions:
+        // authorize each dedicated action before staging so a PutObject-only grant cannot set a
+        // public ACL, commit WORM state, or attach tags. Replica traffic is governed by the
+        // distinct ReplicateObject action and carries those fields as protocol data.
+        if !is_replica && action == Action::PutObject {
+            for extra in inline_write_actions(&req, &bucket) {
+                self.authorize(&req, &bucket, extra, resource.clone(), req_version.as_ref())
+                    .await?;
+            }
+        }
         if missing_replica_cleanup {
             return Err(Error::NoSuchUpload);
         }
@@ -684,7 +708,8 @@ impl S3Service {
                     && req.query("partNumber").is_some()
                     && req.header("x-amz-copy-source").is_some() =>
             {
-                self.upload_part_copy(&req, &bucket, &object_snapshot, upload_session).await
+                self.upload_part_copy(&req, &bucket, &object_snapshot, upload_session)
+                    .await
             }
             Method::PUT if req.has_query("uploadId") && req.query("partNumber").is_some() => {
                 self.upload_part(req, body, &bucket, upload_session).await
@@ -954,8 +979,14 @@ impl S3Service {
         let key = req.key.clone().expect("key present");
         let intent_validation_now = self.clock.now();
         // The opt-in TTL header is parsed before staging so a malformed value cannot leave an
-        // orphaned blob. Relative durations are anchored at the commit timestamp below.
+        // orphaned blob. Relative durations are anchored at the write's admission timestamp and
+        // resolved before staging so the durable metadata sidecar and the index row carry the
+        // exact same deadline (the sidecar is written before the index fold).
         let ttl_request = self.object_ttl_for_write(&bucket.name, &req).await?;
+        let resolved_ttl = match ttl_request {
+            Some((spec, max_ttl_secs)) => Some(spec.resolve(intent_validation_now, max_ttl_secs)?),
+            None => None,
+        };
 
         // Parse all explicit WORM state before touching the filesystem. Bucket defaults remain a
         // Writer-time decision so a concurrent configuration update has one serial outcome.
@@ -1086,9 +1117,9 @@ impl S3Service {
         // Resolve the object ACL. A normal client PUT honors a canned `x-amz-acl`; an inbound replica
         // instead reproduces the SOURCE grants carried as a base64(JSON) header (ARCH 20.4). Either
         // way `BucketOwnerEnforced` disables object ACLs, so any ACL — client or replicated — is
-        // dropped under it. Block-Public-Access is enforced at read time uniformly (cairn-authz), so a
-        // replicated public-read ACL is subject to the destination's BPA exactly like a client one;
-        // nothing extra is needed here.
+        // dropped under it. `BlockPublicAcls` is also enforced at write time below, so a
+        // replicated public-read ACL is rejected by the destination's effective BPA exactly like a
+        // client one; `cairn-authz` additionally suppresses public ACLs at read time.
         let acl = if bucket.ownership_mode == OwnershipMode::BucketOwnerEnforced {
             None
         } else if is_replica {
@@ -1097,16 +1128,16 @@ impl S3Service {
             req.header("x-amz-acl")
                 .and_then(|canned| cairn_authz::expand_canned_acl(canned, &bucket.owner_id))
         };
+        if let Some(acl) = acl.as_ref() {
+            self.reject_public_acl_if_blocked(&bucket.name, acl).await?;
+        }
         // The system response headers (ARCH 13.4) are stored verbatim from the request — except
         // `content-encoding`, which is normalized to strip the `aws-chunked` transfer coding.
         let header_owned = |name: &str| req.header(name).map(str::to_owned);
-        // Absolute TTL deadlines are known before staging. Relative deadlines are resolved against
-        // the commit timestamp below; until protocol 3 P2 refreshes the sidecar they remain
-        // SQLite-authoritative.
-        let seed_expire_at = match ttl_request {
-            Some((TtlSpec::Absolute { at }, _)) => Some(at),
-            _ => None,
-        };
+        // The resolved TTL deadline (absolute, or relative to the write's admission timestamp) is
+        // written into the durable metadata record before ACK so a sidecar rebuild restores the
+        // same expiry the live index row holds.
+        let seed_expire_at = resolved_ttl;
         let metadata_seed = ObjectMetadataSeed {
             bucket: bucket.name.clone(),
             key: key.clone(),
@@ -1295,16 +1326,20 @@ impl S3Service {
             // shorten default WORM protection nor let an explicit deadline expire before the object
             // is visible.
             let now = self.clock.now();
-            let expire_at = match ttl_request {
-                Some((spec, max_ttl_secs)) => match spec.resolve(now, max_ttl_secs) {
-                    Ok(expires) => Some(expires),
-                    Err(error) => {
-                        drop(stripe);
-                        return Err(self.abandon_object_error(&mut write_guard, error).await);
-                    }
-                },
-                None => None,
-            };
+            let expire_at = resolved_ttl;
+            // The TTL deadline is fixed before staging (so the durable sidecar agrees with the row);
+            // refuse to publish an already-expired object if a slow upload outlived it.
+            if let Some(deadline) = expire_at
+                && deadline <= now
+            {
+                drop(stripe);
+                return Err(self
+                    .abandon_object_error(
+                        &mut write_guard,
+                        Error::InvalidArgument("object TTL must be in the future".to_owned()),
+                    )
+                    .await);
+            }
             let final_row_id = uuid::Uuid::now_v7().simple().to_string();
             if let Err(error) = write_guard.set_object_row_id(&final_row_id) {
                 drop(stripe);
@@ -1435,13 +1470,7 @@ impl S3Service {
                 );
                 if same_bucket {
                     if let Err(error) = overlay
-                        .acknowledge(
-                            bucket,
-                            &key,
-                            Arc::clone(&row),
-                            mutation,
-                            overlay_tags,
-                        )
+                        .acknowledge(bucket, &key, Arc::clone(&row), mutation, overlay_tags)
                         .await
                     {
                         drop(stripe);
@@ -1543,16 +1572,7 @@ impl S3Service {
             ReadTarget::Object(row) => *row,
             ReadTarget::DeleteMarker(resp) => return Ok(resp),
         };
-        if row
-            .expire_at
-            .is_some_and(|expires| expires <= self.clock.now())
-        {
-            return Err(if req.query("versionId").is_some() {
-                Error::NoSuchVersion
-            } else {
-                Error::NoSuchKey
-            });
-        }
+        self.ensure_object_visible(req, &row)?;
         if let Some(resp) = conditional_short_circuit(req, &row) {
             return Ok(resp.with_header("x-amz-request-id", &req.request_id));
         }
@@ -1665,16 +1685,7 @@ impl S3Service {
             ReadTarget::Object(row) => *row,
             ReadTarget::DeleteMarker(resp) => return Ok(resp),
         };
-        if row
-            .expire_at
-            .is_some_and(|expires| expires <= self.clock.now())
-        {
-            return Err(if req.query("versionId").is_some() {
-                Error::NoSuchVersion
-            } else {
-                Error::NoSuchKey
-            });
-        }
+        self.ensure_object_visible(req, &row)?;
         if let Some(resp) = conditional_short_circuit(req, &row) {
             // Conditional HEAD returns the bare 304/412 status (no body, per S3).
             return Ok(resp.with_header("x-amz-request-id", &req.request_id));
@@ -2224,6 +2235,15 @@ impl S3Service {
             || self.bucket_default_sse(&bucket.name).await?.is_some()
             || self.encrypt_at_rest
             || (is_replica && self.bucket_sse_required(&bucket.name).await?);
+        let intended_acl =
+            if is_replica && bucket.ownership_mode != OwnershipMode::BucketOwnerEnforced {
+                replica_acl(req)
+            } else {
+                None
+            };
+        if let Some(acl) = intended_acl.as_ref() {
+            self.reject_public_acl_if_blocked(&bucket.name, acl).await?;
+        }
         let session = MultipartSession {
             upload_id: upload_id.clone(),
             bucket: bucket.name.clone(),
@@ -2239,13 +2259,7 @@ impl S3Service {
                 || bucket.owner_id.clone(),
                 |principal| principal.user_id.clone(),
             ),
-            intended_acl: if is_replica
-                && bucket.ownership_mode != OwnershipMode::BucketOwnerEnforced
-            {
-                replica_acl(req)
-            } else {
-                None
-            },
+            intended_acl,
             replica_intent,
             user_metadata: user_metadata(req),
             initial_tags,
@@ -2576,6 +2590,13 @@ impl S3Service {
             return Err(Error::NoSuchKey);
         }
         check_copy_source_conditions(req, &src_row)?;
+        if self.object_is_expired(&src_row) {
+            return Err(if src_versioned {
+                Error::NoSuchVersion
+            } else {
+                Error::NoSuchKey
+            });
+        }
         let src_path = src_row.storage_path.clone().ok_or(Error::NoSuchKey)?;
 
         // Parse the optional copy-source range (logical bytes of the source object). An absent
@@ -3679,6 +3700,13 @@ impl S3Service {
         }
         // Evaluate any x-amz-copy-source-if-* preconditions against the source version (21.6).
         check_copy_source_conditions(req, &src_row)?;
+        if self.object_is_expired(&src_row) {
+            return Err(if src_versioned {
+                Error::NoSuchVersion
+            } else {
+                Error::NoSuchKey
+            });
+        }
         let src_path = src_row.storage_path.clone().ok_or(Error::NoSuchKey)?;
 
         // `x-amz-metadata-directive` (ARCH 21.6): COPY (the default) carries the SOURCE's system
@@ -3696,14 +3724,20 @@ impl S3Service {
             }
         };
         // Parse an explicit destination TTL before staging, and decide whether a COPY directive
-        // carries the source version's absolute deadline. A bucket that has not opted in does not
-        // carry it: the extension is bucket-scoped, not object metadata.
+        // carries the source version's absolute deadline. Only a destination bucket that has opted
+        // in carries it: the extension is bucket-scoped, not object metadata, and both the sidecar
+        // and the row must agree that no TTL applies when the destination has no TTL config.
         let ttl_request = self.object_ttl_for_write(&dest_bucket.name, req).await?;
-        let carry_source_ttl = ttl_request.is_none() && !replace && src_row.expire_at.is_some();
-        let dest_ttl_config = if carry_source_ttl {
+        let dest_ttl_config = if ttl_request.is_none() && !replace && src_row.expire_at.is_some() {
             self.object_ttl_config(&dest_bucket.name).await?
         } else {
             None
+        };
+        let carry_source_ttl = dest_ttl_config.is_some();
+        let resolved_ttl = match ttl_request {
+            Some((spec, max_ttl_secs)) => Some(spec.resolve(intent_validation_now, max_ttl_secs)?),
+            None if carry_source_ttl => src_row.expire_at,
+            None => None,
         };
         // `x-amz-tagging-directive` is independent of the metadata directive (AWS semantics): COPY
         // (default) carries the SOURCE version's tag set; REPLACE takes the inline `x-amz-tagging`.
@@ -3812,11 +3846,7 @@ impl S3Service {
         } else {
             src_row.content_encoding.clone()
         };
-        let seed_expire_at = match ttl_request {
-            Some((TtlSpec::Absolute { at }, _)) => Some(at),
-            _ if carry_source_ttl => src_row.expire_at,
-            _ => None,
-        };
+        let seed_expire_at = resolved_ttl;
         let metadata_seed = ObjectMetadataSeed {
             bucket: dest_bucket.name.clone(),
             key: dest_key.clone(),
@@ -3883,28 +3913,22 @@ impl S3Service {
             None => None,
         };
         let now = self.clock.now();
-        let expire_at = match ttl_request {
-            Some((spec, max_ttl_secs)) => match spec.resolve(now, max_ttl_secs) {
-                Ok(expires) => Some(expires),
-                Err(error) => {
-                    drop(overlay_stripe);
-                    return Err(self.abandon_object_error(&mut write_guard, error).await);
-                }
-            },
-            None if carry_source_ttl && dest_ttl_config.is_some() => {
-                let source_expires = src_row
-                    .expire_at
-                    .expect("carry_source_ttl requires a source expire_at");
-                if source_expires <= now {
-                    drop(overlay_stripe);
-                    return Err(self
-                        .abandon_object_error(&mut write_guard, Error::NoSuchKey)
-                        .await);
-                }
-                Some(source_expires)
-            }
-            None => None,
-        };
+        let expire_at = resolved_ttl;
+        if let Some(deadline) = expire_at
+            && deadline <= now
+        {
+            drop(overlay_stripe);
+            return Err(self
+                .abandon_object_error(
+                    &mut write_guard,
+                    if ttl_request.is_none() {
+                        Error::NoSuchKey
+                    } else {
+                        Error::InvalidArgument("object TTL must be in the future".to_owned())
+                    },
+                )
+                .await);
+        }
         let final_row_id = uuid::Uuid::now_v7().simple().to_string();
         if let Err(error) = write_guard.set_object_row_id(&final_row_id) {
             drop(overlay_stripe);
@@ -4672,7 +4696,9 @@ impl S3Service {
         // Validate per aspect before storing.
         match aspect {
             ConfigAspect::Policy => {
-                cairn_authz::parse_policy(&text)?;
+                let policy = cairn_authz::parse_policy(&text)?;
+                self.reject_public_policy_if_blocked(&bucket.name, &policy)
+                    .await?;
             }
             ConfigAspect::Cors => {
                 cairn_xml::parse_cors_configuration(&doc)?;
@@ -4900,6 +4926,8 @@ impl S3Service {
             return Err(Error::AclNotSupported);
         }
         let acl = self.resolve_acl_input(&req, body, &bucket.owner_id).await?;
+        self.reject_public_acl_if_blocked(&bucket.name, &acl)
+            .await?;
         let doc = serde_json::to_string(&acl)
             .map_err(|_| Error::Internal("config (de)serialization failed".to_owned()))?;
         self.meta
@@ -4985,6 +5013,8 @@ impl S3Service {
             return Err(Error::AclNotSupported);
         }
         let acl = self.resolve_acl_input(req, body, &bucket.owner_id).await?;
+        self.reject_public_acl_if_blocked(&bucket.name, &acl)
+            .await?;
         let key = initial.key;
         let version_id = req
             .query("versionId")
@@ -5130,6 +5160,9 @@ impl S3Service {
         let version_id = req
             .query("versionId")
             .map(|v| VersionId::from_string(v.to_owned()));
+        if let Some(row) = authorized_snapshot_row(snapshot, version_id.is_some())? {
+            self.ensure_object_visible(req, row)?;
+        }
         if let Some(tags) = authorized_snapshot_tags(snapshot, version_id.is_some())? {
             return Ok(S3Response::xml(StatusCode::OK, cairn_xml::tagging(tags))
                 .with_header("x-amz-request-id", &req.request_id));
@@ -5145,6 +5178,7 @@ impl S3Service {
             } else {
                 Error::NoSuchKey
             })?;
+        self.ensure_object_visible(req, &row)?;
         let tags = self.object_tags_for_resolved(&bucket, &key, &row).await?;
         Ok(S3Response::xml(StatusCode::OK, cairn_xml::tagging(&tags))
             .with_header("x-amz-request-id", &req.request_id))
@@ -5165,9 +5199,9 @@ impl S3Service {
         // exact version under the key's stripe after any pending fold so the mutation targets
         // the same authoritative row.
         if let Some(row) = authorized_snapshot_row(snapshot, version_id.is_some())? {
-            let _ = row;
+            self.ensure_object_visible(&req, row)?;
         } else {
-            let _ = self
+            let row = self
                 .lookup_version(&bucket, &key, version_id.as_ref())
                 .await?
                 .ok_or(if version_id.is_some() {
@@ -5175,6 +5209,7 @@ impl S3Service {
                 } else {
                     Error::NoSuchKey
                 })?;
+            self.ensure_object_visible(&req, &row)?;
         }
         let doc = drain_body(body, 64 * 1024).await?;
         let tags = cairn_xml::parse_tagging(&doc)?;
@@ -5195,6 +5230,7 @@ impl S3Service {
                     .ok_or(Error::NoSuchKey)?,
             },
         };
+        self.ensure_object_visible(&req, &row)?;
         // Captured before the mutation moves `bucket.name`/`key`; audited only on the success path.
         let audit_bucket = bucket.name.as_str().to_owned();
         let audit_key = key.as_str().to_owned();
@@ -5249,6 +5285,7 @@ impl S3Service {
                     .ok_or(Error::NoSuchKey)?,
             },
         };
+        self.ensure_object_visible(req, &row)?;
         // Captured before the mutation moves `bucket.name`/`key`; audited only on the success path.
         let audit_bucket = bucket.name.as_str().to_owned();
         let audit_key = key.as_str().to_owned();
@@ -5291,16 +5328,19 @@ impl S3Service {
         let version_id = req
             .query("versionId")
             .map(|v| VersionId::from_string(v.to_owned()));
-        if let Some(row) = authorized_snapshot_row(snapshot, version_id.is_some())? {
-            return Ok(row.clone());
-        }
-        self.lookup_version(bucket, key, version_id.as_ref())
-            .await?
-            .ok_or(if version_id.is_some() {
-                Error::NoSuchVersion
-            } else {
-                Error::NoSuchKey
-            })
+        let row = if let Some(row) = authorized_snapshot_row(snapshot, version_id.is_some())? {
+            row.clone()
+        } else {
+            self.lookup_version(bucket, key, version_id.as_ref())
+                .await?
+                .ok_or(if version_id.is_some() {
+                    Error::NoSuchVersion
+                } else {
+                    Error::NoSuchKey
+                })?
+        };
+        self.ensure_object_visible(req, &row)?;
+        Ok(row)
     }
 
     /// Re-resolve a lock target under the key's stripe after any pending fold landed.
@@ -5311,21 +5351,26 @@ impl S3Service {
         req: &S3Request,
         snapshot: &AuthorizedObjectSnapshot,
     ) -> Result<ObjectVersionRow> {
-        if let Some(row) = authorized_snapshot_row(snapshot, req.query("versionId").is_some())? {
-            return Ok(row.clone());
-        }
-        match req.query("versionId") {
-            Some(vid) => self
-                .meta
-                .get_version(&bucket.name, key, &VersionId::from_string(vid.to_owned()))
-                .await?
-                .ok_or(Error::NoSuchVersion),
-            None => self
-                .meta
-                .current_version(&bucket.name, key)
-                .await?
-                .ok_or(Error::NoSuchKey),
-        }
+        let row = if let Some(row) =
+            authorized_snapshot_row(snapshot, req.query("versionId").is_some())?
+        {
+            row.clone()
+        } else {
+            match req.query("versionId") {
+                Some(vid) => self
+                    .meta
+                    .get_version(&bucket.name, key, &VersionId::from_string(vid.to_owned()))
+                    .await?
+                    .ok_or(Error::NoSuchVersion)?,
+                None => self
+                    .meta
+                    .current_version(&bucket.name, key)
+                    .await?
+                    .ok_or(Error::NoSuchKey)?,
+            }
+        };
+        self.ensure_object_visible(req, &row)?;
+        Ok(row)
     }
 
     /// Read and validate a bucket's durable Object Lock configuration (default = disabled when
@@ -5477,7 +5522,9 @@ impl S3Service {
             ));
         }
         let _stripe = self.lock_key_index(&bucket, &key).await?;
-        let row = self.resolve_folded_lock_target(&bucket, &key, &req, snapshot).await?;
+        let row = self
+            .resolve_folded_lock_target(&bucket, &key, &req, snapshot)
+            .await?;
         let bypass = self
             .governance_bypass_capability(&req, &bucket, &key, &row.version_id)
             .await?;
@@ -5562,7 +5609,9 @@ impl S3Service {
         let doc = drain_body(body, 64 * 1024).await?;
         let on = cairn_xml::parse_legal_hold(&doc)?;
         let _stripe = self.lock_key_index(&bucket, &key).await?;
-        let row = self.resolve_folded_lock_target(&bucket, &key, &req, snapshot).await?;
+        let row = self
+            .resolve_folded_lock_target(&bucket, &key, &req, snapshot)
+            .await?;
         // Captured before the mutation moves `bucket.name`/`key`; audited only on the success path.
         let audit_bucket = bucket.name.as_str().to_owned();
         let audit_key = key.as_str().to_owned();
@@ -6098,27 +6147,14 @@ impl S3Service {
         let account_bpa = self.meta.get_account_public_access_block().await?;
         // Corrupt security configs MUST fail closed (ARCH 15.3/15.5): a BPA doc that does not
         // parse must not silently open access, and an unparseable policy must not silently drop
-        // its (possibly Deny) statements.
-        let bucket_bpa = match self
+        // its (possibly Deny) statements. Typed reads are parsed once and cached in the metadata
+        // cache entry (invalidated with the config aspect) instead of re-parsed per request.
+        let bucket_bpa = self
             .meta
-            .get_bucket_config(&bucket.name, ConfigAspect::PublicAccessBlock)
+            .get_bucket_public_access_block(&bucket.name)
             .await?
-        {
-            Some(doc) => serde_json::from_str(&doc.0)
-                .map_err(|_| Error::Internal("config (de)serialization failed".to_owned()))?,
-            None => PublicAccessBlock::default(),
-        };
-        let policy = match self
-            .meta
-            .get_bucket_config(&bucket.name, ConfigAspect::Policy)
-            .await?
-        {
-            Some(doc) => Some(
-                cairn_authz::parse_policy(&doc.0)
-                    .map_err(|_| Error::Internal("config (de)serialization failed".to_owned()))?,
-            ),
-            None => None,
-        };
+            .unwrap_or_default();
+        let policy = self.meta.get_bucket_policy(&bucket.name).await?;
         // The object's ACL row + tags feed ONLY policy/ACL conditions, so resolve (and read) them
         // only when something can consult them: a bucket policy, an identity policy, or enabled ACLs
         // (ownership != BucketOwnerEnforced). For a default bucket with no policy this skips two
@@ -6158,16 +6194,7 @@ impl S3Service {
             if bucket.ownership_mode == cairn_types::authz::OwnershipMode::BucketOwnerEnforced {
                 (None, None)
             } else {
-                let bucket_acl = match self
-                    .meta
-                    .get_bucket_config(&bucket.name, ConfigAspect::Acl)
-                    .await?
-                {
-                    Some(doc) => Some(serde_json::from_str(&doc.0).map_err(|_| {
-                        Error::Internal("config (de)serialization failed".to_owned())
-                    })?),
-                    None => None,
-                };
+                let bucket_acl = self.meta.get_bucket_acl(&bucket.name).await?;
                 (bucket_acl, acl_row.as_ref().and_then(|row| row.acl.clone()))
             };
         let object_snapshot = if needs_object_meta && matches!(&resource, Resource::Object { .. }) {
@@ -6214,6 +6241,61 @@ impl S3Service {
             Decision::Allow => Ok(object_snapshot),
             Decision::Deny(_) => Err(Error::AccessDenied),
         }
+    }
+
+    /// The effective Block Public Access settings for `bucket`: union (logical OR) of the
+    /// account-wide and bucket-level toggles, matching S3 and the authorization engine.
+    async fn effective_public_access_block(
+        &self,
+        bucket: &BucketName,
+    ) -> Result<PublicAccessBlock> {
+        let account = self.meta.get_account_public_access_block().await?;
+        let bucket_bpa = self
+            .meta
+            .get_bucket_public_access_block(bucket)
+            .await?
+            .unwrap_or_default();
+        Ok(PublicAccessBlock {
+            block_public_acls: account.block_public_acls || bucket_bpa.block_public_acls,
+            ignore_public_acls: account.ignore_public_acls || bucket_bpa.ignore_public_acls,
+            block_public_policy: account.block_public_policy || bucket_bpa.block_public_policy,
+            restrict_public_buckets: account.restrict_public_buckets
+                || bucket_bpa.restrict_public_buckets,
+        })
+    }
+
+    /// `BlockPublicAcls`: reject an ACL write that grants access to a public group.
+    async fn reject_public_acl_if_blocked(&self, bucket: &BucketName, acl: &Acl) -> Result<()> {
+        if !cairn_authz::acl_grants_public(acl) {
+            return Ok(());
+        }
+        if self
+            .effective_public_access_block(bucket)
+            .await?
+            .block_public_acls
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// `BlockPublicPolicy`: reject storing a bucket policy with a public-principal Allow.
+    async fn reject_public_policy_if_blocked(
+        &self,
+        bucket: &BucketName,
+        policy: &cairn_types::authz::Policy,
+    ) -> Result<()> {
+        if !cairn_authz::policy_grants_public(policy) {
+            return Ok(());
+        }
+        if self
+            .effective_public_access_block(bucket)
+            .await?
+            .block_public_policy
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
     }
 
     /// Resolve replication intent without confusing missing configuration with a read/parse
@@ -6307,7 +6389,7 @@ impl S3Service {
                 {
                     return Ok(Some((*row).clone()));
                 }
-                self.drain_overlay().await?;
+                self.wait_overlay_key(bucket, key).await?;
                 Ok(self.meta.get_version(&bucket.name, key, version_id).await?)
             }
             None => {
@@ -6392,7 +6474,27 @@ impl S3Service {
         if row.is_delete_marker {
             return Err(Error::NoSuchKey);
         }
+        self.ensure_object_visible(req, &row)?;
         Ok((row, bucket))
+    }
+
+    /// Whether an object version is past its opt-in TTL deadline. Expired rows remain in the index
+    /// until the TTL sweep reclaims them but are hidden from every object-facing path.
+    fn object_is_expired(&self, row: &ObjectVersionRow) -> bool {
+        row.expire_at
+            .is_some_and(|expires| expires <= self.clock.now())
+    }
+
+    /// One visibility predicate shared by GET/HEAD, copy sources, and metadata handlers.
+    fn ensure_object_visible(&self, req: &S3Request, row: &ObjectVersionRow) -> Result<()> {
+        if !self.object_is_expired(row) {
+            return Ok(());
+        }
+        Err(if req.query("versionId").is_some() {
+            Error::NoSuchVersion
+        } else {
+            Error::NoSuchKey
+        })
     }
 
     /// Resolve a GET/HEAD read target with full delete-marker fidelity (ARCH 16, Medium #4).
@@ -6422,6 +6524,7 @@ impl S3Service {
                     not_found_marker(req, row)
                 }));
             }
+            self.ensure_object_visible(req, row)?;
             return Ok(ReadTarget::Object(Box::new(row.clone())));
         }
         let row = self
@@ -6441,6 +6544,7 @@ impl S3Service {
             }
             return Ok(ReadTarget::DeleteMarker(not_found_marker(req, &row)));
         }
+        self.ensure_object_visible(req, &row)?;
         Ok(ReadTarget::Object(Box::new(row)))
     }
 }
@@ -6963,6 +7067,47 @@ fn build_event_payload(
         },
     });
     serde_json::json!({ "Records": [record] }).to_string()
+}
+
+/// Dedicated actions required by inline metadata headers on a normal object-create request
+/// (PutObject, CopyObject, CreateMultipartUpload). These headers are consumed by handlers that
+/// authorize only `PutObject` at the request level; each present header must be authorized as its
+/// own action before staging. UploadPart/CompleteMultipart carry no such inline metadata here.
+fn inline_write_actions(req: &S3Request, bucket: &Bucket) -> Vec<Action> {
+    let mut actions = Vec::new();
+    if req.has_query("uploadId") || req.query("partNumber").is_some() {
+        return actions;
+    }
+    let is_copy = req.header("x-amz-copy-source").is_some();
+    let is_create_multipart = req.method == Method::POST && req.has_query("uploads");
+    let is_put_object = req.method == Method::PUT && !is_copy;
+    if !(is_put_object || is_copy || is_create_multipart) {
+        return actions;
+    }
+    if is_put_object
+        && bucket.ownership_mode != OwnershipMode::BucketOwnerEnforced
+        && req.header("x-amz-acl").is_some()
+    {
+        actions.push(Action::PutObjectAcl);
+    }
+    if req.header("x-amz-object-lock-mode").is_some()
+        || req.header("x-amz-object-lock-retain-until-date").is_some()
+    {
+        actions.push(Action::PutObjectRetention);
+    }
+    if req.header("x-amz-object-lock-legal-hold").is_some() {
+        actions.push(Action::PutObjectLegalHold);
+    }
+    let consumes_inline_tags = if is_copy {
+        req.header("x-amz-tagging-directive")
+            .is_some_and(|directive| directive.eq_ignore_ascii_case("REPLACE"))
+    } else {
+        true
+    };
+    if consumes_inline_tags && req.header("x-amz-tagging").is_some() {
+        actions.push(Action::PutObjectTagging);
+    }
+    actions
 }
 
 /// Map an object-level request to the S3 action it requires.

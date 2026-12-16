@@ -216,6 +216,22 @@ pub trait DestWriter: Send + Sync {
 pub trait ProgressSink: Send + Sync {
     /// Persist `buckets` as the job's progress/checkpoint. Return `false` to request cancellation.
     async fn report(&self, buckets: &[ImportBucketProgress]) -> bool;
+    /// Optional live cancellation poll used while awaiting a potentially long source call (such as
+    /// a trickling listing) so an operator cancel can abandon it before the next page boundary.
+    async fn cancellation_requested(&self) -> bool {
+        false
+    }
+}
+
+/// Resolve once the progress sink reports cancellation, polling at a bounded cadence. Used in a
+/// `select!` against source calls so a slow/hung listing cannot pin a job slot after cancellation.
+async fn wait_for_cancellation(progress: &dyn ProgressSink) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if progress.cancellation_requested().await {
+            return;
+        }
+    }
 }
 
 /// One bucket to import: a source→dest mapping plus the resume cursor and prior counters (so a
@@ -440,20 +456,29 @@ impl ImportEngine {
                 break;
             }
 
-            // Page the source listing, retrying transient/unavailable errors.
-            let page = match self
-                .with_retry(|| {
-                    source.list_objects(
-                        &plan.source_bucket,
-                        cursor.as_deref(),
-                        self.opts.list_page_size,
-                    )
-                })
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    self.fail_bucket(shared, idx, format!("list objects: {e}"));
+            // Page the source listing, retrying transient/unavailable errors. Race the listing
+            // future against live cancellation so a slow source cannot pin the job slot forever
+            // after an operator cancel.
+            let listing_cursor = cursor.clone();
+            let listing = self.with_retry(|| {
+                source.list_objects(
+                    &plan.source_bucket,
+                    listing_cursor.as_deref(),
+                    self.opts.list_page_size,
+                )
+            });
+            tokio::pin!(listing);
+            let page = tokio::select! {
+                result = &mut listing => match result {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.fail_bucket(shared, idx, format!("list objects: {e}"));
+                        break;
+                    }
+                },
+                () = wait_for_cancellation(progress) => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    self.set_bucket_state(shared, idx, ImportState::Cancelled);
                     break;
                 }
             };

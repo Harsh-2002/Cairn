@@ -954,6 +954,18 @@ CREATE INDEX idx_multipart_bucket_status_key_id
     ON multipart_uploads (bucket_name, status, key, id);
 "#,
     },
+    Migration {
+        version: 44,
+        name: "replication and webhook outbox claim/predecessor indexes",
+        sql: r#"
+CREATE INDEX idx_outbox_predecessor
+    ON replication_outbox (bucket_name, key, target_arn, version_id, status);
+CREATE INDEX idx_outbox_claim_due
+    ON replication_outbox (status, priority DESC, next_attempt_at, lease_until);
+CREATE INDEX idx_events_outbox_claim_due
+    ON events_outbox (status, priority DESC, next_attempt_at, lease_until);
+"#,
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.
@@ -1203,7 +1215,10 @@ mod tests {
             let driver = db.driver();
             run_migrations(driver.as_ref()).await.unwrap();
             run_migrations(driver.as_ref()).await.unwrap();
-            assert_eq!(validate_compatibility(driver.as_ref()).await.unwrap(), 43);
+            assert_eq!(
+                validate_compatibility(driver.as_ref()).await.unwrap(),
+                MIGRATIONS.last().map_or(0, |migration| migration.version)
+            );
             driver.execute_batch(change).await.unwrap();
             driver
                 .execute_batch("INSERT INTO share_capability_sanitation VALUES (1)")
@@ -1291,7 +1306,37 @@ mod tests {
                  CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
                      versions INTEGER NOT NULL DEFAULT 0, logical_bytes INTEGER NOT NULL DEFAULT 0,
                      physical_bytes INTEGER NOT NULL DEFAULT 0);
-                 CREATE TABLE replication_outbox (id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_until INTEGER);
+                 CREATE TABLE replication_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     operation TEXT NOT NULL,
+                     rule_id TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER,
+                     target_arn TEXT,
+                     enqueued_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE events_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     event_type TEXT NOT NULL,
+                     endpoint_id TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER
+                 );
                  CREATE TABLE buckets (name TEXT PRIMARY KEY);
                  INSERT INTO buckets VALUES ('photos');
                  CREATE TABLE object_shares (

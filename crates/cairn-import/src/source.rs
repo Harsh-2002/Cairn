@@ -196,23 +196,42 @@ impl HttpS3Source {
         Ok(bytes)
     }
 
-    /// Collect a bounded response while resetting an idle deadline after every body chunk.
+    /// Collect a bounded response while enforcing both a reset-on-progress idle deadline and an
+    /// absolute whole-body deadline (shared with object copies) so a peer trickling just under the
+    /// idle timeout cannot hold a listing/job slot indefinitely.
     async fn read_bounded_body(
         &self,
         body: Incoming,
         limit: usize,
         context: &str,
     ) -> Result<Bytes, ImportError> {
+        let started = tokio::time::Instant::now();
+        let total = self.config.timeouts.whole_object;
         let mut stream = body.into_data_stream();
         let mut out = BytesMut::with_capacity(limit.min(8 * 1024));
         loop {
-            let next = tokio::time::timeout(self.config.timeouts.body_idle, stream.next())
+            let remaining = total.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(ImportError::Unavailable(format!(
+                    "source {context} deadline exceeded after {}s",
+                    total.as_secs()
+                )));
+            }
+            let wait = self.config.timeouts.body_idle.min(remaining);
+            let next = tokio::time::timeout(wait, stream.next())
                 .await
                 .map_err(|_| {
-                    ImportError::Unavailable(format!(
-                        "source {context} body idle timeout after {}s",
-                        self.config.timeouts.body_idle.as_secs()
-                    ))
+                    if started.elapsed() >= total {
+                        ImportError::Unavailable(format!(
+                            "source {context} deadline exceeded after {}s",
+                            total.as_secs()
+                        ))
+                    } else {
+                        ImportError::Unavailable(format!(
+                            "source {context} body idle timeout after {}s",
+                            self.config.timeouts.body_idle.as_secs()
+                        ))
+                    }
                 })?;
             let Some(chunk) = next else {
                 return Ok(out.freeze());

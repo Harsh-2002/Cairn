@@ -1150,6 +1150,14 @@ fn malformed_cors() {
         b"<CORSConfiguration><CORSRule><MaxAgeSeconds>soon</MaxAgeSeconds></CORSRule></CORSConfiguration>",
     ));
     assert_malformed(parse_cors_configuration(&[0xff, 0xff]));
+    // Character references that decode to CR/LF controls must be rejected at parse/store time so
+    // config text can never reach response headers as a header injection.
+    assert_malformed(parse_cors_configuration(
+        b"<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET&#10;X-Evil: 1</AllowedMethod></CORSRule></CORSConfiguration>",
+    ));
+    assert_malformed(parse_cors_configuration(
+        b"<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><ExposeHeader>ETag&#13;&#10;X-Evil</ExposeHeader></CORSRule></CORSConfiguration>",
+    ));
 }
 
 #[test]
@@ -1552,4 +1560,18 @@ fn parse_sse_config_rejects_malformed() {
     assert_malformed(crate::parse::parse_server_side_encryption_configuration(&[
         0xff, 0xff,
     ]));
+    // A KMS key id with an XML character-reference newline must not reach response headers.
+    assert_malformed(crate::parse::parse_server_side_encryption_configuration(
+        b"<ServerSideEncryptionConfiguration><Rule>\
+          <ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm>\
+          <KMSMasterKeyID>alias/key&#10;X-Injected: 1</KMSMasterKeyID>\
+          </ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+    ));
+    // AES256 carrying a KMS key id is contradictory and rejected rather than silently dropping it.
+    assert_malformed(crate::parse::parse_server_side_encryption_configuration(
+        b"<ServerSideEncryptionConfiguration><Rule>\
+          <ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm>\
+          <KMSMasterKeyID>alias/key</KMSMasterKeyID>\
+          </ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+    ));
 }

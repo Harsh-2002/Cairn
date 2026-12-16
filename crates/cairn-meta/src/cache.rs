@@ -29,9 +29,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cairn_types::authz::PublicAccessBlock;
+use cairn_types::Policy;
+use cairn_types::authz::{Acl, PublicAccessBlock};
 use cairn_types::bucket::{Bucket, ConfigAspect, ConfigDoc};
 use cairn_types::error::MetaError;
 use cairn_types::id::{BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId};
@@ -63,9 +65,31 @@ fn shard_of<K: Hash>(key: &K) -> usize {
     (h.finish() as usize) & (SHARDS - 1)
 }
 
-/// One cached config value: either a present document or a remembered absence. Both are hot
+/// One cached config entry: the raw document plus lazily parsed typed forms for the aspects the
+/// authorization hot path consults (policy, ACL, bucket Block Public Access). Parsing is cached in
+/// the entry itself, so invalidating the config aspect drops the raw document and every typed
+/// projection together — there is no second cache to keep coherent.
+struct CachedConfigEntry {
+    doc: ConfigDoc,
+    policy: OnceLock<Result<Policy, String>>,
+    acl: OnceLock<Result<Acl, String>>,
+    public_access_block: OnceLock<Result<PublicAccessBlock, String>>,
+}
+
+impl CachedConfigEntry {
+    fn new(doc: ConfigDoc) -> Self {
+        Self {
+            doc,
+            policy: OnceLock::new(),
+            acl: OnceLock::new(),
+            public_access_block: OnceLock::new(),
+        }
+    }
+}
+
+/// One cached config value: either a present entry or a remembered absence. Both are hot
 /// authorization answers worth caching.
-type CachedConfig = Option<Arc<ConfigDoc>>;
+type CachedConfig = Option<Arc<CachedConfigEntry>>;
 
 /// One sharded cache over key `K` to `Arc<V>`-style value `Val`, with an approximate byte budget.
 struct ShardedCache<K, Val> {
@@ -341,6 +365,31 @@ impl CachedMetadataStore {
         )
     }
 
+    /// Fetch (and cache) one bucket config entry with the generation-checked install shared by
+    /// raw and typed config reads. A hit returns the cached entry (raw doc + typed projections).
+    async fn cached_config_entry(
+        &self,
+        name: &BucketName,
+        aspect: ConfigAspect,
+    ) -> Result<Option<Arc<CachedConfigEntry>>, MetaError> {
+        let key = (name.clone(), aspect);
+        if let Some(cached) = self.config.get(&key) {
+            self.hit();
+            return Ok(cached);
+        }
+        self.miss();
+        // Snapshot the invalidation epoch *before* reading inner, mirroring `get_bucket`: if a
+        // concurrent `submit` invalidates this aspect while we are parked at the `.await`, the
+        // epoch advances and we must not install our (now possibly pre-commit, stale) snapshot.
+        let gen_before = self.generation();
+        let fetched = self.inner.get_bucket_config(name, aspect).await?;
+        let entry: CachedConfig = fetched.map(|doc| Arc::new(CachedConfigEntry::new(doc)));
+        let cost = Self::config_cost(&entry);
+        self.config
+            .put_checked(key, entry.clone(), cost, gen_before, &self.generation);
+        Ok(entry)
+    }
+
     fn hit(&self) {
         self.hits.fetch_add(1, Ordering::Relaxed);
     }
@@ -365,8 +414,8 @@ impl CachedMetadataStore {
     }
 
     /// Approximate the cached byte cost of a config document.
-    fn config_cost(doc: &CachedConfig) -> u64 {
-        doc.as_ref().map_or(0, |d| d.0.len() as u64)
+    fn config_cost(entry: &CachedConfig) -> u64 {
+        entry.as_ref().map_or(0, |e| e.doc.0.len() as u64)
     }
 
     /// Approximate the cached byte cost of a bucket row.
@@ -436,7 +485,8 @@ impl CachedMetadataStore {
             }
             Mutation::DeleteBucket(name) => self.invalidate_bucket(name),
             Mutation::SetBucketConfig { bucket, aspect, .. }
-            | Mutation::SetBucketConfigCas { bucket, aspect, .. } => {
+            | Mutation::SetBucketConfigCas { bucket, aspect, .. }
+            | Mutation::CompareAndSetBucketConfig { bucket, aspect, .. } => {
                 // The exact aspect is known; drop just it, and refresh the bucket row defensively
                 // (PublicAccessBlock-as-config never touches the row, but a stale row never hurts).
                 self.invalidate_bucket_aspect(bucket, *aspect);
@@ -623,22 +673,56 @@ impl MetadataStore for CachedMetadataStore {
         name: &BucketName,
         aspect: ConfigAspect,
     ) -> Result<Option<ConfigDoc>, MetaError> {
-        let key = (name.clone(), aspect);
-        if let Some(cached) = self.config.get(&key) {
-            self.hit();
-            return Ok(cached.as_deref().cloned());
-        }
-        self.miss();
-        // Snapshot the invalidation epoch *before* reading inner, mirroring `get_bucket`: if a
-        // concurrent `submit` invalidates this aspect while we are parked at the `.await`, the
-        // epoch advances and we must not install our (now possibly pre-commit, stale) snapshot.
-        let gen_before = self.generation();
-        let fetched = self.inner.get_bucket_config(name, aspect).await?;
-        let arc: CachedConfig = fetched.clone().map(Arc::new);
-        let cost = Self::config_cost(&arc);
-        self.config
-            .put_checked(key, arc, cost, gen_before, &self.generation);
-        Ok(fetched)
+        Ok(self
+            .cached_config_entry(name, aspect)
+            .await?
+            .map(|entry| entry.doc.clone()))
+    }
+
+    async fn get_bucket_policy(&self, name: &BucketName) -> Result<Option<Policy>, MetaError> {
+        let Some(entry) = self.cached_config_entry(name, ConfigAspect::Policy).await? else {
+            return Ok(None);
+        };
+        let parsed = entry.policy.get_or_init(|| {
+            cairn_types::policy::parse_policy(&entry.doc.0).map_err(|error| error.to_string())
+        });
+        parsed
+            .clone()
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket policy: {error}")))
+    }
+
+    async fn get_bucket_acl(&self, name: &BucketName) -> Result<Option<Acl>, MetaError> {
+        let Some(entry) = self.cached_config_entry(name, ConfigAspect::Acl).await? else {
+            return Ok(None);
+        };
+        let parsed = entry
+            .acl
+            .get_or_init(|| serde_json::from_str(&entry.doc.0).map_err(|e| e.to_string()));
+        parsed
+            .clone()
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket ACL: {error}")))
+    }
+
+    async fn get_bucket_public_access_block(
+        &self,
+        name: &BucketName,
+    ) -> Result<Option<PublicAccessBlock>, MetaError> {
+        let Some(entry) = self
+            .cached_config_entry(name, ConfigAspect::PublicAccessBlock)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parsed = entry
+            .public_access_block
+            .get_or_init(|| serde_json::from_str(&entry.doc.0).map_err(|e| e.to_string()));
+        (*parsed).clone().map(Some).map_err(|error| {
+            MetaError::Engine(format!(
+                "invalid stored public access block config: {error}"
+            ))
+        })
     }
 
     async fn get_account_public_access_block(&self) -> Result<PublicAccessBlock, MetaError> {
@@ -1721,5 +1805,75 @@ mod tests {
         let (hits, misses) = cache.stats();
         assert_eq!(hits, 0);
         assert_eq!(misses, 9);
+    }
+
+    #[tokio::test]
+    async fn typed_policy_and_bpa_reads_cache_and_invalidate_with_the_aspect() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("typed-config");
+        seed_bucket(&counting, &name).await;
+        let first_policy = r#"{"Version":"2012-10-17","Statement":[{"Sid":"one","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::typed-config/*"}]}"#;
+        counting
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc(first_policy.to_owned())),
+            })
+            .await
+            .expect("set policy");
+        counting
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::PublicAccessBlock,
+                doc: Some(ConfigDoc(
+                    r#"{"block_public_acls":true,"ignore_public_acls":false,"block_public_policy":false,"restrict_public_buckets":false}"#
+                        .to_owned(),
+                )),
+            })
+            .await
+            .expect("set bpa");
+
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        let first = cache.get_bucket_policy(&name).await.unwrap().unwrap();
+        let second = cache.get_bucket_policy(&name).await.unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(second.statements[0].sid.as_deref(), Some("one"));
+        assert_eq!(
+            counting.get_config.load(Ordering::Relaxed),
+            1,
+            "typed policy read uses the config cache entry"
+        );
+
+        let bpa = cache
+            .get_bucket_public_access_block(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let bpa_again = cache
+            .get_bucket_public_access_block(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bpa, bpa_again);
+        assert!(bpa.block_public_acls);
+        assert_eq!(counting.get_config.load(Ordering::Relaxed), 2);
+
+        // Replacing the policy through the decorator invalidates the typed projection too.
+        let second_policy = r#"{"Version":"2012-10-17","Statement":[{"Sid":"two","Effect":"Allow","Principal":{"AWS":"bob"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::typed-config/*"}]}"#;
+        cache
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc(second_policy.to_owned())),
+            })
+            .await
+            .expect("replace policy");
+        let refreshed = cache.get_bucket_policy(&name).await.unwrap().unwrap();
+        assert_eq!(
+            refreshed.statements[0].sid.as_deref(),
+            Some("two"),
+            "typed cache must be invalidated with the config aspect"
+        );
+        assert_eq!(counting.get_config.load(Ordering::Relaxed), 3);
     }
 }

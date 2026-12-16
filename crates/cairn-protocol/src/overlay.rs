@@ -712,7 +712,10 @@ mod tests {
             row
         };
         let (m1, r1) = publication(&bucket, &key, make_row('1'), &generation);
-        overlay.acknowledge(&bucket, &key, r1, m1, Vec::new()).await.unwrap();
+        overlay
+            .acknowledge(&bucket, &key, r1, m1, Vec::new())
+            .await
+            .unwrap();
         // Wait for the first fold to reach the hanging acknowledgement, freeing the channel slot.
         for _ in 0..1000 {
             if meta.publish_object_ack_is_hanging() {

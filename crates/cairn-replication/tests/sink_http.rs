@@ -313,7 +313,7 @@ async fn put_object_issues_well_formed_signed_request() {
         multipart_parts: None,
     };
 
-    sink.put_object(&src(), object).await.unwrap();
+    sink.put_object(&src(), "rule", object).await.unwrap();
 
     let reqs = captured.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
@@ -425,7 +425,7 @@ async fn composite_checksum_is_not_replicated_but_full_object_is() {
         multipart_parts: None,
     };
 
-    sink.put_object(&src(), object).await.unwrap();
+    sink.put_object(&src(), "rule", object).await.unwrap();
 
     let reqs = captured.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
@@ -490,7 +490,7 @@ async fn put_object_emits_acl_header_only_when_present() {
         source: test_source(b"abc"),
         multipart_parts: None,
     };
-    sink.put_object(&src(), object).await.unwrap();
+    sink.put_object(&src(), "rule", object).await.unwrap();
     let reqs = captured.lock().unwrap().clone();
     let hdr = reqs[0]
         .header("x-amz-meta-cairn-replica-acl")
@@ -530,7 +530,7 @@ async fn put_object_emits_acl_header_only_when_present() {
         source: test_source(b""),
         multipart_parts: None,
     };
-    sink2.put_object(&src(), object2).await.unwrap();
+    sink2.put_object(&src(), "rule", object2).await.unwrap();
     let reqs2 = captured2.lock().unwrap().clone();
     assert_eq!(
         reqs2[0].header("x-amz-meta-cairn-replica-acl"),
@@ -570,8 +570,8 @@ async fn put_object_recomputes_signature_when_a_header_changes() {
         multipart_parts: None,
     };
 
-    sink.put_object(&src(), make("a")).await.unwrap();
-    sink.put_object(&src(), make("b")).await.unwrap();
+    sink.put_object(&src(), "rule", make("a")).await.unwrap();
+    sink.put_object(&src(), "rule", make("b")).await.unwrap();
 
     let reqs = captured.lock().unwrap().clone();
     let sig = |r: &Captured| {
@@ -593,6 +593,7 @@ async fn delete_marker_issues_signed_delete() {
 
     sink.delete_marker(
         &src(),
+        "rule",
         &ObjectKey::parse("logs/app.log").unwrap(),
         &VersionId::from_string("v9".to_owned()),
     )
@@ -635,7 +636,7 @@ async fn server_5xx_is_unavailable() {
         source: test_source(b"x"),
         multipart_parts: None,
     };
-    let err = sink.put_object(&src(), object).await.unwrap_err();
+    let err = sink.put_object(&src(), "rule", object).await.unwrap_err();
     assert!(
         matches!(err, cairn_types::error::ReplicationError::Unavailable(_)),
         "503 means the destination is unavailable (retry without burning the budget), got {err:?}"
@@ -651,6 +652,7 @@ async fn server_4xx_is_terminal() {
     let err = sink
         .delete_marker(
             &src(),
+            "rule",
             &ObjectKey::parse("k").unwrap(),
             &VersionId::from_string("v1".to_owned()),
         )
@@ -673,7 +675,7 @@ async fn response_head_timeout_releases_the_shared_buffer_permit() {
     let healthy = sink_for_with_runtime(&healthy_authority, 1_700_000_000, runtime);
 
     let err = stalled
-        .put_object(&src(), object_with_body("stalled-head", b"12345"))
+        .put_object(&src(), "rule", object_with_body("stalled-head", b"12345"))
         .await
         .expect_err("a destination that withholds its response head must time out");
     assert!(
@@ -685,7 +687,11 @@ async fn response_head_timeout_releases_the_shared_buffer_permit() {
     // this second sink (which shares the same runtime) blocked before it can read its body.
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        healthy.put_object(&src(), object_with_body("after-head-timeout", b"abcde")),
+        healthy.put_object(
+            &src(),
+            "rule",
+            object_with_body("after-head-timeout", b"abcde"),
+        ),
     )
     .await
     .expect("the released permit admits the next sink")
@@ -704,7 +710,7 @@ async fn trickling_response_body_hits_one_deadline_and_releases_the_permit() {
     let healthy = sink_for_with_runtime(&healthy_authority, 1_700_000_000, runtime);
 
     let err = stalled
-        .put_object(&src(), object_with_body("trickled-body", b"12345"))
+        .put_object(&src(), "rule", object_with_body("trickled-body", b"12345"))
         .await
         .expect_err("body progress must not reset the wall-clock deadline");
     assert!(
@@ -714,7 +720,11 @@ async fn trickling_response_body_hits_one_deadline_and_releases_the_permit() {
 
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        healthy.put_object(&src(), object_with_body("after-body-timeout", b"abcde")),
+        healthy.put_object(
+            &src(),
+            "rule",
+            object_with_body("after-body-timeout", b"abcde"),
+        ),
     )
     .await
     .expect("the timed-out body releases its permit")
@@ -730,6 +740,7 @@ async fn giant_chunked_error_body_is_truncated_to_the_diagnostic_cap() {
     let err = sink
         .delete_marker(
             &src(),
+            "rule",
             &ObjectKey::parse("k").unwrap(),
             &VersionId::from_string("v1".to_owned()),
         )
@@ -808,16 +819,17 @@ async fn put_object_routes_to_per_source_destination_bucket() {
     };
 
     // Mapped source routes to its destination bucket.
-    sink.put_object(&BucketName::parse("alpha-src").unwrap(), make("k1"))
+    sink.put_object(&BucketName::parse("alpha-src").unwrap(), "rule", make("k1"))
         .await
         .unwrap();
     // Unmapped source falls back to the default destination bucket.
-    sink.put_object(&BucketName::parse("beta-src").unwrap(), make("k2"))
+    sink.put_object(&BucketName::parse("beta-src").unwrap(), "rule", make("k2"))
         .await
         .unwrap();
     // A delete marker from a mapped source also routes per source.
     sink.delete_marker(
         &BucketName::parse("alpha-src").unwrap(),
+        "rule",
         &ObjectKey::parse("k3").unwrap(),
         &VersionId::from_string("v2".to_owned()),
     )
@@ -901,7 +913,7 @@ async fn https_endpoint_negotiates_tls_not_plaintext() {
         multipart_parts: None,
     };
     // The handshake fails (server presents no certificate), so the call errors as unavailable.
-    let err = sink.put_object(&src(), object).await.unwrap_err();
+    let err = sink.put_object(&src(), "rule", object).await.unwrap_err();
     assert!(
         matches!(err, cairn_types::error::ReplicationError::Unavailable(_)),
         "a failed TLS handshake is a transport error (target unavailable), got {err:?}"
@@ -949,7 +961,7 @@ async fn put_object_replicates_system_headers_and_checksums() {
         source: test_source(b"hello"),
         multipart_parts: None,
     };
-    sink.put_object(&src(), object).await.unwrap();
+    sink.put_object(&src(), "rule", object).await.unwrap();
     let reqs = captured.lock().unwrap().clone();
     let req = &reqs[0];
     assert_eq!(req.header("content-encoding"), Some("gzip"));
@@ -1001,7 +1013,7 @@ async fn client_encrypted_object_is_refused_over_http_and_never_dials() {
     let sink = sink_for(&authority, 1_440_938_160);
 
     let err = sink
-        .put_object(&src(), encrypted_object(true))
+        .put_object(&src(), "rule", encrypted_object(true))
         .await
         .expect_err("a client-encrypted object must not be shipped in the clear");
 
@@ -1037,7 +1049,7 @@ async fn a_non_client_encrypted_object_still_ships_over_http() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let authority = spawn_server(captured.clone(), Reply { status: 200 }).await;
     let sink = sink_for(&authority, 1_440_938_160);
-    sink.put_object(&src(), encrypted_object(false))
+    sink.put_object(&src(), "rule", encrypted_object(false))
         .await
         .expect("an unflagged object ships over http exactly as before");
     assert_eq!(captured.lock().unwrap().len(), 1);
@@ -1068,7 +1080,7 @@ async fn the_opt_in_allows_a_client_encrypted_object_over_http() {
     )
     .unwrap();
     cfg_sink
-        .put_object(&src(), encrypted_object(true))
+        .put_object(&src(), "rule", encrypted_object(true))
         .await
         .expect("the operator opted in");
     assert_eq!(captured.lock().unwrap().len(), 1);

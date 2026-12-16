@@ -34,6 +34,11 @@ pub use store::{
 };
 pub use writer::{CommitSample, WalCheckpointStats, Writer};
 
+/// Prepared-statement cache capacity for every metadata connection (writer and WAL readers).
+/// The default rusqlite capacity is 16; the hot apply/read statement set is larger, so leaving
+/// the reader pool at 16 evicts hot reads under cache pressure and recompiles them.
+const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 64;
+
 /// Highest on-disk schema version understood by this build.
 ///
 /// Restore uses this ceiling to reject a snapshot produced by a newer Cairn binary before it
@@ -149,7 +154,7 @@ pub fn open(db_path: &Path, opts: &OpenOptions) -> Result<SqliteMetadataStore, M
     // statements (insert/demote/quota/enqueue) on every mutation, so cache every prepared
     // statement instead of recompiling per call. The capacity covers the distinct hot SQL in
     // `apply.rs` with headroom so the LRU never evicts a hot statement mid-batch (ARCH 30.3).
-    write_conn.set_prepared_statement_cache_capacity(64);
+    write_conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     // A v44 table rebuild can run for minutes on a large store. Log the starting size and the
     // filesystem headroom before entering it, then the elapsed time and WAL peak after it returns:
     // an operator watching startup can tell a slow migration from a stalled one, and a free-space
@@ -194,6 +199,7 @@ pub fn open(db_path: &Path, opts: &OpenOptions) -> Result<SqliteMetadataStore, M
     let opts_for_init = opts.clone();
     let manager = SqliteConnectionManager::file(db_path).with_init(move |c| {
         c.execute_batch("PRAGMA query_only=ON;")?;
+        c.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
         apply_common_pragmas(c, &opts_for_init)?;
         Ok(())
     });
@@ -265,7 +271,10 @@ pub fn open_in_memory() -> Result<SqliteMetadataStore, MetaError> {
 
     let manager = SqliteConnectionManager::file(&name)
         .with_flags(flags)
-        .with_init(|c| c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"));
+        .with_init(|c| {
+            c.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+            c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+        });
     let pool = Pool::builder()
         .max_size(4)
         .test_on_check_out(false)
@@ -801,5 +810,29 @@ mod tests {
             "at most the read-pool size may occupy blocking threads: {}",
             max_active.load(Ordering::SeqCst)
         );
+    }
+
+    /// Audit PERF-04: reader-pool connections carry the raised prepared-statement cache, so a
+    /// working set larger than rusqlite's default 16 stays resident and is reused (Run count
+    /// increments, RePrepare stays zero) instead of being evicted and recompiled.
+    #[test]
+    fn reader_pool_connections_keep_more_than_16_prepared_statements_cached() {
+        use rusqlite::StatementStatus;
+        let store = super::open_in_memory().unwrap();
+        let conn = store.pool.get().unwrap();
+        for i in 0..32 {
+            let mut stmt = conn.prepare_cached(&format!("SELECT {i}")).unwrap();
+            let value: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
+            assert_eq!(value, i);
+        }
+        let mut first = conn.prepare_cached("SELECT 0").unwrap();
+        let value: i64 = first.query_row([], |row| row.get(0)).unwrap();
+        assert_eq!(value, 0);
+        assert_eq!(
+            first.get_status(StatementStatus::Run),
+            2,
+            "the first cached statement must still be resident after 32 more prepares"
+        );
+        assert_eq!(first.get_status(StatementStatus::RePrepare), 0);
     }
 }

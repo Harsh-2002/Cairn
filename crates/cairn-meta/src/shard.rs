@@ -668,6 +668,7 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::CreateObjectLockBucket(_)
             | Mutation::SetBucketConfig { .. }
             | Mutation::SetBucketConfigCas { .. }
+            | Mutation::CompareAndSetBucketConfig { .. }
             | Mutation::UpdateObjectLockConfiguration { .. }
             | Mutation::SetVersioning { .. }
             | Mutation::SetOwnership { .. }
@@ -1501,9 +1502,9 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         Mutation::CreateBucket(b) => b.name.as_str(),
         Mutation::CreateObjectLockBucket(b) => b.name.as_str(),
         Mutation::DeleteBucket(name) => name.as_str(),
-        Mutation::SetBucketConfig { bucket, .. } | Mutation::SetBucketConfigCas { bucket, .. } => {
-            bucket.as_str()
-        }
+        Mutation::SetBucketConfig { bucket, .. }
+        | Mutation::SetBucketConfigCas { bucket, .. }
+        | Mutation::CompareAndSetBucketConfig { bucket, .. } => bucket.as_str(),
         Mutation::UpdateObjectLockConfiguration { bucket, .. } => bucket.as_str(),
         Mutation::SetVersioning { bucket, .. } => bucket.as_str(),
         Mutation::SetOwnership { bucket, .. } => bucket.as_str(),

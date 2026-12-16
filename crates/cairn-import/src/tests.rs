@@ -581,3 +581,56 @@ async fn import_strips_reserved_replica_control_metadata_case_insensitively() {
     let copied = &metadata[&("dst".to_owned(), "forged".to_owned())];
     assert_eq!(copied, &vec![("normal".to_owned(), "kept".to_owned())]);
 }
+
+/// A source listing that never returns must still yield promptly when the operator cancels: the
+/// engine races the listing future against a live cancellation poll instead of awaiting it forever.
+struct HangingListSource;
+
+#[async_trait]
+impl SourceReader for HangingListSource {
+    async fn list_buckets(&self) -> Result<Vec<String>, ImportError> {
+        Ok(vec!["src".to_owned()])
+    }
+    async fn list_objects(
+        &self,
+        _bucket: &str,
+        _cursor: Option<&str>,
+        _max_keys: u32,
+    ) -> Result<ObjectPage, ImportError> {
+        std::future::pending().await
+    }
+    async fn get_object(&self, _bucket: &str, _key: &str) -> Result<SourceObject, ImportError> {
+        unreachable!("no objects should be fetched")
+    }
+}
+
+struct CancellingProgress;
+
+#[async_trait]
+impl ProgressSink for CancellingProgress {
+    async fn report(&self, _buckets: &[ImportBucketProgress]) -> bool {
+        true
+    }
+    async fn cancellation_requested(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn cancellation_abandons_a_hanging_listing_promptly() {
+    let dest = RecordingDest::default();
+    let report = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine().run(
+            &HangingListSource,
+            &dest,
+            &[plan("src", "dst")],
+            &CancellingProgress,
+        ),
+    )
+    .await
+    .expect("cancellation select must not wait for the hung listing");
+    assert!(report.cancelled);
+    assert_eq!(report.objects_copied, 0);
+    assert!(dest.objects.lock().unwrap().is_empty());
+}

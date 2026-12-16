@@ -70,6 +70,11 @@ impl LocalRingProvider {
 
 impl KeyProvider for LocalRingProvider {
     fn validate_key_id(&self, key_id: &str) -> Result<(), Error> {
+        if !cairn_types::header::is_valid_header_value(key_id) {
+            return Err(Error::InvalidArgument(
+                "KMS key id contains invalid header characters".to_owned(),
+            ));
+        }
         match &self.allowed_key_ids {
             // Unset allow-list: accept any id (the key id is a label, not a gate).
             None => Ok(()),

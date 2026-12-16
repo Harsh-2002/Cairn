@@ -43,6 +43,7 @@ baseline, commit-time timestamps, tags and resolved Object Lock intent (explicit
 bucket default recorded at commit); it never carries key material.
 Compressed and encrypted objects keep a `<uuid>.meta` sidecar beside the data file, because the CRNB
 container trailer must stay last; the sidecar is written, fsynced and renamed with the data file and
+
 covered by the same coalesced destination-directory barrier, then finalized from the commit row after
 hash validation as described above. Multipart parts keep neither. A completed multipart object writes
 the same `<uuid>.meta` sidecar for every encoding, so startup rebuild can restore its row, its BLAKE3
@@ -61,11 +62,17 @@ bucket directories, reads each trailer or sidecar, rejects symlinks/non-regular 
 whose bucket/path basename, exact data length or trailer span disagree, conservatively rejects records
 from a previous bucket incarnation (different owner or record timestamp predating the current
 bucket), and inserts missing index rows before readiness; it never invents or deletes rows (Section
-8.5). Rebuild always resolves and validates Object Lock state and replacement protection even for the
+8.5). A missing historical version is restored with `is_latest` false whenever a newer version is
+current, so it cannot demote that version. Rebuild always resolves and validates Object Lock state and replacement protection even for the
 quota-exempt rebuild publication, restoring the record's resolved lock state. When the index already
 holds a row for the same version, the rebuild keeps the newer generation — commit time first, then
 the UUIDv7 row id — and republishes it, so a lost index tail can never revert an acknowledged
 overwrite to the previous object.
+The durable record carries the same resolved TTL deadline (including relative writes and copied TTLs)
+that the live row receives. A corrupt or mismatched sidecar/trailer is reported and skipped during
+rebuild, and startup reconciliation runs at margin zero before serving, so unreferenced bytes
+associated with an unreadable sidecar can be reclaimed unless an operator intervenes; this
+fail-closed versus quarantine behaviour remains a documented policy decision (STO-20/NV-01).
 
 On a reflink-capable filesystem, a completed multipart object whose every part is known-plaintext
 and whose completion applies no compression or encryption may share the part files' extents instead
