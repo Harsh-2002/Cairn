@@ -10437,6 +10437,126 @@ async fn sse_kms_tampered_descriptor_fails_closed() {
 /// GetBucketEncryption returns it → a header-less PUT into that bucket is encrypted + advertised as
 /// `aws:kms` with the default key id → DeleteBucketEncryption → GetBucketEncryption is 404 and the
 /// bucket SURVIVES (the routing fall-through guard keeps `DELETE ?encryption` off the bucket-delete).
+/// SEC-01: overlapping bucket subresources authorize the action the dispatcher actually executes.
+/// A principal holding only a sibling bucket-config grant must not read, replace or clear default
+/// encryption by appending `?encryption` to `?acl` or `?policy`.
+#[tokio::test]
+async fn overlapping_bucket_selectors_cannot_bypass_encryption_authorization() {
+    let h = harness_with_authz(Arc::new(cairn_authz::PolicyEngine)).await;
+    let create = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("sec-enc"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(create.0, StatusCode::OK);
+
+    let acl_only = member_with_policy(
+        "acl-only",
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:PutBucketAcl","s3:GetBucketAcl"],"Resource":"arn:aws:s3:::sec-enc"}
+        ]}"#,
+    );
+    let encryption_xml =
+        cairn_xml::server_side_encryption_configuration("AES256", None, false).into_bytes();
+
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::PUT,
+                Some("sec-enc"),
+                None,
+                &[("acl", ""), ("encryption", "")],
+                &[],
+                encryption_xml.clone(),
+                acl_only.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::GET,
+                Some("sec-enc"),
+                None,
+                &[("acl", ""), ("encryption", "")],
+                &[],
+                vec![],
+                acl_only,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Establish a real default as admin, then prove a policy-only member cannot clear it via
+    // DELETE ?policy&encryption.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("sec-enc"),
+                None,
+                &[("encryption", "")],
+                &[],
+                encryption_xml,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let policy_only = member_with_policy(
+        "policy-only",
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:PutBucketPolicy","s3:DeleteBucketPolicy"],"Resource":"arn:aws:s3:::sec-enc"}
+        ]}"#,
+    );
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::DELETE,
+                Some("sec-enc"),
+                None,
+                &[("policy", ""), ("encryption", "")],
+                &[],
+                vec![],
+                policy_only,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("sec-enc"),
+                None,
+                &[("encryption", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("<SSEAlgorithm>AES256</SSEAlgorithm>"));
+}
+
 #[tokio::test]
 async fn bucket_encryption_subresource_round_trip_and_bucket_survives_delete() {
     let h = harness().await;

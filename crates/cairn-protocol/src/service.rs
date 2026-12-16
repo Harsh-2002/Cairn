@@ -386,8 +386,11 @@ impl S3Service {
     }
 
     async fn bucket_op(&self, req: S3Request, body: cairn_types::BodyStream) -> Result<S3Response> {
-        // Authorize centrally: map the operation to an action, then evaluate the engine.
-        let action = bucket_action(&req)?;
+        // Authorize centrally: both the action and the dispatched handler come from the same
+        // ordered selector table, so overlapping query selectors cannot authorize one operation and
+        // execute another (SEC-01).
+        let operation = bucket_operation(&req)?;
+        let action = bucket_operation_action(&req, &operation)?;
         if action == Action::CreateBucket {
             self.authorize_service_action(
                 &req,
@@ -405,59 +408,52 @@ impl S3Service {
             )
             .await?;
         }
-        match req.method {
-            // Subresources first (they share the bucket path with the plain operations).
-            Method::GET if req.has_query("location") => self.get_bucket_location(&req).await,
-            Method::GET if req.has_query("uploads") => self.list_multipart_uploads(&req).await,
-            Method::GET if req.has_query("versions") => self.list_object_versions(&req).await,
-            Method::GET if req.has_query("versioning") => self.get_bucket_versioning(&req).await,
-            Method::PUT if req.has_query("versioning") => {
-                self.put_bucket_versioning(req, body).await
-            }
-            Method::GET if req.has_query("tagging") => {
+        match operation {
+            BucketOperation::GetLocation => self.get_bucket_location(&req).await,
+            BucketOperation::ListMultipartUploads => self.list_multipart_uploads(&req).await,
+            BucketOperation::ListObjectVersions => self.list_object_versions(&req).await,
+            BucketOperation::GetBucketVersioning => self.get_bucket_versioning(&req).await,
+            BucketOperation::PutBucketVersioning => self.put_bucket_versioning(req, body).await,
+            BucketOperation::GetBucketTagging => {
                 self.get_bucket_doc(&req, ConfigAspect::Tagging, "NoSuchTagSet")
                     .await
             }
-            Method::PUT if req.has_query("tagging") => {
+            BucketOperation::PutBucketTagging => {
                 self.put_bucket_config(req, body, ConfigAspect::Tagging)
                     .await
             }
-            Method::DELETE if req.has_query("tagging") => {
+            BucketOperation::DeleteBucketTagging => {
                 self.clear_bucket_config(&req, ConfigAspect::Tagging).await
             }
-            Method::GET if req.has_query("cors") => {
+            BucketOperation::GetBucketCors => {
                 self.get_bucket_doc(&req, ConfigAspect::Cors, "NoSuchCORSConfiguration")
                     .await
             }
-            Method::PUT if req.has_query("cors") => {
+            BucketOperation::PutBucketCors => {
                 self.put_bucket_config(req, body, ConfigAspect::Cors).await
             }
-            Method::DELETE if req.has_query("cors") => {
+            BucketOperation::DeleteBucketCors => {
                 self.clear_bucket_config(&req, ConfigAspect::Cors).await
             }
             // `?encryption` (ARCH 27): the default server-side-encryption configuration. Handled
             // arms live ABOVE the `unhandled_bucket_subresource` guard (which still lists
             // "encryption"), exactly like `cors`, so a bare `DELETE /b?encryption` clears the config
             // rather than falling through to a bucket delete.
-            Method::GET if req.has_query("encryption") => self.get_bucket_encryption(&req).await,
-            Method::PUT if req.has_query("encryption") => {
-                self.put_bucket_encryption(req, body).await
-            }
-            Method::DELETE if req.has_query("encryption") => {
-                self.clear_bucket_encryption(&req).await
-            }
-            Method::GET if req.has_query("policy") => {
+            BucketOperation::GetBucketEncryption => self.get_bucket_encryption(&req).await,
+            BucketOperation::PutBucketEncryption => self.put_bucket_encryption(req, body).await,
+            BucketOperation::DeleteBucketEncryption => self.clear_bucket_encryption(&req).await,
+            BucketOperation::GetBucketPolicy => {
                 self.get_bucket_doc(&req, ConfigAspect::Policy, "NoSuchBucketPolicy")
                     .await
             }
-            Method::PUT if req.has_query("policy") => {
+            BucketOperation::PutBucketPolicy => {
                 self.put_bucket_config(req, body, ConfigAspect::Policy)
                     .await
             }
-            Method::DELETE if req.has_query("policy") => {
+            BucketOperation::DeleteBucketPolicy => {
                 self.clear_bucket_config(&req, ConfigAspect::Policy).await
             }
-            Method::GET if req.has_query("lifecycle") => {
+            BucketOperation::GetLifecycle => {
                 self.get_bucket_doc(
                     &req,
                     ConfigAspect::Lifecycle,
@@ -465,15 +461,15 @@ impl S3Service {
                 )
                 .await
             }
-            Method::PUT if req.has_query("lifecycle") => {
+            BucketOperation::PutLifecycle => {
                 self.put_bucket_config(req, body, ConfigAspect::Lifecycle)
                     .await
             }
-            Method::DELETE if req.has_query("lifecycle") => {
+            BucketOperation::DeleteLifecycle => {
                 self.clear_bucket_config(&req, ConfigAspect::Lifecycle)
                     .await
             }
-            Method::GET if req.has_query("replication") => {
+            BucketOperation::GetReplication => {
                 self.get_bucket_doc(
                     &req,
                     ConfigAspect::Replication,
@@ -481,51 +477,40 @@ impl S3Service {
                 )
                 .await
             }
-            Method::PUT if req.has_query("replication") => {
+            BucketOperation::PutReplication => {
                 self.put_bucket_config(req, body, ConfigAspect::Replication)
                     .await
             }
-            Method::DELETE if req.has_query("replication") => {
+            BucketOperation::DeleteReplication => {
                 self.clear_bucket_config(&req, ConfigAspect::Replication)
                     .await
             }
-            Method::GET if req.has_query("acl") => self.get_bucket_acl(&req).await,
-            Method::PUT if req.has_query("acl") => self.put_bucket_acl(req, body).await,
-            Method::GET if req.has_query("publicAccessBlock") => {
-                self.get_public_access_block(&req).await
-            }
-            Method::PUT if req.has_query("publicAccessBlock") => {
-                self.put_public_access_block(req, body).await
-            }
-            Method::DELETE if req.has_query("publicAccessBlock") => {
+            BucketOperation::GetBucketAcl => self.get_bucket_acl(&req).await,
+            BucketOperation::PutBucketAcl => self.put_bucket_acl(req, body).await,
+            BucketOperation::GetPublicAccessBlock => self.get_public_access_block(&req).await,
+            BucketOperation::PutPublicAccessBlock => self.put_public_access_block(req, body).await,
+            BucketOperation::DeletePublicAccessBlock => {
                 self.clear_bucket_config(&req, ConfigAspect::PublicAccessBlock)
                     .await
             }
-            Method::GET if req.has_query("ownershipControls") => {
-                self.get_ownership_controls(&req).await
-            }
-            Method::PUT if req.has_query("ownershipControls") => {
-                self.put_ownership_controls(req, body).await
-            }
-            Method::GET if req.has_query("object-lock") => self.get_bucket_object_lock(&req).await,
-            Method::PUT if req.has_query("object-lock") => {
-                self.put_bucket_object_lock(req, body).await
-            }
-            Method::POST if req.has_query("delete") => self.delete_objects(&req, body).await,
+            BucketOperation::GetOwnershipControls => self.get_ownership_controls(&req).await,
+            BucketOperation::PutOwnershipControls => self.put_ownership_controls(req, body).await,
+            BucketOperation::GetBucketObjectLock => self.get_bucket_object_lock(&req).await,
+            BucketOperation::PutBucketObjectLock => self.put_bucket_object_lock(req, body).await,
+            BucketOperation::DeleteObjects => self.delete_objects(&req, body).await,
             // HEAD is exempt from the guard below: it mutates nothing, and S3 answers HeadBucket
             // regardless of any `?subresource` selector on the request. 501-ing it would be a
             // gratuitous deviation — the guard exists to stop a *bare verb* from acting, and a
             // HEAD has no action to suppress.
-            Method::HEAD => self.head_bucket(&req).await,
+            BucketOperation::HeadBucket => self.head_bucket(&req).await,
             // An UNRECOGNIZED bucket subresource — including a recognized keyword on a method we do
             // not serve — must not fall through to the bare verb (`DELETE /b?ownershipControls`
             // must not delete the bucket). ARCH 13: answer NotImplemented. Add new `?subresource`
             // arms ABOVE this.
-            _ if unhandled_bucket_subresource(&req) => Err(Error::NotImplemented),
-            Method::PUT => self.create_bucket(&req).await,
-            Method::DELETE => self.delete_bucket(&req).await,
-            Method::GET => self.list_objects(&req).await,
-            _ => Err(Error::NotImplemented),
+            BucketOperation::Unhandled => Err(Error::NotImplemented),
+            BucketOperation::CreateBucket => self.create_bucket(&req).await,
+            BucketOperation::DeleteBucket => self.delete_bucket(&req).await,
+            BucketOperation::ListObjects => self.list_objects(&req).await,
         }
     }
 
@@ -6049,49 +6034,155 @@ fn parse_ownership(doc: &[u8]) -> Option<OwnershipMode> {
     }
 }
 
-/// Map a bucket-level request to the S3 action it requires.
-fn bucket_action(req: &S3Request) -> Result<Action> {
-    use Action::*;
+/// The ordered bucket-level operation selected by method and query selectors. Both authorization
+/// and dispatch use this single classification so overlapping selectors can never authorize one
+/// operation while executing another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketOperation {
+    CreateBucket,
+    DeleteBucket,
+    GetLocation,
+    ListObjects,
+    HeadBucket,
+    ListMultipartUploads,
+    ListObjectVersions,
+    GetBucketVersioning,
+    PutBucketVersioning,
+    GetBucketTagging,
+    PutBucketTagging,
+    DeleteBucketTagging,
+    GetBucketCors,
+    PutBucketCors,
+    DeleteBucketCors,
+    GetBucketEncryption,
+    PutBucketEncryption,
+    DeleteBucketEncryption,
+    GetBucketPolicy,
+    PutBucketPolicy,
+    DeleteBucketPolicy,
+    GetLifecycle,
+    PutLifecycle,
+    DeleteLifecycle,
+    GetReplication,
+    PutReplication,
+    DeleteReplication,
+    GetBucketAcl,
+    PutBucketAcl,
+    GetPublicAccessBlock,
+    PutPublicAccessBlock,
+    DeletePublicAccessBlock,
+    GetOwnershipControls,
+    PutOwnershipControls,
+    GetBucketObjectLock,
+    PutBucketObjectLock,
+    DeleteObjects,
+    Unhandled,
+}
+
+/// Select the exact bucket operation for a request. The arm order is security-relevant: the first
+/// matching selector wins, and that same order feeds [`bucket_operation_action`].
+fn bucket_operation(req: &S3Request) -> Result<BucketOperation> {
+    use BucketOperation::*;
     let q = |s: &str| req.has_query(s);
     Ok(match req.method {
-        Method::PUT if q("versioning") => PutBucketVersioning,
-        Method::PUT if q("tagging") => PutBucketTagging,
-        Method::PUT if q("cors") => PutBucketCors,
-        Method::PUT if q("policy") => PutBucketPolicy,
-        Method::PUT if q("lifecycle") => PutLifecycleConfiguration,
-        Method::PUT if q("replication") => PutReplicationConfiguration,
-        Method::PUT if q("acl") => PutBucketAcl,
-        Method::PUT if q("publicAccessBlock") => PutBucketPublicAccessBlock,
-        Method::PUT if q("ownershipControls") => PutBucketOwnershipControls,
-        Method::PUT if q("object-lock") => PutBucketObjectLockConfiguration,
-        Method::PUT if q("encryption") => PutBucketEncryption,
-        Method::PUT => CreateBucket,
-        Method::DELETE if q("tagging") => PutBucketTagging,
-        Method::DELETE if q("cors") => PutBucketCors,
-        Method::DELETE if q("policy") => PutBucketPolicy,
-        Method::DELETE if q("lifecycle") => PutLifecycleConfiguration,
-        Method::DELETE if q("replication") => PutReplicationConfiguration,
-        Method::DELETE if q("publicAccessBlock") => PutBucketPublicAccessBlock,
-        Method::DELETE if q("encryption") => PutBucketEncryption,
-        Method::DELETE => DeleteBucket,
-        Method::HEAD => ListBucket,
-        Method::GET if q("location") => GetBucketLocation,
-        Method::GET if q("uploads") => ListBucketMultipartUploads,
-        Method::GET if q("versions") => ListBucketVersions,
+        Method::GET if q("location") => GetLocation,
+        Method::GET if q("uploads") => ListMultipartUploads,
+        Method::GET if q("versions") => ListObjectVersions,
         Method::GET if q("versioning") => GetBucketVersioning,
         Method::GET if q("tagging") => GetBucketTagging,
         Method::GET if q("cors") => GetBucketCors,
-        Method::GET if q("policy") => GetBucketPolicy,
-        Method::GET if q("lifecycle") => GetLifecycleConfiguration,
-        Method::GET if q("replication") => GetReplicationConfiguration,
-        Method::GET if q("acl") => GetBucketAcl,
-        Method::GET if q("publicAccessBlock") => GetBucketPublicAccessBlock,
-        Method::GET if q("ownershipControls") => GetBucketOwnershipControls,
-        Method::GET if q("object-lock") => GetBucketObjectLockConfiguration,
         Method::GET if q("encryption") => GetBucketEncryption,
-        Method::POST if q("delete") => DeleteObject,
-        Method::GET => ListBucket,
+        Method::GET if q("policy") => GetBucketPolicy,
+        Method::GET if q("lifecycle") => GetLifecycle,
+        Method::GET if q("replication") => GetReplication,
+        Method::GET if q("acl") => GetBucketAcl,
+        Method::GET if q("publicAccessBlock") => GetPublicAccessBlock,
+        Method::GET if q("ownershipControls") => GetOwnershipControls,
+        Method::GET if q("object-lock") => GetBucketObjectLock,
+        Method::PUT if q("versioning") => PutBucketVersioning,
+        Method::PUT if q("tagging") => PutBucketTagging,
+        Method::PUT if q("cors") => PutBucketCors,
+        Method::PUT if q("encryption") => PutBucketEncryption,
+        Method::PUT if q("policy") => PutBucketPolicy,
+        Method::PUT if q("lifecycle") => PutLifecycle,
+        Method::PUT if q("replication") => PutReplication,
+        Method::PUT if q("acl") => PutBucketAcl,
+        Method::PUT if q("publicAccessBlock") => PutPublicAccessBlock,
+        Method::PUT if q("ownershipControls") => PutOwnershipControls,
+        Method::PUT if q("object-lock") => PutBucketObjectLock,
+        Method::DELETE if q("tagging") => DeleteBucketTagging,
+        Method::DELETE if q("cors") => DeleteBucketCors,
+        Method::DELETE if q("encryption") => DeleteBucketEncryption,
+        Method::DELETE if q("policy") => DeleteBucketPolicy,
+        Method::DELETE if q("lifecycle") => DeleteLifecycle,
+        Method::DELETE if q("replication") => DeleteReplication,
+        Method::DELETE if q("publicAccessBlock") => DeletePublicAccessBlock,
+        Method::POST if q("delete") => DeleteObjects,
+        Method::HEAD => HeadBucket,
+        // An UNRECOGNIZED bucket subresource — including a recognized keyword on a method we do
+        // not serve — must not fall through to the bare verb (`DELETE /b?ownershipControls` must
+        // not delete the bucket). ARCH 13: answer NotImplemented.
+        _ if unhandled_bucket_subresource(req) => Unhandled,
+        Method::PUT => CreateBucket,
+        Method::DELETE => DeleteBucket,
+        Method::GET => ListObjects,
         _ => return Err(Error::NotImplemented),
+    })
+}
+
+/// Map the selected bucket operation to its S3 action. An unhandled recognized subresource still
+/// authorizes as the bare verb it would otherwise dispatch to, preserving the historical 403/501
+/// ordering; it never dispatches a bare verb.
+fn bucket_operation_action(req: &S3Request, operation: &BucketOperation) -> Result<Action> {
+    use Action::*;
+    Ok(match operation {
+        BucketOperation::CreateBucket => CreateBucket,
+        BucketOperation::DeleteBucket => DeleteBucket,
+        BucketOperation::GetLocation => GetBucketLocation,
+        BucketOperation::ListObjects => ListBucket,
+        BucketOperation::HeadBucket => ListBucket,
+        BucketOperation::ListMultipartUploads => ListBucketMultipartUploads,
+        BucketOperation::ListObjectVersions => ListBucketVersions,
+        BucketOperation::GetBucketVersioning => GetBucketVersioning,
+        BucketOperation::PutBucketVersioning => PutBucketVersioning,
+        BucketOperation::GetBucketTagging => GetBucketTagging,
+        BucketOperation::PutBucketTagging | BucketOperation::DeleteBucketTagging => {
+            PutBucketTagging
+        }
+        BucketOperation::GetBucketCors => GetBucketCors,
+        BucketOperation::PutBucketCors | BucketOperation::DeleteBucketCors => PutBucketCors,
+        BucketOperation::GetBucketEncryption => GetBucketEncryption,
+        BucketOperation::PutBucketEncryption | BucketOperation::DeleteBucketEncryption => {
+            PutBucketEncryption
+        }
+        BucketOperation::GetBucketPolicy => GetBucketPolicy,
+        BucketOperation::PutBucketPolicy | BucketOperation::DeleteBucketPolicy => PutBucketPolicy,
+        BucketOperation::GetLifecycle => GetLifecycleConfiguration,
+        BucketOperation::PutLifecycle | BucketOperation::DeleteLifecycle => {
+            PutLifecycleConfiguration
+        }
+        BucketOperation::GetReplication => GetReplicationConfiguration,
+        BucketOperation::PutReplication | BucketOperation::DeleteReplication => {
+            PutReplicationConfiguration
+        }
+        BucketOperation::GetBucketAcl => GetBucketAcl,
+        BucketOperation::PutBucketAcl => PutBucketAcl,
+        BucketOperation::GetPublicAccessBlock => GetBucketPublicAccessBlock,
+        BucketOperation::PutPublicAccessBlock | BucketOperation::DeletePublicAccessBlock => {
+            PutBucketPublicAccessBlock
+        }
+        BucketOperation::GetOwnershipControls => GetBucketOwnershipControls,
+        BucketOperation::PutOwnershipControls => PutBucketOwnershipControls,
+        BucketOperation::GetBucketObjectLock => GetBucketObjectLockConfiguration,
+        BucketOperation::PutBucketObjectLock => PutBucketObjectLockConfiguration,
+        BucketOperation::DeleteObjects => DeleteObject,
+        BucketOperation::Unhandled => match req.method {
+            Method::PUT => CreateBucket,
+            Method::DELETE => DeleteBucket,
+            Method::GET | Method::HEAD => ListBucket,
+            Method::POST => DeleteObject,
+            _ => return Err(Error::NotImplemented),
+        },
     })
 }
 
@@ -8151,5 +8242,165 @@ mod object_part_tests {
             object_part_from(Some("2"), false, &row).unwrap_err(),
             Error::InvalidPart
         ));
+    }
+}
+
+#[cfg(test)]
+mod bucket_operation_tests {
+    use super::{bucket_operation, bucket_operation_action};
+    use crate::request::S3Request;
+    use cairn_types::auth::ClientSource;
+    use cairn_types::authz::Action;
+    use cairn_types::id::BucketName;
+    use http::Method;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn request(method: Method, query: &[&str]) -> S3Request {
+        S3Request {
+            method,
+            bucket: Some(BucketName::parse("bucket").unwrap()),
+            key: None,
+            query: query
+                .iter()
+                .map(|name| ((*name).to_owned(), String::new()))
+                .collect(),
+            headers: Vec::new(),
+            principal: None,
+            source: ClientSource::Direct(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            secure: true,
+            request_id: "test".to_owned(),
+        }
+    }
+
+    fn action(method: Method, query: &[&str]) -> Action {
+        let req = request(method, query);
+        let operation = bucket_operation(&req).unwrap();
+        bucket_operation_action(&req, &operation).unwrap()
+    }
+
+    /// SEC-01: every overlapping selector combination classifies as the exact operation the
+    /// ordered dispatcher will execute. The encryption selector is dispatched ahead of sibling
+    /// bucket config selectors, so authorization must classify the same way.
+    #[test]
+    fn overlapping_bucket_selectors_authorize_the_dispatched_action() {
+        assert_eq!(
+            action(Method::PUT, &["acl", "encryption"]),
+            Action::PutBucketEncryption
+        );
+        assert_eq!(
+            action(Method::PUT, &["encryption", "acl"]),
+            Action::PutBucketEncryption
+        );
+        assert_eq!(
+            action(Method::GET, &["acl", "encryption"]),
+            Action::GetBucketEncryption
+        );
+        assert_eq!(
+            action(Method::DELETE, &["policy", "encryption"]),
+            Action::PutBucketEncryption
+        );
+        assert_eq!(
+            action(Method::PUT, &["acl", "tagging"]),
+            Action::PutBucketTagging
+        );
+        assert_eq!(
+            action(Method::GET, &["policy", "lifecycle", "replication"]),
+            Action::GetBucketPolicy
+        );
+        assert_eq!(
+            action(Method::DELETE, &["ownershipControls"]),
+            Action::DeleteBucket
+        );
+        assert_eq!(action(Method::GET, &["delete"]), Action::ListBucket);
+    }
+
+    /// All ordered selector pairs across the supported methods agree with the dispatch priority
+    /// table, and an unhandled recognized subresource never dispatches a bare verb.
+    #[test]
+    fn selector_matrix_has_one_ordered_classification() {
+        let selectors = [
+            "location",
+            "uploads",
+            "versions",
+            "versioning",
+            "tagging",
+            "cors",
+            "encryption",
+            "policy",
+            "lifecycle",
+            "replication",
+            "acl",
+            "publicAccessBlock",
+            "ownershipControls",
+            "object-lock",
+            "delete",
+        ];
+        let priority: &[(Method, &[&str])] = &[
+            (
+                Method::GET,
+                &[
+                    "location",
+                    "uploads",
+                    "versions",
+                    "versioning",
+                    "tagging",
+                    "cors",
+                    "encryption",
+                    "policy",
+                    "lifecycle",
+                    "replication",
+                    "acl",
+                    "publicAccessBlock",
+                    "ownershipControls",
+                    "object-lock",
+                ],
+            ),
+            (
+                Method::PUT,
+                &[
+                    "versioning",
+                    "tagging",
+                    "cors",
+                    "encryption",
+                    "policy",
+                    "lifecycle",
+                    "replication",
+                    "acl",
+                    "publicAccessBlock",
+                    "ownershipControls",
+                    "object-lock",
+                ],
+            ),
+            (
+                Method::DELETE,
+                &[
+                    "tagging",
+                    "cors",
+                    "encryption",
+                    "policy",
+                    "lifecycle",
+                    "replication",
+                    "publicAccessBlock",
+                ],
+            ),
+        ];
+        for (method, ordered) in priority {
+            let bare = action(method.clone(), &[]);
+            for first in selectors {
+                for second in selectors {
+                    let combined = request(method.clone(), &[first, second]);
+                    let op = bucket_operation(&combined).unwrap();
+                    let mapped = bucket_operation_action(&combined, &op).unwrap();
+                    let winner = ordered
+                        .iter()
+                        .find(|selector| **selector == first || **selector == second);
+                    let expected = match winner {
+                        Some(selector) => action(method.clone(), &[selector]),
+                        None => bare,
+                    };
+                    assert_eq!(mapped, expected, "{method} {first}&{second}");
+                }
+            }
+        }
     }
 }
