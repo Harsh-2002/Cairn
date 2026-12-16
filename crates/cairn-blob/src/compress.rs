@@ -34,6 +34,13 @@ pub use cairn_types::object::CompressionDescriptor;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+#[cfg(test)]
+static ZSTD_COMPRESSOR_CREATIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static ZSTD_DECOMPRESSOR_CREATIONS: AtomicUsize = AtomicUsize::new(0);
 
 const MAGIC: &[u8; 4] = b"CRNB";
 /// Format version for an unencrypted blob (byte-identical to the pre-SSE format).
@@ -260,6 +267,7 @@ pub(crate) fn read_memory_bound(
     })
 }
 
+#[cfg(test)]
 fn compress_block(algo: CompressionAlgorithm, logical: &[u8]) -> (Vec<u8>, bool) {
     let compressed = match algo {
         CompressionAlgorithm::Zstd => zstd::bulk::compress(logical, 3).ok(),
@@ -270,26 +278,6 @@ fn compress_block(algo: CompressionAlgorithm, logical: &[u8]) -> (Vec<u8>, bool)
         // Keep the compressed form only if it actually shrinks (per-block fallback).
         Some(c) if c.len() < logical.len() => (c, true),
         _ => (logical.to_vec(), false),
-    }
-}
-
-fn decompress_block(
-    algo: CompressionAlgorithm,
-    phys: &[u8],
-    logical_len: usize,
-    compressed: bool,
-) -> Result<Vec<u8>, BlobError> {
-    if !compressed {
-        return Ok(phys.to_vec());
-    }
-    match algo {
-        CompressionAlgorithm::Zstd => zstd::bulk::decompress(phys, logical_len)
-            .map_err(|e| BlobError::Corruption(format!("zstd: {e}"))),
-        CompressionAlgorithm::Lz4 => lz4_flex::decompress(phys, logical_len)
-            .map_err(|e| BlobError::Corruption(format!("lz4: {e}"))),
-        CompressionAlgorithm::None => {
-            Err(BlobError::Corruption("raw block flagged compressed".into()))
-        }
     }
 }
 
@@ -309,6 +297,8 @@ pub(crate) struct BlockEncoder {
     phys_len: u64,
     /// The raw 32-byte DEK when this is an SSE-S3 (encrypted) encoder; `None` stores plaintext.
     dek: Option<SecretKey32>,
+    /// Reused zstd compression context (PERF-13); `None` for non-zstd or context-init failure.
+    zstd: Option<zstd::bulk::Compressor<'static>>,
     /// The next block index to emit (drives the deterministic per-block nonce).
     block_index: u64,
     /// Set if a block encryption failed; surfaced from [`finish_parts`](BlockEncoder::finish_parts).
@@ -329,6 +319,13 @@ impl BlockEncoder {
     }
 
     fn with_dek(algo: CompressionAlgorithm, block_size: u32, dek: Option<SecretKey32>) -> Self {
+        let zstd = (algo == CompressionAlgorithm::Zstd)
+            .then(|| zstd::bulk::Compressor::new(3).ok())
+            .flatten();
+        #[cfg(test)]
+        if zstd.is_some() {
+            ZSTD_COMPRESSOR_CREATIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         Self {
             algo,
             block_size: block_size as usize,
@@ -344,6 +341,7 @@ impl BlockEncoder {
             logical_len: 0,
             phys_len: 0,
             dek,
+            zstd,
             block_index: 0,
             error: None,
         }
@@ -366,6 +364,15 @@ impl BlockEncoder {
         let mut remaining = data;
         let mut out = Vec::new();
         while !remaining.is_empty() {
+            // Full aligned input blocks encode directly from the caller's slice without first
+            // copying into the internal partial-block buffer (PERF-13; also the encrypted-only
+            // path).
+            if self.buf.is_empty() && remaining.len() >= self.block_size {
+                let (block, rest) = remaining.split_at(self.block_size);
+                self.emit_block(block, &mut out);
+                remaining = rest;
+                continue;
+            }
             let n = remaining.len().min(self.block_size - self.buf.len());
             self.buf.extend_from_slice(&remaining[..n]);
             remaining = &remaining[n..];
@@ -379,29 +386,57 @@ impl BlockEncoder {
         Ok(out)
     }
 
+    fn compress_with_context(&mut self, logical: &[u8]) -> Option<Vec<u8>> {
+        match self.algo {
+            CompressionAlgorithm::Zstd => match self.zstd.as_mut() {
+                Some(compressor) => compressor.compress(logical).ok(),
+                None => zstd::bulk::compress(logical, 3).ok(),
+            },
+            CompressionAlgorithm::Lz4 => Some(lz4_flex::compress(logical)),
+            CompressionAlgorithm::None => None,
+        }
+    }
+
+    fn push_index_entry(&mut self, phys_len: usize, logical_len: usize, compressed: bool) {
+        let mut entry = [0u8; INDEX_ENTRY_LEN];
+        entry[..4].copy_from_slice(&(phys_len as u32).to_le_bytes());
+        entry[4..8].copy_from_slice(&(logical_len as u32).to_le_bytes());
+        entry[8] = u8::from(compressed);
+        self.index.extend_from_slice(&entry);
+        if let Some(mac) = &mut self.metadata_mac {
+            mac.update(&entry);
+        }
+        self.phys_len += phys_len as u64;
+        self.block_index += 1;
+    }
+
     fn emit_block(&mut self, logical: &[u8], out: &mut Vec<u8>) {
-        let (mut phys, compressed) = compress_block(self.algo, logical);
+        let compressed = self
+            .compress_with_context(logical)
+            .filter(|candidate| candidate.len() < logical.len());
+        let compressed_flag = compressed.is_some();
+        let plain_physical = compressed.as_deref().unwrap_or(logical);
         if let Some(dek) = self.dek.as_ref() {
-            match encrypt_block(dek.expose_secret(), self.block_index, &phys) {
-                Ok(ciphertext) => phys = ciphertext,
+            match encrypt_block(dek.expose_secret(), self.block_index, plain_physical) {
+                Ok(ciphertext) => {
+                    self.push_index_entry(ciphertext.len(), logical.len(), compressed_flag);
+                    out.extend_from_slice(&ciphertext);
+                }
                 // Record the first failure; `finish` turns it into an `Err`. An encryption failure
                 // here is effectively unreachable (AES-GCM only fails on absurd sizes).
                 Err(e) => {
                     self.error.get_or_insert(e);
                 }
             }
+        } else if let Some(compressed) = compressed {
+            self.push_index_entry(compressed.len(), logical.len(), true);
+            out.extend_from_slice(&compressed);
+        } else {
+            // No compression and no encryption: append the logical bytes directly, avoiding the
+            // old `logical.to_vec()` intermediate copy.
+            self.push_index_entry(logical.len(), logical.len(), false);
+            out.extend_from_slice(logical);
         }
-        let mut entry = [0u8; INDEX_ENTRY_LEN];
-        entry[..4].copy_from_slice(&(phys.len() as u32).to_le_bytes());
-        entry[4..8].copy_from_slice(&(logical.len() as u32).to_le_bytes());
-        entry[8] = u8::from(compressed);
-        self.index.extend_from_slice(&entry);
-        if let Some(mac) = &mut self.metadata_mac {
-            mac.update(&entry);
-        }
-        self.phys_len += phys.len() as u64;
-        self.block_index += 1;
-        out.extend_from_slice(&phys);
     }
 
     /// Drain serialized entries after each bounded feed, before accepting more input.
@@ -566,6 +601,8 @@ pub struct CompressedReader<R: Read + Seek> {
     encrypted: bool,
     /// The raw 32-byte DEK supplied by the caller, if any.
     dek: Option<SecretKey32>,
+    /// Reused zstd decompression context (PERF-13); `None` for non-zstd or init failure.
+    zstd: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl<R: Read + Seek> CompressedReader<R> {
@@ -780,6 +817,13 @@ impl<R: Read + Seek> CompressedReader<R> {
         }
         // Only now can the caller obtain the page fingerprints and starting physical offsets.
         // One page plus its offsets is retained; the original index-sized buffers are gone.
+        let zstd = (algo == CompressionAlgorithm::Zstd)
+            .then(|| zstd::bulk::Decompressor::new().ok())
+            .flatten();
+        #[cfg(test)]
+        if zstd.is_some() {
+            ZSTD_DECOMPRESSOR_CREATIONS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         Ok(Self {
             inner,
             algo,
@@ -793,7 +837,34 @@ impl<R: Read + Seek> CompressedReader<R> {
             cached_page: None,
             encrypted,
             dek,
+            zstd,
         })
+    }
+
+    fn decompress_block(
+        &mut self,
+        phys: Vec<u8>,
+        logical_len: usize,
+        compressed: bool,
+    ) -> Result<Vec<u8>, BlobError> {
+        if !compressed {
+            // Raw/uncompressed block: hand the decrypted bytes through without another copy.
+            return Ok(phys);
+        }
+        match self.algo {
+            CompressionAlgorithm::Zstd => match self.zstd.as_mut() {
+                Some(decompressor) => decompressor
+                    .decompress(&phys, logical_len)
+                    .map_err(|e| BlobError::Corruption(format!("zstd: {e}"))),
+                None => zstd::bulk::decompress(&phys, logical_len)
+                    .map_err(|e| BlobError::Corruption(format!("zstd: {e}"))),
+            },
+            CompressionAlgorithm::Lz4 => lz4_flex::decompress(&phys, logical_len)
+                .map_err(|e| BlobError::Corruption(format!("lz4: {e}"))),
+            CompressionAlgorithm::None => {
+                Err(BlobError::Corruption("raw block flagged compressed".into()))
+            }
+        }
     }
 
     /// The logical (plaintext) length of the object.
@@ -881,12 +952,8 @@ impl<R: Read + Seek> CompressedReader<R> {
                 })?;
                 phys = decrypt_block(dek.expose_secret(), b as u64, &phys)?;
             }
-            let logical = decompress_block(
-                self.algo,
-                &phys,
-                entry.logical_len as usize,
-                entry.compressed,
-            )?;
+            let logical =
+                self.decompress_block(phys, entry.logical_len as usize, entry.compressed)?;
             // Legacy encrypted v2 did not authenticate the index. In particular, flipping a
             // compressed flag to false used to return the decrypted compressed representation.
             // Whether decompressed or raw, a block must produce exactly its recorded logical size.
@@ -1085,6 +1152,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn zstd_contexts_are_reused_per_encoder_and_reader() {
+        ZSTD_COMPRESSOR_CREATIONS.store(0, AtomicOrdering::Relaxed);
+        ZSTD_DECOMPRESSOR_CREATIONS.store(0, AtomicOrdering::Relaxed);
+        let data = vec![42u8; 8 * 1024];
+        let mut enc = BlockEncoder::new(CompressionAlgorithm::Zstd, 1024);
+        let mut blob = Vec::new();
+        for chunk in data.chunks(2048) {
+            blob.extend_from_slice(&enc.feed(chunk).unwrap());
+        }
+        blob.extend_from_slice(&enc.finish().unwrap());
+        assert_eq!(
+            ZSTD_COMPRESSOR_CREATIONS.load(AtomicOrdering::Relaxed),
+            1,
+            "one encoder reuses a single zstd compression context"
+        );
+        let mut reader = CompressedReader::open_with_dek(
+            Cursor::new(blob),
+            BlobCipher::KnownPlaintext,
+            &CompressionDescriptor::Compressed {
+                algorithm: CompressionAlgorithm::Zstd,
+                block_size: 1024,
+            },
+            data.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(
+            ZSTD_DECOMPRESSOR_CREATIONS.load(AtomicOrdering::Relaxed),
+            1,
+            "one reader reuses a single zstd decompression context"
+        );
+        assert_eq!(reader.read_range(0, data.len() as u64).unwrap(), data);
+        assert_eq!(ZSTD_DECOMPRESSOR_CREATIONS.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]
