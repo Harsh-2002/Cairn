@@ -12,7 +12,7 @@ mod object_ttl;
 mod overlay;
 mod put_timing;
 pub mod request;
-pub use overlay::Overlay;
+pub use overlay::{AcknowledgeReservation, Overlay};
 pub mod service;
 mod storage_write;
 

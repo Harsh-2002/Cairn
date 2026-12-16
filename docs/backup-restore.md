@@ -109,9 +109,11 @@ replaced. A snapshot with an unfinished baseline preserves its legacy-accounting
 publishes the prepared image with fresh ownership, then returns an explicit `storage-baseline`
 requirement without reconciling or releasing held quota. For an unheld snapshot, reconciliation
 runs while the exclusive node lock remains held; target-side blobs not
-referenced by restored metadata are reclaimed. Any non-zero reconciliation error count makes
-restore fail even when the reconciliation call itself returned a report, matching the pre-bind
-startup gate rather than declaring a partially checked generation ready.
+referenced by restored metadata are reclaimed, except exact data/`.meta` pairs whose metadata
+failed the restored index rebuild (reported and protected exactly as at startup). Any non-zero
+reconciliation error count makes restore fail even when the reconciliation call itself returned a
+report, matching the pre-bind startup gate rather than declaring a partially checked generation
+ready.
 
 ## Recovery verification and durable work
 
@@ -127,9 +129,9 @@ the external master-key ring or recreate the outcome of an ambiguous remote requ
 Restore prepares fresh ownership before database publication; startup commits another fresh
 storage generation under the node lock. Both resolve prior intents
 only after kernel quiescence checks, release interrupted multipart completion and replication
-ownership through the canonical Writer, and run full reconciliation. Intents and cleanup claims
-protect their exact paths during the scan; cleanup retirement still requires durable namespace
-absence. Snapshot generation and cleanup leases are never reused as serving ownership. Coverage
+ownership through the canonical Writer, and run full reconciliation. Intents, cleanup claims,
+live rows, and failed rebuild metadata paths protect their exact paths during the scan; cleanup
+retirement still requires durable namespace absence. Snapshot generation and cleanup leases are never reused as serving ownership. Coverage
 is invalidated by restore and full scans are mandatory. A held baseline remains held until an
 explicit baseline run completes. A restored active upload must retain its staged
 parts and captured tags/lock/encryption intent so the client can retry Complete. Replication work may

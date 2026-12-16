@@ -65,7 +65,9 @@ Storage protocol 3 exports its own signals. The acknowledged-write overlay publi
 (a non-zero value means a `drain` reports the index as incomplete rather than pretending it caught
 up). Startup logs `metadata schema migration starting`/`complete` with the database size, free bytes, elapsed seconds and WAL size, so a long table rebuild is visible before the node becomes ready. It also logs one info line, `object index rebuilt from metadata files`, carrying `scanned`,
 `inserted`, `already_indexed`, `skipped` and `failed`, and emits the same counts as
-`cairn_index_rebuild_rows_total{result}`. A rising pending gauge with flat insert throughput is the
+`cairn_index_rebuild_rows_total{result}`. Failed metadata ownership paths are preserved from
+reconciliation, counted by `cairn_index_rebuild_protected_paths`, and accompanied by a startup
+warning while startup continues. A rising pending gauge with flat insert throughput is the
 signature of a fold that cannot keep up; a slow fold otherwise shows up as PUT latency and in the
 `publication` stage samples.
 

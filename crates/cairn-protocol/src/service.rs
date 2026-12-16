@@ -37,9 +37,10 @@ use cairn_types::object::{
     ObjectVersionRow, StorageClass,
 };
 use cairn_types::sse::{SseDescriptor, SseMode};
+use cairn_types::storage::io::StorageIoLease;
 use cairn_types::storage::{
     ObjectCreationPermit, ObjectMetadataRecord, ObjectMetadataSeed, StorageAdmission,
-    StorageCreationPermit, StorageWriteTarget,
+    StorageCreationPermit, StorageWritePlan, StorageWriteTarget,
 };
 use cairn_types::time::Timestamp;
 use cairn_types::traits::{AuthorizationEngine, BlobStore, Clock, Crypto, MetadataStore};
@@ -353,26 +354,49 @@ impl S3Service {
         })
     }
 
-    /// Rewrite the staged object's durable metadata record from the final commit row after hash
-    /// validation. This keeps commit-time timestamps, TTL and identity identical between the live
-    /// row and the sidecar/trailer recovered after index loss (STO-01).
-    async fn finalize_object_metadata(
-        &self,
-        guard: &mut StorageWriteGuard,
+    /// Build the committed durable metadata record for a publication row (STO-01/STO-03). The
+    /// record omits the transient staged marker, so committed bytes stay identical to the legacy
+    /// v3 format.
+    fn committed_metadata_record(
         row: &ObjectVersionRow,
         tags: &[(String, String)],
         lock_intent: ExplicitObjectLockIntent,
+    ) -> Result<ObjectMetadataRecord> {
+        ObjectMetadataRecord::from_existing(row, tags.to_vec(), lock_intent).map_err(|error| {
+            Error::Internal(format!("object metadata record build failed: {error}"))
+        })
+    }
+
+    /// Rewrite the staged durable record while its cleanup guard is still armed (pre-publication
+    /// overlay-fast finalization and failure paths). The guard remains armed so a finalization
+    /// failure can still durably abandon the still-unpublished file.
+    async fn finalize_object_metadata(
+        &self,
+        guard: &mut StorageWriteGuard,
+        record: &ObjectMetadataRecord,
     ) -> Result<()> {
-        let record = ObjectMetadataRecord::from_existing(row, tags.to_vec(), lock_intent).map_err(
-            |error| Error::Internal(format!("object metadata record build failed: {error}")),
-        )?;
         let plan = guard
             .object_plan()
             .cloned()
             .ok_or_else(|| Error::Internal("storage write guard has no publication plan".into()))?;
         let lease = guard.finalize_lease()?;
         self.blob
-            .finalize_object_metadata(&plan, &record, lease)
+            .finalize_object_metadata(&plan, record, lease)
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Finalize the committed record after the Writer publication succeeded. The cleanup guard has
+    /// already been disarmed, so a failure here returns no ACK but never abandons the live row/file
+    /// (STO-03).
+    async fn finalize_published_object_metadata(
+        &self,
+        plan: &StorageWritePlan,
+        record: &ObjectMetadataRecord,
+        lease: StorageIoLease,
+    ) -> Result<()> {
+        self.blob
+            .finalize_object_metadata(plan, record, lease)
             .await
             .map_err(Error::from)
     }
@@ -1299,7 +1323,7 @@ impl S3Service {
             timer.complete();
         }
         let publication_timer = sampled.then(|| self.put_timings.start(PutStage::Publication));
-        let (now, expire_at, publication) = {
+        let (now, expire_at, pending_finalize) = {
             // Shared fence with delete/recreate and quota configuration: the bucket incarnation
             // and quota/lock state read below stay valid through acknowledgement (STO-04).
             let _bucket_fence = self.fence.read_bucket(bucket.name.as_str()).await;
@@ -1397,22 +1421,19 @@ impl S3Service {
                     return Err(self.abandon_object_error(&mut write_guard, error).await);
                 }
             };
-            if let Err(error) = self
-                .finalize_object_metadata(
-                    &mut write_guard,
-                    &row,
-                    &initial_tags,
-                    resolved_lock_intent,
-                )
-                .await
-            {
-                drop(stripe);
-                return Err(self.abandon_object_error(&mut write_guard, error).await);
-            }
+            let committed_record =
+                match Self::committed_metadata_record(&row, &initial_tags, resolved_lock_intent) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        drop(stripe);
+                        return Err(self.abandon_object_error(&mut write_guard, error).await);
+                    }
+                };
             // An unconditional write to a bucket with no byte quota and no Object Lock can
             // acknowledge after the file barrier: the row goes into the bounded overlay and folds
             // afterwards. Every key mutation and LIST drains the overlay first, so the index never
-            // acts on a stale view.
+            // acts on a stale view. All bucket-incarnation, quota and Object-Lock decisions are
+            // made before overlay-fast metadata finalization (STO-03/STO-04).
             let overlay_fast = self.overlay.is_some()
                 && precond.is_unconditional()
                 && ttl_request.is_none()
@@ -1468,7 +1489,7 @@ impl S3Service {
                 put_webhooks,
                 overlay_fast,
             );
-            let publication = if overlay_fast {
+            if overlay_fast {
                 let overlay = self.overlay.as_ref().expect("checked above");
                 let same_bucket = matches!(
                     self.meta.get_bucket(&bucket.name).await,
@@ -1476,11 +1497,17 @@ impl S3Service {
                         if current.created_at == bucket.created_at
                             && current.owner_id == bucket.owner_id
                 );
-                if same_bucket {
-                    if let Err(error) = overlay
-                        .acknowledge(bucket, &key, Arc::clone(&row), mutation, overlay_tags)
-                        .await
-                    {
+                if !same_bucket {
+                    drop(stripe);
+                    return Err(self
+                        .abandon_object_error(&mut write_guard, Error::NoSuchBucket)
+                        .await);
+                }
+                // Reserve the fold-queue slot BEFORE writing the committed metadata marker, so an
+                // acknowledgement can never fail after the record became rebuildable.
+                let reservation = match overlay.reserve_acknowledgement().await {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
                         drop(stripe);
                         return Err(self
                             .abandon_object_error(
@@ -1489,85 +1516,107 @@ impl S3Service {
                             )
                             .await);
                     }
-                    Ok(MutationOutcome::Put {
-                        version_id: version_id.clone(),
-                        superseded: None,
-                    })
-                } else {
-                    drop(stripe);
-                    return Err(self
-                        .abandon_object_error(&mut write_guard, Error::NoSuchBucket)
-                        .await);
-                }
-            } else {
-                self.meta.submit(mutation).await
-            };
-            (now, expire_at, publication)
-        };
-        if matches!(&publication, Ok(MutationOutcome::Put { .. }))
-            && let Some(timer) = publication_timer
-        {
-            timer.complete();
-        }
-        match publication {
-            Ok(MutationOutcome::Put { version_id, .. }) => {
-                // The metadata commit now owns the blob. Disarm before any best-effort post-commit
-                // await so cancellation can never enqueue cleanup for a live object.
-                write_guard.disarm();
-                // Event-driven drain: wake the replication worker now rather than next heartbeat.
-                if enqueued_repl {
-                    self.pulse_replication();
-                }
-                // The ObjectCreated:Put notification outbox entries were co-committed in the
-                // publication transaction; no separate notification await remains here.
-                if let Some(timer) = sampled.then(|| self.put_timings.start(PutStage::Notification))
-                {
-                    timer.complete();
-                }
-                let mut resp = S3Response::status(StatusCode::OK)
-                    .with_header("etag", quoted(&staged.etag))
-                    .with_header("x-amz-request-id", &request_id);
-                if versioned {
-                    resp = resp.with_header("x-amz-version-id", version_id.as_str());
-                }
-                // Echo the SSE algorithm (and, for SSE-KMS, the key id + BucketKeyEnabled) on the PUT
-                // response for an explicitly-requested/default encrypted object (ARCH 27). A
-                // transparent `AtRest` object advertises nothing.
-                resp = with_sse_headers(resp, sse_descriptor.as_deref());
-                // Echo any computed checksum so a modern SDK can verify the upload (ARCH 21.1).
-                resp = append_checksum_headers(resp, &staged.checksums);
-                if let Some(expires) = expire_at {
-                    resp = resp.with_header(
-                        "x-amz-meta-object-expires",
-                        cairn_xml::format_iso8601(expires),
-                    );
-                }
-                if let Some(value) = self
-                    .lifecycle_expiration_header(
-                        &bucket.name,
-                        &key,
-                        &version_id,
-                        staged.size_logical,
-                        now,
-                    )
+                };
+                if let Err(error) = self
+                    .finalize_object_metadata(&mut write_guard, &committed_record)
                     .await
                 {
-                    resp = resp.with_header("x-amz-expiration", value);
+                    drop(reservation);
+                    drop(stripe);
+                    return Err(self.abandon_object_error(&mut write_guard, error).await);
                 }
-                if let Some(timer) = total_timer {
-                    timer.complete();
+                overlay.acknowledge_reserved(
+                    reservation,
+                    bucket,
+                    &key,
+                    Arc::clone(&row),
+                    mutation,
+                    overlay_tags,
+                );
+                // The in-memory acknowledgement owns the committed row/file now; disarm before any
+                // post-acknowledgement await.
+                write_guard.disarm();
+                (now, expire_at, None)
+            } else {
+                match self.meta.submit(mutation).await {
+                    Ok(MutationOutcome::Put { .. }) => {
+                        // The Writer committed the row: disarm immediately and finalize the
+                        // committed metadata record before ACK. A finalization failure after this
+                        // point must never abandon the live row/file.
+                        let finalization = match write_guard.take_finalization() {
+                            Ok(finalization) => finalization,
+                            Err(error) => {
+                                drop(stripe);
+                                return Err(Error::Internal(error.to_string()));
+                            }
+                        };
+                        (now, expire_at, Some((finalization, committed_record)))
+                    }
+                    Ok(_) => {
+                        let error = Error::Internal("unexpected put outcome".to_owned());
+                        drop(stripe);
+                        return Err(self.abandon_object_error(&mut write_guard, error).await);
+                    }
+                    Err(error) => {
+                        let error = map_object_commit_error(error, lock_intent, now);
+                        drop(stripe);
+                        return Err(self.abandon_object_error(&mut write_guard, error).await);
+                    }
                 }
-                Ok(resp)
             }
-            Ok(_) => {
-                let error = Error::Internal("unexpected put outcome".to_owned());
-                Err(self.abandon_object_error(&mut write_guard, error).await)
-            }
-            Err(e) => {
-                let error = map_object_commit_error(e, lock_intent, now);
-                Err(self.abandon_object_error(&mut write_guard, error).await)
-            }
+        };
+        if let Some(timer) = publication_timer {
+            timer.complete();
         }
+        // For the synchronous path the Writer publication already committed the row and disarmed
+        // cleanup; finalize committed metadata before ACK. Failure returns no ACK but preserves the
+        // live row and (possibly staged) sidecar.
+        if let Some(((plan, lease), record)) = pending_finalize
+            && let Err(error) = self
+                .finalize_published_object_metadata(&plan, &record, lease)
+                .await
+        {
+            return Err(Error::Internal(format!(
+                "object metadata finalization failed after publication: {error}"
+            )));
+        }
+        // Event-driven drain: wake the replication worker now rather than next heartbeat.
+        if enqueued_repl {
+            self.pulse_replication();
+        }
+        // The ObjectCreated:Put notification outbox entries were co-committed in the
+        // publication transaction; no separate notification await remains here.
+        if let Some(timer) = sampled.then(|| self.put_timings.start(PutStage::Notification)) {
+            timer.complete();
+        }
+        let mut resp = S3Response::status(StatusCode::OK)
+            .with_header("etag", quoted(&staged.etag))
+            .with_header("x-amz-request-id", &request_id);
+        if versioned {
+            resp = resp.with_header("x-amz-version-id", version_id.as_str());
+        }
+        // Echo the SSE algorithm (and, for SSE-KMS, the key id + BucketKeyEnabled) on the PUT
+        // response for an explicitly-requested/default encrypted object (ARCH 27). A
+        // transparent `AtRest` object advertises nothing.
+        resp = with_sse_headers(resp, sse_descriptor.as_deref());
+        // Echo any computed checksum so a modern SDK can verify the upload (ARCH 21.1).
+        resp = append_checksum_headers(resp, &staged.checksums);
+        if let Some(expires) = expire_at {
+            resp = resp.with_header(
+                "x-amz-meta-object-expires",
+                cairn_xml::format_iso8601(expires),
+            );
+        }
+        if let Some(value) = self
+            .lifecycle_expiration_header(&bucket.name, &key, &version_id, staged.size_logical, now)
+            .await
+        {
+            resp = resp.with_header("x-amz-expiration", value);
+        }
+        if let Some(timer) = total_timer {
+            timer.complete();
+        }
+        Ok(resp)
     }
 
     async fn get_object(
@@ -3363,19 +3412,23 @@ impl S3Service {
                     .await);
             }
         };
-        if let Err(error) = self
-            .finalize_object_metadata(
-                &mut claim_guard,
-                &row,
-                &session.initial_tags,
-                resolved_lock_intent,
-            )
-            .await
-        {
-            return Err(self
-                .multipart_failure_after_claim(&upload_id, &claim_token, error, &mut claim_guard)
-                .await);
-        }
+        let committed_record = match Self::committed_metadata_record(
+            &row,
+            &session.initial_tags,
+            resolved_lock_intent,
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                return Err(self
+                    .multipart_failure_after_claim(
+                        &upload_id,
+                        &claim_token,
+                        error,
+                        &mut claim_guard,
+                    )
+                    .await);
+            }
+        };
 
         // Replica completion never consults destination replication configuration or enqueues
         // another hop. The pinned tags and Object Lock intent still commit through the Writer.
@@ -3465,7 +3518,20 @@ impl S3Service {
             })) => {
                 // The writer consumed the session: ownership is terminal before any best-effort
                 // cleanup/event/audit await below, so cancellation there must not resurrect it.
-                claim_guard.disarm();
+                // Disarm cleanup, then finalize committed metadata before ACK; failure returns no
+                // ACK but preserves the live row and staged sidecar (STO-03).
+                let (plan, lease) = match claim_guard.take_finalization() {
+                    Ok(finalization) => finalization,
+                    Err(error) => return Err(Error::Internal(error.to_string())),
+                };
+                if let Err(error) = self
+                    .finalize_published_object_metadata(&plan, &committed_record, lease)
+                    .await
+                {
+                    return Err(Error::Internal(format!(
+                        "object metadata finalization failed after publication: {error}"
+                    )));
+                }
                 // Event-driven drain: wake the replication worker now rather than next heartbeat.
                 if enqueued_repl {
                     self.pulse_replication();
@@ -4029,13 +4095,14 @@ impl S3Service {
                 return Err(self.abandon_object_error(&mut write_guard, error).await);
             }
         };
-        if let Err(error) = self
-            .finalize_object_metadata(&mut write_guard, &row, &dest_tags, resolved_lock_intent)
-            .await
-        {
-            drop(overlay_stripe);
-            return Err(self.abandon_object_error(&mut write_guard, error).await);
-        }
+        let committed_record =
+            match Self::committed_metadata_record(&row, &dest_tags, resolved_lock_intent) {
+                Ok(record) => record,
+                Err(error) => {
+                    drop(overlay_stripe);
+                    return Err(self.abandon_object_error(&mut write_guard, error).await);
+                }
+            };
         // A server-side copy writes a brand-new object version on the destination, so it enqueues
         // replication like a PUT (ARCH 20.2). A copy is never itself an inbound replica (replicas
         // arrive as plain PUTs), so no replica gate is needed. Tag-filtered rules match against the
@@ -4099,9 +4166,21 @@ impl S3Service {
         drop(overlay_stripe);
         match publication {
             Ok(MutationOutcome::Put { .. }) => {
-                // The exact destination row now owns the staged path. Disarm before any
-                // best-effort post-commit await so cancellation cannot reclaim a live copy.
-                write_guard.disarm();
+                // The exact destination row now owns the staged path. Disarm cleanup immediately,
+                // then finalize committed metadata before ACK; a finalization failure returns no
+                // ACK but never abandons the live row/file (STO-03).
+                let (plan, lease) = match write_guard.take_finalization() {
+                    Ok(finalization) => finalization,
+                    Err(error) => return Err(Error::Internal(error.to_string())),
+                };
+                if let Err(error) = self
+                    .finalize_published_object_metadata(&plan, &committed_record, lease)
+                    .await
+                {
+                    return Err(Error::Internal(format!(
+                        "object metadata finalization failed after publication: {error}"
+                    )));
+                }
                 // Event-driven drain: wake the replication worker now rather than next heartbeat.
                 if enqueued_repl {
                     self.pulse_replication();

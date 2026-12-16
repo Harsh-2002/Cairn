@@ -140,15 +140,22 @@ abandonment or can never be enqueued afterwards, so cleanup cannot race a visibl
 
 Protocol 3 takes the object index off the acknowledgement path. An ordinary unconditional write
 publishes its durable object file first — the payload with its inline trailer, or the data file with
-its `.meta` sidecar — and acknowledges after that barrier; the index row folds afterwards. The fold
-is a bounded in-memory overlay keyed by object, with per-key stripes serializing every mutation of
-that key and a FIFO fold task submitting rows through the Writer. When the overlay is full the
-request falls back to the synchronous path. Conditional, quota-governed, Object-Lock, TTL, replica
-and replicated writes keep the synchronous Writer publication, so their preconditions, counters and
-lock decisions remain inseparable from the row they guard. Multipart keeps durable admission:
-`AdmitStorageWrite` joins the reservation or exact-token completion claim in one savepoint, and a
-matching admission plus a live I/O lease is still required before any file is created. The
-deterministic `<uuid>.meta` names are derived from the attempt instead of adding
+its `.meta` sidecar — and acknowledges after that barrier; the index row folds afterwards. The
+initially staged trailer/sidecar is marked uncommitted (`"staged":true`); the committed record omits
+the marker, so committed JSON stays byte-identical and legacy records missing the field default to
+committed (STO-03). Every precondition/authorization/bucket-incarnation/quota/Object-Lock decision
+runs before that record becomes committed. An overlay-fast write reserves its fold-queue slot before
+finalizing the committed record, then acknowledges synchronously, so an acknowledgement cannot fail
+after commit; synchronous writes commit the Writer row first, disarm cleanup, and finalize committed
+metadata before ACK, leaving the live row and a staged record (never an abandoned file) if
+finalization fails. The fold is a bounded in-memory overlay keyed by object, with per-key stripes
+serializing every mutation of that key and a FIFO fold task submitting rows through the Writer. When
+the overlay is full the request falls back to the synchronous path. Conditional, quota-governed,
+Object-Lock, TTL, replica and replicated writes keep the synchronous Writer publication, so their
+preconditions, counters and lock decisions remain inseparable from the row they guard. Multipart
+keeps durable admission: `AdmitStorageWrite` joins the reservation or exact-token completion claim in
+one savepoint, and a matching admission plus a live I/O lease is still required before any file is
+created. The deterministic `<uuid>.meta` names are derived from the attempt instead of adding
 `storage_intent_paths` roles, so schema v39 and all four metadata backends keep their current
 mutation and savepoint semantics. A successful publication owes no cleanup debt for a consumed
 staging alias: a plaintext object's plan owns three journal names — the staging alias, the final

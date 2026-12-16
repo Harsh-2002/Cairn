@@ -265,6 +265,26 @@ impl StorageWriteGuard {
             .map_err(|error| Error::Internal(error.to_string()))
     }
 
+    /// Disarm cleanup and return the publication plan with its own finalization lease after the
+    /// Writer has durably published the row. From this point a cancellation or finalization error
+    /// must leave the live row and its durable files untouched (STO-03); only a pre-publication
+    /// rejection may abandon the plan.
+    pub(crate) fn take_finalization(
+        &mut self,
+    ) -> Result<(StorageWritePlan, StorageIoLease), Error> {
+        let recovery = self
+            .recovery
+            .take()
+            .ok_or_else(|| Error::Internal("storage write guard has no publication plan".into()))?;
+        let retained = self.retained.as_ref().ok_or_else(|| {
+            Error::Internal("storage write guard has no retained I/O lease".into())
+        })?;
+        let lease = retained
+            .try_child()
+            .map_err(|error| Error::Internal(error.to_string()))?;
+        Ok((recovery.plan, lease))
+    }
+
     /// Synchronously make abandonment durable at an error boundary: prove backend quiescence,
     /// submit `AbandonObjectWrite` (which records exact cleanup debt and blocks later startup
     /// rebuild publication), then hand the same record to the recovery consumer for physical

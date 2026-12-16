@@ -559,6 +559,10 @@ pub const OBJECT_METADATA_V1_FORMAT_VERSION: u32 = 1;
 /// corrupt length from turning restart into a large allocation.
 pub const OBJECT_METADATA_MAX_BYTES: usize = 1024 * 1024;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One durable object metadata sidecar record. SQLite remains the ACK authority in P1; the record
 /// is written with the data file so a later protocol-3 phase can rebuild a missing index row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +570,14 @@ pub const OBJECT_METADATA_MAX_BYTES: usize = 1024 * 1024;
 pub struct ObjectMetadataRecord {
     /// Format generation: v1, v2 when `multipart_parts` is present, or v3 for a BLAKE3 baseline.
     pub format_version: u32,
+    /// Whether this durable record still describes an uncommitted staged write (STO-03).
+    ///
+    /// A legacy record without this field is committed. A committed record MUST omit the field,
+    /// so its JSON stays byte-identical to the pre-marker format; a transient staged record carries
+    /// `"staged":true`, which older `deny_unknown_fields` readers reject rather than treat as
+    /// committed. Rebuild skips staged records; offline backfill/upgrade never rewrites them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub staged: bool,
     /// The owning bucket.
     pub bucket: BucketName,
     /// The object key.
@@ -742,6 +754,7 @@ impl ObjectMetadataRecord {
         let format_version = OBJECT_METADATA_V3_FORMAT_VERSION;
         Self {
             format_version,
+            staged: true,
             bucket: seed.bucket.clone(),
             key: seed.key.clone(),
             version_id: seed.version_id.clone(),
@@ -819,6 +832,7 @@ impl ObjectMetadataRecord {
         };
         Ok(Self {
             format_version,
+            staged: false,
             bucket: row.bucket.clone(),
             key: row.key.clone(),
             version_id: row.version_id.clone(),
@@ -850,6 +864,12 @@ impl ObjectMetadataRecord {
             tags,
             lock_intent,
         })
+    }
+
+    /// Whether this record is a transient uncommitted staged write rather than committed metadata.
+    #[must_use]
+    pub fn is_staged(&self) -> bool {
+        self.staged
     }
 
     /// Whether both records name the same object version and its exact staged file.
@@ -1479,6 +1499,42 @@ mod tests {
             compression: CompressionDescriptor::Uncompressed,
             index_spool: crate::blob::IndexSpoolState::NeverCreated,
         }
+    }
+
+    #[test]
+    fn staged_marker_defaults_legacy_records_to_committed_and_committed_json_omits_it() {
+        let path = StoragePath::generate(&BucketName::parse("bucket").unwrap());
+        let row = object_row(None, false, Some(path));
+        let committed = ObjectMetadataRecord::from_existing(
+            &row,
+            Vec::new(),
+            ExplicitObjectLockIntent::default(),
+        )
+        .unwrap();
+        assert!(!committed.is_staged());
+        let committed_bytes = committed.encode().unwrap();
+        let committed_json: serde_json::Value = serde_json::from_slice(&committed_bytes).unwrap();
+        assert_eq!(committed_json["format_version"], 3);
+        assert!(
+            committed_json.get("staged").is_none(),
+            "committed records must serialize byte-identically to legacy v3 without the marker"
+        );
+        // A legacy record (missing the field) decodes committed and re-encodes byte-identically.
+        let legacy = ObjectMetadataRecord::decode(&committed_bytes).unwrap();
+        assert!(!legacy.is_staged());
+        assert_eq!(legacy, committed);
+        assert_eq!(legacy.encode().unwrap(), committed_bytes);
+
+        let staged = ObjectMetadataRecord::from_staged(&metadata_seed(None), &staged_blob());
+        assert!(staged.is_staged());
+        assert_eq!(staged.format_version, OBJECT_METADATA_V3_FORMAT_VERSION);
+        let staged_bytes = staged.encode().unwrap();
+        let staged_json: serde_json::Value = serde_json::from_slice(&staged_bytes).unwrap();
+        assert_eq!(staged_json["staged"], true);
+        assert_eq!(staged_json["format_version"], 3);
+        let decoded_staged = ObjectMetadataRecord::decode(&staged_bytes).unwrap();
+        assert!(decoded_staged.is_staged());
+        assert_eq!(decoded_staged, staged);
     }
 
     #[test]

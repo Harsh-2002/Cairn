@@ -1311,6 +1311,252 @@ impl BlobStore for AssembleGateBlob {
     }
 }
 
+/// Blob-store wrapper that can pause or fail `finalize_object_metadata`, for STO-03 ordering and
+/// post-publication failure tests. Every other operation forwards to the real local blob store.
+struct FinalizeFaultBlob {
+    inner: Arc<dyn BlobStore>,
+    pause_next: AtomicBool,
+    fail_next: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl FinalizeFaultBlob {
+    fn new(inner: Arc<dyn BlobStore>) -> Self {
+        Self {
+            inner,
+            pause_next: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn pause_next(&self) {
+        self.pause_next.store(true, Ordering::Release);
+    }
+
+    fn fail_next(&self) {
+        self.fail_next.store(true, Ordering::Release);
+    }
+
+    async fn wait_until_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for FinalizeFaultBlob {
+    fn read_memory_bound(
+        &self,
+        compression: &cairn_types::CompressionDescriptor,
+        encrypted: bool,
+        logical_len: u64,
+    ) -> Result<cairn_types::blob::ReadMemoryBound, cairn_types::BlobError> {
+        self.inner
+            .read_memory_bound(compression, encrypted, logical_len)
+    }
+
+    async fn stage(
+        &self,
+        permit: cairn_types::storage::ObjectCreationPermit,
+        body: cairn_types::BodyStream,
+        opts: cairn_types::blob::StageOptions,
+    ) -> Result<cairn_types::blob::StagedBlob, cairn_types::BlobError> {
+        self.inner.stage(permit, body, opts).await
+    }
+
+    async fn open_raw(
+        &self,
+        path: &StoragePath,
+        range: Option<cairn_types::blob::ByteRange>,
+        cipher: cairn_types::blob::BlobCipher,
+        compression: &cairn_types::CompressionDescriptor,
+        expected_logical_len: u64,
+    ) -> Result<cairn_types::blob::BlobReadHandle, cairn_types::BlobError> {
+        self.inner
+            .open_raw(path, range, cipher, compression, expected_logical_len)
+            .await
+    }
+
+    async fn open_raw_guarded(
+        &self,
+        path: &StoragePath,
+        range: Option<cairn_types::blob::ByteRange>,
+        cipher: cairn_types::blob::BlobCipher,
+        compression: &cairn_types::CompressionDescriptor,
+        expected_logical_len: u64,
+        lease: cairn_types::blob::ReadBufferLease,
+    ) -> Result<cairn_types::blob::BlobReadHandle, cairn_types::BlobError> {
+        self.inner
+            .open_raw_guarded(
+                path,
+                range,
+                cipher,
+                compression,
+                expected_logical_len,
+                lease,
+            )
+            .await
+    }
+
+    async fn probe(
+        &self,
+        path: &StoragePath,
+    ) -> Result<cairn_types::blob::BlobProbe, cairn_types::BlobError> {
+        self.inner.probe(path).await
+    }
+
+    async fn confirm_storage_quiescence(
+        &self,
+        plan: &cairn_types::storage::StorageWritePlan,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), cairn_types::BlobError> {
+        self.inner.confirm_storage_quiescence(plan, lease).await
+    }
+
+    async fn cleanup_storage(
+        &self,
+        cleanup: &cairn_types::storage::StorageCleanup,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), cairn_types::BlobError> {
+        self.inner.cleanup_storage(cleanup, lease).await
+    }
+
+    async fn stage_part(
+        &self,
+        permit: StorageCreationPermit,
+        body: cairn_types::BodyStream,
+        checksums: cairn_types::object::ChecksumSet,
+        size_ceiling: u64,
+        encryption: Option<cairn_types::SecretKey32>,
+    ) -> Result<cairn_types::blob::StagedPart, cairn_types::BlobError> {
+        self.inner
+            .stage_part(permit, body, checksums, size_ceiling, encryption)
+            .await
+    }
+
+    async fn assemble(
+        &self,
+        permit: StorageCreationPermit,
+        parts: &[cairn_types::blob::PartRef],
+        opts: cairn_types::blob::StageOptions,
+    ) -> Result<cairn_types::blob::StagedBlob, cairn_types::BlobError> {
+        self.inner.assemble(permit, parts, opts).await
+    }
+
+    async fn finalize_object_metadata(
+        &self,
+        plan: &cairn_types::storage::StorageWritePlan,
+        record: &cairn_types::storage::ObjectMetadataRecord,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), cairn_types::BlobError> {
+        if self.pause_next.swap(false, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if self.fail_next.swap(false, Ordering::AcqRel) {
+            return Err(cairn_types::BlobError::Io(
+                "injected metadata finalization failure".into(),
+            ));
+        }
+        self.inner
+            .finalize_object_metadata(plan, record, lease)
+            .await
+    }
+
+    async fn reconcile(
+        &self,
+        oracle: &dyn cairn_types::traits::ReconcileOracle,
+        opts: cairn_types::blob::ReconcileOpts,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<cairn_types::blob::ReconcileReport, cairn_types::BlobError> {
+        self.inner.reconcile(oracle, opts, lease).await
+    }
+}
+
+struct FinalizeHarness {
+    harness: Harness,
+    fault: Arc<FinalizeFaultBlob>,
+    meta: Arc<cairn_types::testing::InMemoryMetadataStore>,
+    overlay: Option<Arc<Overlay>>,
+    recovery_rx: Option<tokio::sync::mpsc::UnboundedReceiver<StorageWriteRecovery>>,
+}
+
+impl FinalizeHarness {
+    fn record(
+        &self,
+        row: &cairn_types::ObjectVersionRow,
+    ) -> cairn_types::storage::ObjectMetadataRecord {
+        published_record(&self.harness, row)
+    }
+}
+
+async fn harness_with_finalize_fault(with_overlay: bool, pause_recovery: bool) -> FinalizeHarness {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let dyn_meta: Arc<dyn MetadataStore> = meta.clone();
+    let inner: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let fault = Arc::new(FinalizeFaultBlob::new(inner));
+    let blob: Arc<dyn BlobStore> = fault.clone();
+    let generation = StorageToken::generate();
+    dyn_meta
+        .submit(cairn_types::Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+    let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let (recovery_tx, recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover = pause_recovery.then(|| {
+        Arc::new(move |record: StorageWriteRecovery| recovery_tx.send(record).is_ok())
+            as Arc<dyn Fn(StorageWriteRecovery) -> bool + Send + Sync>
+    });
+    let runtime = runtime_with_slots(
+        dyn_meta.clone(),
+        blob.clone(),
+        generation,
+        recover,
+        slots.clone(),
+    );
+    let overlay = with_overlay.then(|| Overlay::start(dyn_meta.clone(), 64));
+    let mut svc = S3Service::new(
+        dyn_meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        Arc::new(cairn_types::testing::TestClock::default()),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    if let Some(overlay) = &overlay {
+        svc = svc.with_overlay(Arc::clone(overlay));
+    }
+    FinalizeHarness {
+        harness: Harness {
+            svc,
+            runtime,
+            recovery_slots: slots,
+            meta: dyn_meta,
+            blob,
+            _dir: dir,
+        },
+        fault,
+        meta,
+        overlay,
+        recovery_rx: pause_recovery.then_some(recovery_rx),
+    }
+}
+
 async fn harness_with_assemble_gate() -> (Harness, Arc<AssembleGateBlob>) {
     harness_with_assemble_gate_and_recovery(None).await
 }
@@ -21350,6 +21596,15 @@ async fn rejected_conditional_put_durably_abandons_staged_write() {
         h.blob.probe(&abandoned_path).await.is_ok(),
         "paused worker has not physically unlinked the abandoned file"
     );
+    let (abandoned_record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(abandoned_path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("rejected file still carries its inline metadata trailer");
+    assert!(
+        abandoned_record.is_staged(),
+        "a rejected write must leave its durable metadata staged/uncommitted"
+    );
     let batch = match h
         .meta
         .submit(cairn_types::Mutation::ClaimStorageCleanup {
@@ -23410,4 +23665,718 @@ async fn malformed_stored_sse_descriptor_fails_head_closed() {
     )
     .await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// STO-03: after the Writer publication succeeds, a metadata-finalization failure returns no ACK
+/// but must never abandon or delete the live row/file; the durable record stays staged and a
+/// later reconciliation sees the path as live.
+#[tokio::test]
+async fn finalize_failure_after_publication_preserves_live_put_row_and_staged_metadata() {
+    let hf = harness_with_finalize_fault(false, false).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("fin-put"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-put"),
+                Some("object"),
+                &[],
+                &[],
+                b"published bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let bucket = BucketName::parse("fin-put").unwrap();
+    let key = ObjectKey::parse("object").unwrap();
+    let row = hf
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("the published row stays live after finalization failure");
+    let storage_path = row.storage_path.clone().unwrap();
+    let record = hf.record(&row);
+    assert!(
+        record.is_staged(),
+        "finalization failed before the committed marker was written"
+    );
+    let abs = h._dir.path().join(storage_path.as_str());
+    assert!(abs.is_file());
+    h.settle_recovery().await;
+    assert!(
+        abs.is_file(),
+        "a post-publication finalization failure must not abandon or unlink the live file"
+    );
+    assert_eq!(
+        hf.meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        row.id
+    );
+}
+
+#[tokio::test]
+async fn finalize_failure_after_publication_preserves_live_copy_and_complete_rows() {
+    let hf = harness_with_finalize_fault(false, false).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("fin-copy"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-copy"),
+                Some("src"),
+                &[],
+                &[],
+                b"copy source".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Copy: publication succeeded, then finalization fails.
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-copy"),
+                Some("dst"),
+                &[],
+                &[("x-amz-copy-source", "/fin-copy/src")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let bucket = BucketName::parse("fin-copy").unwrap();
+    let dst = hf
+        .meta
+        .current_version(&bucket, &ObjectKey::parse("dst").unwrap())
+        .await
+        .unwrap()
+        .expect("copy row stays live");
+    let dst_path = dst.storage_path.clone().unwrap();
+    assert!(hf.record(&dst).is_staged());
+    assert!(h._dir.path().join(dst_path.as_str()).is_file());
+    h.settle_recovery().await;
+    assert!(h._dir.path().join(dst_path.as_str()).is_file());
+
+    // CompleteMultipartUpload: publication succeeded, then finalization fails.
+    let upload_id = init_mpu(h, "fin-complete", "done").await;
+    let (st, hdrs, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-complete"),
+                Some("done"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"assembled bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = header(&hdrs, "etag").unwrap().to_owned();
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("fin-complete"),
+                Some("done"),
+                &[("uploadId", upload_id.as_str())],
+                &[("content-type", "application/xml")],
+                complete.into_bytes(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let complete_bucket = BucketName::parse("fin-complete").unwrap();
+    let done = hf
+        .meta
+        .current_version(&complete_bucket, &ObjectKey::parse("done").unwrap())
+        .await
+        .unwrap()
+        .expect("completed row stays live");
+    let done_path = done.storage_path.clone().unwrap();
+    assert!(hf.record(&done).is_staged());
+    assert!(h._dir.path().join(done_path.as_str()).is_file());
+    h.settle_recovery().await;
+    assert!(h._dir.path().join(done_path.as_str()).is_file());
+}
+
+/// STO-03 overlay-fast ordering: all checks and committed finalization happen before the overlay
+/// ACK; while finalization is paused the row is invisible and the durable record is still staged.
+#[tokio::test]
+async fn overlay_fast_finalization_precedes_ack_and_failure_leaves_no_row() {
+    let hf = harness_with_finalize_fault(true, false).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("ov-fin"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    hf.fault.pause_next();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("ov-fin"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"overlay bytes".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    hf.fault.wait_until_entered().await;
+    let bucket = BucketName::parse("ov-fin").unwrap();
+    let key = ObjectKey::parse("key").unwrap();
+    assert!(
+        hf.meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .is_none(),
+        "the fold cannot see the row before the overlay ACK"
+    );
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("ov-fin"), Some("key"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "no ACK before finalization");
+    let bucket_dir = h._dir.path().join(bucket.as_str());
+    let files: Vec<_> = std::fs::read_dir(&bucket_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "one staged inline object file");
+    let (staged_record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(&files[0]).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(
+        staged_record.is_staged(),
+        "finalization has not completed while paused"
+    );
+    hf.fault.release();
+    let (st, _, _) = put.await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    hf.overlay.as_ref().unwrap().drain().await.unwrap();
+    let row = hf
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("acknowledged overlay write folds");
+    assert!(
+        !hf.record(&row).is_staged(),
+        "ACK follows committed finalize"
+    );
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("ov-fin"), Some("key"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"overlay bytes");
+
+    // A finalization failure before overlay ACK leaves no row and durably abandons the staged file.
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ov-fin"),
+                Some("other"),
+                &[],
+                &[],
+                b"must not ack".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        hf.meta
+            .current_version(&bucket, &ObjectKey::parse("other").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    h.settle_recovery().await;
+    assert_eq!(
+        blob_file_count(h._dir.path()),
+        1,
+        "only the committed key file remains after the rejected overlay write is reclaimed"
+    );
+}
+
+/// STO-03 cancellation: dropping an overlay-fast request while deferred before committed
+/// finalization leaves an uncommitted staged file and no visible row.
+#[tokio::test]
+async fn cancelled_overlay_fast_put_stays_staged_and_recoverable() {
+    let mut hf = harness_with_finalize_fault(true, true).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("ov-cancel"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.fault.pause_next();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("ov-cancel"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"cancelled bytes".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    hf.fault.wait_until_entered().await;
+    put.abort();
+    let _ = put.await;
+    let recovery = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hf.recovery_rx.as_mut().unwrap().recv(),
+    )
+    .await
+    .expect("cancellation must enqueue recovery")
+    .expect("recovery channel stays open");
+    let staged_path = recovery.plan.final_path().unwrap().clone();
+    let abs = h._dir.path().join(staged_path.as_str());
+    assert!(
+        abs.is_file(),
+        "cancelled staged file remains until recovery"
+    );
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(&abs).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(record.is_staged());
+    assert!(
+        hf.meta
+            .current_version(
+                &BucketName::parse("ov-cancel").unwrap(),
+                &ObjectKey::parse("key").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// STO-03 cancellation after a synchronous publication but during finalization: cleanup is
+/// already disarmed, so the live row and file survive even though no ACK was returned.
+#[tokio::test]
+async fn cancelled_sync_put_during_finalize_preserves_live_row_and_file() {
+    let mut hf = harness_with_finalize_fault(false, true).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("sync-cancel"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.fault.pause_next();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("sync-cancel"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"published before cancel".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    hf.fault.wait_until_entered().await;
+    put.abort();
+    let _ = put.await;
+    let bucket = BucketName::parse("sync-cancel").unwrap();
+    let key = ObjectKey::parse("key").unwrap();
+    let row = hf
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("publication committed before cancellation");
+    let storage_path = row.storage_path.clone().unwrap();
+    assert!(hf.record(&row).is_staged());
+    let abs = h._dir.path().join(storage_path.as_str());
+    assert!(abs.is_file());
+    assert!(
+        hf.recovery_rx.as_mut().unwrap().try_recv().is_err(),
+        "a disarmed post-publication guard must not enqueue cleanup on cancellation"
+    );
+    h.settle_recovery().await;
+    assert!(abs.is_file());
+    assert_eq!(
+        hf.meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        row.id
+    );
+}
+
+/// STO-03 cancellation before publication leaves only an uncommitted staged file and enqueues
+/// recovery; no row becomes visible.
+#[tokio::test]
+async fn cancelled_sync_put_before_publication_stays_staged_with_no_row() {
+    let mut hf = harness_with_finalize_fault(false, true).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("sync-pre-cancel"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.meta.hang_next_publish_object_write();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("sync-pre-cancel"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"staged before cancel".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    wait_publish_object_write_hanging(&hf.meta).await;
+    put.abort();
+    let _ = put.await;
+    let recovery = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hf.recovery_rx.as_mut().unwrap().recv(),
+    )
+    .await
+    .expect("pre-publication cancellation must enqueue recovery")
+    .expect("recovery channel stays open");
+    let staged_path = recovery.plan.final_path().unwrap().clone();
+    let abs = h._dir.path().join(staged_path.as_str());
+    assert!(abs.is_file());
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(&abs).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(record.is_staged());
+    assert!(
+        hf.meta
+            .current_version(
+                &BucketName::parse("sync-pre-cancel").unwrap(),
+                &ObjectKey::parse("key").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// STO-03 rejection ordering: bad-checksum and expired-TTL ordinary writes both leave only staged
+/// records before their durable abandonment, and the later bad-checksum/expiry decisions cannot
+/// mark them committed.
+#[tokio::test]
+async fn rejected_bad_checksum_and_expired_ttl_writes_keep_staged_metadata() {
+    let (mut h, meta, clock) = in_memory_harness_with_clock().await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("reject-more"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover =
+        Arc::new(move |recovery: StorageWriteRecovery| recovery_tx.send(recovery).is_ok());
+    h.svc = h
+        .svc
+        .clone()
+        .with_storage_runtime(storage_runtime(h.meta.clone(), h.blob.clone(), Some(recover)).await);
+
+    // Post-stage bad checksum rejection.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("reject-more"),
+                Some("bad-checksum"),
+                &[],
+                &[("x-amz-checksum-crc32", "AAAAAA==")],
+                b"payload bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(2), recovery_rx.recv())
+        .await
+        .expect("bad checksum rejection must abandon durably")
+        .expect("recovery channel open");
+    let path = recovery.plan.final_path().unwrap().clone();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("inline staged record");
+    assert!(record.is_staged());
+    resolve_storage(&*h.meta, &*h.blob, &recovery).await;
+
+    // Post-stage TTL expiry rejection (deadline lapses while the slow body is staged).
+    meta.submit(cairn_types::Mutation::SetBucketConfig {
+        bucket: BucketName::parse("reject-more").unwrap(),
+        aspect: cairn_types::bucket::ConfigAspect::ObjectTtl,
+        doc: Some(cairn_types::bucket::ConfigDoc(
+            r#"{"enabled":true,"max_ttl_secs":7200}"#.to_owned(),
+        )),
+    })
+    .await
+    .unwrap();
+    let (request, _) = req(
+        Method::PUT,
+        Some("reject-more"),
+        Some("expired-ttl"),
+        &[],
+        &[("x-amz-meta-object-expires", "+1h")],
+        Vec::new(),
+    );
+    let body_clock = clock.clone();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        body_clock.advance_secs(7_200);
+        Ok(Bytes::from_static(b"expired during staging"))
+    }));
+    let (st, _, _) = drain(send(&h.svc, (request, body)).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(2), recovery_rx.recv())
+        .await
+        .expect("expired TTL rejection must abandon durably")
+        .expect("recovery channel open");
+    let path = recovery.plan.final_path().unwrap().clone();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("inline staged record");
+    assert!(record.is_staged());
+    resolve_storage(&*h.meta, &*h.blob, &recovery).await;
+    assert!(
+        meta.current_version(
+            &BucketName::parse("reject-more").unwrap(),
+            &ObjectKey::parse("bad-checksum").unwrap()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+/// STO-03 bucket delete/recreate during staging: the publication check rejects, the staged record
+/// stays uncommitted and durably abandoned, and no row lands in the recreated bucket.
+#[tokio::test]
+async fn bucket_delete_recreate_during_staging_leaves_only_staged_rejected_file() {
+    let (mut h, meta, clock) = in_memory_harness_with_clock().await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("recreate-during-put"),
+                None,
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover =
+        Arc::new(move |recovery: StorageWriteRecovery| recovery_tx.send(recovery).is_ok());
+    h.svc = h
+        .svc
+        .clone()
+        .with_storage_runtime(storage_runtime(h.meta.clone(), h.blob.clone(), Some(recover)).await);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        Ok(Bytes::from_static(b"staged while bucket is replaced"))
+    }));
+    let (request, _) = req(
+        Method::PUT,
+        Some("recreate-during-put"),
+        Some("key"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move { drain(send(&svc, (request, body)).await).await });
+    started_rx.await.expect("put body reaches staging");
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::DELETE,
+                Some("recreate-during-put"),
+                None,
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    clock.advance_secs(10);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("recreate-during-put"),
+                None,
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = release_tx.send(());
+    let (st, _, _) = put.await.unwrap();
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(2), recovery_rx.recv())
+        .await
+        .expect("recreated-bucket rejection must durably abandon")
+        .expect("recovery channel open");
+    let path = recovery.plan.final_path().unwrap().clone();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(record.is_staged());
+    assert!(
+        meta.current_version(
+            &BucketName::parse("recreate-during-put").unwrap(),
+            &ObjectKey::parse("key").unwrap()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    resolve_storage(&*h.meta, &*h.blob, &recovery).await;
 }

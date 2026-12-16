@@ -36,6 +36,17 @@ struct Latest {
 /// A pending row plus its acknowledged initial tag set.
 pub type LatestWithTags = (Arc<ObjectVersionRow>, Arc<Vec<(String, String)>>);
 
+/// A reserved slot in the bounded acknowledgement fold queue. Holding it guarantees the matching
+/// [`Overlay::acknowledge_reserved`] cannot fail or wait, so metadata finalization may safely
+/// commit before the row becomes visible.
+pub struct AcknowledgeReservation<'a>(tokio::sync::mpsc::Permit<'a, QueueItem>);
+
+impl std::fmt::Debug for AcknowledgeReservation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcknowledgeReservation(<reserved>)")
+    }
+}
+
 /// One acknowledged write waiting for its index fold.
 struct FoldItem {
     bucket: BucketName,
@@ -281,6 +292,41 @@ impl Overlay {
             .map(|entry| (Arc::clone(&entry.row), Arc::clone(&entry.tags)))
     }
 
+    /// Reserve the fold queue slot before a potentially irreversible metadata finalization
+    /// (STO-03). Once this future resolves, the slot is held and the subsequent
+    /// [`Self::acknowledge_reserved`] is synchronous, so an acknowledgement can never fail after
+    /// the committed metadata record was written.
+    pub async fn reserve_acknowledgement(&self) -> Result<AcknowledgeReservation<'_>, MetaError> {
+        self.tx
+            .reserve()
+            .await
+            .map(AcknowledgeReservation)
+            .map_err(|_| MetaError::Engine("object index fold queue is closed".into()))
+    }
+
+    /// Insert and queue `row` using a previously reserved queue slot. The caller holds the key's
+    /// stripe. This is synchronous and cannot fail: capacity was reserved before the committed
+    /// metadata record was finalized.
+    pub fn acknowledge_reserved(
+        &self,
+        reservation: AcknowledgeReservation<'_>,
+        bucket: &Bucket,
+        key: &ObjectKey,
+        row: Arc<ObjectVersionRow>,
+        mutation: Mutation,
+        tags: Vec<(String, String)>,
+    ) {
+        self.insert_latest_with_tags(bucket, key, Arc::clone(&row), tags);
+        let item = QueueItem::Write(Box::new(FoldItem {
+            bucket: bucket.name.clone(),
+            key: key.clone(),
+            row_id: row.id.clone(),
+            mutation,
+            enqueued_at: Instant::now(),
+        }));
+        reservation.0.send(item);
+    }
+
     /// Acknowledge `row` and queue its fold. The caller holds the key's stripe.
     ///
     /// The queue slot is reserved before the in-memory row is inserted: if this future is cancelled
@@ -295,20 +341,8 @@ impl Overlay {
         mutation: Mutation,
         tags: Vec<(String, String)>,
     ) -> Result<(), MetaError> {
-        let permit = self
-            .tx
-            .reserve()
-            .await
-            .map_err(|_| MetaError::Engine("object index fold queue is closed".into()))?;
-        self.insert_latest_with_tags(bucket, key, Arc::clone(&row), tags);
-        let item = QueueItem::Write(Box::new(FoldItem {
-            bucket: bucket.name.clone(),
-            key: key.clone(),
-            row_id: row.id.clone(),
-            mutation,
-            enqueued_at: Instant::now(),
-        }));
-        permit.send(item);
+        let reservation = self.reserve_acknowledgement().await?;
+        self.acknowledge_reserved(reservation, bucket, key, row, mutation, tags);
         Ok(())
     }
 

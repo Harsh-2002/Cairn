@@ -297,6 +297,11 @@ impl LocalBlobStore {
         data_path: &StoragePath,
         record: &ObjectMetadataRecord,
     ) -> Result<bool, BlobError> {
+        if record.is_staged() {
+            return Err(BlobError::Io(
+                "metadata backfill requires a committed record".into(),
+            ));
+        }
         let mut components = data_path.as_str().split('/');
         let bucket = components.next().unwrap_or_default();
         let name = components.next().unwrap_or_default();
@@ -376,6 +381,11 @@ impl LocalBlobStore {
         data_path: &StoragePath,
         record: &ObjectMetadataRecord,
     ) -> Result<(), BlobError> {
+        if record.is_staged() {
+            return Err(BlobError::Io(
+                "metadata replacement requires a committed record".into(),
+            ));
+        }
         let is_generation = match record.format_version {
             cairn_types::storage::OBJECT_METADATA_V2_FORMAT_VERSION => {
                 record.multipart_parts.is_some() && record.internal_blake3.is_none()
@@ -434,6 +444,12 @@ impl LocalBlobStore {
         })?;
         let existing = ObjectMetadataRecord::decode(&bytes)
             .map_err(|error| BlobError::Io(format!("existing metadata sidecar: {error}")))?;
+        if existing.is_staged() {
+            return Err(BlobError::Io(
+                "existing metadata sidecar is a staged/uncommitted record and is not upgraded"
+                    .into(),
+            ));
+        }
         if existing.format_version != cairn_types::storage::OBJECT_METADATA_V1_FORMAT_VERSION {
             return Err(BlobError::Io(
                 "metadata sidecar already carries a newer record generation".into(),
@@ -2074,6 +2090,11 @@ impl BlobStore for LocalBlobStore {
         use cairn_types::storage::{
             INLINE_TRAILER_FIXED, INLINE_TRAILER_MAGIC, object_metadata_path,
         };
+        if record.is_staged() {
+            return Err(BlobError::Io(
+                "metadata finalization requires a committed record".into(),
+            ));
+        }
         plan.validate()
             .map_err(|error| BlobError::Io(error.to_string()))?;
         let encoded = record

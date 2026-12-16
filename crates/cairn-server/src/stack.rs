@@ -576,7 +576,10 @@ pub async fn build(
         &cfg.data_dir,
         &storage_generation,
     )
-    .await;
+    .await
+    .map_err(|error| format!("object index rebuild failed: {error}"))?;
+    let protected_paths = rebuilt.protected_paths;
+    metrics::gauge!("cairn_index_rebuild_protected_paths").set(protected_paths.len() as f64);
     if rebuilt.scanned > 0 || rebuilt.failed > 0 {
         metrics::counter!("cairn_index_rebuild_rows_total", "result" => "scanned")
             .increment(rebuilt.scanned);
@@ -594,9 +597,27 @@ pub async fn build(
             already_indexed = rebuilt.already_indexed,
             skipped = rebuilt.skipped,
             failed = rebuilt.failed,
+            protected = protected_paths.len(),
             "object index rebuilt from metadata files"
         );
     }
+    if !protected_paths.is_empty() {
+        tracing::warn!(
+            protected = protected_paths.len(),
+            "object index rebuild found unreadable or inconsistent metadata; startup reconciliation \
+             will preserve those exact files for operator recovery"
+        );
+    }
+    // Preserve every failed metadata path (data file and `.meta` pair) through startup and later
+    // reconciliations; unrelated orphans and cleanup debt remain reclaimable (STO-20/NV-01).
+    let oracle: Box<dyn ReconcileOracle + Send + Sync> = if protected_paths.is_empty() {
+        oracle
+    } else {
+        Box::new(crate::sidecar_rebuild::ProtectedReconcileOracle::new(
+            oracle,
+            protected_paths,
+        ))
+    };
 
     let blob_impl = LocalBlobStore::open(
         cfg.data_dir.clone(),

@@ -263,10 +263,7 @@ snapshot into a fresh directory, not an older binary pointed at protocol-2 state
 
 ### Startup index rebuild
 
-Startup walks every bucket directory, reads each inline trailer or `<uuid>.meta` sidecar — including the sidecar written for completed multipart objects (v2 carries the part layout) — verifies it against its data file, and inserts missing index rows before readiness. Corrupt or mismatched
-metadata is logged and skipped: the rebuild never invents and never deletes a row. Because startup reconciliation then runs with safety margin zero before serving, data associated with an unreadable sidecar and no surviving index row can be reclaimed as unreferenced; watch the `cairn_index_rebuild_rows_total{result="failed"}` metric/log and treat a non-zero failure count as a reason to preserve a copy of the data directory for manual recovery. It runs in
-addition to the mandatory full reconciliation scan, and it creates no buckets, users or policies —
-a lost database still loses the namespace.
+Startup walks every bucket directory, reads each inline trailer or `<uuid>.meta` sidecar — including the sidecar written for completed multipart objects (v2 carries the part layout) — verifies it against its data file, and inserts missing index rows before readiness. Staged/uncommitted records (`"staged":true`, left by an interrupted or rejected pre-commit write) are expected skips: they are counted as skipped, never inserted, and never treated as failures or protected; a live row that references a staged sidecar keeps both row and file intact. Corrupt or mismatched metadata is logged as failed, counted in `cairn_index_rebuild_rows_total{result="failed"}`, and its exact data ownership path (the `.meta` alias normalized to its data file) is protected from startup reconciliation: startup continues to serve, logs a warning, exposes `cairn_index_rebuild_protected_paths`, and preserves the data/sidecar bytes exactly rather than reclaiming them. Unrelated orphans and cleanup debt remain reclaimable. Metadata backend read/write errors abort startup rather than silently skipping. Subsequent startups re-derive the protected set from the files still present, so repairing or removing a bad file allows normal rebuild/reclaim. `cairn integrity` and `cairn restore` derive and apply the same protection before their reconciliation; other offline namespace operations such as `storage-baseline` do not run rebuild and classify the namespace independently. The rebuild never invents or deletes a row. It runs in addition to the mandatory full reconciliation scan, and it creates no buckets, users or policies — a lost database still loses the namespace.
 
 The built-in backup/restore path is **offline and single-SQLite only**: it refuses a live node and
 any configured topology/backend mismatch rather than produce an incomplete snapshot. Its
@@ -299,7 +296,8 @@ v1 otherwise, so `?partNumber` stays fail-closed exactly as before. Only flat `b
 supported; nested laboratory paths are counted as `nested` and skipped. `--limit` bounds candidates
 per run; rerun until `candidates=0`.
 The command never invents, changes, or deletes an index row, and it does not backfill ordinary
-pre-protocol-3 objects.
+pre-protocol-3 objects. It refuses to write or upgrade a staged/uncommitted record: such a sidecar
+is reported as a conflict and left untouched.
 
 **Upgrading a v1 sidecar (`--upgrade-v1`).** An object assembled between the v1 sidecar stage and
 the part-layout stage can have a v1 `<uuid>.meta` even though its `object_versions` row records
@@ -309,9 +307,10 @@ v1 record with the row's current record (v3 for a BLAKE3 row, v2 for a legacy ro
 that `row_id`, bucket, key, version id, storage path, ETag and both sizes agree with the row. The
 replacement is written to the admitted `.meta.tmp`, fsynced, atomically renamed over the existing
 destination and followed by the bucket directory barrier; the data file is never touched. A v2 or v3
-record is never rewritten, a v1 record whose row has no layout and no BLAKE3 baseline is reported as
-`skipped_v1`, and any identity disagreement (or a destination that is not a regular file) is
-reported as `conflicts` and left untouched while the pass continues.
+record is never rewritten, a staged/uncommitted record is never silently upgraded, a v1 record whose
+row has no layout and no BLAKE3 baseline is reported as `skipped_v1`, and any identity disagreement
+(or a destination that is not a regular file) is reported as `conflicts` and left untouched while
+the pass continues.
 
 The summary line reports `scanned`, `candidates` (versions this run would create or upgrade),
 `written`, `existing`, `upgraded`, `skipped_v1`, `conflicts`, `missing_data`, `nested` and `failed`.
