@@ -7,7 +7,7 @@
 // lists, pipe tables, and inline code/bold/italic/links). The viewer offers a "Source" toggle, so any
 // edge case this doesn't cover degrades to readable raw text rather than something wrong.
 
-import { Fragment, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { parseInline, type InlineNode } from "./markdown-inline";
 
 // --- inline ---------------------------------------------------------------------------------------

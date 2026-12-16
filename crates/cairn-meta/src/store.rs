@@ -832,6 +832,22 @@ fn list_impl(
         }
         let mut exhausted = rows.len() <= batch;
         for summary in rows.into_iter().take(batch + 1) {
+            let key = summary.key.as_str().to_owned();
+            // An empty delimiter is "no delimiter" (S3): guard against `"".find` matching at 0.
+            let cp = if let Some(delim) = query.delimiter.as_deref().filter(|d| !d.is_empty()) {
+                let rest = &key[prefix.len()..];
+                rest.find(delim)
+                    .map(|idx| format!("{}{}{}", prefix, &rest[..idx], delim))
+            } else {
+                None
+            };
+            if let Some(cp) = &cp
+                && seen_cp.contains(cp)
+            {
+                // A prefetched row from a group already emitted on this page: it cannot produce
+                // a new result, so never let it trigger truncation or a misleading next cursor.
+                continue;
+            }
             if page.items.len() + page.common_prefixes.len() >= limit {
                 page.truncated = true;
                 if latest_only {
@@ -869,28 +885,20 @@ fn list_impl(
                 }
                 break 'outer;
             }
-            let key = summary.key.as_str().to_owned();
-            // An empty delimiter is "no delimiter" (S3): guard against `"".find` matching at 0.
-            if let Some(delim) = query.delimiter.as_deref().filter(|d| !d.is_empty()) {
-                let rest = &key[prefix.len()..];
-                if let Some(idx) = rest.find(delim) {
-                    let cp = format!("{}{}{}", prefix, &rest[..idx], delim);
-                    if seen_cp.insert(cp.clone()) {
-                        page.common_prefixes.push(cp.clone());
-                        // Skip every key under this common prefix, including the remaining
-                        // prefetched rows of this batch: advance the SQL seek past the group
-                        // and keep consuming the rows already in hand instead of re-querying
-                        // after every prefix.
-                        match prefix_upper_bound(&cp) {
-                            Some(next) => seek = next,
-                            None => {
-                                exhausted = true;
-                                break;
-                            }
-                        }
+            if let Some(cp) = cp {
+                seen_cp.insert(cp.clone());
+                page.common_prefixes.push(cp.clone());
+                // Skip every key under this common prefix, including the remaining prefetched
+                // rows of this batch: advance the SQL seek past the group and keep consuming the
+                // rows already in hand instead of re-querying after every prefix.
+                match prefix_upper_bound(&cp) {
+                    Some(next) => seek = next,
+                    None => {
+                        exhausted = true;
+                        break;
                     }
-                    continue;
                 }
+                continue;
             }
             seek = successor(&key);
             page.items.push(summary);

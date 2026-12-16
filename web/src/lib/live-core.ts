@@ -6,8 +6,8 @@ export type LiveListener = (data: unknown) => void;
 
 /** The subset of `EventSource` the live layer uses (also satisfied by test doubles). */
 export interface LiveEventSource {
-  onopen: (() => void) | null;
-  onerror: (() => void) | null;
+  onopen: ((event: Event) => void) | null;
+  onerror: ((event: Event) => void) | null;
   addEventListener(type: string, listener: (event: { data: string }) => void): void;
   close(): void;
 }
