@@ -24,6 +24,7 @@ use cairn_types::meta::{
 use cairn_types::object::GovernanceBypass;
 use cairn_types::time::Timestamp;
 use cairn_types::traits::{BlobStore, Clock, Crypto, MetadataStore};
+use cairn_types::{PendingWriteDrain, WriteFence};
 use http::{Method, StatusCode};
 use serde::Serialize;
 use std::sync::Arc;
@@ -227,6 +228,11 @@ pub struct ControlService {
     ssrf_guard: cairn_net::GuardConfig,
     /// Network deadlines for the one-shot import source probe.
     import_timeouts: cairn_import::ImportTimeouts,
+    /// Shared with the S3 plane so control force-delete/create/quota changes cannot interleave
+    /// with an overlay-fast acknowledgement (STO-04).
+    fence: Arc<WriteFence>,
+    /// Acknowledged-write overlay drain seam used before force-delete reads/deletes object rows.
+    overlay_drain: Option<Arc<dyn PendingWriteDrain>>,
 }
 
 impl std::fmt::Debug for ControlService {
@@ -255,7 +261,30 @@ impl ControlService {
             root_access_key: None,
             ssrf_guard: cairn_net::GuardConfig::default(),
             import_timeouts: cairn_import::ImportTimeouts::default(),
+            fence: Arc::new(WriteFence::new()),
+            overlay_drain: None,
         }
+    }
+
+    /// Share the bucket/user write fence with the S3 data plane.
+    #[must_use]
+    pub fn with_write_fence(mut self, fence: Arc<WriteFence>) -> Self {
+        self.fence = fence;
+        self
+    }
+
+    /// Attach the acknowledged-write overlay drain used before force-delete operations.
+    #[must_use]
+    pub fn with_pending_write_drain(mut self, drain: Arc<dyn PendingWriteDrain>) -> Self {
+        self.overlay_drain = Some(drain);
+        self
+    }
+
+    async fn drain_pending_writes(&self) -> Result<(), String> {
+        if let Some(drain) = &self.overlay_drain {
+            drain.drain_pending().await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Attach a callback that wakes the background import worker (mirrors `with_replication_wake`).
@@ -759,6 +788,7 @@ impl ControlService {
             Ok(n) => n,
             Err(e) => return ControlResponse::bad_request(&e.to_string()),
         };
+        let _bucket_fence = self.fence.write_bucket(name.as_str()).await;
 
         // Distinguish "already exists" (409) from a creation attempt up front: the store
         // returns a generic Conflict that we surface as 409 per the contract.
@@ -884,10 +914,14 @@ impl ControlService {
             Ok(n) => n,
             Err(_) => return ControlResponse::not_found(),
         };
+        let _bucket_fence = self.fence.write_bucket(bucket_name.as_str()).await;
         match self.meta.get_bucket(&bucket_name).await {
             Ok(Some(_)) => {}
             Ok(None) => return ControlResponse::not_found(),
             Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        }
+        if let Err(error) = self.drain_pending_writes().await {
+            return ControlResponse::error_internal(&error);
         }
 
         // Force-empty: page every version (and delete marker) forward exactly once. Protected rows
@@ -1018,10 +1052,14 @@ impl ControlService {
             Ok(n) => n,
             Err(_) => return ControlResponse::not_found(),
         };
+        let _bucket_fence = self.fence.write_bucket(bucket_name.as_str()).await;
         match self.meta.get_bucket(&bucket_name).await {
             Ok(Some(_)) => {}
             Ok(None) => return ControlResponse::not_found(),
             Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        }
+        if let Err(error) = self.drain_pending_writes().await {
+            return ControlResponse::error_internal(&error);
         }
 
         let mut deleted: u64 = 0;
@@ -1326,6 +1364,11 @@ impl ControlService {
         body: &Bytes,
         principal: Option<&Principal>,
     ) -> ControlResponse {
+        let bucket_name = match BucketName::parse(name) {
+            Ok(n) => n,
+            Err(_) => return ControlResponse::not_found(),
+        };
+        let _bucket_fence = self.fence.write_bucket(bucket_name.as_str()).await;
         let bucket_name = match self.require_bucket(name).await {
             Ok(n) => n,
             Err(resp) => return resp,
@@ -2512,6 +2555,7 @@ impl ControlService {
         principal: Option<&Principal>,
     ) -> ControlResponse {
         let user_id = UserId(id.to_owned());
+        let _user_fence = self.fence.write_user(user_id.0.as_str()).await;
         // Confirm the user exists so a missing user is a clean 404 rather than a silent no-op.
         match self.load_user_record(&user_id).await {
             Ok(Some(_)) => {}

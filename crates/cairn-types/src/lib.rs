@@ -13,6 +13,7 @@ pub mod auth;
 pub mod authz;
 pub mod blob;
 pub mod bucket;
+pub mod coordinator;
 pub mod crypto;
 pub mod error;
 pub mod id;
@@ -57,6 +58,7 @@ pub use bucket::{
     Bucket, CompressionAlgorithm, CompressionPolicy, ConfigAspect, ConfigDoc, DefaultRetention,
     DefaultRetentionError, ObjectLockConfiguration, RetentionPeriod, VersioningState,
 };
+pub use coordinator::{PendingWriteDrain, WriteFence, WriteFenceGuard};
 pub use crypto::{Nonce, Sealed, Signature};
 pub use error::{
     AuthError, BlobError, BodyError, ConfigError, CryptoError, Error, MetaError, ReplicationError,

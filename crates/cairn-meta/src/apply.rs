@@ -1111,6 +1111,39 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::GuardObjectVersion {
+            bucket,
+            key,
+            version_id,
+            expected_row_id,
+            expected_updated_at,
+            operation,
+        } => {
+            let stored: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT id, updated_at FROM object_versions
+                     WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
+                    params![bucket.as_str(), key.as_str(), version_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(engine_err)?;
+            if !stored.is_some_and(|(row_id, updated_at)| {
+                row_id == expected_row_id && updated_at == expected_updated_at.0
+            }) {
+                return Err(MetaError::ObjectVersionNotFound);
+            }
+            match *operation {
+                operation @ (Mutation::PutObjectTags { .. }
+                | Mutation::DeleteObjectTags { .. }
+                | Mutation::SetObjectAcl { .. }
+                | Mutation::SetObjectRetention { .. }
+                | Mutation::SetObjectLegalHold { .. }) => apply_inner(conn, operation),
+                _ => Err(MetaError::Engine(
+                    "guarded object version mutation is not metadata-only".into(),
+                )),
+            }
+        }
         Mutation::PutObjectTags {
             bucket,
             key,
@@ -4284,5 +4317,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(versions, 0);
+    }
+
+    #[test]
+    fn guarded_metadata_mutation_requires_the_exact_authorized_row() {
+        let conn = conn_with_schema();
+        seed_bucket(&conn, "guarded", None);
+        let mut row = obj_row("guarded", "key", "null", 3);
+        row.storage_path = None;
+        let row_id = row.id.clone();
+        let updated_at = row.updated_at;
+        apply(
+            &conn,
+            Mutation::PutObjectVersion {
+                row: Box::new(row),
+                precondition: Precondition::default(),
+                initial_state: InitialObjectState::default(),
+                replication: Vec::new(),
+            },
+        )
+        .unwrap();
+        let tags = vec![("k".to_owned(), "v".to_owned())];
+        let operation = || Mutation::PutObjectTags {
+            bucket: BucketName::parse("guarded").unwrap(),
+            key: ObjectKey::parse("key").unwrap(),
+            version_id: VersionId::from_string("null".to_owned()),
+            tags: tags.clone(),
+        };
+        let error = apply(
+            &conn,
+            Mutation::GuardObjectVersion {
+                bucket: BucketName::parse("guarded").unwrap(),
+                key: ObjectKey::parse("key").unwrap(),
+                version_id: VersionId::from_string("null".to_owned()),
+                expected_row_id: "different".to_owned(),
+                expected_updated_at: updated_at,
+                operation: Box::new(operation()),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, MetaError::ObjectVersionNotFound));
+        assert!(
+            apply(
+                &conn,
+                Mutation::GuardObjectVersion {
+                    bucket: BucketName::parse("guarded").unwrap(),
+                    key: ObjectKey::parse("key").unwrap(),
+                    version_id: VersionId::from_string("null".to_owned()),
+                    expected_row_id: row_id,
+                    expected_updated_at: updated_at,
+                    operation: Box::new(operation()),
+                },
+            )
+            .is_ok()
+        );
+        let stored: String = conn
+            .query_row(
+                "SELECT tag_value FROM object_tags WHERE bucket_name='guarded' AND key='key' AND version_id='null' AND tag_key='k'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "v");
     }
 }

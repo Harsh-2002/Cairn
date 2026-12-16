@@ -262,6 +262,13 @@ impl Overlay {
     }
 }
 
+#[async_trait::async_trait]
+impl cairn_types::coordinator::PendingWriteDrain for Overlay {
+    async fn drain_pending(&self) -> Result<(), MetaError> {
+        self.drain().await
+    }
+}
+
 /// Drive the index fold as a continuous pipeline.
 ///
 /// The previous shape assembled a batch of up to 64 items, submitted them together, and waited for

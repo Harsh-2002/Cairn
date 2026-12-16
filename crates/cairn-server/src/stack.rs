@@ -651,6 +651,7 @@ pub async fn build(
     // mutation drain this bounded overlay first. The control plane shares it so console operations
     // that page or delete object rows see the same view.
     let overlay = cairn_protocol::Overlay::start(meta.clone(), 8192usize);
+    let write_fence = Arc::new(cairn_types::WriteFence::new());
     let s3 = S3Service::new(
         meta.clone(),
         blob.clone(),
@@ -678,7 +679,8 @@ pub async fn build(
     ))
     // Ordinary object acknowledgements fold their index row asynchronously; reads and every key
     // mutation drain this bounded overlay first.
-    .with_overlay(Arc::clone(&overlay));
+    .with_overlay(Arc::clone(&overlay))
+    .with_write_fence(Arc::clone(&write_fence));
     let update_status = Arc::new(std::sync::RwLock::new(
         cairn_control::UpdateStatus::default(),
     ));
@@ -711,7 +713,9 @@ pub async fn build(
     .with_import_wake({
         let n = import_notify.clone();
         Arc::new(move || n.notify_one())
-    });
+    })
+    .with_write_fence(write_fence)
+    .with_pending_write_drain(overlay.clone());
 
     // Ensure the root administrator exists so the deployment is usable immediately: the same access
     // key + secret log into the web console, authenticate the management API, and sign S3 requests.

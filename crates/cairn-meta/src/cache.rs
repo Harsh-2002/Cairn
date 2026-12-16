@@ -460,6 +460,7 @@ impl CachedMetadataStore {
             | Mutation::AbortMultipart(_)
             | Mutation::SetUserPolicy { .. }
             | Mutation::SetUserQuota { .. }
+            | Mutation::GuardObjectVersion { .. }
             | Mutation::PutObjectTags { .. }
             | Mutation::DeleteObjectTags { .. }
             | Mutation::SetObjectAcl { .. }

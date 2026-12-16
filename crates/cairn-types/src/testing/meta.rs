@@ -2447,6 +2447,36 @@ impl State {
                 now,
                 lease_secs,
             } => replication_upload::claim(st, limit, now, lease_secs),
+            Mutation::GuardObjectVersion {
+                bucket,
+                key,
+                version_id,
+                expected_row_id,
+                expected_updated_at,
+                operation,
+            } => {
+                let vk = (
+                    bucket.as_str().to_owned(),
+                    key.as_str().to_owned(),
+                    version_id.as_str().to_owned(),
+                );
+                let matches = st.versions.get(&vk).is_some_and(|row| {
+                    row.id == expected_row_id && row.updated_at == expected_updated_at
+                });
+                if !matches {
+                    return Err(MetaError::ObjectVersionNotFound);
+                }
+                match *operation {
+                    operation @ (Mutation::PutObjectTags { .. }
+                    | Mutation::DeleteObjectTags { .. }
+                    | Mutation::SetObjectAcl { .. }
+                    | Mutation::SetObjectRetention { .. }
+                    | Mutation::SetObjectLegalHold { .. }) => State::apply_inner(st, operation),
+                    _ => Err(MetaError::Engine(
+                        "guarded object version mutation is not metadata-only".into(),
+                    )),
+                }
+            }
             Mutation::PutObjectVersion {
                 row,
                 precondition,

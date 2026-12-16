@@ -119,12 +119,15 @@ impl SourceReader for FakeSource {
     }
 }
 
+type DestKey = (String, String);
+type MetadataMap = BTreeMap<DestKey, Vec<(String, String)>>;
+
 /// Records every written object (bucket, key, bytes) after draining its stream.
 #[derive(Default)]
 struct RecordingDest {
     buckets: StdMutex<Vec<String>>,
-    objects: StdMutex<BTreeMap<(String, String), Vec<u8>>>,
-    metadata: StdMutex<BTreeMap<(String, String), Vec<(String, String)>>>,
+    objects: StdMutex<BTreeMap<DestKey, Vec<u8>>>,
+    metadata: StdMutex<MetadataMap>,
 }
 
 #[async_trait]

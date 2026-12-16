@@ -20458,3 +20458,266 @@ async fn rejected_conditional_put_durably_abandons_staged_write() {
         .expect("original row remains");
     assert_eq!(current.id, original.id);
 }
+
+/// STO-04: the shared bucket fence serializes object publication with exclusive bucket delete and
+/// quota/configuration operations, so an overlay-fast acknowledgement cannot interleave with a
+/// bucket deletion or configuration change.
+#[tokio::test]
+async fn bucket_fence_serializes_publication_and_bucket_operations() {
+    let (mut h, _) = in_memory_harness().await;
+    let fence = Arc::new(cairn_types::WriteFence::new());
+    h.svc = h.svc.clone().with_write_fence(fence.clone());
+    for bucket in ["fenced-put", "fenced-delete"] {
+        let (status, _, _) = drain(
+            send(
+                &h.svc,
+                req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let exclusive = fence.write_bucket("fenced-put").await;
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("fenced-put"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"value".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !put.is_finished(),
+        "object publication must wait for the exclusive bucket operation"
+    );
+    drop(exclusive);
+    let (status, _, _) = put.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+
+    let shared = fence.read_bucket("fenced-delete").await;
+    let svc = h.svc.clone();
+    let delete = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::DELETE,
+                    Some("fenced-delete"),
+                    None,
+                    &[],
+                    &[],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !delete.is_finished(),
+        "bucket delete must wait for in-flight object publication readers"
+    );
+    drop(shared);
+    let (status, _, _) = delete.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+struct BlockingTagAuthz {
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    blocked: AtomicBool,
+}
+
+impl cairn_types::traits::AuthorizationEngine for BlockingTagAuthz {
+    fn evaluate(&self, input: &cairn_types::authz::AuthzInput) -> cairn_types::authz::Decision {
+        use cairn_types::authz::{Action, Decision, DenyReason};
+        if matches!(input.action, Action::GetObject | Action::GetObjectVersion) {
+            if !self.blocked.swap(true, Ordering::AcqRel) {
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+            if input
+                .context
+                .existing_tags
+                .iter()
+                .any(|(key, value)| key == "visibility" && value == "public")
+            {
+                return Decision::Allow;
+            }
+            return Decision::Deny(DenyReason::DefaultDeny);
+        }
+        Decision::Allow
+    }
+}
+
+/// SEC-03: authorization evaluates the current object's tags, but a concurrent overwrite must not
+/// let the request read the replacement version using the old authorization decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorization_snapshot_prevents_reading_concurrently_overwritten_private_object() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let authz = Arc::new(BlockingTagAuthz {
+        entered_tx,
+        release_rx: Mutex::new(release_rx),
+        blocked: AtomicBool::new(false),
+    });
+    let h = harness_with_authz(authz).await;
+    let bucket = "sec-tag-race";
+    let create = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(create.0, StatusCode::OK);
+    // A bucket policy makes authorization consult object tags even for the owner-created bucket.
+    let bucket_name = BucketName::parse(bucket).unwrap();
+    h.meta
+        .submit(cairn_types::Mutation::SetBucketConfig {
+            bucket: bucket_name.clone(),
+            aspect: cairn_types::ConfigAspect::Policy,
+            doc: Some(cairn_types::ConfigDoc(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::sec-tag-race/*"}]}"#
+                    .to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    let put_public = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some(bucket),
+                Some("key"),
+                &[],
+                &[("x-amz-tagging", "visibility=public")],
+                b"public bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(put_public.0, StatusCode::OK);
+
+    let svc = h.svc.clone();
+    let get = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(Method::GET, Some(bucket), Some("key"), &[], &[], vec![]),
+            )
+            .await,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("GET authorization must reach the blocked tag decision")
+    })
+    .await
+    .unwrap();
+
+    let overwrite = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some(bucket),
+                Some("key"),
+                &[],
+                &[("x-amz-tagging", "visibility=private")],
+                b"private bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(overwrite.0, StatusCode::OK);
+    release_tx.send(()).unwrap();
+
+    let (status, _, body) = get.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body, b"public bytes",
+        "the request must act on the exact object snapshot authorization evaluated"
+    );
+    assert_ne!(body, b"private bytes");
+}
+
+#[tokio::test]
+async fn sidecar_record_stores_resolved_object_lock_intent() {
+    let (h, meta, _clock) = in_memory_harness_with_clock().await;
+    create_lock_bucket(&h, "resolved-lock").await;
+    let (status, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("resolved-lock"),
+                None,
+                &[("object-lock", "")],
+                &[],
+                default_retention_body("GOVERNANCE", "Days", 2),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("resolved-lock"),
+                Some("locked"),
+                &[],
+                &[],
+                b"locked bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bucket = BucketName::parse("resolved-lock").unwrap();
+    let key = ObjectKey::parse("locked").unwrap();
+    let row = meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("row");
+    let storage_path = row.storage_path.clone().unwrap();
+    let bytes = std::fs::read(h._dir.path().join(storage_path.as_str())).unwrap();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(&bytes)
+        .unwrap()
+        .expect("inline record");
+    let lock = meta
+        .get_object_lock(&bucket, &key, &row.version_id)
+        .await
+        .unwrap();
+    assert_eq!(record.lock_intent.retention, lock.retention);
+    assert_eq!(record.lock_intent.legal_hold, Some(lock.legal_hold));
+    assert_eq!(
+        record.lock_intent.retention.unwrap().retain_until,
+        row.created_at.plus_secs(2 * 86_400)
+    );
+}

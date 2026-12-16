@@ -1232,6 +1232,45 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 .await?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::GuardObjectVersion {
+            bucket,
+            key,
+            version_id,
+            expected_row_id,
+            expected_updated_at,
+            operation,
+        } => {
+            let stored = query_one(
+                driver,
+                "SELECT id, updated_at FROM object_versions
+                 WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
+                vec![
+                    Value::Text(bucket.as_str().to_owned()),
+                    Value::Text(key.as_str().to_owned()),
+                    Value::Text(version_id.as_str().to_owned()),
+                ],
+            )
+            .await?;
+            let matches = stored.is_some_and(|row| {
+                row.get_opt_text(0).as_deref() == Some(expected_row_id.as_str())
+                    && row.get_opt_i64(1) == Some(expected_updated_at.0)
+            });
+            if !matches {
+                return Err(MetaError::ObjectVersionNotFound);
+            }
+            match *operation {
+                operation @ (Mutation::PutObjectTags { .. }
+                | Mutation::DeleteObjectTags { .. }
+                | Mutation::SetObjectAcl { .. }
+                | Mutation::SetObjectRetention { .. }
+                | Mutation::SetObjectLegalHold { .. }) => {
+                    Box::pin(apply_inner(driver, operation)).await
+                }
+                _ => Err(MetaError::Engine(
+                    "guarded object version mutation is not metadata-only".into(),
+                )),
+            }
+        }
         Mutation::PutObjectTags {
             bucket,
             key,
@@ -3585,6 +3624,7 @@ mod publish_object_write_lock_tests {
         let key = Key::parse("locked").unwrap();
         let attempt = StorageToken::generate();
         let id = attempt.as_str().to_owned();
+        let row_id = id.clone();
         let storage_path =
             StoragePath::from_string(format!("{}/{}", bucket.name.as_str(), id.as_str()));
         let plan = StorageWritePlan {
@@ -3689,5 +3729,38 @@ mod publish_object_write_lock_tests {
             .await
             .unwrap();
         assert_eq!(actual, expected);
+
+        let tags = vec![("k".to_owned(), "v".to_owned())];
+        let guarded = |expected_row_id: String| Mutation::GuardObjectVersion {
+            bucket: bucket.name.clone(),
+            key: key.clone(),
+            version_id: VersionId::null(),
+            expected_row_id,
+            expected_updated_at: Timestamp(1),
+            operation: Box::new(Mutation::PutObjectTags {
+                bucket: bucket.name.clone(),
+                key: key.clone(),
+                version_id: VersionId::null(),
+                tags: tags.clone(),
+            }),
+        };
+        let error = meta
+            .submit(guarded("stale-row-id".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            cairn_types::MetaError::ObjectVersionNotFound
+        ));
+        assert!(matches!(
+            meta.submit(guarded(row_id)).await.unwrap(),
+            MutationOutcome::Ack
+        ));
+        assert_eq!(
+            meta.get_object_tags(&bucket.name, &key, &VersionId::null())
+                .await
+                .unwrap(),
+            tags
+        );
     }
 }

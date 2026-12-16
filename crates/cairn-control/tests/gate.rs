@@ -3852,3 +3852,57 @@ async fn resync_reports_the_existing_object_replication_trap() {
         "the caller must be told the backfill half will enqueue nothing"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_change_waits_for_inflight_object_publication_fence() {
+    let h = harness().await;
+    let fence = Arc::new(cairn_types::WriteFence::new());
+    let svc = h.svc.clone().with_write_fence(fence.clone());
+    let admin = admin();
+    let body = serde_json::json!({ "name": "quota-fence" });
+    let created = svc
+        .handle(
+            &Method::POST,
+            "/buckets",
+            &[],
+            Some(&admin),
+            Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", json(&created));
+
+    let shared = fence.read_bucket("quota-fence").await;
+    let svc_for_task = svc.clone();
+    let admin_for_task = admin.clone();
+    let set = tokio::spawn(async move {
+        svc_for_task
+            .handle(
+                &Method::PUT,
+                "/buckets/quota-fence/quota",
+                &[],
+                Some(&admin_for_task),
+                Bytes::from_static(br#"{"quota_bytes":1}"#),
+            )
+            .await
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(
+        !set.is_finished(),
+        "quota configuration must wait for the shared publication fence"
+    );
+    drop(shared);
+    let response = set.await.unwrap();
+    assert_eq!(
+        response.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        json(&response)
+    );
+    assert_eq!(
+        h.meta
+            .get_bucket_quota(&BucketName::parse("quota-fence").unwrap())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}

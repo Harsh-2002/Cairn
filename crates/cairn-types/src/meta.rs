@@ -146,9 +146,10 @@ pub enum Mutation {
         operation: Box<Mutation>,
         index_spool: crate::blob::IndexSpoolState,
         activity: Option<Box<ActivityEntry>>,
-        /// The acknowledged write already proved no byte quota, no Object Lock configuration and
-        /// no precondition, so the fold may skip those checks (a quota or lock configured after
-        /// acknowledgement must never reject or mutate an acknowledged object).
+        /// The write is an already-acknowledged object publication (normally a startup rebuild):
+        /// skip byte-quota and precondition rejection so a quota configured after acknowledgement
+        /// cannot reject it. Object Lock resolution, validation and replacement protection are
+        /// still enforced, and the durable record carries the resolved commit-time lock intent.
         relaxed: bool,
     },
     /// Abandon a planned ordinary object write after the recovery worker proved actual backend
@@ -483,6 +484,23 @@ pub enum Mutation {
     },
     /// Set the account-wide Block Public Access singleton.
     SetAccountPublicAccessBlock(PublicAccessBlock),
+    /// Apply one metadata-only object mutation only if the target version is still the exact row
+    /// snapshot that authorization resolved (immutable row id + update timestamp). Checked and
+    /// applied in the same Writer savepoint, closing the authorization/read-to-mutation TOCTOU.
+    GuardObjectVersion {
+        /// Target bucket.
+        bucket: BucketName,
+        /// Target key.
+        key: ObjectKey,
+        /// Target version.
+        version_id: VersionId,
+        /// Authorized row identity.
+        expected_row_id: String,
+        /// Authorized row update timestamp.
+        expected_updated_at: Timestamp,
+        /// Wrapped metadata mutation (tags/ACL/retention/legal-hold only).
+        operation: Box<Mutation>,
+    },
     /// Replace an object version's tags.
     PutObjectTags {
         /// The bucket.

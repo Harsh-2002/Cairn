@@ -641,6 +641,7 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::SetOwnership { .. }
             | Mutation::SetBucketQuota { .. }
             | Mutation::SetBucketCompression { .. }
+            | Mutation::GuardObjectVersion { .. }
             | Mutation::PutObjectTags { .. }
             | Mutation::DeleteObjectTags { .. }
             | Mutation::SetObjectAcl { .. }
@@ -1455,6 +1456,7 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         Mutation::SetOwnership { bucket, .. } => bucket.as_str(),
         Mutation::SetBucketQuota { bucket, .. } => bucket.as_str(),
         Mutation::SetBucketCompression { bucket, .. } => bucket.as_str(),
+        Mutation::GuardObjectVersion { bucket, .. } => bucket.as_str(),
         Mutation::PutObjectTags { bucket, .. } => bucket.as_str(),
         Mutation::DeleteObjectTags { bucket, .. } => bucket.as_str(),
         Mutation::SetObjectAcl { bucket, .. } => bucket.as_str(),
