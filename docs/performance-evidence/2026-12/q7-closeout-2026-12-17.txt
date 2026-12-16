@@ -1,0 +1,55 @@
+# Cairn Q7 close-out targeted measurements — 2026-12-17
+# Tree: integrated main e8664bc44ea2a2fc734723473dd96663fa797417 plus temporary uncommitted
+# measurement harness crates/cairn-protocol/tests/close_measure.rs (removed before commit).
+# Host: Linux 7.2.11+deb13-amd64, 6 logical CPUs, 31 GiB RAM, /var/tmp on xfs /dev/nvme0n1p2
+# (NVMe), shared host (close-out agents active; no CPU pinning). rustc/cargo 1.97.1.
+# Build: release, RUSTUP_HOME=/home/dev/.rustup CARGO_HOME=/home/dev/.cargo
+#        CARGO_TARGET_DIR=/var/tmp/cairn-close/target-e CARGO_BUILD_JOBS=4
+# All samples: wall-clock around the complete S3Service handle request + response body drain;
+# medians and nearest-rank p95 over 60 samples after 10 warmups (5 warmups for PERF-01).
+# Temporary stores under /var/tmp/cairn-close/bench-data were removed after measurement.
+
+## PERF-01 delimiter listing (ListObjects V2, max-keys=1000, temp SQLite file, no network)
+# Command: cargo test --release -p cairn-protocol --test close_measure perf01 -- --ignored --nocapture --test-threads=1
+# Seed: 100 and 1000 distinct prefixes (pNNNN/leaf) + one zzz-tail key each, via test fixture.
+BENCH_SEEDED prefixes=100,1000 tail=1 each
+BENCH_VERIFY delimiter_common_prefixes=1000 flat_items=1000 truncated=true
+BENCH_SUMMARY label=perf01-delimiter-100 n=60 median_us=394.7 p95_us=433.7 min_us=355.2 max_us=497.8 mean_us=395.3
+BENCH_SUMMARY label=perf01-delimiter-1000 n=60 median_us=2744.0 p95_us=3085.4 min_us=2629.6 max_us=3871.5 mean_us=2784.2
+BENCH_SUMMARY label=perf01-flat-1000 n=60 median_us=3576.8 p95_us=4113.6 min_us=3487.0 max_us=4682.2 mean_us=3667.9
+# Existing query-count test in release:
+# cargo test --release -p cairn-meta thousand_prefix_delimiter_page_is_one_linear_batch -- --nocapture
+# result: 1 passed (asserts FETCH_ROWS_CALLS == 1 for 1000 prefixes + tail)
+
+## PERF-02 quota-presence caching (real SQLite file, synchronous=FULL, read_pool_size=4)
+# Command: cargo test --release -p cairn-protocol --test close_measure quota_cache -- --ignored --nocapture --test-threads=1
+# Part A: 2000 x (get_bucket_quota + get_user_quota) pairs; cache budget 0 vs 64 MiB.
+BENCH_QUOTA_META label=cache-off pairs=2000 total_us=47823.8 us_per_pair=23.91 hits_delta=0 misses_delta=4000
+BENCH_QUOTA_META label=cache-on pairs=2000 total_us=311.4 us_per_pair=0.16 hits_delta=4000 misses_delta=0
+# Part B: full ordinary 4 KiB PUT on real LocalBlobStore + Overlay (drained between timed PUTs).
+BENCH_SUMMARY label=quota-put-cache-off n=60 median_us=15423.1 p95_us=20260.2 min_us=13412.8 max_us=52265.7 mean_us=16592.4
+BENCH_QUOTA_PUT_STATS label=cache-off puts=60 hits_delta=0 misses_delta=900
+BENCH_SUMMARY label=quota-put-cache-on n=60 median_us=15510.2 p95_us=19301.7 min_us=13108.1 max_us=322110.2 mean_us=21141.8
+BENCH_QUOTA_PUT_STATS label=cache-on puts=60 hits_delta=900 misses_delta=0
+
+## STO-01 metadata finalization on ordinary PUT (real LocalBlobStore on XFS, real SQLite file)
+# Command template: CAIRN_BENCH_VARIANT=... cargo test --release -p cairn-protocol --test close_measure sto01 -- --ignored --nocapture --test-threads=1
+# Real S3Service + LocalBlobStore + SqliteMetadataStore (synchronous=FULL, 4 read conns) +
+# CachedMetadataStore 64 MiB + Overlay(8192); overlay.drain() after each PUT outside the timer.
+# Enabled-pre = unmodified e8664bc binary.
+BENCH_VARIANT=enabled-pre
+BENCH_SUMMARY label=sto01-enabled-pre-inline-4k n=60 median_us=14708.9 p95_us=17067.8 min_us=12683.0 max_us=20522.5 mean_us=14918.1
+BENCH_SUMMARY label=sto01-enabled-pre-inline-1m n=60 median_us=20377.6 p95_us=22638.1 min_us=17606.1 max_us=27636.5 mean_us=20283.4
+BENCH_SUMMARY label=sto01-enabled-pre-sidecar-sse-4k n=60 median_us=20738.2 p95_us=33285.8 min_us=16956.6 max_us=62083.9 mean_us=22680.8
+# Disabled control: temporary env-gated early return at the top of
+# LocalBlobStore::finalize_object_metadata in crates/cairn-blob/src/lib.rs, reverted after runs.
+# Same binary as enabled-post; diagnostic only (leaves staged metadata, not a valid durability mode).
+BENCH_VARIANT=finalize-disabled
+BENCH_SUMMARY label=sto01-finalize-disabled-inline-4k n=60 median_us=8383.5 p95_us=9634.6 min_us=7456.1 max_us=18254.4 mean_us=8672.2
+BENCH_SUMMARY label=sto01-finalize-disabled-inline-1m n=60 median_us=14037.4 p95_us=16520.2 min_us=12698.0 max_us=18172.8 mean_us=14260.4
+BENCH_SUMMARY label=sto01-finalize-disabled-sidecar-sse-4k n=60 median_us=9398.0 p95_us=11864.0 min_us=8339.3 max_us=67879.5 mean_us=10680.7
+# Enabled-post = same temporary-branch binary without the env var.
+BENCH_VARIANT=enabled-post
+BENCH_SUMMARY label=sto01-enabled-post-inline-4k n=60 median_us=14314.0 p95_us=16032.3 min_us=12724.0 max_us=30060.3 mean_us=14666.1
+BENCH_SUMMARY label=sto01-enabled-post-inline-1m n=60 median_us=20350.9 p95_us=30898.1 min_us=18555.2 max_us=135544.4 mean_us=23331.5
+BENCH_SUMMARY label=sto01-enabled-post-sidecar-sse-4k n=60 median_us=20902.6 p95_us=38868.8 min_us=17749.8 max_us=147603.1 mean_us=25089.0
