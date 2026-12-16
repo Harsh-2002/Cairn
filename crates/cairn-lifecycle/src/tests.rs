@@ -777,6 +777,62 @@ async fn lifecycle_expiration_replicates_delete_marker() {
 }
 
 #[tokio::test]
+async fn lifecycle_delete_marker_fails_closed_when_replication_config_is_unreadable() {
+    let meta = InMemoryMetadataStore::new();
+    let fixture = meta.begin_fixture().await.unwrap();
+    let blob = InMemoryBlobStore::new();
+    let clock = TestClock::at_secs(0);
+    make_bucket(&meta, VersioningState::Enabled).await;
+    let repl = r#"<ReplicationConfiguration><Role>arn:aws:iam::cairn:role/r</Role><Rule><ID>r1</ID><Status>Enabled</Status><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><Filter><Prefix></Prefix></Filter><Destination><Bucket>arn:cairn:replication:us-east-1:t1:dest</Bucket></Destination></Rule></ReplicationConfiguration>"#;
+    meta.submit(Mutation::SetBucketConfig {
+        bucket: bucket_name(),
+        aspect: cairn_types::bucket::ConfigAspect::Replication,
+        doc: Some(cairn_types::bucket::ConfigDoc(repl.to_owned())),
+    })
+    .await
+    .unwrap();
+    let version = VersionId::generate();
+    put_object(
+        &fixture,
+        &meta,
+        &blob,
+        "doc.txt",
+        b"hello",
+        0,
+        version.clone(),
+    )
+    .await;
+
+    // A transient replication-config read error must fail the mutation rather than commit a
+    // local delete marker with no outbox entry (which would leave the replica with a live object).
+    meta.set_replication_config_reads_failing(true);
+    clock.set(Timestamp::from_secs(31 * DAY));
+    let scanner = LifecycleScanner::new();
+    let report = scanner
+        .run_once(&meta, &blob, &clock, &cfg(vec![expiration_rule(30)]))
+        .await
+        .unwrap();
+    assert_eq!(report.objects_expired, 0);
+    assert!(report.errors >= 1, "config error must be reported");
+    let row = meta
+        .get_version(
+            &bucket_name(),
+            &ObjectKey::parse("doc.txt").unwrap(),
+            &version,
+        )
+        .await
+        .unwrap()
+        .expect("original version remains");
+    assert!(row.is_latest && !row.is_delete_marker);
+    assert!(
+        meta.list_due_replication(10, Timestamp(i64::MAX))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn noncurrent_expiration_keeps_newest_and_deletes_old() {
     let meta = InMemoryMetadataStore::new();
     let fixture = meta.begin_fixture().await.unwrap();

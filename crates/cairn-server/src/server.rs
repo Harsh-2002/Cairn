@@ -330,7 +330,22 @@ pub async fn serve(
         // as a fail-safe for the sender-closed path so an auxiliary-task failure cannot leave a
         // stopped listener advertised ready.
         shutdown_state.ready.store(false, Ordering::SeqCst);
-        background.stop(SHUTDOWN_DRAIN_GRACE).await
+        let (control_report, stopped) = tokio::join!(
+            shutdown_state
+                .stack
+                .control
+                .stop_background_tasks(SHUTDOWN_DRAIN_GRACE),
+            background.stop(SHUTDOWN_DRAIN_GRACE)
+        );
+        if !control_report.is_complete() {
+            tracing::error!(
+                completed = control_report.completed,
+                cancelled = control_report.cancelled,
+                failed = control_report.failed,
+                "control-plane background task shutdown incomplete"
+            );
+        }
+        stopped
     };
     let (http_report, stopped_background) = drain_storage_producers(
         listeners,

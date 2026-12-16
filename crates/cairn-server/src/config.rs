@@ -146,11 +146,12 @@ pub struct Config {
     /// regular interval ticks (`CAIRN_WAL_CHECKPOINT_SIZE_BYTES`, ARCH 8.4). `0` disables the
     /// size-based trigger, leaving only the interval. Default 64 MiB.
     pub wal_checkpoint_size_bytes: u64,
-    /// WAL size, in bytes, above which new metadata mutations wait for the checkpointer to drain
-    /// the log (`CAIRN_WAL_BACKPRESSURE_BYTES`, ARCH 8.4/26.2). This is the hard bound for a log
-    /// that a long-lived reader prevents from truncating: the trigger above asks the checkpointer
-    /// to act, while this gate stops writers from outrunning it. Writes resume once the WAL falls
-    /// to a quarter of this value. `0` disables the gate. Default 256 MiB.
+    /// Per-shard WAL size, in bytes, above which new metadata mutations on **that shard** wait for
+    /// the checkpointer to drain its log (`CAIRN_WAL_BACKPRESSURE_BYTES`, ARCH 8.4/26.2). This is
+    /// the hard bound for a log that a long-lived reader prevents from truncating: the trigger
+    /// above asks the checkpointer to act, while this gate stops that shard's writers from
+    /// outrunning it without pausing healthy shards. A shard resumes once its WAL falls to a
+    /// quarter of this value. `0` disables the gate. Default 256 MiB.
     pub wal_backpressure_bytes: u64,
     /// Metadata write durability (`CAIRN_META_SYNCHRONOUS`): `full` (default) or `normal` (ARCH 30).
     /// The default `full` runs `PRAGMA synchronous=FULL` under WAL: an acknowledged write is durable
@@ -225,9 +226,10 @@ pub struct Config {
     pub runtime_worker_threads: usize,
     /// Tokio runtime max blocking threads (`CAIRN_RUNTIME_MAX_BLOCKING_THREADS`, ARCH 30): the cap
     /// on threads serving `spawn_blocking`, which is where every metadata read (the WAL read pool)
-    /// and blob file transfer runs. `0` derives a safe value: `max(512, blob_io_pool_size +
-    /// meta_read_pool_size + 64)`, so the blocking pool can never be starved below the concurrency
-    /// those two pools demand. A non-zero value is validated to stay at or above that floor.
+    /// and blob file transfer runs. `0` derives the pool-cap floor: `max(512, blob_io_pool_size +
+    /// blob_io_read_pool_size + meta_read_pool_size × meta_shards + 64)`. Metadata reads and blob
+    /// transfers still share this blocking pool, so the floor is sizing headroom rather than hard
+    /// separation. A non-zero value is validated to stay at or above that floor.
     pub runtime_max_blocking_threads: usize,
     /// Replication destination endpoint (e.g. `http://backup-host:9000`). When set, the
     /// replication worker ships outbox entries to this S3-compatible target (ARCH 20).
@@ -767,8 +769,9 @@ impl Config {
         self.tls_cert_path.is_some() && self.tls_key_path.is_some()
     }
 
-    /// The minimum blocking-pool size the metadata read pool + blob I/O pool require so neither
-    /// starves the other's `spawn_blocking` work, plus headroom for incidental blocking calls.
+    /// The minimum blocking-pool size covering the metadata read pools and both blob I/O pools,
+    /// plus headroom for incidental blocking calls. Metadata reads and blob transfers still share
+    /// the Tokio blocking pool, so this is sizing headroom, not hard separation.
     ///
     /// Under `CAIRN_META_SHARDS>1` each shard opens its own read pool of `meta_read_pool_size` WAL
     /// connections, and every metadata read runs inside its own `spawn_blocking` task, so the real
@@ -900,10 +903,11 @@ impl Config {
                 self.meta_cache_total_budget_bytes
             )));
         }
-        // W3 guardrail: the store disables inline auto-checkpointing (PRAGMA wal_autocheckpoint=0),
-        // so the background checkpointer is the WAL's only bound. A disabled size trigger plus a
-        // long interval could let the WAL grow large between checkpoints; require a deterministic
-        // bound (a size trigger, or a sub-minute interval) for the sqlite/libsql backends.
+        // W3 guardrail: sqlite disables inline auto-checkpointing (PRAGMA wal_autocheckpoint=0) so
+        // the background checkpointer is its WAL bound; libSQL keeps SQLite's built-in
+        // autocheckpoint and has no external loop, but still benefits from a deterministic
+        // size/interval bound; turso self-manages its WAL. Require a deterministic bound (a size
+        // trigger, or a sub-minute interval) for the sqlite/libsql backends.
         if self.meta_backend != "turso"
             && self.wal_checkpoint_size_bytes == 0
             && self.wal_checkpoint_interval_secs > 60
@@ -1652,6 +1656,32 @@ mod tests {
             let error = Config::load().unwrap_err().to_string();
             assert!(error.contains("CAIRN_TRUSTED_PROXIES"));
             assert!(!error.contains(rejected));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn public_url_environment_uses_distinct_documented_names() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("CAIRN_API_PUBLIC_URL", "https://api.example.test");
+            jail.set_env("CAIRN_CONSOLE_PUBLIC_URL", "https://console.example.test");
+            let cfg = Config::load().expect("documented public URL vars load");
+            assert_eq!(
+                cfg.api_public_url.as_deref(),
+                Some("https://api.example.test")
+            );
+            assert_eq!(
+                cfg.console_public_url.as_deref(),
+                Some("https://console.example.test")
+            );
+            Ok(())
+        });
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("CAIRN_PUBLIC_URL", "https://api.example.test");
+            assert!(
+                Config::load().is_err(),
+                "stale CAIRN_PUBLIC_URL must be rejected by strict config"
+            );
             Ok(())
         });
     }

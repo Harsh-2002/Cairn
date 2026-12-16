@@ -197,7 +197,8 @@ cairn bucket ttl set my-bucket --max-days 7
 cairn bucket ttl set my-bucket --disable
 ```
 
-Expired objects disappear from GET/HEAD and listings at the deadline; the background sweep
+Expired objects disappear from GET/HEAD, listings, metadata paths, `GetObjectAttributes`, and
+as copy/part-copy sources at the deadline; the background sweep
 (`CAIRN_OBJECT_TTL_INTERVAL_SECS`, default 60s) reclaims bytes and inserts versioned-bucket delete
 markers. If the sweep log shows errors, check metadata reachability and Object Lock state: TTL and
 Object Lock are mutually exclusive per object. When a bucket is replicated to a generic S3
@@ -208,8 +209,9 @@ target to fail closed.
 On **shutdown** (SIGTERM or SIGINT), Cairn first changes `/readyz` to not-ready, then stops accepting
 connections and tells every worker to stop before its next scan, pass, or claim batch. Existing HTTP
 connections and already-started background work drain concurrently for at most 30 seconds. Every
-worker, signal waiter, and optional TLS-reload task is retained and joined; an overrun is aborted and
-then joined, never detached. Cancelling an in-flight ship/import/webhook delivery is safe rather than
+worker, signal waiter, control-plane forced-resync task, and optional TLS-reload task is retained and
+joined (control-plane background tasks are tracked by the service and joined with the rest); an
+overrun is aborted and then joined, never detached. Cancelling an in-flight ship/import/webhook delivery is safe rather than
 lossy: its lease or cursor is durable. Before the next listener bind, Cairn releases orphaned
 replication claims on every metadata shard and resumes import state. It also restores an orphaned
 multipart `completing` claim to `active` and clears its attempt token, preserving the session and
@@ -262,7 +264,7 @@ snapshot into a fresh directory, not an older binary pointed at protocol-2 state
 ### Startup index rebuild
 
 Startup walks every bucket directory, reads each inline trailer or `<uuid>.meta` sidecar — including the sidecar written for completed multipart objects (v2 carries the part layout) — verifies it against its data file, and inserts missing index rows before readiness. Corrupt or mismatched
-metadata is logged and skipped: the rebuild never invents and never deletes a row. It runs in
+metadata is logged and skipped: the rebuild never invents and never deletes a row. Because startup reconciliation then runs with safety margin zero before serving, data associated with an unreadable sidecar and no surviving index row can be reclaimed as unreferenced; watch the `cairn_index_rebuild_rows_total{result="failed"}` metric/log and treat a non-zero failure count as a reason to preserve a copy of the data directory for manual recovery. It runs in
 addition to the mandatory full reconciliation scan, and it creates no buckets, users or policies —
 a lost database still loses the namespace.
 

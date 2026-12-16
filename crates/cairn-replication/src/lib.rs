@@ -620,13 +620,14 @@ impl ReplicationEngine {
                             &row,
                             tags,
                             client_encrypted,
+                            &entry.rule_id,
                         )
                         .await
                     }
                 }
             }
             ReplicationOp::DeleteMarker => sink
-                .delete_marker(&entry.bucket, &entry.key, &entry.version_id)
+                .delete_marker(&entry.bucket, &entry.rule_id, &entry.key, &entry.version_id)
                 .await
                 .map(|()| 0u64),
         };
@@ -670,6 +671,7 @@ impl ReplicationEngine {
     /// replicated-bytes metric). `tags` are loaded by the caller from the metadata store (they
     /// live in a separate table, not on the version row) so the replica carries the same tag set
     /// the source rule selected on.
+    #[allow(clippy::too_many_arguments)]
     async fn put_object<M, B, C>(
         &self,
         journal: &upload_journal::UploadJournal<'_, M, C>,
@@ -678,6 +680,7 @@ impl ReplicationEngine {
         row: &ObjectVersionRow,
         tags: Vec<(String, String)>,
         client_encrypted: bool,
+        rule_id: &str,
     ) -> Result<u64, ReplicationError>
     where
         B: BlobStore + ?Sized,
@@ -781,7 +784,7 @@ impl ReplicationEngine {
             journal: Some(journal),
         };
 
-        sink.put_object(&row.bucket, object).await?;
+        sink.put_object(&row.bucket, rule_id, object).await?;
         Ok(size)
     }
 

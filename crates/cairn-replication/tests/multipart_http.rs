@@ -244,7 +244,7 @@ async fn multipart_uses_two_bounded_passes_and_parses_embedded_errors() {
         let journal = Journal::default();
         let object = object(part + 17, reads.clone(), Some(&journal));
         let result = sink
-            .put_object(&BucketName::parse("source").unwrap(), object)
+            .put_object(&BucketName::parse("source").unwrap(), "rule", object)
             .await;
         assert_eq!(
             result.is_err(),
@@ -301,7 +301,7 @@ async fn multipart_replays_the_source_part_layout() {
     let mut object = object(size, reads.clone(), Some(&journal));
     object.multipart_parts = Some(&layout);
 
-    sink.put_object(&BucketName::parse("source").unwrap(), object)
+    sink.put_object(&BucketName::parse("source").unwrap(), "rule", object)
         .await
         .unwrap();
 
@@ -360,7 +360,7 @@ async fn multipart_rejects_a_malformed_source_layout_before_contacting_the_desti
     object.multipart_parts = Some(&layout);
 
     let error = sink
-        .put_object(&BucketName::parse("source").unwrap(), object)
+        .put_object(&BucketName::parse("source").unwrap(), "rule", object)
         .await
         .unwrap_err();
     assert!(
@@ -434,7 +434,7 @@ async fn multipart_requires_journal_and_timeout_retains_known_receipt() {
     let sink = sink(endpoint, Duration::from_millis(500));
     let reads = Arc::new(Mutex::new(Vec::new()));
     assert!(
-        sink.put_object(&bucket, object(size, reads.clone(), None))
+        sink.put_object(&bucket, "rule", object(size, reads.clone(), None))
             .await
             .is_err()
     );
@@ -445,7 +445,7 @@ async fn multipart_requires_journal_and_timeout_retains_known_receipt() {
     let mut object = object(size, reads, Some(&journal));
     // Stall the first hash pass after the initiation receipt is durably recorded.
     object.source.open = Box::new(|_, _lease| Box::pin(std::future::pending()));
-    let result = sink.put_object(&bucket, object).await;
+    let result = sink.put_object(&bucket, "rule", object).await;
     assert!(matches!(
         result,
         Err(cairn_types::ReplicationError::Unavailable(_))
@@ -464,6 +464,7 @@ async fn rejected_initiation_does_not_leave_a_false_orphan_incident() {
     let result = sink
         .put_object(
             &BucketName::parse("source").unwrap(),
+            "rule",
             object(
                 cairn_replication::SINGLE_PUT_MAX_BYTES + 1,
                 reads.clone(),
@@ -497,12 +498,12 @@ async fn cancelled_reader_retains_shared_admission_until_its_work_ends() {
         retained.lock().unwrap().push(lease);
         Box::pin(std::future::pending())
     });
-    assert!(sink.put_object(&bucket, first).await.is_err());
+    assert!(sink.put_object(&bucket, "rule", first).await.is_err());
     assert_eq!(held.lock().unwrap().len(), 1);
     assert_eq!(observed.lock().unwrap().len(), 1);
     // Each transfer reserves 33 MiB from 64 MiB. A cancelled reader still occupies its share.
     assert!(
-        sink.put_object(&bucket, object(size, reads.clone(), Some(&journal)))
+        sink.put_object(&bucket, "rule", object(size, reads.clone(), Some(&journal)))
             .await
             .is_err()
     );
@@ -514,7 +515,7 @@ async fn cancelled_reader_retains_shared_admission_until_its_work_ends() {
     held.lock().unwrap().clear();
     // With the last reader lease released, admission proceeds to the missing-journal guard.
     let error = sink
-        .put_object(&bucket, object(size, reads, None))
+        .put_object(&bucket, "rule", object(size, reads, None))
         .await
         .unwrap_err();
     assert!(
@@ -605,7 +606,7 @@ async fn abort_keeps_journal_until_bounded_listing_confirms_cleanup() {
             })
         });
         assert!(
-            sink.put_object(&BucketName::parse("source").unwrap(), object)
+            sink.put_object(&BucketName::parse("source").unwrap(), "rule", object)
                 .await
                 .is_err()
         );

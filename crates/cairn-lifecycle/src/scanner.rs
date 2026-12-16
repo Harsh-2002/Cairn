@@ -337,6 +337,8 @@ impl LifecycleScanner {
     {
         let mut report = LifecycleReport::default();
         let versioned = matches!(bucket.versioning, VersioningState::Enabled);
+        // Tag reads are N+1 per object; skip them entirely unless some enabled rule filters on tags.
+        let needs_tags = rules_need_tags(rules);
 
         let mut cursor: Option<String> = None;
         loop {
@@ -347,7 +349,11 @@ impl LifecycleScanner {
             };
             let page = meta.list_current(&bucket.name, &query).await?;
             for obj in &page.items {
-                let tags = self.tags_for(meta, bucket, obj).await;
+                let tags = if needs_tags {
+                    self.tags_for(meta, bucket, obj).await
+                } else {
+                    Vec::new()
+                };
                 let Some(rule) = self.matching_expiration_rule(rules, obj, &tags, now) else {
                     continue;
                 };
@@ -428,13 +434,18 @@ impl LifecycleScanner {
         // delete marker. A version becomes noncurrent when the immediately-newer entry is created,
         // so retaining the entire key group preserves its exact supersession timestamp.
         let mut noncurrent_rank = 0u32;
+        let needs_tags = rules_need_tags(rules);
         for (idx, obj) in versions.iter().enumerate() {
             if obj.is_latest || obj.is_delete_marker {
                 continue;
             }
             let this_rank = noncurrent_rank;
             noncurrent_rank += 1;
-            let tags = self.tags_for(meta, bucket, obj).await;
+            let tags = if needs_tags {
+                self.tags_for(meta, bucket, obj).await
+            } else {
+                Vec::new()
+            };
             let Some((days, keep)) = self.matching_noncurrent_rule(rules, obj, &tags) else {
                 continue;
             };
@@ -700,7 +711,7 @@ impl LifecycleScanner {
         M: MetadataStore + ?Sized,
     {
         let marker_id = VersionId::generate();
-        let replication = Self::marker_replication(meta, bucket, &obj.key, &marker_id, now).await;
+        let replication = Self::marker_replication(meta, bucket, &obj.key, &marker_id, now).await?;
         let outcome = meta
             .submit(Mutation::CreateDeleteMarker {
                 bucket: bucket.name.clone(),
@@ -765,33 +776,34 @@ impl LifecycleScanner {
     /// expirations propagate to every replica the same way a client delete does (ARCH 20.2/20.3/20.4).
     /// Rule matching mirrors the protocol's delete path (`matches` against an empty tag set).
     /// Replication requires versioning-enabled, so a non-enabled bucket yields an empty vec.
+    /// A configuration read or parse failure fails closed (propagated to the caller) rather than
+    /// silently committing a local delete marker with no outbox entry.
     async fn marker_replication<M>(
         meta: &M,
         bucket: &Bucket,
         key: &ObjectKey,
         marker_id: &VersionId,
         now: Timestamp,
-    ) -> Vec<cairn_types::meta::OutboxEntry>
+    ) -> Result<Vec<cairn_types::meta::OutboxEntry>, MetaError>
     where
         M: MetadataStore + ?Sized,
     {
         if bucket.versioning != VersioningState::Enabled {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(doc) = meta
             .get_bucket_config(&bucket.name, cairn_types::bucket::ConfigAspect::Replication)
-            .await
-            .ok()
-            .flatten()
+            .await?
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let Ok(cfg) = cairn_replication::parse_replication(doc.0.as_bytes()) else {
-            return Vec::new();
-        };
+        let cfg = cairn_replication::parse_replication(doc.0.as_bytes()).map_err(|_| {
+            MetaError::Engine("stored replication configuration is malformed".to_owned())
+        })?;
         // The entry id is scoped by rule (`dmrepl:{rule}:{marker}`) so N targets never collide on
         // one primary key — a fan-out delete marker enqueues one durable row per target.
-        cfg.matching_rules_for_all(key.as_str(), &[], true)
+        Ok(cfg
+            .matching_rules_for_all(key.as_str(), &[], true)
             .into_iter()
             .map(|rule| {
                 cairn_replication::outbox_entry_for(
@@ -806,7 +818,7 @@ impl LifecycleScanner {
                     rule.priority,
                 )
             })
-            .collect()
+            .collect())
     }
 
     /// Permanently delete a version, reclaiming its blob. Returns `true` only when the writer
@@ -854,6 +866,41 @@ impl LifecycleScanner {
 }
 
 /// Filter match for a delete marker: a marker carries no committed size, so size bounds are
+/// Whether any enabled rule filters on object tags. When no rule does, the scanner skips its
+/// per-object tag lookup entirely (avoiding an N+1 metadata read on every scan pass).
+fn rules_need_tags(rules: &[&LifecycleRule]) -> bool {
+    rules.iter().any(|rule| !rule.filter.tags.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rules_with_tag_filters_request_per_object_tag_reads() {
+        let prefix_only = LifecycleRule {
+            id: "prefix".to_owned(),
+            enabled: true,
+            filter: Filter {
+                prefix: Some("logs/".to_owned()),
+                ..Filter::default()
+            },
+            actions: vec![Action::Expiration(Expiration::Days(7))],
+        };
+        let tagged = LifecycleRule {
+            id: "tagged".to_owned(),
+            enabled: true,
+            filter: Filter {
+                tags: vec![("env".to_owned(), "tmp".to_owned())],
+                ..Filter::default()
+            },
+            actions: vec![Action::Expiration(Expiration::Days(1))],
+        };
+        assert!(!rules_need_tags(&[&prefix_only]));
+        assert!(rules_need_tags(&[&prefix_only, &tagged]));
+    }
+}
+
 /// ignored and only the prefix (and any tags, which a marker lacks) are honoured.
 fn filter_matches_marker(filter: &Filter, obj: &ObjectSummary, tags: &[(String, String)]) -> bool {
     if let Some(p) = &filter.prefix
