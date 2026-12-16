@@ -870,9 +870,16 @@ pub enum Mutation {
     /// commit succeeds; delivery is best-effort at-least-once (a crash in the gap drops the
     /// notification, never the object), matching S3's best-effort event-delivery contract.
     EnqueueWebhooks(Vec<WebhookEntry>),
-    /// Atomically claim a batch of due webhook-outbox entries (select-and-mark in one transaction,
-    /// so no two workers claim the same entry). Marks each `status='claimed'` with
-    /// `lease_until = now + lease_secs`; returns them as [`MutationOutcome::WebhookBatch`].
+    /// Atomically claim a batch of due webhook-outbox entries (select-and-mark in one writer
+    /// transaction). Marks each `status='claimed'` with `lease_until = now + lease_secs`; returns
+    /// them as [`MutationOutcome::WebhookBatch`].
+    ///
+    /// **Single-worker prerequisite (NV-02).** The claim carries no owner token or fencing
+    /// generation and `MarkWebhookDone`/`MarkWebhookFailed` are keyed only by entry id. The
+    /// supported deployment is the single node lock plus exactly one sequential webhook delivery
+    /// loop per metadata store (`webhook_loop` in `cairn-server`). Do not add a second loop, a
+    /// second process, or any other concurrent claimer until claim-token fencing exists in the
+    /// schema and these mutations.
     ClaimWebhookBatch {
         /// Maximum entries to claim.
         limit: u32,
@@ -883,9 +890,13 @@ pub enum Mutation {
     },
     /// Mark a webhook-outbox entry delivered (or dropped): the row is deleted outright, so the
     /// success path keeps `events_outbox` bounded — only pending and terminally-failed rows persist.
+    /// Single-worker prerequisite (NV-02): no claim token is checked, so only the one sequential
+    /// webhook delivery loop may settle entries; fencing is required before any concurrent claimer.
     MarkWebhookDone(String),
     /// Mark a webhook-outbox entry failed/retry: bump attempts, store the error, and either
     /// reschedule (`next_attempt_at = Some`) back to `pending` or give up (`None` = terminal `failed`).
+    /// Single-worker prerequisite (NV-02): keyed only by entry id with no claim-token fencing;
+    /// concurrent workers/processes are unsupported until fencing is implemented.
     MarkWebhookFailed {
         /// The entry id.
         id: String,

@@ -387,6 +387,10 @@ pub(crate) fn spawn(
             shutdown.clone(),
         ),
     );
+    // Single-worker invariant (NV-02): this is the ONLY webhook delivery loop/claim site. The
+    // webhook-outbox claim lease carries no owner token or fencing generation, and done/failed are
+    // keyed only by entry id. Do not spawn a second loop, process, or concurrent claimer against
+    // the same metadata store until claim-token fencing is implemented.
     tasks.spawn(
         "webhook delivery",
         webhook_loop(
@@ -2817,6 +2821,12 @@ async fn ttl_loop(stack: Arc<AppStack>, interval: Duration, mut shutdown: watch:
 /// The webhook event-notification delivery worker: drains the `events_outbox` to the configured
 /// per-bucket endpoints on a fixed interval (ARCH 20-style). The claim is a cheap indexed query, so
 /// the loop is harmless when no bucket has notifications configured (it claims nothing and sleeps).
+///
+/// Single-worker precondition (NV-02): one sequential loop per metadata store under the single-node
+/// node lock. `ClaimWebhookBatch` records no owner token/fencing generation, so a second loop,
+/// process, or concurrent claimer could duplicate deliveries or overwrite settlement; claim-token
+/// fencing is required first. A claimed row cancelled by shutdown keeps its 300 s lease and is
+/// redelivered after expiry (at-least-once, NV-04).
 async fn webhook_loop(
     stack: Arc<AppStack>,
     interval: Duration,
@@ -2864,6 +2874,26 @@ async fn webhook_loop(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Structural guard for NV-02: the webhook outbox has no claim fencing, so the server must
+    /// keep exactly one delivery loop spawn site and keep the single-worker invariant documented.
+    #[test]
+    fn webhook_delivery_has_a_single_spawn_site() {
+        let source = include_str!("background.rs");
+        let loop_name = concat!("webhook", "_loop(");
+        assert_eq!(
+            source.matches(loop_name).count(),
+            2,
+            "expected one webhook_loop definition and one spawn call; a second worker requires claim fencing (NV-02)"
+        );
+        let delivery_label = concat!("\"webhook", " delivery\"");
+        assert_eq!(
+            source.matches(delivery_label).count(),
+            1,
+            "only one webhook delivery task may be spawned (NV-02)"
+        );
+        assert!(source.contains(concat!("Single-worker", " invariant (NV-02)")));
+    }
 
     #[test]
     fn wal_size_trigger_probes_each_second_without_changing_interval_only_mode() {

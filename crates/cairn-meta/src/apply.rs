@@ -3576,7 +3576,11 @@ fn enqueue_webhook(conn: &Connection, e: &cairn_types::WebhookEntry) -> R<()> {
     Ok(())
 }
 
-/// Atomically claim due webhook-outbox entries — the select-and-mark mirrors `claim_replication_batch`.
+/// Atomically claim due webhook-outbox entries — the select-and-mark mirrors
+/// `claim_replication_batch`, but unlike replication it records no claim token/fencing generation
+/// (NV-02). Safe only under the single-worker invariant: one sequential webhook delivery loop per
+/// metadata store on the single-node lock; claim-token fencing is required before adding another
+/// loop/process/concurrent claimer.
 fn claim_webhook_batch(
     conn: &Connection,
     limit: u32,

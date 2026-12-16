@@ -504,7 +504,11 @@ pub trait MetadataStore: Send + Sync {
 
     // --- webhook event-notification outbox (mirrors the replication outbox) ---
     /// Atomically claim a batch of due webhook-notification entries (a write routed through the
-    /// writer; the select-and-mark is one transaction so two workers never claim the same entry).
+    /// writer; the select-and-mark is one transaction so one worker's claim is exclusive).
+    ///
+    /// Single-worker prerequisite (NV-02): the claim lease has no owner token or fencing
+    /// generation. Only one sequential webhook delivery loop per metadata store is supported until
+    /// claim-token fencing is implemented; see `Mutation::ClaimWebhookBatch`.
     async fn claim_webhook_batch(
         &self,
         limit: u32,

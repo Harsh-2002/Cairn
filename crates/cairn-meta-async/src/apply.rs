@@ -3838,6 +3838,9 @@ async fn enqueue_webhook(driver: &dyn AsyncSqlDriver, e: &cairn_types::WebhookEn
     Ok(())
 }
 
+/// Claim due webhook entries without a claim token/fencing generation (NV-02). This mirrors the
+/// SQLite query and relies on the single-worker invariant (one sequential webhook delivery loop per
+/// metadata store); claim-token fencing is required before any second loop/process/claimer.
 async fn claim_webhook_batch(
     driver: &dyn AsyncSqlDriver,
     limit: u32,

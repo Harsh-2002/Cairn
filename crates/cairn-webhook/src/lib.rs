@@ -114,6 +114,12 @@ impl WebhookEngine {
 
     /// Drain due entries until the outbox is idle or `max_batches` passes have run, whichever comes
     /// first. Each entry is delivered to its endpoint and marked done / rescheduled / failed.
+    ///
+    /// Single-worker invariant (NV-02): this engine does not hold a claim token/fencing generation,
+    /// so callers must run exactly one sequential drain loop per metadata store (the server's
+    /// `webhook_loop`) under the single-node node lock. Multiple loops/processes/concurrent
+    /// claimers are unsupported until the metadata claim mutations carry an owner token/fence.
+    /// Bounded concurrency inside one batch is safe because that one loop owns the whole batch.
     pub async fn run_until_idle<M, S, K, C>(
         &self,
         meta: &M,
