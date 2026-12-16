@@ -65,7 +65,7 @@ jobs:
         node-version: 26.13.0
         cache: npm
         cache-dependency-path: web/package-lock.json
-    - run: npm ci --prefix web
+    - run: npm ci --no-audit --no-fund --prefix web
     - run: npm run build --prefix web
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
@@ -88,7 +88,7 @@ jobs:
         node-version: 26.13.0
         cache: npm
         cache-dependency-path: web/package-lock.json
-    - run: npm ci --prefix web
+    - run: npm ci --no-audit --no-fund --prefix web
     - run: npm run lint --prefix web
     - run: npm audit --prefix web --omit=dev --audit-level=moderate
     - run: npm audit --prefix web --audit-level=high
@@ -652,7 +652,7 @@ jobs:
         node-version: 26.13.0
         cache: npm
         cache-dependency-path: web/package-lock.json
-    - run: npm ci --prefix web
+    - run: npm ci --no-audit --no-fund --prefix web
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
