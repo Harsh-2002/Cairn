@@ -66,9 +66,6 @@ jobs:
         cache: npm
         cache-dependency-path: web/package-lock.json
     - run: npm ci --prefix web
-    - run: npm run lint --prefix web
-    - run: npm audit --prefix web --omit=dev --audit-level=moderate
-    - run: npm audit --prefix web --audit-level=high
     - run: npm run build --prefix web
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
@@ -77,7 +74,7 @@ jobs:
         retention-days: 1
         if-no-files-found: error
   web-regressions:
-    name: console browser regressions
+    name: console lint, audit and browser regressions
     if: ${{ inputs.profile == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -92,6 +89,9 @@ jobs:
         cache: npm
         cache-dependency-path: web/package-lock.json
     - run: npm ci --prefix web
+    - run: npm run lint --prefix web
+    - run: npm audit --prefix web --omit=dev --audit-level=moderate
+    - run: npm audit --prefix web --audit-level=high
     - run: npm run test:performance --prefix web
   storage-lab:
     name: storage laboratory safety and driver regressions
