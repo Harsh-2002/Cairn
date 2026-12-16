@@ -22,8 +22,8 @@ Clock/Crypto>`) — never a concrete engine.
   read the overlay before the index, and mutations and listings drain it first. Waiters use a watch
   notification (no polling), an empty overlay fast-paths without cloning the key, the fold task is
   retained so `shutdown()` can drain and join it before the final checkpoint, and the cached row
-  identity compares both bucket `created_at` and `owner_id` (an immutable bucket incarnation UUID
-  remains a schema follow-up).
+  identity compares the bucket's immutable `incarnation_id` (schema v48; legacy plans without the
+  field keep the conservative owner+creation-time fallback).
 - `keyprovider.rs` — the SSE-KMS `KeyProvider` trait + `LocalRingProvider` (v1). Maps a KMS key id
   to DEK-sealing crypto and gates writes via the `CAIRN_KMS_KEY_IDS` allow-list. **Label-only**: every
   DEK is sealed under the same node master ring regardless of key id — the id is a label, not

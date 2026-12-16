@@ -12,6 +12,7 @@ async fn create_bucket_fixture(meta: &InMemoryMetadataStore, bucket: &BucketName
         name: bucket.clone(),
         owner_id: UserId::generate(),
         created_at: Timestamp::EPOCH,
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Unversioned,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".into(),

@@ -171,3 +171,8 @@ Both preserve HOLD. Full startup scans and flat protocol-2 writes remain mandato
 reads. Authority pages cover every historical object row and live part, including orphan-parent
 errors. Path-owner reads fan out across all shards and retain deleted bucket/upload attribution;
 only genuinely ownerless staging paths use the stable `cairn-storage-orphans` route.
+
+Schema v45 mirrors SQLite v48's immutable unique `buckets.incarnation_id` (32-hex UUID, uniquely
+backfilled for existing rows, fresh UUIDv7 per create). `BUCKET_COLS`/`bucket_from_row` carry the id
+and reject malformed rows; admission, publication and overlay fold checks compare the exact id for
+new plans and keep the conservative owner+creation-time fallback only for legacy serialized plans.

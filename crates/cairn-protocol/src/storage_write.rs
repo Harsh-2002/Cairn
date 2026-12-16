@@ -1,5 +1,6 @@
 //! Runtime-neutral ownership of one admitted physical write (ARCH 8).
 
+use cairn_types::BlobStore;
 use cairn_types::blob::IndexSpoolState;
 use cairn_types::error::Error;
 use cairn_types::meta::{ActivityEntry, Mutation};
@@ -9,7 +10,6 @@ use cairn_types::storage::{
     StorageToken, StorageWritePlan, StorageWriteTarget,
 };
 use cairn_types::traits::MetadataStore;
-use cairn_types::{BlobStore, BucketName};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -89,17 +89,15 @@ impl StorageWriteRuntime {
     pub(crate) async fn prepare(
         &self,
         blob: &dyn BlobStore,
-        bucket: BucketName,
-        bucket_owner: cairn_types::id::UserId,
-        bucket_created_at: cairn_types::Timestamp,
+        bucket: &cairn_types::Bucket,
         target: StorageWriteTarget,
     ) -> Result<PreparedStorageWrite, Error> {
         let slot = (self.admission)().await.ok_or_else(|| {
             Error::Internal("storage recovery admission is unavailable".to_owned())
         })?;
         let planned = blob
-            .plan_write(bucket, self.generation.clone(), target)?
-            .with_bucket_snapshot(bucket_owner, bucket_created_at);
+            .plan_write(bucket.name.clone(), self.generation.clone(), target)?
+            .with_bucket_snapshot(bucket);
         let plan = planned.plan().clone();
         let lifetime = StorageRecoveryPermit::new((self.node_lifetime.clone(), slot));
         let (io, lease) = StorageIoWatch::new(

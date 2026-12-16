@@ -142,9 +142,10 @@ pub enum Mutation {
     },
     /// Publish a planned ordinary object write that was never journaled through
     /// `Storage { Reserve }`. Inside one savepoint the Writer re-establishes the current
-    /// generation, the authorized bucket identity (owner and creation time) and exact path
-    /// availability, then applies the inner write. It consumes no intent and records cleanup debt
-    /// only for planned paths that remain unreferenced. Only `PutObjectVersion` is accepted.
+    /// generation, the authorized bucket incarnation (exact immutable id for new plans;
+    /// owner+creation time only as the legacy-plan fallback) and exact path availability, then
+    /// applies the inner write. It consumes no intent and records cleanup debt only for planned
+    /// paths that remain unreferenced. Only `PutObjectVersion` is accepted.
     PublishObjectWrite {
         plan: Box<crate::storage::StorageWritePlan>,
         operation: Box<Mutation>,

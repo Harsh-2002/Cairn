@@ -157,6 +157,7 @@ impl PublicationFixture {
             bucket: row.bucket.clone(),
             bucket_owner: None,
             bucket_created_at: None,
+            bucket_incarnation_id: None,
             target,
             paths,
         };

@@ -21378,6 +21378,56 @@ async fn rejected_conditional_put_durably_abandons_staged_write() {
     assert_eq!(current.id, original.id);
 }
 
+/// STO-19: a fixed clock makes delete+recreate land at the same owner and creation millisecond;
+/// the durable immutable incarnation id must still distinguish the two buckets.
+#[tokio::test]
+async fn bucket_create_delete_recreate_at_same_millisecond_gets_a_new_incarnation_id() {
+    let (h, meta, clock) = in_memory_harness_with_clock().await;
+    let name = "same-ms-recreate";
+    let bucket_name = BucketName::parse(name).unwrap();
+    let (status, _, _) =
+        drain(send(&h.svc, req(Method::PUT, Some(name), None, &[], &[], vec![])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = meta
+        .get_bucket(&bucket_name)
+        .await
+        .unwrap()
+        .expect("first bucket");
+    assert_eq!(first.created_at, clock.now());
+    assert!(first.incarnation_id.is_well_formed());
+
+    let (status, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::DELETE, Some(name), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) =
+        drain(send(&h.svc, req(Method::PUT, Some(name), None, &[], &[], vec![])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = meta
+        .get_bucket(&bucket_name)
+        .await
+        .unwrap()
+        .expect("recreated bucket");
+    assert_eq!(
+        second.created_at, first.created_at,
+        "the fixed clock keeps both creates in the same millisecond"
+    );
+    assert_eq!(
+        second.owner_id, first.owner_id,
+        "the same principal creates both"
+    );
+    assert_ne!(
+        second.incarnation_id, first.incarnation_id,
+        "delete+recreate must mint a fresh immutable incarnation id"
+    );
+}
+
 /// STO-04: the shared bucket fence serializes object publication with exclusive bucket delete and
 /// quota/configuration operations, so an overlay-fast acknowledgement cannot interleave with a
 /// bucket deletion or configuration change.

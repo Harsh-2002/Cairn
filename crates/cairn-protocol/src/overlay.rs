@@ -13,7 +13,7 @@ use cairn_types::error::MetaError;
 use cairn_types::meta::{Mutation, MutationOutcome};
 use cairn_types::object::ObjectVersionRow;
 use cairn_types::traits::MetadataStore;
-use cairn_types::{Bucket, BucketName, ObjectKey, Timestamp, UserId};
+use cairn_types::{Bucket, BucketIncarnationId, BucketName, ObjectKey};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,12 +21,10 @@ use std::time::{Duration, Instant};
 
 /// The bucket incarnation an acknowledged row belongs to. A bucket deleted and re-created under
 /// the same name is a different incarnation; a row from the old one must never be served for the
-/// new one, even if its fold has not been resolved yet. The owner is part of the stored identity
-/// (STO-19); a same-millisecond recreation with the same owner still needs an immutable bucket
-/// incarnation id at the metadata layer (tracked separately).
+/// new one, even if its fold has not been resolved yet. The immutable bucket-incarnation id makes
+/// same-millisecond same-owner recreation a distinct bucket (STO-19).
 struct Latest {
-    created_at: Timestamp,
-    owner_id: UserId,
+    incarnation_id: BucketIncarnationId,
     row: Arc<ObjectVersionRow>,
     /// The version's initial tag set, acknowledged with the row. Tag reads and tag-conditioned
     /// authorization observe it until the index fold lands (STO-06).
@@ -244,8 +242,7 @@ impl Overlay {
             latest.insert(
                 (bucket.name.clone(), key.clone()),
                 Latest {
-                    created_at: bucket.created_at,
-                    owner_id: bucket.owner_id.clone(),
+                    incarnation_id: bucket.incarnation_id.clone(),
                     row,
                     tags: Arc::new(tags),
                 },
@@ -275,9 +272,7 @@ impl Overlay {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&lookup)
-            .filter(|entry| {
-                entry.created_at == bucket.created_at && entry.owner_id == bucket.owner_id
-            })
+            .filter(|entry| entry.incarnation_id == bucket.incarnation_id)
             .map(|entry| (Arc::clone(&entry.row), Arc::clone(&entry.tags)))
     }
 
@@ -596,10 +591,13 @@ async fn settle(
             match meta.get_bucket(&item.bucket).await {
                 Ok(None) => true,
                 Ok(Some(current)) => match &item.mutation {
-                    Mutation::PublishObjectWrite { plan, .. } => {
-                        plan.bucket_created_at != Some(current.created_at)
-                            || plan.bucket_owner.as_ref() != Some(&current.owner_id)
-                    }
+                    Mutation::PublishObjectWrite { plan, .. } => plan
+                        .bucket_incarnation_matches(
+                            &current.incarnation_id,
+                            &current.owner_id,
+                            current.created_at,
+                        )
+                        .is_ok_and(|matches| !matches),
                     _ => false,
                 },
                 Err(_) => false,
@@ -657,15 +655,15 @@ mod tests {
     };
 
     fn bucket() -> Bucket {
-        Bucket {
-            name: BucketName::parse("overlay-bucket").unwrap(),
-            owner_id: UserId("owner".to_owned()),
-            created_at: Timestamp(1),
-            versioning: VersioningState::Unversioned,
-            ownership_mode: OwnershipMode::BucketOwnerEnforced,
-            region: "us-east-1".to_owned(),
-            compression: None,
-        }
+        Bucket::new(
+            BucketName::parse("overlay-bucket").unwrap(),
+            UserId("owner".to_owned()),
+            Timestamp(1),
+            VersioningState::Unversioned,
+            OwnershipMode::BucketOwnerEnforced,
+            "us-east-1".to_owned(),
+            None,
+        )
     }
 
     fn row(bucket: &Bucket, key: &ObjectKey) -> ObjectVersionRow {
@@ -784,6 +782,7 @@ mod tests {
             bucket: bucket.name.clone(),
             bucket_owner: Some(bucket.owner_id.clone()),
             bucket_created_at: Some(bucket.created_at),
+            bucket_incarnation_id: Some(bucket.incarnation_id.clone()),
             target: StorageWriteTarget::Object {
                 key: key.clone(),
                 version_id: row.version_id.clone(),
@@ -975,7 +974,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn latest_checks_owner_incarnation_and_fast_path_tracks_pending() {
+    async fn latest_checks_bucket_incarnation_and_fast_path_tracks_pending() {
         let meta = Arc::new(InMemoryMetadataStore::new());
         let overlay = Overlay::start(meta, 8);
         let bucket = bucket();
@@ -984,12 +983,56 @@ mod tests {
         assert!(overlay.latest(&bucket, &key).is_none());
         overlay.insert_latest(&bucket, &key, Arc::new(row(&bucket, &key)));
         assert!(overlay.latest(&bucket, &key).is_some());
-        // STO-19 owner component: same name+created_at with another owner is a different bucket.
-        let mut other_owner = bucket.clone();
-        other_owner.owner_id = UserId("other".to_owned());
-        assert!(overlay.latest(&other_owner, &key).is_none());
+        // STO-19: same name, owner and creation millisecond with a new incarnation is a different
+        // bucket, so the previous incarnation's overlay row must not be visible.
+        let mut recreated = bucket.clone();
+        recreated.owner_id = UserId("other".to_owned());
+        recreated.created_at = Timestamp(1);
+        recreated.incarnation_id = BucketIncarnationId::generate();
+        assert!(overlay.latest(&recreated, &key).is_none());
         overlay.forget(&bucket.name, &key, &"a".repeat(32));
         assert!(overlay.latest(&bucket, &key).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_incarnation_publication_is_not_applied_and_fold_forgets_overlay_row() {
+        let old_bucket = bucket();
+        let key = ObjectKey::parse("stale").unwrap();
+        let (meta, generation) = journaled_store(&old_bucket).await;
+        let (mutation, row) = publication(&old_bucket, &key, row(&old_bucket, &key), &generation);
+        // Recreate the bucket at the same owner and creation millisecond with a new incarnation.
+        meta.submit(Mutation::DeleteBucket(old_bucket.name.clone()))
+            .await
+            .unwrap();
+        let mut recreated = old_bucket.clone();
+        recreated.incarnation_id = BucketIncarnationId::generate();
+        meta.submit(Mutation::CreateBucket(Box::new(recreated.clone())))
+            .await
+            .unwrap();
+        let refused = meta.submit(mutation.clone()).await.unwrap();
+        assert_eq!(
+            refused,
+            MutationOutcome::StoragePublicationNotApplied,
+            "a new plan bound to the previous incarnation must not publish"
+        );
+
+        let overlay = Overlay::start(meta.clone(), 8);
+        overlay
+            .acknowledge(&old_bucket, &key, row, mutation, Vec::new())
+            .await
+            .unwrap();
+        overlay.drain().await.unwrap();
+        assert!(
+            overlay.latest(&old_bucket, &key).is_none(),
+            "settle must forget an overlay row whose bucket incarnation vanished"
+        );
+        assert!(overlay.latest(&recreated, &key).is_none());
+        assert!(
+            meta.current_version(&old_bucket.name, &key)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

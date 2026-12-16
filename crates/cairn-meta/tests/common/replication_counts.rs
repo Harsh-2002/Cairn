@@ -14,6 +14,7 @@ pub async fn exercise(store: &dyn MetadataStore) {
                 name: bucket.clone(),
                 owner_id: UserId("owner".into()),
                 created_at: Timestamp(1),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),

@@ -1884,6 +1884,7 @@ mod shutdown_tests {
                 name: bucket.clone(),
                 owner_id: cairn_types::UserId("owner".into()),
                 created_at: Timestamp(0),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: cairn_types::VersioningState::Unversioned,
                 ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),

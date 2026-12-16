@@ -67,8 +67,8 @@ pub use error::{
     Result,
 };
 pub use id::{
-    BucketName, InvalidName, MultipartClaimToken, ObjectKey, StoragePath, UploadId, UserId,
-    VersionId,
+    BucketIncarnationId, BucketName, InvalidName, MultipartClaimToken, ObjectKey, StoragePath,
+    UploadId, UserId, VersionId,
 };
 pub use meta::{
     ActivityEntry, BucketCounts, BucketRequestCount, ClaimOutcome, ClaimReleaseOutcome,

@@ -325,6 +325,7 @@ fn list_buckets_shape() {
         name: BucketName::parse("my-bucket").unwrap(),
         owner_id: UserId("o".to_owned()),
         created_at: Timestamp(1_700_000_000_000),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Enabled,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),

@@ -1150,6 +1150,18 @@ CREATE INDEX idx_events_outbox_claim_due
     ON events_outbox (status, priority DESC, next_attempt_at, lease_until);
 "#,
     },
+    Migration {
+        version: 48,
+        name: "immutable bucket incarnation identity",
+        sql: r#"
+-- STO-19: every live bucket row gets a durable non-empty 32-hex incarnation id. Existing rows
+-- are backfilled uniquely here; new creates always pin a fresh UUIDv7 in the inserted row and
+-- nothing ever updates this column. The unique index rejects duplicate ids across buckets.
+ALTER TABLE buckets ADD COLUMN incarnation_id TEXT NOT NULL DEFAULT '';
+UPDATE buckets SET incarnation_id = lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX idx_buckets_incarnation_id ON buckets (incarnation_id);
+"#,
+    },
 ];
 
 /// Highest schema version understood by this build.
@@ -2808,6 +2820,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(digest, None);
+    }
+
+    #[test]
+    fn migration_v48_backfills_unique_canonical_bucket_incarnations() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_fixture_through(&conn, 47);
+        conn.execute_batch(
+            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region)
+             VALUES ('zeta','owner',0,'unversioned','BucketOwnerEnforced','us-east-1'),
+                    ('alpha','owner',0,'unversioned','BucketOwnerEnforced','us-east-1');",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        let ids: Vec<(String, String)> = conn
+            .prepare("SELECT name, incarnation_id FROM buckets ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        for (_, id) in &ids {
+            assert_eq!(id.len(), 32, "incarnation id must be 32 hex characters");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "incarnation id must be lowercase hex: {id}"
+            );
+        }
+        assert_ne!(ids[0].1, ids[1].1, "existing rows need distinct ids");
+        assert!(index_exists(&conn, "idx_buckets_incarnation_id"));
+        let duplicate = conn.execute(
+            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, incarnation_id)
+             VALUES ('dup','owner',0,'unversioned','BucketOwnerEnforced','us-east-1',?1)",
+            rusqlite::params![ids[0].1],
+        );
+        assert!(
+            duplicate.is_err(),
+            "the unique index must reject a duplicate incarnation id"
+        );
     }
 
     #[test]

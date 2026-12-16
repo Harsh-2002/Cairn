@@ -966,6 +966,18 @@ CREATE INDEX idx_events_outbox_claim_due
     ON events_outbox (status, priority DESC, next_attempt_at, lease_until);
 "#,
     },
+    Migration {
+        version: 45,
+        name: "immutable bucket incarnation identity",
+        sql: r#"
+-- STO-19: every live bucket row gets a durable non-empty 32-hex incarnation id. Existing rows
+-- are backfilled uniquely here; new creates always pin a fresh UUIDv7 in the inserted row and
+-- nothing ever updates this column. The unique index rejects duplicate ids across buckets.
+ALTER TABLE buckets ADD COLUMN incarnation_id TEXT NOT NULL DEFAULT '';
+UPDATE buckets SET incarnation_id = lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX idx_buckets_incarnation_id ON buckets (incarnation_id);
+"#,
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.
@@ -1566,6 +1578,70 @@ mod tests {
         assert_eq!(rows[1].get_text(0), "orphaned-completer");
         assert_eq!(rows[1].get_text(1), "active");
         assert!(rows[1].get_opt_text(2).is_none());
+    }
+
+    async fn assert_v45_backfills_unique_bucket_incarnations(driver: &dyn AsyncSqlDriver) {
+        migrate_fixture_through(driver, 44).await;
+        driver
+            .execute_batch(
+                "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region)
+                 VALUES ('zeta','owner',0,'unversioned','BucketOwnerEnforced','us-east-1'),
+                        ('alpha','owner',0,'unversioned','BucketOwnerEnforced','us-east-1');",
+            )
+            .await
+            .unwrap();
+        run_migrations(driver).await.unwrap();
+        let rows = driver
+            .query(
+                "SELECT name, incarnation_id FROM buckets ORDER BY name",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = rows[0].get_text(1);
+        let second = rows[1].get_text(1);
+        for id in [&first, &second] {
+            assert_eq!(id.len(), 32, "incarnation id must be 32 hex characters");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "incarnation id must be lowercase hex: {id}"
+            );
+        }
+        assert_ne!(first, second, "existing rows need distinct ids");
+        let duplicate = driver
+            .execute(
+                "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, incarnation_id)
+                 VALUES ('dup','owner',0,'unversioned','BucketOwnerEnforced','us-east-1',?1)",
+                vec![Value::Text(first)],
+            )
+            .await;
+        assert!(
+            duplicate.is_err(),
+            "the unique index must reject a duplicate incarnation id"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_v45_backfills_bucket_incarnations_in_libsql() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let driver = LibsqlDriver::new(db.connect().unwrap());
+        assert_v45_backfills_unique_bucket_incarnations(&driver).await;
+    }
+
+    #[tokio::test]
+    async fn migration_v45_backfills_bucket_incarnations_in_turso() {
+        let db = turso::Builder::new_local(":memory:")
+            .experimental_vacuum(true)
+            .build()
+            .await
+            .unwrap();
+        let driver = TursoDriver::new(db.connect().unwrap());
+        assert_v45_backfills_unique_bucket_incarnations(&driver).await;
     }
 
     #[tokio::test]

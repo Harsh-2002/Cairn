@@ -798,6 +798,7 @@ mod tests {
                                     name: name.clone(),
                                     owner_id: cairn_types::UserId("owner".to_owned()),
                                     created_at: cairn_types::Timestamp(1),
+                                    incarnation_id: cairn_types::BucketIncarnationId::generate(),
                                     versioning: cairn_types::bucket::VersioningState::Enabled,
                                     ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
                                     region: "us-east-1".to_owned(),

@@ -17,6 +17,7 @@ async fn create_bucket(meta: &dyn MetadataStore, bucket: &BucketName) {
         name: bucket.clone(),
         owner_id: UserId::generate(),
         created_at: Timestamp(1),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Unversioned,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".into(),

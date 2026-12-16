@@ -2362,12 +2362,17 @@ fn multipart_initial_state(
 }
 
 fn insert_bucket(conn: &Connection, bucket: &cairn_types::bucket::Bucket) -> R<()> {
+    if !bucket.incarnation_id.is_well_formed() {
+        return Err(MetaError::Engine(
+            "bucket creation requires a canonical incarnation id".into(),
+        ));
+    }
     // `compression_policy` is the spec column name (ARCH 34.1); `quota_bytes` defaults to NULL
     // (unlimited) because the domain row deliberately carries no quota field.
     conn.execute(
         "INSERT INTO buckets
-         (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy, incarnation_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             bucket.name.as_str(),
             bucket.owner_id.0,
@@ -2376,6 +2381,7 @@ fn insert_bucket(conn: &Connection, bucket: &cairn_types::bucket::Bucket) -> R<(
             model::ownership_str(bucket.ownership_mode),
             bucket.region,
             bucket.compression.as_ref().map(to_json),
+            bucket.incarnation_id.as_str(),
         ],
     )
     .map_err(engine_err)?;
@@ -3691,8 +3697,8 @@ mod tests {
 
     fn seed_bucket(conn: &Connection, name: &str, quota: Option<i64>) {
         conn.execute(
-            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, quota_bytes)
-             VALUES (?1, 'owner', 0, 'enabled', 'BucketOwnerEnforced', 'us-east-1', ?2)",
+            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, quota_bytes, incarnation_id)
+             VALUES (?1, 'owner', 0, 'enabled', 'BucketOwnerEnforced', 'us-east-1', ?2, lower(hex(randomblob(16))))",
             params![name, quota],
         )
         .unwrap();
@@ -4287,6 +4293,7 @@ mod tests {
             name: BucketName::parse(name).unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning,
             ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
