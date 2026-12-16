@@ -47,6 +47,9 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   — same SQL, preconditions, savepoint semantics, JSON/enum encodings, list pagination, outcomes.
   Any divergence is a bug. `tests/contract.rs` (libSQL) and `tests/turso_contract.rs` (Turso) run
   both backends side-by-side against the rusqlite store and assert this; keep them green.
+- Shared submission parity (PERF-16): the async `Writer` queues `Arc<Mutation>`, `AsyncMetadataStore`
+  overrides `submit_shared`, and `apply` takes `&Mutation`. Keep those reference paths aligned with
+  `cairn-meta`; the contract tests also exercise shared submission and Arc reuse on both engines.
 - **The 4(+1)-site rule.** A new `Mutation`/shared read lands in `cairn-meta/src/apply.rs` **and**
   here in `apply.rs` (plus the `cairn-types` in-memory double). This is the "+1": forget it and the
   parity tests fail.

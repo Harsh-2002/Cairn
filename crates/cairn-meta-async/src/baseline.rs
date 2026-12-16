@@ -533,7 +533,7 @@ mod tests {
             Mutation::RecoverMultipartStagingAccounting { limit: 1000 },
         ] {
             assert_eq!(
-                crate::apply::apply(db, mutation).await.unwrap(),
+                crate::apply::apply(db, &mutation).await.unwrap(),
                 MutationOutcome::MultipartAccountingHeld {
                     baseline_id: token.baseline_id.clone()
                 }

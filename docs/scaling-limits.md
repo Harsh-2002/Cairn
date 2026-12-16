@@ -15,6 +15,8 @@ or quota-governed writes, Object Lock, TTL and replica writes, deletes/tags/mult
 through **one** serialized, group-committing writer thread. Ordinary protocol-3 object publications
 acknowledge after the durable data file and fold their index row after the ACK, so the single writer
 is not the bulk-PUT ceiling: those writes are bound by the data-file fsync and directory barrier.
+The overlay fold keeps one shared `Arc<Mutation>` per acknowledged row and retries without a deep
+mutation clone, so fold work adds no per-attempt full-mutation copy to that path (PERF-16).
 For the writer-authoritative paths the measured **metadata commit** rate on a 2-vCPU host with the
 database on a real disk is:
 

@@ -21,7 +21,7 @@ fn lease(now: Timestamp, seconds: i64) -> R<i64> {
 pub fn apply(
     db: &DB,
     bucket: &BucketName,
-    operation: ReplicationUploadMutation,
+    operation: &ReplicationUploadMutation,
 ) -> R<MutationOutcome> {
     let applied = match operation {
         ReplicationUploadMutation::Begin { upload, now } => {
@@ -36,10 +36,10 @@ pub fn apply(
                     "invalid initial remote upload record".to_owned(),
                 ));
             }
-            if !origin_owned(db, bucket, &upload.outbox_id, &upload.origin_token, now)? {
+            if !origin_owned(db, bucket, &upload.outbox_id, &upload.origin_token, *now)? {
                 false
             } else {
-                insert(db, &upload)?;
+                insert(db, upload)?;
                 true
             }
         }
@@ -54,23 +54,23 @@ pub fn apply(
                     "invalid remote upload receipt".to_owned(),
                 ));
             }
-            if let Some(mut row) = load(db, bucket, &id)? {
-                if row.origin_token != origin_token {
+            if let Some(mut row) = load(db, bucket, id)? {
+                if &row.origin_token != origin_token {
                     false
                 } else {
                     if row
                         .upload_id
                         .as_ref()
-                        .is_some_and(|existing| existing != &upload_id)
+                        .is_some_and(|existing| existing.as_str() != upload_id.as_str())
                     {
                         return Err(MetaError::Conflict);
                     }
-                    let owned = origin_owned(db, bucket, &row.outbox_id, &origin_token, now)?;
+                    let owned = origin_owned(db, bucket, &row.outbox_id, origin_token, *now)?;
                     // Preserve a receipt arriving after cancellation: the caller errors only AFTER
                     // this write commits, and no part may follow an ownership rejection.
-                    row.upload_id = Some(upload_id);
+                    row.upload_id = Some(upload_id.clone());
                     row.orphan_reported = false;
-                    row.next_attempt_at = now;
+                    row.next_attempt_at = *now;
                     save(db, &row)?;
                     owned
                 }
@@ -79,9 +79,9 @@ pub fn apply(
             }
         }
         ReplicationUploadMutation::Retire { id, origin_token } => {
-            if let Some(row) = load(db, bucket, &id)? {
-                if row.origin_token == origin_token {
-                    remove(db, &id)?;
+            if let Some(row) = load(db, bucket, id)? {
+                if &row.origin_token == origin_token {
+                    remove(db, id)?;
                     true
                 } else {
                     false
@@ -96,9 +96,9 @@ pub fn apply(
             now,
             lease_secs,
         } => {
-            let until = lease(now, lease_secs)?;
-            if let Some(mut row) = load(db, bucket, &id)? {
-                if owns_cleanup(&row, &cleanup_token, now) {
+            let until = lease(*now, *lease_secs)?;
+            if let Some(mut row) = load(db, bucket, id)? {
+                if owns_cleanup(&row, cleanup_token, *now) {
                     row.lease_until = Some(Timestamp(until));
                     save(db, &row)?;
                     true
@@ -116,16 +116,16 @@ pub fn apply(
             retry_at,
             error,
         } => {
-            if let Some(mut row) = load(db, bucket, &id)? {
-                if owns_cleanup(&row, &cleanup_token, now) {
+            if let Some(mut row) = load(db, bucket, id)? {
+                if owns_cleanup(&row, cleanup_token, *now) {
                     if let Some(error) = error {
                         row.last_error = Some(error.chars().take(8192).collect());
-                        row.next_attempt_at = retry_at;
+                        row.next_attempt_at = *retry_at;
                         row.cleanup_token = None;
                         row.lease_until = None;
                         save(db, &row)?;
                     } else {
-                        remove(db, &id)?;
+                        remove(db, id)?;
                     }
                     true
                 } else {

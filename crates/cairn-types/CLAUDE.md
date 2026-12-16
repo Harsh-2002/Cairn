@@ -71,6 +71,11 @@ freezing this crate freezes the seams. `#![forbid(unsafe_code)]`.
   shared read on a trait) MUST be handled in `InMemoryMetadataStore` here, **and** in both
   `cairn-meta/src/apply.rs` and `cairn-meta-async/src/apply.rs`. The in-memory double must stay
   behaviorally faithful — downstream tests trust it as the reference engine.
+- **Shared submission (PERF-16).** `MetadataStore::submit_shared(Arc<Mutation>)` has a default
+  compatibility fallback that clones and delegates to `submit`, while production stores and the
+  in-memory double override it to apply the borrowed mutation directly. Keep the in-memory
+  `submit_impl(&Mutation)` reference path and its owned/shared counters in lockstep; do not add a
+  full-mutation clone back onto the overlay fold path.
 - Multipart terminal outcomes are typed and writer-owned: Complete claims `active -> completing`
   under a fresh persisted `MultipartClaimToken`, Abort removes only `active`, a failed completer
   releases only its exact token, and final completion accepts only that same token. The in-memory

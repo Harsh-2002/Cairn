@@ -58,7 +58,7 @@ pub(super) fn prepare_restore(st: &mut State, generation: StorageToken) -> R<Mut
 pub(super) fn apply(
     st: &mut State,
     bucket: &BucketName,
-    operation: StorageMutation,
+    operation: &StorageMutation,
 ) -> R<MutationOutcome> {
     // Savepoint isolation includes every pending path if a later conflict or validation fails.
     let mut journal = st.storage.clone();
@@ -69,17 +69,17 @@ pub(super) fn apply(
                     "multipart storage admission requires its reserve or claim",
                 ));
             }
-            MutationOutcome::StorageAdmission(reserve(st, &mut journal, bucket, *plan)?)
+            MutationOutcome::StorageAdmission(reserve(st, &mut journal, bucket, plan)?)
         }
         StorageMutation::Cancel {
             attempt,
             generation,
         } => {
             let mut applied = false;
-            if journal.baseline.generation.as_ref() == Some(&generation)
-                && let Some((plan, cancelled)) = journal.intents.get_mut(&attempt)
+            if journal.baseline.generation.as_ref() == Some(generation)
+                && let Some((plan, cancelled)) = journal.intents.get_mut(attempt)
                 && &plan.bucket == bucket
-                && plan.generation == generation
+                && &plan.generation == generation
             {
                 *cancelled = true;
                 applied = true;
@@ -120,8 +120,8 @@ pub(super) fn apply(
                     &plan.bucket == bucket && &plan.generation == quiescence.generation()
                 })
                 .map(|(plan, _)| plan.clone());
-            let applied = if journal.baseline.generation.as_ref() == Some(&current_generation)
-                && &current_generation != quiescence.generation()
+            let applied = if journal.baseline.generation.as_ref() == Some(current_generation)
+                && current_generation != quiescence.generation()
                 && let Some(plan) = plan
             {
                 resolve(
@@ -137,11 +137,11 @@ pub(super) fn apply(
             MutationOutcome::StorageUpdated { applied }
         }
         StorageMutation::FinishCleanup { cleanup, now } => MutationOutcome::StorageUpdated {
-            applied: finish_cleanup(st, &mut journal, bucket, &cleanup, now),
+            applied: finish_cleanup(st, &mut journal, bucket, cleanup, *now),
         },
         StorageMutation::FinishCleanupBatch { cleanups, now } => {
             MutationOutcome::StorageCleanupRetired {
-                retired: finish_cleanup_batch(st, &mut journal, bucket, &cleanups, now)?,
+                retired: finish_cleanup_batch(st, &mut journal, bucket, cleanups, *now)?,
             }
         }
     };
@@ -208,7 +208,7 @@ fn finish_cleanup_batch(
 pub(super) fn reserve_joint(
     st: &mut State,
     bucket: &BucketName,
-    plan: StorageWritePlan,
+    plan: &StorageWritePlan,
     _now: Timestamp,
 ) -> R<StorageAdmission> {
     let mut journal = st.storage.clone();
@@ -248,7 +248,7 @@ fn reserve(
     st: &State,
     journal: &mut Journal,
     bucket: &BucketName,
-    plan: StorageWritePlan,
+    plan: &StorageWritePlan,
 ) -> R<StorageAdmission> {
     if journal.baseline.legacy_accounting_hold {
         return Err(invalid("storage baseline accounting is held"));
@@ -304,7 +304,7 @@ fn reserve(
     journal
         .intents
         .insert(plan.attempt.clone(), (plan.clone(), false));
-    Ok(StorageAdmission::Granted(Box::new(plan)))
+    Ok(StorageAdmission::Granted(Box::new(plan.clone())))
 }
 
 fn referenced(st: &State, path: &StoragePath) -> bool {
@@ -1188,7 +1188,7 @@ mod tests {
                 apply(
                     &mut st,
                     &bucket,
-                    StorageMutation::FinishCleanup {
+                    &StorageMutation::FinishCleanup {
                         cleanup,
                         now: Timestamp(2)
                     }

@@ -351,6 +351,13 @@ impl MetadataStore for AsyncMetadataStore {
         self.writer.submit(mutation).await
     }
 
+    async fn submit_shared(
+        &self,
+        mutation: std::sync::Arc<Mutation>,
+    ) -> Result<MutationOutcome, MetaError> {
+        self.writer.submit_shared(mutation).await
+    }
+
     async fn read_probe(&self) -> Result<(), MetaError> {
         self.reader()
             .await

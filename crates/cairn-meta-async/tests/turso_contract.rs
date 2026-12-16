@@ -4357,3 +4357,61 @@ async fn internal_integrity_digest_round_trips_without_entering_s3_checksums() {
         }
     }
 }
+
+#[tokio::test]
+async fn submit_shared_applies_and_reuses_the_arc_across_turso_and_sqlite() {
+    use std::sync::Arc;
+    let (a, b) = both().await;
+    for store in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {
+        let bucket_name = BucketName::parse("shared-parity-turso").unwrap();
+        let bucket_value = Bucket {
+            name: bucket_name.clone(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let create = Arc::new(Mutation::CreateBucket(Box::new(bucket_value.clone())));
+        store.submit_shared(Arc::clone(&create)).await.unwrap();
+        assert!(store.get_bucket(&bucket_name).await.unwrap().is_some());
+        assert_eq!(Arc::strong_count(&create), 1);
+
+        let config = Arc::new(Mutation::SetBucketConfig {
+            bucket: bucket_name.clone(),
+            aspect: ConfigAspect::Tagging,
+            doc: Some(ConfigDoc("shared-tagging".into())),
+        });
+        store.submit_shared(Arc::clone(&config)).await.unwrap();
+        store.submit_shared(Arc::clone(&config)).await.unwrap();
+        assert_eq!(Arc::strong_count(&config), 1);
+        assert_eq!(
+            store
+                .get_bucket_config(&bucket_name, ConfigAspect::Tagging)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("shared-tagging".into()))
+        );
+
+        let quota = Arc::new(Mutation::SetBucketQuota {
+            bucket: bucket_name.clone(),
+            quota_bytes: Some(10),
+        });
+        store.submit_shared(Arc::clone(&quota)).await.unwrap();
+        assert_eq!(
+            store.get_bucket_quota(&bucket_name).await.unwrap(),
+            Some(10)
+        );
+        assert_eq!(Arc::strong_count(&quota), 1);
+
+        assert!(matches!(
+            store
+                .submit_shared(Arc::new(Mutation::CreateBucket(Box::new(bucket_value))))
+                .await,
+            Err(MetaError::Conflict)
+        ));
+        assert!(store.get_bucket(&bucket_name).await.unwrap().is_some());
+    }
+}

@@ -31,8 +31,8 @@ use crate::object::{
 use crate::time::Timestamp;
 use crate::traits::{MetadataStore, ReconcileOracle};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[path = "replication_upload.rs"]
 mod replication_upload;
@@ -340,10 +340,7 @@ impl State {
         Ok(())
     }
 
-    fn upsert_version(
-        &mut self,
-        mut row: ObjectVersionRow,
-    ) -> Result<Option<StoragePath>, MetaError> {
+    fn upsert_version(&mut self, row: &ObjectVersionRow) -> Result<Option<StoragePath>, MetaError> {
         let vk: VKey = (
             row.bucket.as_str().to_owned(),
             row.key.as_str().to_owned(),
@@ -378,8 +375,9 @@ impl State {
         if becomes_latest {
             self.demote_all(row.bucket.as_str(), row.key.as_str());
         }
-        row.is_latest = becomes_latest;
-        self.versions.insert(vk, row);
+        let mut stored = row.clone();
+        stored.is_latest = becomes_latest;
+        self.versions.insert(vk, stored);
         Ok(superseded)
     }
 
@@ -507,6 +505,11 @@ pub struct InMemoryMetadataStore {
     get_multipart_calls: AtomicU64,
     webhook_batch_submits: AtomicU64,
     activity_submits: AtomicU64,
+    /// PERF-16 observability: owned vs shared submissions and the shared pointer addresses seen,
+    /// so tests can prove the overlay fold and wrappers use `submit_shared` and reuse one `Arc`.
+    owned_submit_calls: AtomicU64,
+    shared_submit_calls: AtomicU64,
+    shared_submit_ptrs: Mutex<Vec<usize>>,
     hang_next_bucket_config_cas: AtomicBool,
     bucket_config_cas_hanging: AtomicBool,
     bucket_config_cas_release: AtomicBool,
@@ -529,6 +532,286 @@ impl InMemoryMetadataStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of owned [`MetadataStore::submit`] calls received by this double.
+    #[must_use]
+    pub fn owned_submit_calls(&self) -> u64 {
+        self.owned_submit_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of shared [`MetadataStore::submit_shared`] calls received by this double.
+    #[must_use]
+    pub fn shared_submit_calls(&self) -> u64 {
+        self.shared_submit_calls.load(Ordering::Acquire)
+    }
+
+    /// Pointer addresses of the `Arc<Mutation>` arguments received by `submit_shared`, in call
+    /// order. A retry path that clones only the `Arc` repeats the same address.
+    #[must_use]
+    pub fn shared_submit_ptrs(&self) -> Vec<usize> {
+        self.shared_submit_ptrs.lock().unwrap().clone()
+    }
+
+    /// Apply one mutation by reference against a transactional clone of the state, then inject any
+    /// configured acknowledgement faults. Both owned and shared submissions use this path, so the
+    /// double never deep-clones the mutation itself.
+    async fn submit_impl(&self, mutation: &Mutation) -> Result<MutationOutcome, MetaError> {
+        if let Mutation::PublishObjectWrite { operation, .. } = mutation
+            && let Mutation::PutObjectVersion { row, .. } = operation.as_ref()
+        {
+            let mut failures = self.fail_publish_object_writes.lock().unwrap();
+            let mut fail = false;
+            if let Some(remaining) = failures.get_mut(row.key.as_str()) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    fail = true;
+                }
+            } else if let Some(remaining) = failures.get_mut("*")
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                fail = true;
+            }
+            if fail {
+                return Err(MetaError::OutOfSpace);
+            }
+        }
+        if matches!(mutation, Mutation::EnqueueWebhooks(_)) {
+            self.webhook_batch_submits.fetch_add(1, Ordering::AcqRel);
+        }
+        if matches!(mutation, Mutation::RecordActivity(_)) {
+            self.activity_submits.fetch_add(1, Ordering::AcqRel);
+        }
+        if matches!(
+            mutation,
+            Mutation::Storage {
+                operation: crate::storage::StorageMutation::Reserve { .. },
+                ..
+            } | Mutation::PublishObjectWrite { .. }
+        ) && self
+            .reject_next_storage_admission_out_of_space
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(MetaError::OutOfSpace);
+        }
+        if matches!(
+            mutation,
+            Mutation::AdmitStorageWrite { operation, .. }
+                if matches!(operation.as_ref(), Mutation::ClaimMultipart { .. })
+        ) && self
+            .hang_next_multipart_claim_admit
+            .swap(false, Ordering::AcqRel)
+        {
+            self.multipart_claim_admit_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.multipart_claim_admit_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(mutation, Mutation::RotateUserCredentials { .. })
+            && self.hang_next_user_rotate.swap(false, Ordering::AcqRel)
+        {
+            self.user_rotate_hanging.store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.user_rotate_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.user_rotate_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.user_rotate_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(mutation, Mutation::SetBucketConfigCas { .. })
+            && self
+                .hang_next_bucket_config_cas
+                .swap(false, Ordering::AcqRel)
+        {
+            self.bucket_config_cas_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.bucket_config_cas_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.bucket_config_cas_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.bucket_config_cas_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(
+            mutation,
+            Mutation::SetImportJobState {
+                state: ImportState::Cancelled,
+                ..
+            }
+        ) && self.hang_next_import_cancel.swap(false, Ordering::AcqRel)
+        {
+            self.import_cancel_hanging.store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.import_cancel_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.import_cancel_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.import_cancel_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(mutation, Mutation::PublishObjectWrite { .. })
+            && self
+                .hang_next_publish_object_write
+                .swap(false, Ordering::AcqRel)
+        {
+            self.publish_object_write_hanging
+                .store(true, Ordering::Release);
+            futures_util::future::poll_fn(|cx| {
+                if self.publish_object_write_release.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(());
+                }
+                *self.publish_object_write_waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.publish_object_write_release.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        if matches!(mutation, Mutation::RenewReplicationClaim { .. })
+            && self
+                .fail_next_replication_renew
+                .swap(false, Ordering::AcqRel)
+        {
+            return Err(MetaError::Engine(
+                "injected replication renewal failure".to_owned(),
+            ));
+        }
+        if matches!(mutation, Mutation::MarkReplicationDone { .. })
+            && self
+                .hang_next_replication_done_ack
+                .swap(false, Ordering::AcqRel)
+        {
+            // Re-enter with the injection disarmed, then hang outside the state mutex.
+            let outcome = Box::pin(self.submit_impl(mutation)).await?;
+            if matches!(
+                outcome,
+                MutationOutcome::ReplicationClaimUpdated { applied: true }
+            ) {
+                self.replication_done_ack_hanging
+                    .store(true, Ordering::Release);
+                return std::future::pending().await;
+            }
+            return Ok(outcome);
+        }
+        let is_publish_object_put = matches!(
+            mutation,
+            Mutation::PublishObjectWrite { operation, .. }
+                if matches!(operation.as_ref(), Mutation::PutObjectVersion { .. })
+        );
+        let outcome = {
+            let mut committed = self.state.lock().unwrap();
+            let mut transaction = committed.clone();
+            let outcome = State::apply(&mut transaction, mutation)?;
+            *committed = transaction;
+            outcome
+        };
+        if matches!(
+            &outcome,
+            MutationOutcome::StorageAdmission(crate::storage::StorageAdmission::Granted(_))
+                | MutationOutcome::StorageMultipartClaim {
+                    admission: crate::storage::StorageAdmission::Granted(_),
+                    ..
+                }
+        ) {
+            let fail = self
+                .fail_next_storage_admission_ack
+                .swap(false, Ordering::AcqRel);
+            if self
+                .hang_next_storage_admission_ack
+                .swap(false, Ordering::AcqRel)
+            {
+                self.storage_admission_ack_hanging
+                    .store(true, Ordering::Release);
+                return std::future::pending().await;
+            }
+            if fail {
+                return Err(MetaError::Engine(
+                    "storage admission acknowledgement lost".into(),
+                ));
+            }
+        }
+        // Fault injection follows the entire savepoint, including physical intent/debt changes.
+        if matches!(&outcome, MutationOutcome::Put { .. }) {
+            if self.hang_next_object_put_ack.swap(false, Ordering::AcqRel) {
+                self.object_put_ack_hanging.store(true, Ordering::Release);
+                return std::future::pending().await;
+            }
+            if self.fail_next_object_put_ack.swap(false, Ordering::AcqRel) {
+                return Err(MetaError::Engine("object put acknowledgement lost".into()));
+            }
+        }
+        if is_publish_object_put
+            && self
+                .hang_next_publish_object_ack
+                .swap(false, Ordering::AcqRel)
+        {
+            self.publish_object_ack_hanging
+                .store(true, Ordering::Release);
+            return std::future::pending().await;
+        }
+        if matches!(
+            &outcome,
+            MutationOutcome::MultipartTerminal(MultipartTerminalOutcome::Completed { .. })
+        ) && self.fail_next_complete_ack.swap(false, Ordering::AcqRel)
+        {
+            return Err(MetaError::Engine(
+                "multipart completion acknowledgement lost".into(),
+            ));
+        }
+        if matches!(&outcome, MutationOutcome::PartRecorded { .. }) {
+            let fail = self.fail_next_part_record_ack.swap(false, Ordering::AcqRel);
+            if self.hang_next_part_record_ack.swap(false, Ordering::AcqRel) {
+                self.part_record_ack_hanging.store(true, Ordering::Release);
+                return std::future::pending().await;
+            }
+            if fail {
+                return Err(MetaError::Engine(
+                    "multipart part acknowledgement lost".into(),
+                ));
+            }
+        }
+        if matches!(
+            &outcome,
+            MutationOutcome::MultipartClaim(ClaimOutcome::Claimed(_))
+                | MutationOutcome::StorageMultipartClaim {
+                    claim: ClaimOutcome::Claimed(_),
+                    ..
+                }
+        ) && self.hang_next_claim_ack.swap(false, Ordering::AcqRel)
+        {
+            return std::future::pending().await;
+        }
+        Ok(outcome)
     }
 
     /// Fail the next `count` ordinary object publication folds for `key` (or every key when `key`
@@ -1106,261 +1389,17 @@ impl MetadataStore for InMemoryMetadataStore {
     }
 
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
-        if let Mutation::PublishObjectWrite { operation, .. } = &mutation
-            && let Mutation::PutObjectVersion { row, .. } = operation.as_ref()
-        {
-            let mut failures = self.fail_publish_object_writes.lock().unwrap();
-            let mut fail = false;
-            if let Some(remaining) = failures.get_mut(row.key.as_str()) {
-                if *remaining > 0 {
-                    *remaining -= 1;
-                    fail = true;
-                }
-            } else if let Some(remaining) = failures.get_mut("*")
-                && *remaining > 0
-            {
-                *remaining -= 1;
-                fail = true;
-            }
-            if fail {
-                return Err(MetaError::OutOfSpace);
-            }
-        }
-        if matches!(&mutation, Mutation::EnqueueWebhooks(_)) {
-            self.webhook_batch_submits.fetch_add(1, Ordering::AcqRel);
-        }
-        if matches!(&mutation, Mutation::RecordActivity(_)) {
-            self.activity_submits.fetch_add(1, Ordering::AcqRel);
-        }
-        if matches!(
-            &mutation,
-            Mutation::Storage {
-                operation: crate::storage::StorageMutation::Reserve { .. },
-                ..
-            } | Mutation::PublishObjectWrite { .. }
-        ) && self
-            .reject_next_storage_admission_out_of_space
-            .swap(false, Ordering::AcqRel)
-        {
-            return Err(MetaError::OutOfSpace);
-        }
-        if matches!(
-            &mutation,
-            Mutation::AdmitStorageWrite { operation, .. }
-                if matches!(operation.as_ref(), Mutation::ClaimMultipart { .. })
-        ) && self
-            .hang_next_multipart_claim_admit
-            .swap(false, Ordering::AcqRel)
-        {
-            self.multipart_claim_admit_hanging
-                .store(true, Ordering::Release);
-            futures_util::future::poll_fn(|cx| {
-                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
-                    return std::task::Poll::Ready(());
-                }
-                *self.multipart_claim_admit_waker.lock().unwrap() = Some(cx.waker().clone());
-                if self.multipart_claim_admit_release.load(Ordering::Acquire) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-        if matches!(&mutation, Mutation::RotateUserCredentials { .. })
-            && self.hang_next_user_rotate.swap(false, Ordering::AcqRel)
-        {
-            self.user_rotate_hanging.store(true, Ordering::Release);
-            futures_util::future::poll_fn(|cx| {
-                if self.user_rotate_release.load(Ordering::Acquire) {
-                    return std::task::Poll::Ready(());
-                }
-                *self.user_rotate_waker.lock().unwrap() = Some(cx.waker().clone());
-                if self.user_rotate_release.load(Ordering::Acquire) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-        if matches!(&mutation, Mutation::SetBucketConfigCas { .. })
-            && self
-                .hang_next_bucket_config_cas
-                .swap(false, Ordering::AcqRel)
-        {
-            self.bucket_config_cas_hanging
-                .store(true, Ordering::Release);
-            futures_util::future::poll_fn(|cx| {
-                if self.bucket_config_cas_release.load(Ordering::Acquire) {
-                    return std::task::Poll::Ready(());
-                }
-                *self.bucket_config_cas_waker.lock().unwrap() = Some(cx.waker().clone());
-                if self.bucket_config_cas_release.load(Ordering::Acquire) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-        if matches!(
-            &mutation,
-            Mutation::SetImportJobState {
-                state: ImportState::Cancelled,
-                ..
-            }
-        ) && self.hang_next_import_cancel.swap(false, Ordering::AcqRel)
-        {
-            self.import_cancel_hanging.store(true, Ordering::Release);
-            futures_util::future::poll_fn(|cx| {
-                if self.import_cancel_release.load(Ordering::Acquire) {
-                    return std::task::Poll::Ready(());
-                }
-                *self.import_cancel_waker.lock().unwrap() = Some(cx.waker().clone());
-                if self.import_cancel_release.load(Ordering::Acquire) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-        if matches!(&mutation, Mutation::PublishObjectWrite { .. })
-            && self
-                .hang_next_publish_object_write
-                .swap(false, Ordering::AcqRel)
-        {
-            self.publish_object_write_hanging
-                .store(true, Ordering::Release);
-            futures_util::future::poll_fn(|cx| {
-                if self.publish_object_write_release.load(Ordering::Acquire) {
-                    return std::task::Poll::Ready(());
-                }
-                *self.publish_object_write_waker.lock().unwrap() = Some(cx.waker().clone());
-                if self.publish_object_write_release.load(Ordering::Acquire) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-        if matches!(&mutation, Mutation::RenewReplicationClaim { .. })
-            && self
-                .fail_next_replication_renew
-                .swap(false, Ordering::AcqRel)
-        {
-            return Err(MetaError::Engine(
-                "injected replication renewal failure".to_owned(),
-            ));
-        }
-        if matches!(&mutation, Mutation::MarkReplicationDone { .. })
-            && self
-                .hang_next_replication_done_ack
-                .swap(false, Ordering::AcqRel)
-        {
-            // Re-enter with the injection disarmed, then hang outside the state mutex.
-            let outcome = self.submit(mutation).await?;
-            if matches!(
-                outcome,
-                MutationOutcome::ReplicationClaimUpdated { applied: true }
-            ) {
-                self.replication_done_ack_hanging
-                    .store(true, Ordering::Release);
-                return std::future::pending().await;
-            }
-            return Ok(outcome);
-        }
-        let is_publish_object_put = matches!(
-            &mutation,
-            Mutation::PublishObjectWrite { operation, .. }
-                if matches!(operation.as_ref(), Mutation::PutObjectVersion { .. })
-        );
-        let outcome = {
-            let mut committed = self.state.lock().unwrap();
-            let mut transaction = committed.clone();
-            let outcome = State::apply(&mut transaction, mutation)?;
-            *committed = transaction;
-            outcome
-        };
-        if matches!(
-            &outcome,
-            MutationOutcome::StorageAdmission(crate::storage::StorageAdmission::Granted(_))
-                | MutationOutcome::StorageMultipartClaim {
-                    admission: crate::storage::StorageAdmission::Granted(_),
-                    ..
-                }
-        ) {
-            let fail = self
-                .fail_next_storage_admission_ack
-                .swap(false, Ordering::AcqRel);
-            if self
-                .hang_next_storage_admission_ack
-                .swap(false, Ordering::AcqRel)
-            {
-                self.storage_admission_ack_hanging
-                    .store(true, Ordering::Release);
-                return std::future::pending().await;
-            }
-            if fail {
-                return Err(MetaError::Engine(
-                    "storage admission acknowledgement lost".into(),
-                ));
-            }
-        }
-        // Fault injection follows the entire savepoint, including physical intent/debt changes.
-        if matches!(&outcome, MutationOutcome::Put { .. }) {
-            if self.hang_next_object_put_ack.swap(false, Ordering::AcqRel) {
-                self.object_put_ack_hanging.store(true, Ordering::Release);
-                return std::future::pending().await;
-            }
-            if self.fail_next_object_put_ack.swap(false, Ordering::AcqRel) {
-                return Err(MetaError::Engine("object put acknowledgement lost".into()));
-            }
-        }
-        if is_publish_object_put
-            && self
-                .hang_next_publish_object_ack
-                .swap(false, Ordering::AcqRel)
-        {
-            self.publish_object_ack_hanging
-                .store(true, Ordering::Release);
-            return std::future::pending().await;
-        }
-        if matches!(
-            &outcome,
-            MutationOutcome::MultipartTerminal(MultipartTerminalOutcome::Completed { .. })
-        ) && self.fail_next_complete_ack.swap(false, Ordering::AcqRel)
-        {
-            return Err(MetaError::Engine(
-                "multipart completion acknowledgement lost".into(),
-            ));
-        }
-        if matches!(&outcome, MutationOutcome::PartRecorded { .. }) {
-            let fail = self.fail_next_part_record_ack.swap(false, Ordering::AcqRel);
-            if self.hang_next_part_record_ack.swap(false, Ordering::AcqRel) {
-                self.part_record_ack_hanging.store(true, Ordering::Release);
-                return std::future::pending().await;
-            }
-            if fail {
-                return Err(MetaError::Engine(
-                    "multipart part acknowledgement lost".into(),
-                ));
-            }
-        }
-        if matches!(
-            &outcome,
-            MutationOutcome::MultipartClaim(ClaimOutcome::Claimed(_))
-                | MutationOutcome::StorageMultipartClaim {
-                    claim: ClaimOutcome::Claimed(_),
-                    ..
-                }
-        ) && self.hang_next_claim_ack.swap(false, Ordering::AcqRel)
-        {
-            return std::future::pending().await;
-        }
-        Ok(outcome)
+        self.owned_submit_calls.fetch_add(1, Ordering::AcqRel);
+        self.submit_impl(&mutation).await
+    }
+
+    async fn submit_shared(&self, mutation: Arc<Mutation>) -> Result<MutationOutcome, MetaError> {
+        self.shared_submit_calls.fetch_add(1, Ordering::AcqRel);
+        self.shared_submit_ptrs
+            .lock()
+            .unwrap()
+            .push(Arc::as_ptr(&mutation) as usize);
+        self.submit_impl(mutation.as_ref()).await
     }
 
     async fn read_probe(&self) -> Result<(), MetaError> {
@@ -2565,19 +2604,19 @@ impl State {
             MutationOutcome::MultipartClaim(ClaimOutcome::Claimed(Box::new(claimed)))
         })
     }
-    fn apply(st: &mut Self, m: Mutation) -> Result<MutationOutcome, MetaError> {
+    fn apply(st: &mut Self, m: &Mutation) -> Result<MutationOutcome, MetaError> {
         match m {
             Mutation::AdmitStorageWrite {
                 plan,
                 operation,
                 now,
             } => {
-                plan.validate_admission(&operation)?;
-                let admission = storage::reserve_joint(st, &plan.bucket, (*plan).clone(), now)?;
+                plan.validate_admission(operation.as_ref())?;
+                let admission = storage::reserve_joint(st, &plan.bucket, plan, *now)?;
                 if matches!(admission, crate::storage::StorageAdmission::NotApplied) {
                     return Ok(MutationOutcome::StorageAdmission(admission));
                 }
-                match Self::apply_inner(st, *operation)? {
+                match Self::apply_inner(st, operation.as_ref())? {
                     MutationOutcome::MultipartReserved => {
                         Ok(MutationOutcome::StorageAdmission(admission))
                     }
@@ -2596,7 +2635,7 @@ impl State {
                             }
                             admission
                         } else {
-                            storage::discard_unacknowledged(st, &plan);
+                            storage::discard_unacknowledged(st, plan);
                             crate::storage::StorageAdmission::NotApplied
                         };
                         Ok(MutationOutcome::StorageMultipartClaim { admission, claim })
@@ -2615,30 +2654,30 @@ impl State {
                 // The double keeps full checks: its tests do not exercise the relaxed fold.
                 relaxed: _,
             } => {
-                plan.validate_object_publication(&operation)?;
-                if !storage::object_publication_allowed(st, &plan)? {
+                plan.validate_object_publication(operation.as_ref())?;
+                if !storage::object_publication_allowed(st, plan)? {
                     return Ok(MutationOutcome::StoragePublicationNotApplied);
                 }
-                let outcome = Self::apply_inner(st, *operation)?;
+                let outcome = Self::apply_inner(st, operation.as_ref())?;
                 if matches!(&outcome, MutationOutcome::Put { .. }) {
                     let mut journal = st.storage.clone();
-                    storage::resolve_paths(st, &mut journal, &plan, index_spool)?;
+                    storage::resolve_paths(st, &mut journal, plan, *index_spool)?;
                     st.storage = journal;
                     if let Some(entry) = activity
                         && !st.activity.iter().any(|existing| existing.id == entry.id)
                     {
-                        st.activity.push(*entry);
+                        st.activity.push((**entry).clone());
                     }
                     for entry in webhooks {
                         if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
-                            st.webhook_outbox.push(entry);
+                            st.webhook_outbox.push(entry.clone());
                         }
                     }
                 }
                 Ok(outcome)
             }
             Mutation::AbandonObjectWrite { plan, quiescence } => {
-                storage::abandon_object(st, &plan, &quiescence)
+                storage::abandon_object(st, plan, quiescence)
             }
             Mutation::PublishStorageWrite {
                 plan,
@@ -2647,11 +2686,11 @@ impl State {
                 activity,
                 webhooks,
             } => {
-                plan.validate_publication(&operation)?;
-                if !storage::owns_publication(st, &plan)? {
+                plan.validate_publication(operation.as_ref())?;
+                if !storage::owns_publication(st, plan)? {
                     return Ok(MutationOutcome::StoragePublicationNotApplied);
                 }
-                let outcome = Self::apply_inner(st, *operation)?;
+                let outcome = Self::apply_inner(st, operation.as_ref())?;
                 if matches!(
                     &outcome,
                     MutationOutcome::Put { .. }
@@ -2660,15 +2699,15 @@ impl State {
                             MultipartTerminalOutcome::Completed { .. }
                         )
                 ) {
-                    storage::consume_published(st, &plan, index_spool)?;
+                    storage::consume_published(st, plan, *index_spool)?;
                     if let Some(entry) = activity
                         && !st.activity.iter().any(|existing| existing.id == entry.id)
                     {
-                        st.activity.push(*entry);
+                        st.activity.push((**entry).clone());
                     }
                     for entry in webhooks {
                         if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
-                            st.webhook_outbox.push(entry);
+                            st.webhook_outbox.push(entry.clone());
                         }
                     }
                 }
@@ -2687,7 +2726,7 @@ impl State {
                         "delete-with-activity requires DeleteVersion or CreateDeleteMarker".into(),
                     ));
                 }
-                let outcome = Self::apply_inner(st, *operation)?;
+                let outcome = Self::apply_inner(st, operation.as_ref())?;
                 if matches!(
                     &outcome,
                     MutationOutcome::Deleted { .. }
@@ -2698,7 +2737,7 @@ impl State {
                     .iter()
                     .any(|existing| existing.id == activity.id)
                 {
-                    st.activity.push(*activity);
+                    st.activity.push((**activity).clone());
                 }
                 if matches!(
                     &outcome,
@@ -2708,22 +2747,22 @@ impl State {
                 ) {
                     for entry in webhooks {
                         if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
-                            st.webhook_outbox.push(entry);
+                            st.webhook_outbox.push(entry.clone());
                         }
                     }
                 }
                 Ok(outcome)
             }
             other => {
-                crate::storage::validate_unadmitted_mutation(&other)?;
+                crate::storage::validate_unadmitted_mutation(other)?;
                 Self::apply_inner(st, other)
             }
         }
     }
 
-    fn apply_inner(st: &mut Self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+    fn apply_inner(st: &mut Self, mutation: &Mutation) -> Result<MutationOutcome, MetaError> {
         if matches!(
-            &mutation,
+            mutation,
             Mutation::ReleaseMultipartReservation { .. }
                 | Mutation::ReleaseMultipartCleanup { .. }
                 | Mutation::ReleaseMultipartUploadCleanups { .. }
@@ -2740,22 +2779,22 @@ impl State {
         }
 
         match mutation {
-            Mutation::BeginStorageBaseline { token } => storage::baseline_begin(st, token),
+            Mutation::BeginStorageBaseline { token } => storage::baseline_begin(st, token.clone()),
             Mutation::ClassifyStorageBaseline {
                 bucket,
                 token,
                 paths,
-            } => storage::baseline_classify(st, bucket, token, paths),
+            } => storage::baseline_classify(st, bucket.clone(), token.clone(), paths.clone()),
             Mutation::AuthorizeStorageBaselineRelease { proof } => {
                 storage::baseline_authorize(st, proof.token())
             }
             Mutation::FinalizeStorageBaselineLegacy { token, limit } => {
-                storage::baseline_finalize(st, token, limit)
+                storage::baseline_finalize(st, token.clone(), *limit)
             }
             Mutation::CompleteStorageBaseline {
                 token,
                 completed_at,
-            } => storage::baseline_complete(st, token, completed_at),
+            } => storage::baseline_complete(st, token.clone(), *completed_at),
 
             Mutation::AdmitStorageWrite { .. }
             | Mutation::PublishStorageWrite { .. }
@@ -2766,28 +2805,30 @@ impl State {
             Mutation::DeleteWithActivity { .. } => {
                 Err(MetaError::Engine("nested delete operation".into()))
             }
-            Mutation::BeginStorageGeneration { generation } => Ok(storage::begin(st, generation)),
-            Mutation::PrepareStorageRestore { generation } => {
-                storage::prepare_restore(st, generation)
+            Mutation::BeginStorageGeneration { generation } => {
+                Ok(storage::begin(st, generation.clone()))
             }
-            Mutation::Storage { bucket, operation } => storage::apply(st, &bucket, operation),
+            Mutation::PrepareStorageRestore { generation } => {
+                storage::prepare_restore(st, generation.clone())
+            }
+            Mutation::Storage { bucket, operation } => storage::apply(st, bucket, operation),
             Mutation::ListStorageIntents { generation, limit } => {
-                storage::recover(st, &generation, limit)
+                storage::recover(st, generation, *limit)
             }
             Mutation::ClaimStorageCleanup {
                 generation,
                 limit,
                 now,
                 lease_secs,
-            } => storage::claim(st, &generation, limit, now, lease_secs),
+            } => storage::claim(st, generation, *limit, *now, *lease_secs),
             Mutation::ReplicationUpload { bucket, operation } => {
-                replication_upload::apply(st, &bucket, operation)
+                replication_upload::apply(st, bucket, operation)
             }
             Mutation::ClaimReplicationUploadCleanup {
                 limit,
                 now,
                 lease_secs,
-            } => replication_upload::claim(st, limit, now, lease_secs),
+            } => replication_upload::claim(st, *limit, *now, *lease_secs),
             Mutation::GuardObjectVersion {
                 bucket,
                 key,
@@ -2802,12 +2843,13 @@ impl State {
                     version_id.as_str().to_owned(),
                 );
                 let matches = st.versions.get(&vk).is_some_and(|row| {
-                    row.id == expected_row_id && row.updated_at == expected_updated_at
+                    row.id.as_str() == expected_row_id.as_str()
+                        && row.updated_at == *expected_updated_at
                 });
                 if !matches {
                     return Err(MetaError::ObjectVersionNotFound);
                 }
-                match *operation {
+                match operation.as_ref() {
                     operation @ (Mutation::PutObjectTags { .. }
                     | Mutation::DeleteObjectTags { .. }
                     | Mutation::SetObjectAcl { .. }
@@ -2824,23 +2866,23 @@ impl State {
                 initial_state,
                 replication,
             } => {
-                st.check_precondition(row.bucket.as_str(), row.key.as_str(), &precondition)?;
+                st.check_precondition(row.bucket.as_str(), row.key.as_str(), precondition)?;
                 let _ = st.strict_object_lock_configuration(&row.bucket)?;
-                st.ensure_version_replacement_unprotected(&row)?;
-                let lock = st.validate_initial_state(&row, &initial_state)?;
+                st.ensure_version_replacement_unprotected(row.as_ref())?;
+                let lock = st.validate_initial_state(row.as_ref(), initial_state)?;
                 let version_id = row.version_id.clone();
-                let version_key = State::version_key(&row);
+                let version_key = State::version_key(row.as_ref());
                 let tags = if row.is_delete_marker {
                     Vec::new()
                 } else {
-                    initial_state.tags
+                    initial_state.tags.clone()
                 };
                 State::validate_initial_tags(&tags)?;
-                st.validate_outbox_inserts(&replication)?;
-                let superseded = st.upsert_version(*row)?;
+                st.validate_outbox_inserts(replication)?;
+                let superseded = st.upsert_version(row.as_ref())?;
                 st.replace_initial_state(version_key, tags, lock);
                 for entry in replication {
-                    st.outbox.push(entry);
+                    st.outbox.push(entry.clone());
                 }
                 let outcome = MutationOutcome::Put {
                     superseded,
@@ -2861,7 +2903,7 @@ impl State {
                     version_id.as_str().to_owned(),
                 );
                 let referenced = st.versions.get(&vk).is_some_and(|row| {
-                    row.id == row_id && row.storage_path.as_ref() == Some(&storage_path)
+                    row.id == *row_id && row.storage_path.as_ref() == Some(storage_path)
                 });
                 Ok(MutationOutcome::ObjectWriteResolved { referenced })
             }
@@ -2877,8 +2919,8 @@ impl State {
             } => {
                 if let Some(expected) = expected_current {
                     let still_current = st.versions.values().any(|row| {
-                        row.bucket == bucket
-                            && row.key == key
+                        row.bucket == *bucket
+                            && row.key == *key
                             && row.version_id == expected.version_id
                             && row.updated_at == expected.updated_at
                             && row.is_latest
@@ -2889,7 +2931,7 @@ impl State {
                     }
                 }
                 let row = ObjectVersionRow {
-                    id: uuid_like(&version_id),
+                    id: uuid_like(version_id),
                     bucket: bucket.clone(),
                     key: key.clone(),
                     version_id: version_id.clone(),
@@ -2909,7 +2951,7 @@ impl State {
                     compression: crate::object::CompressionDescriptor::Uncompressed,
                     storage_class: crate::object::StorageClass::Standard,
                     cold_locator: None,
-                    owner_id,
+                    owner_id: owner_id.clone(),
                     user_metadata: Vec::new(),
                     acl: None,
                     checksums: Vec::new(),
@@ -2918,32 +2960,35 @@ impl State {
                     internal_blake3: None,
                     internal_sha256: None,
                     replicated_at: None,
-                    created_at: now,
-                    updated_at: now,
+                    created_at: *now,
+                    updated_at: *now,
                     multipart_parts: None,
                 };
                 // Presence of a malformed/disabled lock configuration is itself fatal. A generated
                 // marker receives neither tags nor default retention.
-                let _ = st.strict_object_lock_configuration(&bucket)?;
+                let _ = st.strict_object_lock_configuration(bucket)?;
                 let vk = State::version_key(&row);
                 let current_lock = st.strict_lock_state(&vk)?;
                 if st.versions.contains_key(&vk)
                     && (current_lock.legal_hold
                         || current_lock.retention.is_some_and(|retention| {
-                            retention.retain_until > now
+                            retention.retain_until > *now
                                 && (retention.mode == ObjectLockMode::Compliance
-                                    || bypass != GovernanceBypass::Authorized)
+                                    || *bypass != GovernanceBypass::Authorized)
                         }))
                 {
                     return Ok(MutationOutcome::DeleteProtected);
                 }
-                st.validate_outbox_inserts(&replication)?;
-                let freed = st.upsert_version(row)?;
+                st.validate_outbox_inserts(replication)?;
+                let freed = st.upsert_version(&row)?;
                 st.replace_initial_state(vk, Vec::new(), ObjectLockState::default());
                 for entry in replication {
-                    st.outbox.push(entry);
+                    st.outbox.push(entry.clone());
                 }
-                Ok(MutationOutcome::DeleteMarker { version_id, freed })
+                Ok(MutationOutcome::DeleteMarker {
+                    version_id: version_id.clone(),
+                    freed,
+                })
             }
             Mutation::DeleteVersion {
                 bucket,
@@ -2969,18 +3014,18 @@ impl State {
                     return Ok(MutationOutcome::DeleteNotApplied);
                 }
                 if let Some(expected) = expected_updated_at
-                    && st.versions.get(&vk).map(|r| r.updated_at) != Some(expected)
+                    && st.versions.get(&vk).map(|r| r.updated_at) != Some(*expected)
                 {
                     return Ok(MutationOutcome::DeleteNotApplied);
                 }
-                if require_sole_key_version {
+                if *require_sole_key_version {
                     let key_versions = st
                         .versions
                         .values()
-                        .filter(|row| row.bucket == bucket && row.key == key)
+                        .filter(|row| row.bucket == *bucket && row.key == *key)
                         .collect::<Vec<_>>();
                     let guarded_marker = key_versions.len() == 1
-                        && key_versions[0].version_id == version_id
+                        && key_versions[0].version_id == *version_id
                         && key_versions[0].is_latest
                         && key_versions[0].is_delete_marker;
                     if !guarded_marker {
@@ -2990,13 +3035,13 @@ impl State {
                 if !st.versions.contains_key(&vk) {
                     return Ok(MutationOutcome::DeleteNotApplied);
                 }
-                let _ = st.strict_object_lock_configuration(&bucket)?;
+                let _ = st.strict_object_lock_configuration(bucket)?;
                 let lock = st.strict_lock_state(&vk)?;
                 let protected = lock.legal_hold
                     || lock.retention.is_some_and(|retention| {
-                        retention.retain_until > now
+                        retention.retain_until > *now
                             && (retention.mode == ObjectLockMode::Compliance
-                                || bypass != GovernanceBypass::Authorized)
+                                || *bypass != GovernanceBypass::Authorized)
                     });
                 if protected {
                     return Ok(MutationOutcome::DeleteProtected);
@@ -3007,7 +3052,7 @@ impl State {
                 st.invalid_lock_rows.remove(&vk);
                 let freed = removed.as_ref().and_then(|r| r.storage_path.clone());
                 if let Some(path) = &freed {
-                    storage::enqueue_object(st, &bucket, path)?;
+                    storage::enqueue_object(st, bucket, path)?;
                 }
                 let was_latest = removed.as_ref().is_some_and(|r| r.is_latest);
                 let mut promoted = false;
@@ -3051,7 +3096,8 @@ impl State {
                     return Err(MetaError::QuotaExceeded);
                 }
                 let id = session.upload_id.clone();
-                st.multipart.insert(id.as_str().to_owned(), *session);
+                st.multipart
+                    .insert(id.as_str().to_owned(), (**session).clone());
                 Ok(MutationOutcome::MultipartCreated(id))
             }
             Mutation::ReserveMultipartPart {
@@ -3074,17 +3120,17 @@ impl State {
                     .filter(|session| session.status == MultipartStatus::Active)
                     .cloned()
                     .ok_or(MetaError::MultipartNotActive)?;
-                if let Some(existing) = st.multipart_reservations.get(&attempt_id) {
-                    if existing.upload_id == upload_id
-                        && existing.part_number == part_number
-                        && existing.reserved_bytes == reserved_bytes
+                if let Some(existing) = st.multipart_reservations.get(attempt_id) {
+                    if existing.upload_id == *upload_id
+                        && existing.part_number == *part_number
+                        && existing.reserved_bytes == *reserved_bytes
                     {
                         return Ok(MutationOutcome::MultipartReserved);
                     }
                     return Err(MetaError::QuotaExceeded);
                 }
                 if st.multipart_reservations.values().any(|reservation| {
-                    reservation.upload_id == upload_id && reservation.part_number == part_number
+                    &reservation.upload_id == upload_id && reservation.part_number == *part_number
                 }) {
                     return Err(MetaError::QuotaExceeded);
                 }
@@ -3097,11 +3143,11 @@ impl State {
                 part_numbers.extend(
                     st.multipart_reservations
                         .values()
-                        .filter(|reservation| reservation.upload_id == upload_id)
+                        .filter(|reservation| &reservation.upload_id == upload_id)
                         .map(|reservation| reservation.part_number),
                 );
-                if !part_numbers.contains(&part_number)
-                    && part_numbers.len() >= usize::from(max_parts_per_upload)
+                if !part_numbers.contains(part_number)
+                    && part_numbers.len() >= usize::from(*max_parts_per_upload)
                 {
                     return Err(MetaError::QuotaExceeded);
                 }
@@ -3115,7 +3161,7 @@ impl State {
                         .sum();
                     if committed
                         .saturating_add(st.multipart_staged_for_bucket(session.bucket.as_str()))
-                        .saturating_add(reserved_bytes)
+                        .saturating_add(*reserved_bytes)
                         > *quota
                     {
                         return Err(MetaError::QuotaExceeded);
@@ -3134,23 +3180,23 @@ impl State {
                         .sum();
                     if committed
                         .saturating_add(st.multipart_staged_for_principal(&session.initiated_by.0))
-                        .saturating_add(reserved_bytes)
+                        .saturating_add(*reserved_bytes)
                         > quota
                     {
                         return Err(MetaError::QuotaExceeded);
                     }
                 }
                 if let Some(active) = st.multipart.get_mut(upload_id.as_str()) {
-                    active.updated_at = now;
+                    active.updated_at = *now;
                 }
                 st.multipart_reservations.insert(
                     attempt_id.clone(),
                     MultipartReservation {
-                        attempt_id,
-                        upload_id,
-                        part_number,
-                        reserved_bytes,
-                        created_at: now,
+                        attempt_id: attempt_id.clone(),
+                        upload_id: upload_id.clone(),
+                        part_number: *part_number,
+                        reserved_bytes: *reserved_bytes,
+                        created_at: *now,
                     },
                 );
                 Ok(MutationOutcome::MultipartReserved)
@@ -3161,11 +3207,11 @@ impl State {
             } => {
                 if st
                     .multipart_reservations
-                    .get(&attempt_id)
-                    .is_some_and(|reservation| reservation.upload_id == upload_id)
-                    && !storage::reservation_owned(st, &attempt_id)
+                    .get(attempt_id)
+                    .is_some_and(|reservation| reservation.upload_id == *upload_id)
+                    && !storage::reservation_owned(st, attempt_id)
                 {
-                    st.multipart_reservations.remove(&attempt_id);
+                    st.multipart_reservations.remove(attempt_id);
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3173,7 +3219,7 @@ impl State {
                 upload_id,
                 attempt_id,
                 part,
-            } => Self::record_part(st, upload_id, attempt_id, part),
+            } => Self::record_part(st, upload_id.clone(), attempt_id.clone(), part.clone()),
             Mutation::ResolveMultipartPartWrite {
                 upload_id,
                 part_number,
@@ -3181,13 +3227,13 @@ impl State {
             } => {
                 let referenced = st
                     .parts
-                    .get(&(upload_id.as_str().to_owned(), part_number))
-                    .is_some_and(|part| part.storage_path == storage_path);
+                    .get(&(upload_id.as_str().to_owned(), *part_number))
+                    .is_some_and(|part| part.storage_path == *storage_path);
                 Ok(MutationOutcome::MultipartPartWriteResolved { referenced })
             }
             Mutation::ReleaseMultipartCleanup { cleanup_id } => {
-                if !storage::exact_quota(st, &cleanup_id) {
-                    st.multipart_cleanups.remove(&cleanup_id);
+                if !storage::exact_quota(st, cleanup_id) {
+                    st.multipart_cleanups.remove(cleanup_id);
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3196,7 +3242,7 @@ impl State {
                     .multipart_cleanups
                     .values()
                     .filter(|cleanup| {
-                        cleanup.upload_id == upload_id && !storage::exact_quota(st, &cleanup.id)
+                        cleanup.upload_id == *upload_id && !storage::exact_quota(st, &cleanup.id)
                     })
                     .map(|cleanup| cleanup.id.clone())
                     .collect();
@@ -3206,7 +3252,7 @@ impl State {
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RecoverMultipartStagingAccounting { limit } => {
-                let limit = limit.clamp(1, 1_000) as usize;
+                let limit = (*limit).clamp(1, 1_000) as usize;
                 let mut reservations: Vec<_> = st
                     .multipart_reservations
                     .values()
@@ -3248,7 +3294,7 @@ impl State {
             Mutation::ClaimMultipart {
                 upload_id,
                 claim_token,
-            } => Self::claim_multipart(st, upload_id, claim_token),
+            } => Self::claim_multipart(st, upload_id.clone(), claim_token.clone()),
             Mutation::ReleaseMultipartClaim {
                 upload_id,
                 claim_token,
@@ -3256,7 +3302,7 @@ impl State {
                 let owns_claim = st
                     .multipart_claims
                     .get(upload_id.as_str())
-                    .is_some_and(|stored| stored == &claim_token);
+                    .is_some_and(|stored| stored == claim_token);
                 let outcome = match st.multipart.get_mut(upload_id.as_str()) {
                     Some(s) if s.status == MultipartStatus::Completing && owns_claim => {
                         s.status = MultipartStatus::Active;
@@ -3286,7 +3332,7 @@ impl State {
                 let owns_claim = st
                     .multipart_claims
                     .get(upload_id.as_str())
-                    .is_some_and(|stored| stored == &claim_token);
+                    .is_some_and(|stored| stored == claim_token);
                 if !matches!(
                     st.multipart.get(upload_id.as_str()),
                     Some(s)
@@ -3308,24 +3354,24 @@ impl State {
                     tags: session.initial_tags,
                     lock_intent: session.lock_intent,
                 };
-                st.check_precondition(row.bucket.as_str(), row.key.as_str(), &precondition)?;
+                st.check_precondition(row.bucket.as_str(), row.key.as_str(), precondition)?;
                 let _ = st.strict_object_lock_configuration(&row.bucket)?;
-                st.ensure_version_replacement_unprotected(&row)?;
-                let lock = st.validate_initial_state(&row, &initial_state)?;
+                st.ensure_version_replacement_unprotected(row.as_ref())?;
+                let lock = st.validate_initial_state(row.as_ref(), &initial_state)?;
                 let version_id = row.version_id.clone();
-                let version_key = State::version_key(&row);
+                let version_key = State::version_key(row.as_ref());
                 let tags = if row.is_delete_marker {
                     Vec::new()
                 } else {
                     initial_state.tags
                 };
                 State::validate_initial_tags(&tags)?;
-                st.validate_outbox_inserts(&replication)?;
-                let superseded = st.upsert_version(*row)?;
+                st.validate_outbox_inserts(replication)?;
+                let superseded = st.upsert_version(row.as_ref())?;
                 st.replace_initial_state(version_key, tags, lock);
-                st.retire_multipart(&upload_id)?;
+                st.retire_multipart(upload_id)?;
                 for entry in replication {
-                    st.outbox.push(entry);
+                    st.outbox.push(entry.clone());
                 }
                 let outcome =
                     MutationOutcome::MultipartTerminal(MultipartTerminalOutcome::Completed {
@@ -3340,7 +3386,7 @@ impl State {
                     Some(s) if s.status == MultipartStatus::Active
                 );
                 let outcome = if active {
-                    st.retire_multipart(&upload_id)?;
+                    st.retire_multipart(upload_id)?;
                     MultipartTerminalOutcome::Aborted
                 } else {
                     MultipartTerminalOutcome::NotOwner
@@ -3361,7 +3407,8 @@ impl State {
                 {
                     return Err(MetaError::Conflict);
                 }
-                st.buckets.insert(bucket.name.as_str().to_owned(), *bucket);
+                st.buckets
+                    .insert(bucket.name.as_str().to_owned(), (**bucket).clone());
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateObjectLockBucket(bucket) => {
@@ -3390,7 +3437,7 @@ impl State {
                     serde_json::to_string(&config)
                         .map_err(|error| MetaError::Engine(error.to_string()))?,
                 );
-                st.buckets.insert(name.clone(), *bucket);
+                st.buckets.insert(name.clone(), (**bucket).clone());
                 st.config.insert((name, ConfigAspect::ObjectLock), doc);
                 Ok(MutationOutcome::Ack)
             }
@@ -3408,7 +3455,7 @@ impl State {
                 if has_versions || has_multipart {
                     return Err(MetaError::NotEmpty);
                 }
-                storage::cancel_bucket(st, &name);
+                storage::cancel_bucket(st, name);
                 st.buckets.remove(name.as_str());
                 // Mirror the SQL backends, where `DELETE FROM buckets` takes the quota column with
                 // it: drop the bucket's quota, and its per-bucket usage-analytics rows, so deleting a
@@ -3430,13 +3477,13 @@ impl State {
                 aspect,
                 doc,
             } => {
-                if aspect == ConfigAspect::ObjectLock {
+                if *aspect == ConfigAspect::ObjectLock {
                     return Err(MetaError::InvalidBucketState);
                 }
-                let k = (bucket.as_str().to_owned(), aspect);
+                let k = (bucket.as_str().to_owned(), *aspect);
                 match doc {
                     Some(d) => {
-                        st.config.insert(k, d);
+                        st.config.insert(k, d.clone());
                     }
                     None => {
                         st.config.remove(&k);
@@ -3450,11 +3497,11 @@ impl State {
                 expected,
                 doc,
             } => {
-                if aspect == ConfigAspect::ObjectLock {
+                if *aspect == ConfigAspect::ObjectLock {
                     return Err(MetaError::InvalidBucketState);
                 }
-                let k = (bucket.as_str().to_owned(), aspect);
-                let matches = match (&expected, st.config.get(&k)) {
+                let k = (bucket.as_str().to_owned(), *aspect);
+                let matches = match (expected, st.config.get(&k)) {
                     (None, None) => true,
                     (Some(expected), Some(current)) => expected.0 == current.0,
                     _ => false,
@@ -3464,7 +3511,7 @@ impl State {
                 }
                 match doc {
                     Some(d) => {
-                        st.config.insert(k, d);
+                        st.config.insert(k, d.clone());
                     }
                     None => {
                         st.config.remove(&k);
@@ -3478,17 +3525,17 @@ impl State {
                 expected,
                 doc,
             } => {
-                if aspect == ConfigAspect::ObjectLock {
+                if *aspect == ConfigAspect::ObjectLock {
                     return Err(MetaError::InvalidBucketState);
                 }
-                let k = (bucket.as_str().to_owned(), aspect);
+                let k = (bucket.as_str().to_owned(), *aspect);
                 let current = st.config.get(&k).map(|d| d.0.clone());
-                if current != expected.map(|d| d.0) {
+                if current != expected.as_ref().map(|d| d.0.clone()) {
                     return Ok(MutationOutcome::BucketConfigCompareAndSet { applied: false });
                 }
                 match doc {
                     Some(d) => {
-                        st.config.insert(k, d);
+                        st.config.insert(k, d.clone());
                     }
                     None => {
                         st.config.remove(&k);
@@ -3516,7 +3563,7 @@ impl State {
                 }
                 let config = ObjectLockConfiguration {
                     enabled: true,
-                    default_retention,
+                    default_retention: *default_retention,
                 };
                 st.config.insert(
                     key,
@@ -3543,27 +3590,32 @@ impl State {
                 if !st.versions.contains_key(&vk) {
                     return Err(MetaError::ObjectVersionNotFound);
                 }
-                if st.strict_object_lock_configuration(&bucket)?.is_none() {
+                if st.strict_object_lock_configuration(bucket)?.is_none() {
                     return Err(MetaError::InvalidBucketState);
                 }
-                if retention.is_some_and(|candidate| candidate.retain_until <= now) {
+                if retention
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.retain_until <= *now)
+                {
                     return Err(MetaError::InvalidObjectLockState);
                 }
                 let mut state = st.strict_lock_state(&vk)?;
-                if let Some(current) = state.retention.filter(|current| current.retain_until > now)
+                if let Some(current) = state
+                    .retention
+                    .filter(|current| current.retain_until > *now)
                 {
-                    let weakening = State::retention_change_is_weakening(current, retention);
+                    let weakening = State::retention_change_is_weakening(current, *retention);
                     if current.mode == ObjectLockMode::Compliance && weakening {
                         return Err(MetaError::ObjectProtected);
                     }
                     if current.mode == ObjectLockMode::Governance
                         && weakening
-                        && bypass != GovernanceBypass::Authorized
+                        && *bypass != GovernanceBypass::Authorized
                     {
                         return Err(MetaError::ObjectProtected);
                     }
                 }
-                state.retention = retention;
+                state.retention = *retention;
                 st.replace_lock_state(vk, state);
                 Ok(MutationOutcome::Ack)
             }
@@ -3581,23 +3633,23 @@ impl State {
                 if !st.versions.contains_key(&vk) {
                     return Err(MetaError::ObjectVersionNotFound);
                 }
-                if st.strict_object_lock_configuration(&bucket)?.is_none() {
+                if st.strict_object_lock_configuration(bucket)?.is_none() {
                     return Err(MetaError::InvalidBucketState);
                 }
                 let mut state = st.strict_lock_state(&vk)?;
-                state.legal_hold = on;
+                state.legal_hold = *on;
                 st.replace_lock_state(vk, state);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::SetVersioning { bucket, state } => {
-                if state != VersioningState::Enabled
+                if *state != VersioningState::Enabled
                     && st
                         .config
                         .contains_key(&(bucket.as_str().to_owned(), ConfigAspect::ObjectLock))
                 {
                     return Err(MetaError::InvalidBucketState);
                 }
-                if state == VersioningState::Unversioned
+                if *state == VersioningState::Unversioned
                     && st
                         .buckets
                         .get(bucket.as_str())
@@ -3606,13 +3658,13 @@ impl State {
                     return Err(MetaError::InvalidBucketState);
                 }
                 if let Some(b) = st.buckets.get_mut(bucket.as_str()) {
-                    b.versioning = state;
+                    b.versioning = *state;
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::SetOwnership { bucket, mode } => {
                 if let Some(b) = st.buckets.get_mut(bucket.as_str()) {
-                    b.ownership_mode = mode;
+                    b.ownership_mode = *mode;
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3624,7 +3676,7 @@ impl State {
                 // transaction); it records the configured value so `get_bucket_quota` reads it back.
                 match quota_bytes {
                     Some(q) => {
-                        st.bucket_quotas.insert(bucket.as_str().to_owned(), q);
+                        st.bucket_quotas.insert(bucket.as_str().to_owned(), *q);
                     }
                     None => {
                         st.bucket_quotas.remove(bucket.as_str());
@@ -3634,13 +3686,15 @@ impl State {
             }
             Mutation::SetBucketCompression { bucket, policy } => {
                 if let Some(b) = st.buckets.get_mut(bucket.as_str()) {
-                    b.compression = policy;
+                    b.compression = *policy;
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::SetUserPolicy { user_id, policy } => {
                 match policy {
-                    Some(doc) => st.user_policies.insert(user_id.0.as_str().to_owned(), doc),
+                    Some(doc) => st
+                        .user_policies
+                        .insert(user_id.0.as_str().to_owned(), doc.clone()),
                     None => st.user_policies.remove(user_id.0.as_str()),
                 };
                 Ok(MutationOutcome::Ack)
@@ -3650,7 +3704,7 @@ impl State {
                 quota_bytes,
             } => {
                 if let Some(record) = st.users.get_mut(&user_id.0) {
-                    record.user.quota_bytes = quota_bytes;
+                    record.user.quota_bytes = *quota_bytes;
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3663,7 +3717,7 @@ impl State {
                     {
                         e.status = ReplicationStatus::Pending;
                         e.claim_token = None;
-                        e.next_attempt_at = now;
+                        e.next_attempt_at = *now;
                         e.attempts = 0;
                         e.lease_until = None;
                     }
@@ -3697,7 +3751,7 @@ impl State {
                     .filter(|((b, _, _), r)| b == bucket.as_str() && r.sse_descriptor.is_some())
                     .map(|((_, k, _), _)| k.clone())
                     .collect();
-                let in_scope = |key: &str| !only_encrypted || encrypted_keys.contains(key);
+                let in_scope = |key: &str| !*only_encrypted || encrypted_keys.contains(key);
                 let past_cursor = |key: &str| after_key.as_deref().is_none_or(|after| key > after);
 
                 // The page: distinct keys with terminal work, from the UNION of the outbox and the
@@ -3731,7 +3785,7 @@ impl State {
                     .collect();
                 page.sort();
                 page.dedup();
-                page.truncate(limit as usize);
+                page.truncate(*limit as usize);
                 let Some(page_end) = page.last().cloned() else {
                     return Ok(MutationOutcome::RowsRequeued {
                         rows: 0,
@@ -3753,7 +3807,7 @@ impl State {
                     }
                     e.status = ReplicationStatus::Pending;
                     e.claim_token = None;
-                    e.next_attempt_at = now;
+                    e.next_attempt_at = *now;
                     e.attempts = 0;
                     e.lease_until = None;
                     changed += 1;
@@ -3800,7 +3854,7 @@ impl State {
                 })
             }
             Mutation::SetAccountPublicAccessBlock(bpa) => {
-                st.account_bpa = bpa;
+                st.account_bpa = *bpa;
                 Ok(MutationOutcome::Ack)
             }
             Mutation::PutObjectTags {
@@ -3815,7 +3869,7 @@ impl State {
                         key.as_str().to_owned(),
                         version_id.as_str().to_owned(),
                     ),
-                    tags,
+                    tags.clone(),
                 );
                 Ok(MutationOutcome::Ack)
             }
@@ -3843,17 +3897,17 @@ impl State {
                     version_id.as_str().to_owned(),
                 );
                 if let Some(row) = st.versions.get_mut(&vk) {
-                    row.acl = acl;
+                    row.acl = acl.clone();
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateUser(rec) => {
                 let id = rec.user.id.clone();
-                st.users.insert(id.to_string(), *rec);
+                st.users.insert(id.to_string(), (**rec).clone());
                 Ok(MutationOutcome::UserCreated(id))
             }
             Mutation::UpdateUser(rec) => {
-                st.users.insert(rec.user.id.to_string(), *rec);
+                st.users.insert(rec.user.id.to_string(), (**rec).clone());
                 Ok(MutationOutcome::Ack)
             }
             Mutation::DeactivateUser(id) => {
@@ -3872,18 +3926,18 @@ impl State {
                 let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
                     return Err(MetaError::PreconditionFailed);
                 };
-                if record.user.updated_at != expected_updated_at
+                if record.user.updated_at != *expected_updated_at
                     || (role.is_none() && is_active.is_none())
                 {
                     return Err(MetaError::PreconditionFailed);
                 }
                 if let Some(role) = role {
-                    record.user.role = role;
+                    record.user.role = *role;
                 }
                 if let Some(active) = is_active {
-                    record.user.is_active = active;
+                    record.user.is_active = *active;
                 }
-                record.user.updated_at = updated_at;
+                record.user.updated_at = *updated_at;
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RotateUserCredentials {
@@ -3896,13 +3950,13 @@ impl State {
                 let Some(record) = st.users.get_mut(user_id.0.as_str()) else {
                     return Err(MetaError::PreconditionFailed);
                 };
-                if record.user.updated_at != expected_updated_at
-                    || record.bearer_secret_hash != expected_secret_hash
+                if record.user.updated_at != *expected_updated_at
+                    || record.bearer_secret_hash.as_str() != expected_secret_hash.as_str()
                 {
                     return Err(MetaError::PreconditionFailed);
                 }
-                record.bearer_secret_hash = secret_hash;
-                record.user.updated_at = updated_at;
+                record.bearer_secret_hash = secret_hash.clone();
+                record.user.updated_at = *updated_at;
                 Ok(MutationOutcome::Ack)
             }
             Mutation::DeleteUser(id) => {
@@ -3912,16 +3966,17 @@ impl State {
                 // here.)
                 st.users.remove(&id.to_string());
                 st.user_policies.remove(id.0.as_str());
-                st.session_creds.retain(|_, r| r.parent_user_id != id);
+                st.session_creds.retain(|_, r| &r.parent_user_id != id);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateSessionCredential(rec) => {
-                st.session_creds.insert(rec.access_key_id.clone(), *rec);
+                st.session_creds
+                    .insert(rec.access_key_id.clone(), (**rec).clone());
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateImportJob(rec) => {
                 st.import_run_tokens.remove(&rec.id);
-                st.import_jobs.insert(rec.id.clone(), *rec);
+                st.import_jobs.insert(rec.id.clone(), (**rec).clone());
                 Ok(MutationOutcome::Ack)
             }
             Mutation::UpdateImportJobProgress {
@@ -3938,24 +3993,23 @@ impl State {
             } => {
                 let current = st
                     .import_jobs
-                    .get(&id)
+                    .get(id)
                     .filter(|j| j.state == ImportState::Running)
                     .is_some_and(|_| {
-                        st.import_run_tokens.get(&id).map(String::as_str)
-                            == Some(run_token.as_str())
+                        st.import_run_tokens.get(id).map(String::as_str) == Some(run_token.as_str())
                     });
                 if !current {
                     return Err(MetaError::PreconditionFailed);
                 }
-                if let Some(j) = st.import_jobs.get_mut(&id) {
-                    j.buckets = buckets;
-                    j.objects_done = objects_done;
-                    j.objects_total = objects_total;
-                    j.bytes_done = bytes_done;
-                    j.bytes_total = bytes_total;
-                    j.last_error = last_error;
-                    j.lease_until = lease_until;
-                    j.updated_at = updated_at;
+                if let Some(j) = st.import_jobs.get_mut(id) {
+                    j.buckets = buckets.clone();
+                    j.objects_done = *objects_done;
+                    j.objects_total = *objects_total;
+                    j.bytes_done = *bytes_done;
+                    j.bytes_total = *bytes_total;
+                    j.last_error = last_error.clone();
+                    j.lease_until = *lease_until;
+                    j.updated_at = *updated_at;
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -3972,34 +4026,34 @@ impl State {
                 if allowed_from.is_empty() {
                     return Err(MetaError::PreconditionFailed);
                 }
-                let matches = st.import_jobs.get(&id).is_some_and(|j| {
+                let matches = st.import_jobs.get(id).is_some_and(|j| {
                     allowed_from.contains(&j.state)
                         && expected_run_token.as_ref().is_none_or(|expected| {
-                            st.import_run_tokens.get(&id).map(String::as_str)
+                            st.import_run_tokens.get(id).map(String::as_str)
                                 == Some(expected.as_str())
                         })
                 });
                 if !matches {
                     return Err(MetaError::PreconditionFailed);
                 }
-                if let Some(j) = st.import_jobs.get_mut(&id) {
-                    j.state = state;
-                    j.last_error = last_error;
-                    j.lease_until = lease_until;
-                    j.updated_at = updated_at;
+                if let Some(j) = st.import_jobs.get_mut(id) {
+                    j.state = *state;
+                    j.last_error = last_error.clone();
+                    j.lease_until = *lease_until;
+                    j.updated_at = *updated_at;
                 }
                 match new_run_token {
                     Some(token) => {
-                        st.import_run_tokens.insert(id, token);
+                        st.import_run_tokens.insert(id.clone(), token.clone());
                     }
                     None => {
-                        st.import_run_tokens.remove(&id);
+                        st.import_run_tokens.remove(id);
                     }
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::PruneImportJobs { before_ms, limit } => {
-                let limit = limit.clamp(1, MAX_IMPORT_JOB_PRUNE_BATCH) as usize;
+                let limit = (*limit).clamp(1, MAX_IMPORT_JOB_PRUNE_BATCH) as usize;
                 let ids: Vec<String> = st
                     .import_jobs
                     .iter()
@@ -4007,7 +4061,7 @@ impl State {
                         matches!(
                             job.state,
                             ImportState::Completed | ImportState::Failed | ImportState::Cancelled
-                        ) && job.updated_at.0 < before_ms
+                        ) && job.updated_at.0 < *before_ms
                     })
                     .take(limit)
                     .map(|(id, _)| id.clone())
@@ -4019,11 +4073,11 @@ impl State {
                 Ok(MutationOutcome::ImportJobsPruned(ids.len() as u64))
             }
             Mutation::DeleteExpiredSessionCredentials { before } => {
-                st.session_creds.retain(|_, r| r.expires_at >= before);
+                st.session_creds.retain(|_, r| r.expires_at >= *before);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::DeleteSessionCredential { access_key_id } => {
-                st.session_creds.remove(&access_key_id);
+                st.session_creds.remove(access_key_id);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RenewReplicationClaim {
@@ -4035,15 +4089,15 @@ impl State {
                 let until = lease_secs
                     .checked_mul(1000)
                     .and_then(|delta| now.0.checked_add(delta))
-                    .filter(|_| lease_secs > 0)
+                    .filter(|_| *lease_secs > 0)
                     .ok_or_else(|| {
                         MetaError::Engine("invalid replication renewal duration".to_owned())
                     })?;
                 let entry = st.outbox.iter_mut().find(|entry| {
-                    entry.id == id
+                    entry.id.as_str() == id.as_str()
                         && entry.status == ReplicationStatus::Claimed
-                        && entry.claim_token.as_ref() == Some(&claim_token)
-                        && entry.lease_until.is_some_and(|until| until >= now)
+                        && entry.claim_token.as_ref() == Some(claim_token)
+                        && entry.lease_until.is_some_and(|until| until >= *now)
                 });
                 if let Some(entry) = entry {
                     entry.lease_until = Some(Timestamp(until));
@@ -4057,17 +4111,17 @@ impl State {
                 now,
                 lease_secs,
             } => {
-                let lease_until = Timestamp(now.0 + lease_secs * 1000);
+                let lease_until = Timestamp(now.0 + *lease_secs * 1000);
                 // Due = pending, or claimed with an expired lease, and next_attempt_at has passed.
                 let mut due: Vec<usize> = st
                     .outbox
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        e.next_attempt_at <= now
+                        e.next_attempt_at <= *now
                             && (e.status == ReplicationStatus::Pending
                                 || (e.status == ReplicationStatus::Claimed
-                                    && e.lease_until.is_some_and(|l| l < now)))
+                                    && e.lease_until.is_some_and(|l| l < *now)))
                     })
                     .map(|(i, _)| i)
                     .collect();
@@ -4078,7 +4132,7 @@ impl State {
                         .cmp(&ea.priority)
                         .then(ea.next_attempt_at.cmp(&eb.next_attempt_at))
                 });
-                due.truncate(limit as usize);
+                due.truncate(*limit as usize);
                 let mut claimed = Vec::with_capacity(due.len());
                 for i in due {
                     let e = &mut st.outbox[i];
@@ -4095,16 +4149,16 @@ impl State {
                 claim_token,
             } => {
                 if !st.outbox.iter().any(|entry| {
-                    entry.id == id
+                    entry.id.as_str() == id.as_str()
                         && entry.status == ReplicationStatus::Claimed
-                        && entry.claim_token.as_ref() == Some(&claim_token)
-                        && entry.lease_until.is_some_and(|until| until >= now)
+                        && entry.claim_token.as_ref() == Some(claim_token)
+                        && entry.lease_until.is_some_and(|until| until >= *now)
                 }) {
                     return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
                 }
 
                 let mut coords = None;
-                if let Some(e) = st.outbox.iter_mut().find(|e| e.id == id) {
+                if let Some(e) = st.outbox.iter_mut().find(|e| e.id.as_str() == id.as_str()) {
                     e.status = ReplicationStatus::Completed;
                     e.claim_token = None;
                     e.lease_until = None;
@@ -4126,7 +4180,7 @@ impl State {
                         // `replicated_at` moves in the same step as the status in both engines
                         // (schema v23) — it is what lets the replication audit tell a
                         // successful repair from a pre-fix ship.
-                        r.replicated_at = Some(now);
+                        r.replicated_at = Some(*now);
                     }
                 }
                 Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
@@ -4139,23 +4193,23 @@ impl State {
                 next_attempt_at,
             } => {
                 if !st.outbox.iter().any(|entry| {
-                    entry.id == id
+                    entry.id.as_str() == id.as_str()
                         && entry.status == ReplicationStatus::Claimed
-                        && entry.claim_token.as_ref() == Some(&claim_token)
-                        && entry.lease_until.is_some_and(|until| until >= now)
+                        && entry.claim_token.as_ref() == Some(claim_token)
+                        && entry.lease_until.is_some_and(|until| until >= *now)
                 }) {
                     return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
                 }
 
                 let mut terminal_coords = None;
-                if let Some(e) = st.outbox.iter_mut().find(|e| e.id == id) {
+                if let Some(e) = st.outbox.iter_mut().find(|e| e.id.as_str() == id.as_str()) {
                     e.attempts += 1;
-                    e.last_error = Some(error);
+                    e.last_error = Some(error.clone());
                     match next_attempt_at {
                         // Reschedule: release the claim back to pending (mirrors the SQL
                         // `status='pending'` reset) so the entry is re-claimable after backoff.
                         Some(t) => {
-                            e.next_attempt_at = t;
+                            e.next_attempt_at = *t;
                             e.status = ReplicationStatus::Pending;
                             e.claim_token = None;
                             e.lease_until = None;
@@ -4185,7 +4239,7 @@ impl State {
             Mutation::EnqueueReplication(entry) => {
                 // Idempotent on the entry id (mirrors INSERT OR IGNORE in the SQLite stores).
                 if !st.outbox.iter().any(|e| e.id == entry.id) {
-                    st.outbox.push(*entry);
+                    st.outbox.push((**entry).clone());
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -4197,23 +4251,23 @@ impl State {
                 last_error,
             } => {
                 if !st.outbox.iter().any(|entry| {
-                    entry.id == id
+                    entry.id.as_str() == id.as_str()
                         && entry.status == ReplicationStatus::Claimed
-                        && entry.claim_token.as_ref() == Some(&claim_token)
-                        && entry.lease_until.is_some_and(|until| until >= now)
+                        && entry.claim_token.as_ref() == Some(claim_token)
+                        && entry.lease_until.is_some_and(|until| until >= *now)
                 }) {
                     return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
                 }
 
                 // Release the claim and re-schedule WITHOUT touching `attempts` (mirrors the SQL
                 // DeferReplication). COALESCE: a None last_error leaves the prior value intact.
-                if let Some(e) = st.outbox.iter_mut().find(|e| e.id == id) {
+                if let Some(e) = st.outbox.iter_mut().find(|e| e.id.as_str() == id.as_str()) {
                     e.status = ReplicationStatus::Pending;
                     e.claim_token = None;
                     e.lease_until = None;
-                    e.next_attempt_at = next_attempt_at;
+                    e.next_attempt_at = *next_attempt_at;
                     if last_error.is_some() {
-                        e.last_error = last_error;
+                        e.last_error = last_error.clone();
                     }
                 }
                 Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
@@ -4239,21 +4293,21 @@ impl State {
                     !(matches!(
                         e.status,
                         ReplicationStatus::Completed | ReplicationStatus::Failed
-                    ) && e.enqueued_at.0 < before_ms)
+                    ) && e.enqueued_at.0 < *before_ms)
                 });
                 Ok(MutationOutcome::Ack)
             }
             Mutation::PruneEventsOutbox { before_ms } => {
                 // Drop terminally-failed webhook rows older than the horizon; keep outstanding work.
                 st.webhook_outbox.retain(|e| {
-                    !(e.status == WebhookStatus::Failed && e.next_attempt_at.0 < before_ms)
+                    !(e.status == WebhookStatus::Failed && e.next_attempt_at.0 < *before_ms)
                 });
                 Ok(MutationOutcome::Ack)
             }
             Mutation::EnqueueWebhooks(entries) => {
                 for entry in entries {
                     if !st.webhook_outbox.iter().any(|e| e.id == entry.id) {
-                        st.webhook_outbox.push(entry);
+                        st.webhook_outbox.push(entry.clone());
                     }
                 }
                 Ok(MutationOutcome::Ack)
@@ -4269,10 +4323,10 @@ impl State {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        e.next_attempt_at <= now
+                        e.next_attempt_at <= *now
                             && (e.status == WebhookStatus::Pending
                                 || (e.status == WebhookStatus::Claimed
-                                    && e.lease_until.is_some_and(|l| l < now)))
+                                    && e.lease_until.is_some_and(|l| l < *now)))
                     })
                     .map(|(i, _)| i)
                     .collect();
@@ -4282,7 +4336,7 @@ impl State {
                         .cmp(&ea.priority)
                         .then(ea.next_attempt_at.cmp(&eb.next_attempt_at))
                 });
-                due.truncate(limit as usize);
+                due.truncate(*limit as usize);
                 let mut claimed = Vec::with_capacity(due.len());
                 for i in due {
                     let e = &mut st.webhook_outbox[i];
@@ -4294,7 +4348,7 @@ impl State {
             }
             Mutation::MarkWebhookDone(id) => {
                 // Delete the delivered/dropped entry (mirrors the SQLite stores' bounded outbox).
-                st.webhook_outbox.retain(|e| e.id != id);
+                st.webhook_outbox.retain(|e| e.id.as_str() != id.as_str());
                 Ok(MutationOutcome::Ack)
             }
             Mutation::MarkWebhookFailed {
@@ -4302,12 +4356,16 @@ impl State {
                 error,
                 next_attempt_at,
             } => {
-                if let Some(e) = st.webhook_outbox.iter_mut().find(|e| e.id == id) {
+                if let Some(e) = st
+                    .webhook_outbox
+                    .iter_mut()
+                    .find(|e| e.id.as_str() == id.as_str())
+                {
                     e.attempts += 1;
-                    e.last_error = Some(error);
+                    e.last_error = Some(error.clone());
                     match next_attempt_at {
                         Some(t) => {
-                            e.next_attempt_at = t;
+                            e.next_attempt_at = *t;
                             e.status = WebhookStatus::Pending;
                             e.lease_until = None;
                         }
@@ -4323,27 +4381,32 @@ impl State {
                 }
                 let id = s.id.clone();
                 let token_hash = s.token_hash;
-                st.shares.insert(id.clone(), *s);
+                st.shares.insert(id.clone(), (**s).clone());
                 st.share_ids_by_hash.insert(token_hash, id);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RevokeShare { id, now } => {
-                if let Some(s) = st.shares.get_mut(&id)
+                if let Some(s) = st.shares.get_mut(id.as_str())
                     && s.revoked_at.is_none()
                 {
-                    s.revoked_at = Some(now);
+                    s.revoked_at = Some(*now);
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RecordActivity(entry) => {
-                st.activity.push(*entry);
+                st.activity.push((**entry).clone());
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RecordRequestMetrics { rows, prune_before } => {
                 for r in rows {
                     let cell = st
                         .request_metrics
-                        .entry((r.ts_bucket, r.operation, r.bucket, r.status_class))
+                        .entry((
+                            r.ts_bucket,
+                            r.operation.clone(),
+                            r.bucket.clone(),
+                            r.status_class.clone(),
+                        ))
                         .or_default();
                     cell.count += r.count;
                     cell.bytes_in += r.bytes_in;
@@ -4354,7 +4417,7 @@ impl State {
                     }
                 }
                 if let Some(before) = prune_before {
-                    st.request_metrics.retain(|(ts, ..), _| *ts >= before);
+                    st.request_metrics.retain(|(ts, ..), _| *ts >= *before);
                 }
                 Ok(MutationOutcome::Ack)
             }
@@ -4365,7 +4428,46 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OwnershipMode;
     use crate::testing::FixtureMetadataStore;
+
+    #[tokio::test]
+    async fn shared_submit_applies_by_reference_and_releases_the_arc() {
+        let store = InMemoryMetadataStore::new();
+        let bucket = Bucket::new(
+            BucketName::parse("shared-inmem").unwrap(),
+            UserId("owner".to_owned()),
+            Timestamp(1),
+            VersioningState::Unversioned,
+            OwnershipMode::BucketOwnerEnforced,
+            "us-east-1".to_owned(),
+            None,
+        );
+        let mutation = Arc::new(Mutation::CreateBucket(Box::new(bucket.clone())));
+        let ptr = Arc::as_ptr(&mutation) as usize;
+        store.submit_shared(Arc::clone(&mutation)).await.unwrap();
+        assert!(store.get_bucket(&bucket.name).await.unwrap().is_some());
+        assert_eq!(Arc::strong_count(&mutation), 1);
+        assert_eq!(store.shared_submit_calls(), 1);
+        assert_eq!(store.owned_submit_calls(), 0);
+        assert_eq!(store.shared_submit_ptrs(), vec![ptr]);
+
+        // The same Arc may be reused, and the owned entry point remains separate.
+        store
+            .submit_shared(Arc::clone(&mutation))
+            .await
+            .unwrap_err();
+        assert_eq!(store.shared_submit_calls(), 2);
+        assert_eq!(store.shared_submit_ptrs(), vec![ptr, ptr]);
+        assert_eq!(Arc::strong_count(&mutation), 1);
+
+        store
+            .submit(Mutation::DeleteBucket(bucket.name.clone()))
+            .await
+            .unwrap();
+        assert_eq!(store.owned_submit_calls(), 1);
+        assert_eq!(store.shared_submit_calls(), 2);
+    }
 
     // The in-memory double must mirror the SQL backends, where `DELETE FROM users` /
     // `DELETE FROM buckets` take the row's policy / quota columns with it. These guard against the

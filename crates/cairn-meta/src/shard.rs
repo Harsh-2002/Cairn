@@ -175,11 +175,14 @@ impl ShardedMetadataStore {
         }
         Ok(())
     }
-    async fn submit_baseline(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+    async fn submit_baseline(
+        &self,
+        mutation: &Arc<Mutation>,
+    ) -> Result<MutationOutcome, MetaError> {
         use cairn_types::storage_baseline::StorageBaselineTransition as Transition;
         let outcome = |status| Ok(MutationOutcome::StorageBaselineUpdated(status));
         let states = self.storage_baseline_states().await?;
-        match &mutation {
+        match mutation.as_ref() {
             Mutation::BeginStorageBaseline { token } => {
                 if states.iter().any(|state| {
                     state.generation.as_ref() != Some(&token.generation)
@@ -208,7 +211,10 @@ impl ShardedMetadataStore {
                         "storage classification routing mismatch".into(),
                     ));
                 }
-                return self.for_bucket(bucket.as_str()).submit(mutation).await;
+                return self
+                    .for_bucket(bucket.as_str())
+                    .submit_shared(Arc::clone(mutation))
+                    .await;
             }
             Mutation::AuthorizeStorageBaselineRelease { proof } => {
                 if states.iter().any(|state| !state.matches(proof.token())) {
@@ -275,7 +281,7 @@ impl ShardedMetadataStore {
         }
         let mut applied = false;
         for shard in &self.shards {
-            match shard.submit(mutation.clone()).await? {
+            match shard.submit_shared(Arc::clone(mutation)).await? {
                 MutationOutcome::StorageBaselineUpdated(Transition::Applied) => applied = true,
                 MutationOutcome::StorageBaselineUpdated(Transition::AlreadyApplied) => {}
                 MutationOutcome::StorageBaselineUpdated(status) => return outcome(status),
@@ -422,9 +428,13 @@ impl MetadataStore for ShardedMetadataStore {
     }
 
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+        self.submit_shared(Arc::new(mutation)).await
+    }
+
+    async fn submit_shared(&self, mutation: Arc<Mutation>) -> Result<MutationOutcome, MetaError> {
         // A partial baseline begin must block legacy release BEFORE the first physical dispatch.
         if matches!(
-            &mutation,
+            mutation.as_ref(),
             Mutation::ReleaseMultipartReservation { .. }
                 | Mutation::ReleaseMultipartCleanup { .. }
                 | Mutation::ReleaseMultipartUploadCleanups { .. }
@@ -442,7 +452,7 @@ impl MetadataStore for ShardedMetadataStore {
             });
         }
         if matches!(
-            &mutation,
+            mutation.as_ref(),
             Mutation::AdmitStorageWrite { .. }
                 | Mutation::ReserveMultipartPart { .. }
                 | Mutation::Storage {
@@ -460,94 +470,172 @@ impl MetadataStore for ShardedMetadataStore {
             ));
         }
 
-        match mutation {
-            mutation @ (Mutation::BeginStorageBaseline { .. } | Mutation::ClassifyStorageBaseline { .. } | Mutation::AuthorizeStorageBaselineRelease { .. } | Mutation::FinalizeStorageBaselineLegacy { .. } | Mutation::CompleteStorageBaseline { .. }) => self.submit_baseline(mutation).await,
+        match mutation.as_ref() {
+            Mutation::BeginStorageBaseline { .. }
+            | Mutation::ClassifyStorageBaseline { .. }
+            | Mutation::AuthorizeStorageBaselineRelease { .. }
+            | Mutation::FinalizeStorageBaselineLegacy { .. }
+            | Mutation::CompleteStorageBaseline { .. } => {
+                self.submit_baseline(&mutation).await
+            }
 
             Mutation::BeginStorageGeneration { generation } => {
                 for shard in &self.shards {
-                    match shard.submit(Mutation::BeginStorageGeneration { generation: generation.clone() }).await? {
-                        MutationOutcome::Ack => {},
-                        _ => return Err(MetaError::Engine("unexpected storage generation outcome".to_owned())),
+                    match shard
+                        .submit(Mutation::BeginStorageGeneration {
+                            generation: generation.clone(),
+                        })
+                        .await?
+                    {
+                        MutationOutcome::Ack => {}
+                        _ => {
+                            return Err(MetaError::Engine(
+                                "unexpected storage generation outcome".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::PrepareStorageRestore { generation } => {
                 for shard in &self.shards {
-                    match shard.submit(Mutation::PrepareStorageRestore { generation: generation.clone() }).await? {
-                        MutationOutcome::Ack => {},
-                        _ => return Err(MetaError::Engine("unexpected storage restore preparation outcome".to_owned())),
+                    match shard
+                        .submit(Mutation::PrepareStorageRestore {
+                            generation: generation.clone(),
+                        })
+                        .await?
+                    {
+                        MutationOutcome::Ack => {}
+                        _ => {
+                            return Err(MetaError::Engine(
+                                "unexpected storage restore preparation outcome".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(MutationOutcome::Ack)
             }
             Mutation::ListStorageIntents { generation, limit } => {
-                let mut remaining = limit.clamp(1,1000);
+                let mut remaining = (*limit).clamp(1, 1000);
                 let mut batch = Vec::new();
                 for shard in &self.shards {
-                    if remaining == 0 { break; }
-                    match shard.submit(Mutation::ListStorageIntents { generation: generation.clone(), limit: remaining }).await? {
-                        MutationOutcome::StorageIntentBatch(plans) if plans.len() <= remaining as usize => {
+                    if remaining == 0 {
+                        break;
+                    }
+                    match shard
+                        .submit(Mutation::ListStorageIntents {
+                            generation: generation.clone(),
+                            limit: remaining,
+                        })
+                        .await?
+                    {
+                        MutationOutcome::StorageIntentBatch(plans)
+                            if plans.len() <= remaining as usize =>
+                        {
                             remaining -= plans.len() as u32;
                             batch.extend(plans);
-                        },
-                        _ => return Err(MetaError::Engine("unexpected storage recovery outcome".to_owned())),
+                        }
+                        _ => {
+                            return Err(MetaError::Engine(
+                                "unexpected storage recovery outcome".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(MutationOutcome::StorageIntentBatch(batch))
             }
-            Mutation::ClaimStorageCleanup { generation, limit, now, lease_secs } => {
-                let mut remaining = limit.clamp(1,1000);
+            Mutation::ClaimStorageCleanup {
+                generation,
+                limit,
+                now,
+                lease_secs,
+            } => {
+                let mut remaining = (*limit).clamp(1, 1000);
                 let mut batch = Vec::new();
                 let start = self.rotate_start(&self.storage_cleanup_claim_cursor);
                 for offset in 0..self.n() {
-                    if remaining == 0 { break; }
-                    match self.shards[(start+offset)%self.n()].submit(Mutation::ClaimStorageCleanup { generation: generation.clone(), limit: remaining, now, lease_secs }).await? {
-                        MutationOutcome::StorageCleanupBatch(part) if part.len() <= remaining as usize => {
+                    if remaining == 0 {
+                        break;
+                    }
+                    match self.shards[(start + offset) % self.n()]
+                        .submit(Mutation::ClaimStorageCleanup {
+                            generation: generation.clone(),
+                            limit: remaining,
+                            now: *now,
+                            lease_secs: *lease_secs,
+                        })
+                        .await?
+                    {
+                        MutationOutcome::StorageCleanupBatch(part)
+                            if part.len() <= remaining as usize =>
+                        {
                             remaining -= part.len() as u32;
                             batch.extend(part);
-                        },
-                        _ => return Err(MetaError::Engine("unexpected storage cleanup outcome".to_owned())),
+                        }
+                        _ => {
+                            return Err(MetaError::Engine(
+                                "unexpected storage cleanup outcome".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(MutationOutcome::StorageCleanupBatch(batch))
             }
-            // DeleteBucket is per-bucket, but its apply also purges ACCOUNT-GLOBAL request_metrics
-            // and object_shares on shard 0. For a nonzero bucket, clean shard 0 FIRST: this is
-            // deliberately conservative because a crash between two database commits may leave the
-            // bucket in place with its shares removed, but can never leave a deleted bucket's live
-            // capability waiting to revive after same-name recreation. A global cleanup failure
-            // aborts before the authoritative bucket deletion; a later authoritative NotEmpty error
-            // likewise leaves the bucket intact but its capabilities safely invalidated.
-            Mutation::ClaimReplicationUploadCleanup { limit, now, lease_secs } => {
-                let mut batch = cairn_types::replication_upload::ReplicationUploadBatch::default();
-                let mut remaining = limit.clamp(1, 1000);
+            Mutation::ClaimReplicationUploadCleanup {
+                limit,
+                now,
+                lease_secs,
+            } => {
+                let mut batch =
+                    cairn_types::replication_upload::ReplicationUploadBatch::default();
+                let mut remaining = (*limit).clamp(1, 1000);
                 let start = self.rotate_start(&self.replication_upload_claim_cursor);
                 for offset in 0..self.n() {
-                    if remaining == 0 { break; }
-                    match self.shards[(start + offset) % self.n()].submit(Mutation::ClaimReplicationUploadCleanup { limit: remaining, now, lease_secs }).await? {
+                    if remaining == 0 {
+                        break;
+                    }
+                    match self.shards[(start + offset) % self.n()]
+                        .submit(Mutation::ClaimReplicationUploadCleanup {
+                            limit: remaining,
+                            now: *now,
+                            lease_secs: *lease_secs,
+                        })
+                        .await?
+                    {
                         MutationOutcome::ReplicationUploadBatch(part) => {
                             remaining -= part.uploads.len() as u32 + part.orphaned;
                             batch.orphaned += part.orphaned;
                             batch.uploads.extend(part.uploads);
                         }
-                        _ => return Err(MetaError::Engine("unexpected remote upload cleanup outcome".to_owned())),
+                        _ => {
+                            return Err(MetaError::Engine(
+                                "unexpected remote upload cleanup outcome".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(MutationOutcome::ReplicationUploadBatch(batch))
             }
             Mutation::DeleteBucket(name) => {
                 let idx = shard_for_bucket(name.as_str(), self.n());
-                let m = Mutation::DeleteBucket(name);
-                if idx != 0 {
-                    self.global().submit(m.clone()).await?;
+                if idx == 0 {
+                    return self.shards[0]
+                        .submit_shared(Arc::clone(&mutation))
+                        .await;
                 }
-                self.shards[idx].submit(m).await
+                self.global()
+                    .submit(Mutation::DeleteBucket(name.clone()))
+                    .await?;
+                self.shards[idx]
+                    .submit_shared(Arc::clone(&mutation))
+                    .await
             }
 
             // Activity is global (shard 0) while publication is per-bucket. Keep the co-commit on a
             // single shard; with more than one, publish first and submit the best-effort activity
-            // to the global shard so it is never written into a bucket shard nobody reads.
+            // to the global shard so it is never written into a bucket shard nobody reads. The
+            // multi-shard split must reconstruct the per-bucket mutation without the activity; the
+            // single-shard path forwards the shared mutation unchanged.
             Mutation::PublishStorageWrite {
                 plan,
                 operation,
@@ -556,15 +644,15 @@ impl MetadataStore for ShardedMetadataStore {
                 webhooks,
             } if activity.is_some() && self.shards.len() > 1 => {
                 let bucket = plan.bucket.clone();
-                let activity = activity.expect("guarded by is_some");
+                let activity = activity.clone().expect("guarded by is_some");
                 let outcome = self
                     .for_bucket(bucket.as_str())
                     .submit(Mutation::PublishStorageWrite {
-                        plan,
-                        operation,
-                        index_spool,
+                        plan: plan.clone(),
+                        operation: operation.clone(),
+                        index_spool: *index_spool,
                         activity: None,
-                        webhooks,
+                        webhooks: webhooks.clone(),
                     })
                     .await?;
                 if matches!(
@@ -583,8 +671,6 @@ impl MetadataStore for ShardedMetadataStore {
                 Ok(outcome)
             }
 
-            // Same split for an unadmitted ordinary object publication: the plan and write are
-            // per-bucket, while the best-effort activity row belongs to the global shard.
             Mutation::PublishObjectWrite {
                 plan,
                 operation,
@@ -594,16 +680,16 @@ impl MetadataStore for ShardedMetadataStore {
                 relaxed,
             } if activity.is_some() && self.shards.len() > 1 => {
                 let bucket = plan.bucket.clone();
-                let activity = activity.expect("guarded by is_some");
+                let activity = activity.clone().expect("guarded by is_some");
                 let outcome = self
                     .for_bucket(bucket.as_str())
                     .submit(Mutation::PublishObjectWrite {
-                        plan,
-                        operation,
-                        index_spool,
+                        plan: plan.clone(),
+                        operation: operation.clone(),
+                        index_spool: *index_spool,
                         activity: None,
-                        webhooks,
-                        relaxed,
+                        webhooks: webhooks.clone(),
+                        relaxed: *relaxed,
                     })
                     .await?;
                 if matches!(&outcome, MutationOutcome::Put { .. }) {
@@ -624,22 +710,16 @@ impl MetadataStore for ShardedMetadataStore {
                 activity,
                 webhooks,
             } => {
-                let bucket = mutation_bucket(&operation).ok_or_else(|| {
+                let bucket = mutation_bucket(operation.as_ref()).ok_or_else(|| {
                     MetaError::Engine(
                         "delete-with-activity requires DeleteVersion or CreateDeleteMarker".into(),
                     )
                 })?;
                 let shard = self.for_bucket(&bucket);
                 if self.shards.len() == 1 {
-                    return shard
-                        .submit(Mutation::DeleteWithActivity {
-                            operation,
-                            activity,
-                            webhooks,
-                        })
-                        .await;
+                    return shard.submit_shared(Arc::clone(&mutation)).await;
                 }
-                let outcome = shard.submit(*operation).await?;
+                let outcome = shard.submit((**operation).clone()).await?;
                 if matches!(
                     &outcome,
                     MutationOutcome::Deleted { .. }
@@ -648,11 +728,11 @@ impl MetadataStore for ShardedMetadataStore {
                 ) {
                     let _ = self
                         .global()
-                        .submit(Mutation::RecordActivity(activity))
+                        .submit(Mutation::RecordActivity(activity.clone()))
                         .await;
                     if !webhooks.is_empty() {
                         let _ = shard
-                            .submit(Mutation::EnqueueWebhooks(webhooks))
+                            .submit(Mutation::EnqueueWebhooks(webhooks.clone()))
                             .await;
                     }
                 }
@@ -691,152 +771,69 @@ impl MetadataStore for ShardedMetadataStore {
             // row for a bucket lives on that bucket's shard — so this is a single-shard mutation,
             // NOT a fan-out like the id-keyed `MarkReplication*` marks.
             | Mutation::RequeueReplicationVersions { .. } => {
-                let bucket = mutation_bucket(&mutation).expect("per-bucket mutation has a bucket");
-                self.for_bucket(&bucket).submit(mutation).await
+                let bucket =
+                    mutation_bucket(mutation.as_ref()).expect("per-bucket mutation has a bucket");
+                self.for_bucket(&bucket)
+                    .submit_shared(Arc::clone(&mutation))
+                    .await
             }
 
             // --- webhook outbox: one EnqueueWebhooks batch is built for a single object event,
             //     so all its entries share a bucket; route by the first (empty = no-op). ---
-            Mutation::EnqueueWebhooks(ref entries) => match entries.first() {
+            Mutation::EnqueueWebhooks(entries) => match entries.first() {
                 Some(e) => {
                     let bucket = e.bucket.as_str().to_owned();
-                    self.for_bucket(&bucket).submit(mutation).await
+                    self.for_bucket(&bucket)
+                        .submit_shared(Arc::clone(&mutation))
+                        .await
                 }
                 None => Ok(MutationOutcome::Ack),
             },
 
             // --- multipart: route by the (shard-encoded) upload id; encode it at creation ---
-            Mutation::CreateMultipart {
-                mut session,
-                limits,
-            } => {
+            Mutation::CreateMultipart { session, limits } => {
                 let shard = shard_for_bucket(session.bucket.as_str(), self.n());
+                if self.n() <= 1 {
+                    return self.shards[shard]
+                        .submit_shared(Arc::clone(&mutation))
+                        .await;
+                }
+                let mut session = session.clone();
                 let encoded = encode_upload_shard(shard, session.upload_id.as_str(), self.n());
                 session.upload_id = UploadId::from_string(encoded);
                 self.shards[shard]
-                    .submit(Mutation::CreateMultipart { session, limits })
-                    .await
-            }
-            Mutation::ReserveMultipartPart {
-                upload_id,
-                part_number,
-                attempt_id,
-                reserved_bytes,
-                max_parts_per_upload,
-                now,
-            } => {
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::ReserveMultipartPart {
-                        upload_id,
-                        part_number,
-                        attempt_id,
-                        reserved_bytes,
-                        max_parts_per_upload,
-                        now,
+                    .submit(Mutation::CreateMultipart {
+                        session,
+                        limits: *limits,
                     })
                     .await
             }
-            Mutation::ReleaseMultipartReservation {
-                upload_id,
-                attempt_id,
-            } => {
+            Mutation::ReserveMultipartPart { upload_id, .. }
+            | Mutation::ReleaseMultipartReservation { upload_id, .. }
+            | Mutation::RecordPart { upload_id, .. }
+            | Mutation::ResolveMultipartPartWrite { upload_id, .. }
+            | Mutation::ReleaseMultipartUploadCleanups { upload_id, .. }
+            | Mutation::ClaimMultipart { upload_id, .. }
+            | Mutation::ReleaseMultipartClaim { upload_id, .. }
+            | Mutation::CompleteMultipart { upload_id, .. } => {
                 self.for_upload(upload_id.as_str())
-                    .submit(Mutation::ReleaseMultipartReservation {
-                        upload_id,
-                        attempt_id,
-                    })
-                    .await
-            }
-            Mutation::RecordPart {
-                upload_id,
-                attempt_id,
-                part,
-            } => {
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::RecordPart {
-                        upload_id,
-                        attempt_id,
-                        part,
-                    })
-                    .await
-            }
-            Mutation::ResolveMultipartPartWrite {
-                upload_id,
-                part_number,
-                storage_path,
-            } => {
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::ResolveMultipartPartWrite {
-                        upload_id,
-                        part_number,
-                        storage_path,
-                    })
-                    .await
-            }
-            Mutation::ReleaseMultipartUploadCleanups { upload_id } => {
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::ReleaseMultipartUploadCleanups { upload_id })
-                    .await
-            }
-            Mutation::ClaimMultipart {
-                upload_id,
-                claim_token,
-            } => {
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::ClaimMultipart {
-                        upload_id,
-                        claim_token,
-                    })
-                    .await
-            }
-            Mutation::ReleaseMultipartClaim {
-                upload_id,
-                claim_token,
-            } => {
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::ReleaseMultipartClaim {
-                        upload_id,
-                        claim_token,
-                    })
-                    .await
-            }
-            Mutation::CompleteMultipart {
-                upload_id,
-                claim_token,
-                row,
-                precondition,
-                replication,
-            } => {
-                // The encoded upload shard equals the row's bucket shard (the upload was created for
-                // that bucket), so the version insert and the session delete land on one shard.
-                self.for_upload(upload_id.as_str())
-                    .submit(Mutation::CompleteMultipart {
-                        upload_id,
-                        claim_token,
-                        row,
-                        precondition,
-                        replication,
-                    })
+                    .submit_shared(Arc::clone(&mutation))
                     .await
             }
             Mutation::AbortMultipart(upload_id) => {
                 self.for_upload(upload_id.as_str())
-                    .submit(Mutation::AbortMultipart(upload_id))
+                    .submit_shared(Arc::clone(&mutation))
                     .await
             }
-            Mutation::ReleaseMultipartCleanup { cleanup_id } => {
+            Mutation::ReleaseMultipartCleanup { .. } => {
                 let mut outcome = MutationOutcome::Ack;
                 for shard in &self.shards {
-                    outcome = shard
-                        .submit(Mutation::ReleaseMultipartCleanup {
-                            cleanup_id: cleanup_id.clone(),
-                        })
-                        .await?;
+                    outcome = shard.submit_shared(Arc::clone(&mutation)).await?;
                 }
                 Ok(outcome)
             }
             Mutation::RecoverMultipartStagingAccounting { limit } => {
-                let mut remaining = u64::from(limit.clamp(1, 1_000));
+                let mut remaining = u64::from((*limit).clamp(1, 1_000));
                 let mut released = 0u64;
                 for shard in &self.shards {
                     if remaining == 0 {
@@ -871,9 +868,15 @@ impl MetadataStore for ShardedMetadataStore {
                 // applied result. The unique attempt token prevents unrelated rows from matching.
                 let mut applied = false;
                 for shard in &self.shards {
-                    match shard.submit(mutation.clone()).await? {
-                        MutationOutcome::ReplicationClaimUpdated { applied: changed } => applied |= changed,
-                        _ => return Err(MetaError::Engine("unexpected replication ownership outcome".to_owned())),
+                    match shard.submit_shared(Arc::clone(&mutation)).await? {
+                        MutationOutcome::ReplicationClaimUpdated { applied: changed } => {
+                            applied |= changed
+                        }
+                        _ => {
+                            return Err(MetaError::Engine(
+                                "unexpected replication ownership outcome".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(MutationOutcome::ReplicationClaimUpdated { applied })
@@ -887,31 +890,37 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::MarkWebhookFailed { .. } => {
                 let mut outcome = MutationOutcome::Ack;
                 for s in &self.shards {
-                    outcome = s.submit(mutation.clone()).await?;
+                    outcome = s.submit_shared(Arc::clone(&mutation)).await?;
                 }
                 Ok(outcome)
             }
             // A claim submitted directly drains shard 0 only; the worker uses the fan-out method
             // `claim_replication_batch` / `claim_webhook_batch` for the real cross-shard claim.
             Mutation::ClaimReplicationBatch { .. } | Mutation::ClaimWebhookBatch { .. } => {
-                self.global().submit(mutation).await
+                self.global().submit_shared(Arc::clone(&mutation)).await
             }
 
             // Per-user quota is authoritative on shard 0 but every bucket shard needs the quota
             // projection to enforce it inside its own commit savepoint (STO-15).
             Mutation::SetUserQuota { .. } => {
-                let outcome = self.global().submit(mutation.clone()).await?;
+                let outcome = self
+                    .global()
+                    .submit_shared(Arc::clone(&mutation))
+                    .await?;
                 for shard in self.shards.iter().skip(1) {
-                    shard.submit(mutation.clone()).await?;
+                    shard.submit_shared(Arc::clone(&mutation)).await?;
                 }
                 Ok(outcome)
             }
             // Deleting a user must also clear its quota projection on every shard; the global
             // apply removes the authoritative row/sessions (the other shards have none).
             Mutation::DeleteUser(_) => {
-                let outcome = self.global().submit(mutation.clone()).await?;
+                let outcome = self
+                    .global()
+                    .submit_shared(Arc::clone(&mutation))
+                    .await?;
                 for shard in self.shards.iter().skip(1) {
-                    shard.submit(mutation.clone()).await?;
+                    shard.submit_shared(Arc::clone(&mutation)).await?;
                 }
                 Ok(outcome)
             }
@@ -934,7 +943,9 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::CreateImportJob(_)
             | Mutation::UpdateImportJobProgress { .. }
             | Mutation::SetImportJobState { .. }
-            | Mutation::PruneImportJobs { .. } => self.global().submit(mutation).await,
+            | Mutation::PruneImportJobs { .. } => {
+                self.global().submit_shared(Arc::clone(&mutation)).await
+            }
         }
     }
 
@@ -1747,6 +1758,7 @@ pub type ShardHandles = Vec<Arc<SqliteMetadataStore>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_types::testing::InMemoryMetadataStore;
 
     #[test]
     fn single_shard_is_passthrough_routing() {
@@ -1810,5 +1822,59 @@ mod tests {
         }
         // A legacy unprefixed id decodes to shard 0.
         assert_eq!(decode_upload_shard("no-prefix", 4), 0);
+    }
+    #[tokio::test]
+    async fn submit_shared_routes_and_fans_out_without_owned_fallback() {
+        let stores: Vec<Arc<InMemoryMetadataStore>> = (0..3)
+            .map(|_| Arc::new(InMemoryMetadataStore::new()))
+            .collect();
+        let shards: Vec<Arc<dyn MetadataStore>> = stores
+            .iter()
+            .map(|store| Arc::clone(store) as Arc<dyn MetadataStore>)
+            .collect();
+        let sharded = ShardedMetadataStore::new(shards);
+        let bucket = BucketName::parse("route-shared").unwrap();
+        let mutation = Arc::new(Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: ConfigAspect::Cors,
+            doc: Some(ConfigDoc("{}".into())),
+        });
+        let ptr = Arc::as_ptr(&mutation) as usize;
+        let idx = shard_for_bucket(bucket.as_str(), 3);
+        sharded.submit_shared(Arc::clone(&mutation)).await.unwrap();
+        for (index, store) in stores.iter().enumerate() {
+            if index == idx {
+                assert_eq!(store.shared_submit_calls(), 1);
+                assert_eq!(store.shared_submit_ptrs(), vec![ptr]);
+            } else {
+                assert_eq!(store.shared_submit_calls(), 0);
+            }
+            assert_eq!(store.owned_submit_calls(), 0);
+        }
+
+        let fanout = Arc::new(Mutation::SetUserQuota {
+            user_id: UserId("shared-user".into()),
+            quota_bytes: Some(42),
+        });
+        let fanout_ptr = Arc::as_ptr(&fanout) as usize;
+        sharded.submit_shared(Arc::clone(&fanout)).await.unwrap();
+        for (index, store) in stores.iter().enumerate() {
+            let expected = if index == idx { 2 } else { 1 };
+            assert_eq!(store.shared_submit_calls(), expected);
+            assert_eq!(store.shared_submit_ptrs().last().copied(), Some(fanout_ptr));
+            assert_eq!(store.owned_submit_calls(), 0);
+        }
+
+        // The owned `submit` entry point also routes through the shared path (wrapping once).
+        sharded
+            .submit(Mutation::SetUserQuota {
+                user_id: UserId("shared-user".into()),
+                quota_bytes: None,
+            })
+            .await
+            .unwrap();
+        for store in &stores {
+            assert_eq!(store.owned_submit_calls(), 0);
+        }
     }
 }
