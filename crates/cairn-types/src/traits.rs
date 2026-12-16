@@ -31,6 +31,7 @@ use crate::replication::ReplicatedObject;
 use crate::secret::SecretKey32;
 use crate::time::Timestamp;
 use async_trait::async_trait;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// The blob store owns object bytes on some medium and knows nothing of S3, identity, or
@@ -298,6 +299,16 @@ pub trait MetadataStore: Send + Sync {
     /// Submit a mutation to the group-committing writer. The returned future resolves only
     /// after the batch containing this mutation has been made durable.
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError>;
+
+    /// Submit a shared mutation to the group-committing writer without deep-cloning it.
+    ///
+    /// The default keeps compatibility for implementations that only provide [`submit`](Self::submit)
+    /// by cloning the mutation once and delegating. Production stores override this to apply the
+    /// borrowed mutation directly; the protocol overlay keeps one `Arc<Mutation>` per acknowledged
+    /// write so success and retry paths clone only the reference (PERF-16).
+    async fn submit_shared(&self, mutation: Arc<Mutation>) -> Result<MutationOutcome, MetaError> {
+        self.submit((*mutation).clone()).await
+    }
 
     /// Probe the snapshot-read path with a constant-cost query.
     ///

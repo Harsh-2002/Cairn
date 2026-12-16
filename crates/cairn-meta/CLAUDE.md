@@ -11,6 +11,8 @@ metadata commit is **the single linearization point of control-plane and multipa
   (the background loop is the *sole* checkpointer) and `synchronous` from `OpenOptions`.
 - `writer.rs` — the single `Writer` thread: group-commit, **one savepoint per mutation**, one
   `COMMIT` = one durability barrier. ALL writes go through it; never open an ad-hoc write connection.
+  `submit(Mutation)` wraps the owned value once; `submit_shared(Arc<Mutation>)` enqueues the shared
+  `Arc` unchanged through the batch path, and `apply` consumes `&Mutation` rather than cloning it.
   A batch containing only object publications (and recoverable storage-journal mutations) commits at
   `synchronous=NORMAL`; control-plane and mixed batches keep `FULL`.
   Carries `Control::{Checkpoint,Probe,Exec}` on the same queue — `run_exec` runs the master-key

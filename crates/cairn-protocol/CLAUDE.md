@@ -23,7 +23,9 @@ Clock/Crypto>`) — never a concrete engine.
   notification (no polling), an empty overlay fast-paths without cloning the key, the fold task is
   retained so `shutdown()` can drain and join it before the final checkpoint, and the cached row
   identity compares the bucket's immutable `incarnation_id` (schema v48; legacy plans without the
-  field keep the conservative owner+creation-time fallback).
+  field keep the conservative owner+creation-time fallback). Fold items store an `Arc<Mutation>` and
+  submit through `MetadataStore::submit_shared` on success and retry, so the publication mutation is
+  never deep-cloned by the fold path (PERF-16).
 - `keyprovider.rs` — the SSE-KMS `KeyProvider` trait + `LocalRingProvider` (v1). Maps a KMS key id
   to DEK-sealing crypto and gates writes via the `CAIRN_KMS_KEY_IDS` allow-list. **Label-only**: every
   DEK is sealed under the same node master ring regardless of key id — the id is a label, not

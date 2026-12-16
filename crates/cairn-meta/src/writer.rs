@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 type Ack = oneshot::Sender<Result<MutationOutcome, MetaError>>;
-type WriteRequest = (Mutation, Ack, Instant);
+type WriteRequest = (Arc<Mutation>, Ack, Instant);
 
 const MAX_BATCH: usize = 256;
 
@@ -271,6 +271,15 @@ impl Writer {
     /// Submit a mutation; the returned future resolves only after the batch containing it has
     /// been made durable.
     pub async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+        self.submit_shared(Arc::new(mutation)).await
+    }
+
+    /// Submit a shared mutation without copying it into the writer queue. The queue and batch
+    /// apply hold the same `Arc<Mutation>`; apply consumes it only by reference.
+    pub async fn submit_shared(
+        &self,
+        mutation: Arc<Mutation>,
+    ) -> Result<MutationOutcome, MetaError> {
         self.wait_for_admission().await;
         let (ack_tx, ack_rx) = oneshot::channel();
         let start = Instant::now();
@@ -553,7 +562,7 @@ fn commit_batch(
     let relaxed = !synchronous_full
         || batch.iter().all(|(mutation, _, _)| {
             matches!(
-                mutation,
+                mutation.as_ref(),
                 cairn_types::meta::Mutation::PublishObjectWrite { .. }
                 | cairn_types::meta::Mutation::AbandonObjectWrite { .. }
                 // The storage journal and its cleanup debt are recovered by the mandatory full
@@ -597,7 +606,7 @@ fn commit_batch(
             acks.push((ack, Err(error.clone())));
             break Some(error);
         }
-        match apply(conn, mutation) {
+        match apply(conn, mutation.as_ref()) {
             Ok(outcome) => {
                 if let Err(e) = conn.execute_batch(&format!("RELEASE {sp}")) {
                     let error = engine_err(e);
@@ -714,7 +723,7 @@ mod tests {
             config(ConfigAspect::Lifecycle, "last".into()),
         ] {
             let (ack, reply) = oneshot::channel();
-            batch.push((mutation, ack, Instant::now()));
+            batch.push((Arc::new(mutation), ack, Instant::now()));
             replies.push(reply);
         }
         let commits = Mutex::new(VecDeque::new());
@@ -743,7 +752,7 @@ mod tests {
         commit_batch(
             &conn,
             vec![(
-                config(ConfigAspect::Policy, "recovered".into()),
+                Arc::new(config(ConfigAspect::Policy, "recovered".into())),
                 ack,
                 Instant::now(),
             )],
@@ -954,7 +963,7 @@ mod tests {
         let (ack, result) = oneshot::channel();
         commit_batch(
             &conn,
-            vec![(delete(), ack, Instant::now())],
+            vec![(Arc::new(delete()), ack, Instant::now())],
             &commits,
             &stages,
             false,
@@ -970,7 +979,7 @@ mod tests {
         let (ack, result) = oneshot::channel();
         commit_batch(
             &conn,
-            vec![(delete(), ack, Instant::now())],
+            vec![(Arc::new(delete()), ack, Instant::now())],
             &commits,
             &stages,
             true,
@@ -998,7 +1007,9 @@ mod tests {
         commit_batch(
             &conn,
             vec![(
-                Mutation::DeleteBucket(cairn_types::BucketName::parse("absent").unwrap()),
+                Arc::new(Mutation::DeleteBucket(
+                    cairn_types::BucketName::parse("absent").unwrap(),
+                )),
                 ack,
                 queued,
             )],

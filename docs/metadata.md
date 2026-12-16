@@ -173,7 +173,14 @@ that fold so they target the exact authoritative row, and both listings and the 
 check drain the whole overlay.
 `DeleteObject` and each distinct key in `DeleteObjects` use the per-key wait, so an unrelated key's
 slow fold no longer stalls a delete. The fold task submits rows in FIFO order through the
-Writer and retries a failed row a bounded number of times. An entry belongs to the bucket
+Writer and retries a failed row a bounded number of times. Each fold entry holds one
+`Arc<Mutation>` and submits it through `MetadataStore::submit_shared`; the initial attempt and every
+retry clone only the `Arc`, never the full mutation (PERF-16). `submit(Mutation)` remains the owned
+entry point for other callers, while the SQLite, libSQL/Turso, cache/shard decorators and in-memory
+double override `submit_shared` to apply the borrowed mutation directly; the trait default clones
+only for unmodified implementations. A multi-shard publication with a global activity row
+reconstructs the per-bucket mutation without its activity on the split path; single-shard and
+direct per-bucket routes forward the same `Arc` unchanged. An entry belongs to the bucket
 incarnation that acknowledged it: the overlay compares the bucket's immutable `incarnation_id`,
 a durable unique 32-hex UUID minted at bucket creation and never rewritten (migration v48 in
 SQLite, v45 in libSQL/Turso; existing rows are backfilled uniquely). A bucket deleted and

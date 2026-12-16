@@ -21,7 +21,7 @@ fn lease(now: Timestamp, seconds: i64) -> R<i64> {
 pub async fn apply(
     db: &DB<'_>,
     bucket: &BucketName,
-    operation: ReplicationUploadMutation,
+    operation: &ReplicationUploadMutation,
 ) -> R<MutationOutcome> {
     let applied = match operation {
         ReplicationUploadMutation::Begin { upload, now } => {
@@ -36,10 +36,10 @@ pub async fn apply(
                     "invalid initial remote upload record".to_owned(),
                 ));
             }
-            if !origin_owned(db, bucket, &upload.outbox_id, &upload.origin_token, now).await? {
+            if !origin_owned(db, bucket, &upload.outbox_id, &upload.origin_token, *now).await? {
                 false
             } else {
-                insert(db, &upload).await?;
+                insert(db, upload).await?;
                 true
             }
         }
@@ -54,24 +54,24 @@ pub async fn apply(
                     "invalid remote upload receipt".to_owned(),
                 ));
             }
-            if let Some(mut row) = load(db, bucket, &id).await? {
-                if row.origin_token != origin_token {
+            if let Some(mut row) = load(db, bucket, id).await? {
+                if &row.origin_token != origin_token {
                     false
                 } else {
                     if row
                         .upload_id
                         .as_ref()
-                        .is_some_and(|existing| existing != &upload_id)
+                        .is_some_and(|existing| existing.as_str() != upload_id.as_str())
                     {
                         return Err(MetaError::Conflict);
                     }
                     let owned =
-                        origin_owned(db, bucket, &row.outbox_id, &origin_token, now).await?;
+                        origin_owned(db, bucket, &row.outbox_id, origin_token, *now).await?;
                     // Preserve a receipt arriving after cancellation: the caller errors only AFTER
                     // this write commits, and no part may follow an ownership rejection.
-                    row.upload_id = Some(upload_id);
+                    row.upload_id = Some(upload_id.clone());
                     row.orphan_reported = false;
-                    row.next_attempt_at = now;
+                    row.next_attempt_at = *now;
                     save(db, &row).await?;
                     owned
                 }
@@ -80,9 +80,9 @@ pub async fn apply(
             }
         }
         ReplicationUploadMutation::Retire { id, origin_token } => {
-            if let Some(row) = load(db, bucket, &id).await? {
-                if row.origin_token == origin_token {
-                    remove(db, &id).await?;
+            if let Some(row) = load(db, bucket, id).await? {
+                if &row.origin_token == origin_token {
+                    remove(db, id).await?;
                     true
                 } else {
                     false
@@ -97,9 +97,9 @@ pub async fn apply(
             now,
             lease_secs,
         } => {
-            let until = lease(now, lease_secs)?;
-            if let Some(mut row) = load(db, bucket, &id).await? {
-                if owns_cleanup(&row, &cleanup_token, now) {
+            let until = lease(*now, *lease_secs)?;
+            if let Some(mut row) = load(db, bucket, id).await? {
+                if owns_cleanup(&row, cleanup_token, *now) {
                     row.lease_until = Some(Timestamp(until));
                     save(db, &row).await?;
                     true
@@ -117,16 +117,16 @@ pub async fn apply(
             retry_at,
             error,
         } => {
-            if let Some(mut row) = load(db, bucket, &id).await? {
-                if owns_cleanup(&row, &cleanup_token, now) {
+            if let Some(mut row) = load(db, bucket, id).await? {
+                if owns_cleanup(&row, cleanup_token, *now) {
                     if let Some(error) = error {
                         row.last_error = Some(error.chars().take(8192).collect());
-                        row.next_attempt_at = retry_at;
+                        row.next_attempt_at = *retry_at;
                         row.cleanup_token = None;
                         row.lease_until = None;
                         save(db, &row).await?;
                     } else {
-                        remove(db, &id).await?;
+                        remove(db, id).await?;
                     }
                     true
                 } else {

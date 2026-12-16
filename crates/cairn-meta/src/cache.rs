@@ -660,6 +660,21 @@ impl MetadataStore for CachedMetadataStore {
         outcome
     }
 
+    async fn submit_shared(&self, mutation: Arc<Mutation>) -> Result<MutationOutcome, MetaError> {
+        // Same before/after invalidation schedule as `submit`, forwarding the shared mutation
+        // through the decorator chain with only an Arc clone (PERF-16).
+        let user_mutation = Self::is_user_mutation(mutation.as_ref());
+        let invalidation = self.invalidation_for(mutation.as_ref());
+        self.note_user_mutation(user_mutation);
+        self.apply_invalidation(&invalidation);
+        let outcome = self.inner.submit_shared(Arc::clone(&mutation)).await;
+        if outcome.is_ok() {
+            self.note_user_mutation(user_mutation);
+            self.apply_invalidation(&invalidation);
+        }
+        outcome
+    }
+
     async fn read_probe(&self) -> Result<(), MetaError> {
         // A readiness probe must exercise the real read pool every time; caching a successful
         // result would conceal a subsequently wedged or failed backend.
@@ -1229,6 +1244,8 @@ mod tests {
     /// second inner call.
     struct CountingStore {
         inner: InMemoryMetadataStore,
+        submit_owned: AtomicU64,
+        submit_shared: AtomicU64,
         read_probe: AtomicU64,
         get_bucket: AtomicU64,
         get_config: AtomicU64,
@@ -1246,6 +1263,8 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: InMemoryMetadataStore::new(),
+                submit_owned: AtomicU64::new(0),
+                submit_shared: AtomicU64::new(0),
                 read_probe: AtomicU64::new(0),
                 get_bucket: AtomicU64::new(0),
                 get_config: AtomicU64::new(0),
@@ -1268,7 +1287,15 @@ mod tests {
     #[async_trait]
     impl MetadataStore for CountingStore {
         async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+            self.submit_owned.fetch_add(1, Ordering::Relaxed);
             self.inner.submit(mutation).await
+        }
+        async fn submit_shared(
+            &self,
+            mutation: Arc<Mutation>,
+        ) -> Result<MutationOutcome, MetaError> {
+            self.submit_shared.fetch_add(1, Ordering::Relaxed);
+            self.inner.submit_shared(mutation).await
         }
         async fn read_probe(&self) -> Result<(), MetaError> {
             self.read_probe.fetch_add(1, Ordering::Relaxed);
@@ -1794,6 +1821,56 @@ mod tests {
             counting.get_config.load(Ordering::Relaxed),
             2,
             "must have re-read inner after invalidation"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_submit_invalidates_and_forwards_without_owned_submit() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("shared-mut-bucket");
+        seed_bucket(&counting, &name).await;
+        counting
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc("old".into())),
+            })
+            .await
+            .expect("set config");
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        assert_eq!(
+            cache
+                .get_bucket_config(&name, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("old".into()))
+        );
+        let owned_before = counting.submit_owned.load(Ordering::Relaxed);
+        let shared_before = counting.submit_shared.load(Ordering::Relaxed);
+        cache
+            .submit_shared(Arc::new(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc("new".into())),
+            }))
+            .await
+            .expect("shared update config");
+        assert_eq!(
+            counting.submit_shared.load(Ordering::Relaxed),
+            shared_before + 1
+        );
+        assert_eq!(
+            counting.submit_owned.load(Ordering::Relaxed),
+            owned_before,
+            "cached submit_shared must not fall back to the inner owned submit"
+        );
+        assert_eq!(
+            cache
+                .get_bucket_config(&name, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("new".into())),
+            "shared submission must invalidate cached reads exactly like submit"
         );
     }
 

@@ -50,7 +50,9 @@ struct FoldItem {
     bucket: BucketName,
     key: ObjectKey,
     row_id: String,
-    mutation: Mutation,
+    /// Shared so a fold attempt (and its retry) clones only the `Arc` (PERF-16); the benchmarked
+    /// publication mutation is never deep-cloned on the acknowledgement/fold path.
+    mutation: Arc<Mutation>,
     /// When the write was acknowledged, so the fold histogram measures acknowledgement-to-index.
     enqueued_at: Instant,
 }
@@ -316,7 +318,7 @@ impl Overlay {
             bucket: bucket.name.clone(),
             key: key.clone(),
             row_id: row.id.clone(),
-            mutation,
+            mutation: Arc::new(mutation),
             enqueued_at: Instant::now(),
         }));
         reservation.0.send(item);
@@ -601,8 +603,8 @@ type Fold = std::pin::Pin<
 
 fn submit(meta: &Arc<dyn MetadataStore>, item: FoldItem, attempts: u32) -> Fold {
     let meta = Arc::clone(meta);
-    let mutation = item.mutation.clone();
-    Box::pin(async move { (item, attempts, meta.submit(mutation).await) })
+    let mutation = Arc::clone(&item.mutation);
+    Box::pin(async move { (item, attempts, meta.submit_shared(mutation).await) })
 }
 
 /// Apply one fold outcome: forget the overlay row on success, or requeue a bounded retry. A key
@@ -624,7 +626,7 @@ async fn settle(
             // inside the same incarnation is retried instead.
             match meta.get_bucket(&item.bucket).await {
                 Ok(None) => true,
-                Ok(Some(current)) => match &item.mutation {
+                Ok(Some(current)) => match item.mutation.as_ref() {
                     Mutation::PublishObjectWrite { plan, .. } => plan
                         .bucket_incarnation_matches(
                             &current.incarnation_id,
@@ -1080,12 +1082,12 @@ mod tests {
             bucket: bucket.name.clone(),
             key: key.clone(),
             row_id: row.id.clone(),
-            mutation: Mutation::PutObjectVersion {
+            mutation: Arc::new(Mutation::PutObjectVersion {
                 row: Box::new((*row).clone()),
                 precondition: cairn_types::Precondition::default(),
                 initial_state: cairn_types::InitialObjectState::default(),
                 replication: Vec::new(),
-            },
+            }),
             enqueued_at: Instant::now(),
         };
         overlay.insert_latest(&bucket, &key, row);
@@ -1106,5 +1108,72 @@ mod tests {
         );
         // Shutdown is idempotent.
         overlay.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn fold_success_uses_shared_submission_not_owned_fallback() {
+        let bucket = bucket();
+        let key = ObjectKey::parse("shared-success").unwrap();
+        let (meta, generation) = journaled_store(&bucket).await;
+        let owned_before = meta.owned_submit_calls();
+        let shared_before = meta.shared_submit_calls();
+        let overlay = Overlay::start(meta.clone(), 8);
+        let (mutation, row) = publication(&bucket, &key, row(&bucket, &key), &generation);
+        overlay
+            .acknowledge(&bucket, &key, row, mutation, Vec::new())
+            .await
+            .unwrap();
+        overlay.drain().await.unwrap();
+        assert_eq!(
+            meta.owned_submit_calls(),
+            owned_before,
+            "the overlay fold success path must not fall back to owned submit"
+        );
+        assert_eq!(meta.shared_submit_calls(), shared_before + 1);
+        assert!(
+            meta.current_version(&bucket.name, &key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn fold_retries_reuse_the_same_shared_mutation_without_owned_fallback() {
+        let bucket = bucket();
+        let key = ObjectKey::parse("shared-retry").unwrap();
+        let (meta, generation) = journaled_store(&bucket).await;
+        meta.fail_publish_object_writes_for_key(key.as_str(), 2);
+        let owned_before = meta.owned_submit_calls();
+        let shared_before = meta.shared_submit_calls();
+        let overlay = Overlay::start(meta.clone(), 8);
+        let (mutation, row) = publication(&bucket, &key, row(&bucket, &key), &generation);
+        overlay
+            .acknowledge(&bucket, &key, row, mutation, Vec::new())
+            .await
+            .unwrap();
+        overlay.drain().await.unwrap();
+        assert_eq!(
+            meta.owned_submit_calls(),
+            owned_before,
+            "fold retries must not fall back to owned submit"
+        );
+        let ptrs = meta.shared_submit_ptrs();
+        let attempt_ptrs = &ptrs[shared_before as usize..];
+        assert_eq!(
+            attempt_ptrs.len(),
+            3,
+            "two failed attempts plus the successful retry"
+        );
+        assert!(
+            attempt_ptrs.iter().all(|ptr| *ptr == attempt_ptrs[0]),
+            "every retry must submit a clone of the same Arc<Mutation>, not rebuild it"
+        );
+        assert_eq!(meta.shared_submit_calls(), shared_before + 3);
+        assert!(
+            meta.current_version(&bucket.name, &key)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }
