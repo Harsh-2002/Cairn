@@ -139,7 +139,7 @@ jobs:
         env:
           CAIRN_RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
           TARGET: ${{ matrix.target }}
-        run: cargo zigbuild --release --bin cairn --target "$TARGET"
+        run: cargo zigbuild --locked --release --bin cairn --target "$TARGET"
       - name: Stage and bind the binary to this run
         env:
           ARCH: ${{ matrix.arch }}

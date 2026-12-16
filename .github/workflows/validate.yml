@@ -139,7 +139,7 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - run: cargo build --bin cairn
+    - run: cargo build --locked --bin cairn
     - run: strip target/debug/cairn
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
@@ -189,8 +189,8 @@ jobs:
         components: rustfmt, clippy
         web-artifact: web-dist
     - run: cargo fmt --all --check
-    - run: cargo clippy --workspace --all-targets -- -D warnings
-    - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+    - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+    - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     if: ${{ inputs.profile == 'full' }}
     needs:
     - web-bundle
@@ -249,7 +249,7 @@ jobs:
         tool: cargo-nextest@0.9.140
         checksum: true
         fallback: none
-    - run: cargo nextest run --workspace --all-features
+    - run: cargo nextest run --locked --workspace --all-features
     if: ${{ inputs.profile == 'full' }}
     needs:
     - web-bundle
@@ -746,7 +746,7 @@ jobs:
         cache: pip
         cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
-    - run: cargo build --bin cairn --features fast-io
+    - run: cargo build --locked --bin cairn --features fast-io
     - name: Full boto3 lifecycle through the sendfile fast path
       run: CAIRN_FASTIO_MIN_BYTES=0 BIN=target/debug/cairn PY=python3 bash conformance/run.sh
     - name: Download filename overrides through sendfile and streamed fallback
@@ -1128,7 +1128,7 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - run: cargo bench --workspace --no-run
+    - run: cargo bench --locked --workspace --no-run
     if: ${{ inputs.profile == 'full' }}
     needs:
     - web-bundle
@@ -1155,7 +1155,7 @@ jobs:
         tool: cargo-llvm-cov@0.8.7
         checksum: true
         fallback: none
-    - run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+    - run: cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: coverage
@@ -1245,7 +1245,7 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - run: cargo build --release --bin cairn
+    - run: cargo build --locked --release --bin cairn
     - name: Real encrypted >2 GiB and >5 GiB replication to Cairn and MinIO
       env:
         GH_TOKEN: ${{ github.token }}
