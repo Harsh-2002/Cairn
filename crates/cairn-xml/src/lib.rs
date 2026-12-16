@@ -31,7 +31,9 @@ pub use parse::{
     parse_cors_configuration, parse_delete, parse_server_side_encryption_configuration,
 };
 pub use parse::{
-    MAX_TAGS_BUCKET, MAX_TAGS_OBJECT, parse_tagging, parse_versioning_configuration, validate_tags,
+    MAX_TAGS_BUCKET, MAX_TAGS_OBJECT, parse_ownership_controls,
+    parse_public_access_block_configuration, parse_tagging, parse_versioning_configuration,
+    validate_tags,
 };
 pub use parse::{
     parse_legal_hold, parse_lock_mode, parse_object_lock_configuration, parse_retention,
@@ -1012,6 +1014,90 @@ pub fn versioning_configuration(state: VersioningState) -> String {
             }
             Ok(())
         })
+        .expect("infallible");
+    finish(w)
+}
+
+/// Serialize an `AccessControlPolicy` response for `GetBucketAcl` / `GetObjectAcl`.
+///
+/// Every owner/grantee identifier is escaped through the XML writer (PR-06), so an
+/// entity-decoded `<ID>` containing `<`, `&`, or quotes can never inject markup into the response.
+#[must_use]
+pub fn access_control_policy(acl: &cairn_types::Acl) -> String {
+    use cairn_types::{Grantee, Permission};
+    let mut w = new_doc();
+    w.create_element("AccessControlPolicy")
+        .with_attribute(("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/"))
+        .write_inner_content(|w| {
+            w.create_element("Owner").write_inner_content(|w| {
+                leaf(w, "ID", &acl.owner.0);
+                Ok(())
+            })?;
+            w.create_element("AccessControlList")
+                .write_inner_content(|w| {
+                    for grant in &acl.grants {
+                        let permission = match grant.permission {
+                            Permission::FullControl => "FULL_CONTROL",
+                            Permission::Read => "READ",
+                            Permission::Write => "WRITE",
+                            Permission::ReadAcp => "READ_ACP",
+                            Permission::WriteAcp => "WRITE_ACP",
+                        };
+                        w.create_element("Grant").write_inner_content(|w| {
+                            let gtype = match &grant.grantee {
+                                Grantee::User(_) => "CanonicalUser",
+                                Grantee::AllUsers
+                                | Grantee::AuthenticatedUsers
+                                | Grantee::LogDelivery => "Group",
+                            };
+                            w.create_element("Grantee")
+                                .with_attributes([
+                                    (
+                                        "xmlns:xsi",
+                                        "http://www.w3.org/2001/XMLSchema-instance",
+                                    ),
+                                    ("xsi:type", gtype),
+                                ])
+                                .write_inner_content(|w| {
+                                    match &grant.grantee {
+                                        Grantee::User(user) => leaf(w, "ID", &user.0),
+                                        Grantee::AllUsers => leaf(
+                                            w,
+                                            "URI",
+                                            "http://acs.amazonaws.com/groups/global/AllUsers",
+                                        ),
+                                        Grantee::AuthenticatedUsers => leaf(
+                                            w,
+                                            "URI",
+                                            "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+                                        ),
+                                        Grantee::LogDelivery => leaf(
+                                            w,
+                                            "URI",
+                                            "http://acs.amazonaws.com/groups/s3/LogDelivery",
+                                        ),
+                                    }
+                                    Ok(())
+                                })?;
+                            leaf(w, "Permission", permission);
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            Ok(())
+        })
+        .expect("infallible");
+    finish(w)
+}
+
+/// Serialize a `LocationConstraint` (GetBucketLocation) with escaped region text.
+#[must_use]
+pub fn bucket_location(region: &str) -> String {
+    let mut w = new_doc();
+    w.create_element("LocationConstraint")
+        .with_attribute(("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/"))
+        .write_text_content(BytesText::new(&xml_safe(region)))
         .expect("infallible");
     finish(w)
 }
