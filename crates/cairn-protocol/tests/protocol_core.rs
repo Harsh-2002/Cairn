@@ -1735,7 +1735,7 @@ fn signed_streaming(
         body.extend_from_slice(b"\r\n");
         prev = sig;
     }
-    body.extend_from_slice(b"\r\n"); // trailer terminator
+    // The empty final chunk already emitted the blank trailer terminator.
 
     if tamper {
         // Corrupt the first payload byte: signed, but the chunk hash no longer matches.
@@ -20181,4 +20181,984 @@ async fn put_writes_a_sidecar_that_matches_the_published_row() {
     if record.storage_path == data && data_bytes.len() == row.size_physical as usize {
         assert_eq!(data_bytes, b"sidecar identity");
     }
+}
+
+// --- audit remediation regression tests (low lane) -------------------------------------------
+
+async fn harness_with_max_object_size(max: u64) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+    let blob: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let clock = Arc::new(cairn_types::testing::TestClock::default());
+    let crypto: Arc<dyn cairn_types::traits::Crypto> =
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into()));
+    let (runtime, recovery_slots) = storage_runtime_with_slots(meta.clone(), blob.clone()).await;
+    let svc = S3Service::new(
+        meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        clock,
+        crypto,
+        "us-east-1".to_owned(),
+        max,
+    )
+    .with_storage_runtime(runtime.clone());
+    Harness {
+        svc,
+        runtime,
+        recovery_slots,
+        meta,
+        blob,
+        _dir: dir,
+    }
+}
+
+async fn harness_with_clock_and_after_assemble_gate() -> (
+    Harness,
+    Arc<AssembleGateBlob>,
+    Arc<cairn_types::testing::TestClock>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+    let inner: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let gate = Arc::new(AssembleGateBlob::new_after_assemble(inner));
+    let blob: Arc<dyn BlobStore> = gate.clone();
+    let clock = Arc::new(cairn_types::testing::TestClock::default());
+    let (runtime, recovery_slots) = storage_runtime_with_slots(meta.clone(), blob.clone()).await;
+    let svc = S3Service::new(
+        meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        clock.clone(),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    (
+        Harness {
+            svc,
+            runtime,
+            recovery_slots,
+            meta,
+            blob,
+            _dir: dir,
+        },
+        gate,
+        clock,
+    )
+}
+
+#[tokio::test]
+async fn corrupt_bucket_encryption_config_fails_closed() {
+    let h = harness().await;
+    let bucket = BucketName::parse("badenccfg").unwrap();
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("badenccfg"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for corrupt in [
+        "{not json",
+        r#"{"required":"yes"}"#,
+        r#"{"algorithm":"rot13"}"#,
+    ] {
+        h.meta
+            .submit(cairn_types::Mutation::SetBucketConfig {
+                bucket: bucket.clone(),
+                aspect: cairn_types::ConfigAspect::Encryption,
+                doc: Some(cairn_types::ConfigDoc(corrupt.to_owned())),
+            })
+            .await
+            .unwrap();
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::GET,
+                    Some("badenccfg"),
+                    None,
+                    &[("encryption", "")],
+                    &[],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "GET {corrupt}");
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("badenccfg"),
+                    Some("k"),
+                    &[],
+                    &[],
+                    b"plaintext".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "PUT {corrupt}");
+        assert!(
+            h.meta
+                .current_version(&bucket, &ObjectKey::parse("k").unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "corrupt encryption config must not accept a write"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_commit_time_and_ttl_start_after_assembly() {
+    let (h, gate, clock) = harness_with_clock_and_after_assemble_gate().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("mpttl"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    h.meta
+        .submit(cairn_types::Mutation::SetBucketConfig {
+            bucket: BucketName::parse("mpttl").unwrap(),
+            aspect: cairn_types::ConfigAspect::ObjectTtl,
+            doc: Some(cairn_types::ConfigDoc(
+                r#"{"enabled":true,"max_ttl_secs":7200}"#.to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    let upload = initiate(
+        &h.svc,
+        "mpttl",
+        "obj",
+        &[("x-amz-meta-object-expires", "+1h")],
+    )
+    .await;
+    let etag = upload_part(&h.svc, "mpttl", "obj", &upload, 1, b"body".to_vec()).await;
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let svc = h.svc.clone();
+    let upload_clone = upload.clone();
+    let task = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::POST,
+                    Some("mpttl"),
+                    Some("obj"),
+                    &[("uploadId", upload_clone.as_str())],
+                    &[],
+                    xml.into_bytes(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    gate.wait_until_entered().await;
+    let before = clock.now();
+    clock.advance_secs(600);
+    gate.release();
+    let (st, _, _) = task.await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let row = h
+        .meta
+        .current_version(
+            &BucketName::parse("mpttl").unwrap(),
+            &ObjectKey::parse("obj").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.created_at, clock.now());
+    assert!(row.created_at > before);
+    assert_eq!(row.expire_at, Some(clock.now().plus_secs(3_600)));
+}
+
+#[tokio::test]
+async fn multipart_default_object_lock_starts_after_assembly() {
+    let (h, gate, clock) = harness_with_clock_and_after_assemble_gate().await;
+    create_lock_bucket(&h, "mplock").await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("mplock"),
+                None,
+                &[("object-lock", "")],
+                &[],
+                default_retention_body("GOVERNANCE", "Days", 1),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upload = initiate(&h.svc, "mplock", "obj", &[]).await;
+    let etag = upload_part(&h.svc, "mplock", "obj", &upload, 1, b"body".to_vec()).await;
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let svc = h.svc.clone();
+    let upload_clone = upload.clone();
+    let task = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::POST,
+                    Some("mplock"),
+                    Some("obj"),
+                    &[("uploadId", upload_clone.as_str())],
+                    &[],
+                    xml.into_bytes(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    gate.wait_until_entered().await;
+    clock.advance_secs(600);
+    gate.release();
+    let (st, _, _) = task.await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let bucket = BucketName::parse("mplock").unwrap();
+    let key = ObjectKey::parse("obj").unwrap();
+    let row = h
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let lock = h
+        .meta
+        .get_object_lock(&bucket, &key, &row.version_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        lock.retention.unwrap().retain_until,
+        clock.now().plus_secs(86_400),
+        "assembly duration must not shorten bucket default retention"
+    );
+}
+
+#[tokio::test]
+async fn public_access_block_and_ownership_require_valid_xml() {
+    let h = harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("xmlcfg"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for bad in [
+        &b""[..],
+        b"not xml",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>yes</BlockPublicAcls></PublicAccessBlockConfiguration>",
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("xmlcfg"),
+                    None,
+                    &[("publicAccessBlock", "")],
+                    &[],
+                    bad.to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    // Malformed PAB documents must not have stored an all-false configuration.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("xmlcfg"),
+                None,
+                &[("publicAccessBlock", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "no partial PAB config stored");
+    // A namespace-prefixed valid document parses.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("xmlcfg"),
+                None,
+                &[("publicAccessBlock", "")],
+                &[],
+                b"<s3:PublicAccessBlockConfiguration xmlns:s3=\"x\"><s3:BlockPublicAcls>true</s3:BlockPublicAcls></s3:PublicAccessBlockConfiguration>".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for bad in [
+        &b"<OwnershipControls><Rule>"[..],
+        b"<OwnershipControls><!-- ObjectWriter --></OwnershipControls>",
+        b"<OwnershipControls><Rule><ObjectOwnership>Bogus</ObjectOwnership></Rule></OwnershipControls>",
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("xmlcfg"),
+                    None,
+                    &[("ownershipControls", "")],
+                    &[],
+                    bad.to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (_, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("xmlcfg"),
+                None,
+                &[("ownershipControls", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("BucketOwnerEnforced"),
+        "malformed ownership bodies must not change the mode"
+    );
+}
+
+#[tokio::test]
+async fn acl_ids_are_xml_escaped_on_read() {
+    let h = harness().await;
+    acl_enabled_bucket(&h, "aclx").await;
+    let body = b"<AccessControlPolicy>\
+        <Owner><ID>o&lt;&amp;</ID></Owner>\
+        <AccessControlList>\
+            <Grant><Grantee xsi:type=\"CanonicalUser\"><ID>u&lt;&amp;</ID></Grantee><Permission>READ</Permission></Grant>\
+        </AccessControlList>\
+        </AccessControlPolicy>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("aclx"), None, &[("acl", "")], &[], body),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("aclx"), None, &[("acl", "")], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let xml = String::from_utf8(body).unwrap();
+    assert!(xml.contains("o&lt;&amp;"), "escaped owner id: {xml}");
+    assert!(!xml.contains("<ID>o<&"), "raw owner id injected: {xml}");
+    let parsed = cairn_xml::parse_access_control_policy(xml.as_bytes()).unwrap();
+    assert_eq!(parsed.owner, UserId("o<&".to_owned()));
+}
+
+#[tokio::test]
+async fn put_bucket_versioning_rejects_missing_or_unversioned_status() {
+    let h = harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("verbad"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for bad in [
+        &b""[..],
+        b"not xml",
+        b"<VersioningConfiguration/>",
+        b"<VersioningConfiguration><Status></Status></VersioningConfiguration>",
+        b"<VersioningConfiguration><Status>Unversioned</Status></VersioningConfiguration>",
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("verbad"),
+                    None,
+                    &[("versioning", "")],
+                    &[],
+                    bad.to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let enabled =
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("verbad"),
+                None,
+                &[("versioning", "")],
+                &[],
+                enabled.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Enabled -> Unversioned is rejected and state stays Enabled.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("verbad"),
+                None,
+                &[("versioning", "")],
+                &[],
+                b"<VersioningConfiguration><Status>Unversioned</Status></VersioningConfiguration>"
+                    .to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("verbad"),
+                None,
+                &[("versioning", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("<Status>Enabled</Status>")
+    );
+}
+
+#[tokio::test]
+async fn streaming_put_at_ceiling_is_not_rejected_by_framed_content_length() {
+    let h = harness_with_max_object_size(64).await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("streambig"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let payload = vec![b'x'; 64];
+    let mut framed = Vec::new();
+    framed.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+    framed.extend_from_slice(&payload);
+    framed.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert!(framed.len() > 64);
+    let content_length = framed.len().to_string();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("streambig"),
+                Some("obj"),
+                &[],
+                &[
+                    ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD"),
+                    ("content-length", content_length.as_str()),
+                    ("x-amz-decoded-content-length", "64"),
+                ],
+                framed,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("streambig"),
+                Some("obj"),
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, payload);
+    // Declared decoded length above the ceiling is rejected before staging.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("streambig"),
+                Some("too-big"),
+                &[],
+                &[
+                    ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD"),
+                    ("x-amz-decoded-content-length", "65"),
+                ],
+                b"1\r\nx\r\n0\r\n\r\n".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Plain oversize declared length stays rejected.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("streambig"),
+                Some("plain-big"),
+                &[],
+                &[("content-length", "65")],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn bucket_existence_oracles_return_uniform_access_denied() {
+    let h = harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("oracleb"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for bucket in ["oracleb", "no-such-oracle-bucket"] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::OPTIONS,
+                    Some(bucket),
+                    None,
+                    &[],
+                    &[
+                        ("origin", "https://app.example"),
+                        ("access-control-request-method", "GET"),
+                    ],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "preflight {bucket}");
+    }
+    // Copy from a non-existent bucket returns the same AccessDenied as an unauthorized existing one.
+    let h = harness_with_authz(Arc::new(DenyGetObjectOn("srcb"))).await;
+    for b in ["destb"] {
+        drain(send(&h.svc, req(Method::PUT, Some(b), None, &[], &[], vec![])).await).await;
+    }
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("destb"),
+                Some("dst"),
+                &[],
+                &[("x-amz-copy-source", "/missing-src-bucket/key")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        !String::from_utf8(body).unwrap().contains("NoSuchBucket"),
+        "missing source bucket must not be distinguishable"
+    );
+}
+
+#[tokio::test]
+async fn minor_protocol_validation_hardening() {
+    let h = harness().await;
+    acl_enabled_bucket(&h, "hardening").await;
+    // Invalid canned ACL is rejected instead of being silently ignored.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("k"),
+                &[],
+                &[("x-amz-acl", "not-a-canned-acl")],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        h.meta
+            .current_version(
+                &BucketName::parse("hardening").unwrap(),
+                &ObjectKey::parse("k").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Invalid bucket-key-enabled boolean is rejected.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("k"),
+                &[],
+                &[
+                    ("x-amz-server-side-encryption", "aws:kms"),
+                    ("x-amz-server-side-encryption-aws-kms-key-id", "alias/app"),
+                    ("x-amz-server-side-encryption-bucket-key-enabled", "maybe"),
+                ],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Invalid UTF-8 policy is rejected, not lossily stored.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                None,
+                &[("policy", "")],
+                &[],
+                vec![0xff, 0xfe, 0x00],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // list_parts rejects a malformed marker and accepts an empty marker.
+    let upload = initiate(&h.svc, "hardening", "obj", &[]).await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("hardening"),
+                Some("obj"),
+                &[("uploadId", upload.as_str()), ("part-number-marker", "abc")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("hardening"),
+                Some("obj"),
+                &[("uploadId", upload.as_str()), ("part-number-marker", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Upload listing rejects an unimplemented delimiter instead of ignoring it.
+    for (delimiter, expected) in [("", StatusCode::OK), ("/", StatusCode::NOT_IMPLEMENTED)] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::GET,
+                    Some("hardening"),
+                    None,
+                    &[("uploads", ""), ("delimiter", delimiter)],
+                    &[],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, expected, "delimiter {delimiter:?}");
+    }
+    // Copy source range past the object end is rejected (no silent clamp).
+    drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("src"),
+                &[],
+                &[],
+                b"abc".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    let upload2 = initiate(&h.svc, "hardening", "dst", &[]).await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("dst"),
+                &[("uploadId", upload2.as_str()), ("partNumber", "1")],
+                &[
+                    ("x-amz-copy-source", "/hardening/src"),
+                    ("x-amz-copy-source-range", "bytes=0-10"),
+                ],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+    // Malformed copy-source percent escapes are rejected.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("badcopy"),
+                &[],
+                &[("x-amz-copy-source", "/hardening/%ZZ")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn malformed_stored_sse_descriptor_fails_head_closed() {
+    use cairn_types::meta::{InitialObjectState, Precondition};
+    let (h, meta) = in_memory_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("badsse"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("badsse"),
+                Some("k"),
+                &[],
+                &[],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bucket = BucketName::parse("badsse").unwrap();
+    let key = ObjectKey::parse("k").unwrap();
+    let mut corrupt = meta.current_version(&bucket, &key).await.unwrap().unwrap();
+    corrupt.sse_descriptor = Some("{bad".to_owned());
+    let generation = StorageToken::generate();
+    meta.submit(cairn_types::Mutation::BeginStorageGeneration {
+        generation: generation.clone(),
+    })
+    .await
+    .unwrap();
+    corrupt.id = StorageToken::generate().as_str().to_owned();
+    let planned = h
+        .blob
+        .plan_write(
+            bucket.clone(),
+            generation,
+            StorageWriteTarget::Object {
+                key: key.clone(),
+                version_id: corrupt.version_id.clone(),
+                row_id: corrupt.id.clone(),
+            },
+        )
+        .unwrap();
+    let plan = planned.plan().clone();
+    let cairn_types::MutationOutcome::StorageAdmission(receipt) = h
+        .meta
+        .submit(cairn_types::Mutation::Storage {
+            bucket: bucket.clone(),
+            operation: StorageMutation::Reserve {
+                plan: Box::new(plan.clone()),
+                now: cairn_types::Timestamp(1),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("object admission expected")
+    };
+    let (_, lease) =
+        StorageIoWatch::new(plan.attempt.clone(), plan.generation.clone(), Arc::new(()));
+    let permit = planned.admit(receipt, lease).unwrap();
+    let path = plan.final_path().unwrap().clone();
+    let source = h
+        ._dir
+        .path()
+        .join(corrupt.storage_path.as_ref().unwrap().as_str());
+    let destination = h._dir.path().join(path.as_str());
+    let temporary = h._dir.path().join(
+        plan.paths
+            .iter()
+            .find(|path| path.role == cairn_types::storage::StoragePathRole::Temporary)
+            .unwrap()
+            .path
+            .as_str(),
+    );
+    std::fs::copy(&source, &temporary).unwrap();
+    std::fs::File::open(&temporary).unwrap().sync_all().unwrap();
+    std::fs::rename(temporary, &destination).unwrap();
+    std::fs::File::open(destination.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    corrupt.storage_path = Some(path);
+    h.meta
+        .submit(cairn_types::Mutation::PublishStorageWrite {
+            plan: Box::new(plan),
+            operation: Box::new(cairn_types::Mutation::PutObjectVersion {
+                row: Box::new(corrupt),
+                precondition: Precondition::default(),
+                initial_state: InitialObjectState::default(),
+                replication: Vec::new(),
+            }),
+            index_spool: cairn_types::blob::IndexSpoolState::Materialized,
+            activity: None,
+        })
+        .await
+        .unwrap();
+    drop(permit);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::HEAD, Some("badsse"), Some("k"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("badsse"), Some("k"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
 }

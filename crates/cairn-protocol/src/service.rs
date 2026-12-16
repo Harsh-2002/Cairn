@@ -369,7 +369,13 @@ impl S3Service {
             })
             .unwrap_or_default();
 
-        let bucket = self.fetch_bucket(req).await?;
+        // PR-11: hide bucket-name existence from unauthenticated preflights — a missing bucket and
+        // an existing bucket without a matching CORS rule both answer the same AccessDenied.
+        let bucket = match self.fetch_bucket(req).await {
+            Ok(bucket) => bucket,
+            Err(Error::NoSuchBucket) => return Err(Error::AccessDenied),
+            Err(error) => return Err(error),
+        };
         let rules = match self
             .meta
             .get_bucket_config(&bucket.name, ConfigAspect::Cors)
@@ -729,10 +735,7 @@ impl S3Service {
 
     async fn get_bucket_location(&self, req: &S3Request) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}</LocationConstraint>",
-            bucket.region
-        );
+        let body = cairn_xml::bucket_location(&bucket.region);
         Ok(S3Response::xml(StatusCode::OK, body))
     }
 
@@ -858,13 +861,7 @@ impl S3Service {
             .explicit_object_lock_intent(&req, &bucket.name, intent_validation_now)
             .await?;
 
-        if let Some(cl) = req
-            .header("content-length")
-            .and_then(|s| s.parse::<u64>().ok())
-            && cl > self.max_object_size
-        {
-            return Err(Error::EntityTooLarge);
-        }
+        validate_declared_object_size(&req, self.max_object_size)?;
         let content_type = req
             .header("content-type")
             .unwrap_or("application/octet-stream")
@@ -914,7 +911,11 @@ impl S3Service {
         // De-frame SigV4 streaming bodies (the F-5 fix); plain bodies pass through. A signed
         // sentinel selects the signature-verifying decoder seeded from the principal's context.
         let request_id = req.request_id.clone();
-        let body = streaming_body(&req, raw_body, self.max_object_size)?;
+        let body = streaming_body(
+            &req,
+            raw_body,
+            streaming_payload_ceiling(&req, self.max_object_size),
+        )?;
 
         // An inbound replica is a PUT carrying `x-amz-meta-cairn-replica: true` (ARCH 20.4): mark
         // the version a `Replica` so it is never re-replicated, and skip the outbox entirely (loop
@@ -984,13 +985,20 @@ impl S3Service {
         // dropped under it. Block-Public-Access is enforced at read time uniformly (cairn-authz), so a
         // replicated public-read ACL is subject to the destination's BPA exactly like a client one;
         // nothing extra is needed here.
+        // PR-12: an invalid canned ACL is rejected (InvalidArgument), never silently dropped.
+        let canned_acl = match req.header("x-amz-acl") {
+            Some(canned) => Some(
+                cairn_authz::expand_canned_acl(canned, &bucket.owner_id)
+                    .ok_or_else(|| Error::InvalidArgument("invalid canned ACL".to_owned()))?,
+            ),
+            None => None,
+        };
         let acl = if bucket.ownership_mode == OwnershipMode::BucketOwnerEnforced {
             None
         } else if is_replica {
             replica_acl(&req)
         } else {
-            req.header("x-amz-acl")
-                .and_then(|canned| cairn_authz::expand_canned_acl(canned, &bucket.owner_id))
+            canned_acl
         };
         // The system response headers (ARCH 13.4) are stored verbatim from the request — except
         // `content-encoding`, which is normalized to strip the `aws-chunked` transfer coding.
@@ -1490,6 +1498,12 @@ impl S3Service {
             } else {
                 Error::NoSuchKey
             });
+        }
+        // A malformed stored SSE descriptor must fail closed on HEAD too, not read as "no SSE"
+        // (PR-12); GET/Copy already fail closed when opening the stored cipher.
+        if let Some(descriptor) = row.sse_descriptor.as_deref() {
+            cairn_types::sse::parse_descriptor(descriptor)
+                .map_err(|_| Error::Internal("invalid stored object SSE descriptor".to_owned()))?;
         }
         if let Some(resp) = conditional_short_circuit(req, &row) {
             // Conditional HEAD returns the bare 304/412 status (no body, per S3).
@@ -2121,7 +2135,7 @@ impl S3Service {
             } else {
                 (None, None)
             };
-        let body = streaming_body(&req, raw_body, self.max_object_size)?;
+        let body = streaming_body(&req, raw_body, declared_size)?;
         let attempt_id = uuid::Uuid::new_v4().simple().to_string();
         let admission_timer = sampled.then(|| self.put_timings.start(PutStage::StorageAdmission));
         let (creation, mut part_guard) = self
@@ -2295,11 +2309,13 @@ impl S3Service {
         // (see copy_object): ordering the authorize first denies an unauthorized requester with a
         // uniform AccessDenied and no existence / ETag / mtime leak — the copy oracle closed in the
         // Phase-4 audit. Version-scoped conditions use the REQUEST's versionId.
+        // PR-11: a missing source bucket returns the same AccessDenied as an existing bucket the
+        // requester lacks GetObject on, so copy cannot serve as a bucket-name existence oracle.
         let src_bucket_obj = self
             .meta
             .get_bucket(&src_bucket)
             .await?
-            .ok_or(Error::NoSuchBucket)?;
+            .ok_or(Error::AccessDenied)?;
         let src_action = if src_versioned {
             Action::GetObjectVersion
         } else {
@@ -2726,8 +2742,9 @@ impl S3Service {
                 }
             }
         }
-        // Completion identity and TTL are captured before assembly so the per-object metadata
-        // sidecar is written from the same durable plan as the assembled data file.
+        // Completion identity is captured before assembly so the per-object metadata sidecar is
+        // written from the same durable plan as the assembled data file; TTL intent is parsed now
+        // but relative deadlines are anchored after assembly/validation (STO-09).
         let etag = multipart_etag(&part_md5s);
         let stored_checksums = assemble_checksums.clone();
         // A COMPOSITE value is already known; a FULL_OBJECT value is only known after assembly and
@@ -2741,9 +2758,9 @@ impl S3Service {
                 _ => None,
             }
         };
-        let now = self.clock.now();
-        // Resolve the opt-in TTL pinned in the session's user metadata (or the replica intent).
-        // A client-supplied TTL is anchored at completion; a replica carries an absolute deadline.
+        // Parse the opt-in TTL pinned in the session's user metadata (or the replica intent) before
+        // assembly, but anchor relative deadlines to the commit timestamp captured AFTER assembly
+        // (STO-09). The durable sidecar seed carries only an absolute deadline, mirroring PUT.
         let mut assembled_user_metadata = session.user_metadata.clone();
         let replica_expiry = session
             .replica_intent
@@ -2753,27 +2770,23 @@ impl S3Service {
             .iter()
             .find(|(name, _)| name == "object-expires")
             .map(|(_, value)| value.clone());
-        let expire_at = if let Some(expires) = replica_expiry {
-            Some(expires)
+        let ttl_request = if replica_expiry.is_some() {
+            None
         } else if let Some(value) = ttl_value.as_deref() {
             match self.object_ttl_config(&bucket.name).await {
-                Ok(Some(config)) => {
-                    let resolved = object_ttl::parse(value)
-                        .and_then(|spec| spec.resolve(now, config.max_ttl_secs));
-                    match resolved {
-                        Ok(expires) => Some(expires),
-                        Err(error) => {
-                            return Err(self
-                                .multipart_failure_after_claim(
-                                    &upload_id,
-                                    &claim_token,
-                                    error,
-                                    &mut claim_guard,
-                                )
-                                .await);
-                        }
+                Ok(Some(config)) => match object_ttl::parse(value) {
+                    Ok(spec) => Some((spec, config.max_ttl_secs)),
+                    Err(error) => {
+                        return Err(self
+                            .multipart_failure_after_claim(
+                                &upload_id,
+                                &claim_token,
+                                error,
+                                &mut claim_guard,
+                            )
+                            .await);
                     }
-                }
+                },
                 Ok(None) => None,
                 Err(error) => {
                     return Err(self
@@ -2789,9 +2802,14 @@ impl S3Service {
         } else {
             None
         };
-        if expire_at.is_some() {
+        if replica_expiry.is_some() || ttl_request.is_some() {
             assembled_user_metadata.retain(|(name, _)| name != "object-expires");
         }
+        let seed_now = self.clock.now();
+        let seed_expire_at = replica_expiry.or(match ttl_request {
+            Some((object_ttl::TtlSpec::Absolute { at }, _)) => Some(at),
+            _ => None,
+        });
         let metadata_seed = ObjectMetadataSeed {
             bucket: bucket.name.clone(),
             key: key.clone(),
@@ -2825,7 +2843,7 @@ impl S3Service {
                 .replica_intent
                 .as_ref()
                 .and_then(|intent| intent.expires.clone()),
-            expire_at,
+            expire_at: seed_expire_at,
             storage_class: StorageClass::Standard,
             owner_id: bucket.owner_id.clone(),
             user_metadata: assembled_user_metadata.clone(),
@@ -2835,8 +2853,8 @@ impl S3Service {
             stored_checksums,
             checksums: seed_checksums,
             sse_descriptor: sse_descriptor.clone(),
-            created_at: now,
-            updated_at: now,
+            created_at: seed_now,
+            updated_at: seed_now,
             tags: session.initial_tags.clone(),
             lock_intent: session.lock_intent,
         };
@@ -2912,6 +2930,26 @@ impl S3Service {
             }
             object_checksums.clone_from(&intent.checksums);
         }
+        // STO-09: retention and TTL start when the version is ready to commit, after assembly and
+        // validation — time spent assembling must not shorten a relative TTL or bucket default.
+        let now = self.clock.now();
+        let expire_at = match (replica_expiry, ttl_request) {
+            (Some(expires), _) => Some(expires),
+            (None, Some((spec, max_ttl_secs))) => match spec.resolve(now, max_ttl_secs) {
+                Ok(expires) => Some(expires),
+                Err(error) => {
+                    return Err(self
+                        .multipart_failure_after_claim(
+                            &upload_id,
+                            &claim_token,
+                            error,
+                            &mut claim_guard,
+                        )
+                        .await);
+                }
+            },
+            (None, None) => None,
+        };
         let row = ObjectVersionRow {
             id: row_id,
             bucket: bucket.name.clone(),
@@ -3166,10 +3204,14 @@ impl S3Service {
         // content MD5s) under the caller's own path.
         self.scoped_multipart(&upload_id, &bucket.name, &key)
             .await?;
-        let marker: u16 = req
-            .query("part-number-marker")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let marker: u16 = match req.query("part-number-marker") {
+            None | Some("") => 0,
+            Some(raw) => raw.parse::<u16>().map_err(|_| {
+                Error::InvalidArgument(
+                    "part-number-marker must be a non-negative integer".to_owned(),
+                )
+            })?,
+        };
         // `max-parts` is the same page-size parameter as `max-keys`/`max-uploads`, only spelled
         // differently, so it gets the same strict parse: a non-integer is a 400, not a silent
         // 1000-part page.
@@ -3196,6 +3238,11 @@ impl S3Service {
 
     async fn list_multipart_uploads(&self, req: &S3Request) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
+        // PR-12: a non-empty upload-listing delimiter is not implemented; reject it explicitly
+        // rather than silently ignoring the grouping request.
+        if req.query("delimiter").is_some_and(|d| !d.is_empty()) {
+            return Err(Error::NotImplemented);
+        }
         let prefix = req.query("prefix").map(str::to_owned);
         // We advertise NextKeyMarker/NextUploadIdMarker on a truncated page, so we MUST honour both
         // on the way back in — ignoring them re-serves page 1 and a paginating client (rclone's
@@ -3272,11 +3319,13 @@ impl S3Service {
         // over another tenant's keyspace (Phase-4 audit). Version-scoped conditions use the REQUEST's
         // versionId (exactly as `object_op` authorizes the destination), so no pre-authorization
         // metadata read is required.
+        // PR-11: a missing source bucket returns the same AccessDenied as an existing bucket the
+        // requester lacks GetObject on, so copy cannot serve as a bucket-name existence oracle.
         let src_bucket_obj = self
             .meta
             .get_bucket(&src_bucket)
             .await?
-            .ok_or(Error::NoSuchBucket)?;
+            .ok_or(Error::AccessDenied)?;
         let src_action = if src_versioned {
             Action::GetObjectVersion
         } else {
@@ -4262,7 +4311,15 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
         let doc = drain_body(body, 1024 * 1024).await?;
-        let text = String::from_utf8_lossy(&doc).into_owned();
+        // PR-12: a policy document is UTF-8 JSON; invalid UTF-8 must be rejected, not lossily
+        // rewritten into replacement characters and stored.
+        let text = if aspect == ConfigAspect::Policy {
+            std::str::from_utf8(&doc)
+                .map_err(|_| Error::MalformedPolicy)?
+                .to_owned()
+        } else {
+            String::from_utf8_lossy(&doc).into_owned()
+        };
         // Validate per aspect before storing.
         match aspect {
             ConfigAspect::Policy => {
@@ -4326,31 +4383,21 @@ impl S3Service {
     /// `ServerSideEncryptionConfigurationNotFoundError` (404), matching S3.
     async fn get_bucket_encryption(&self, req: &S3Request) -> Result<S3Response> {
         let bucket = self.fetch_bucket(req).await?;
-        let doc = self
-            .meta
-            .get_bucket_config(&bucket.name, ConfigAspect::Encryption)
-            .await?;
-        // Decode the canonical JSON into an advertised algorithm; a document that names no algorithm
-        // (e.g. `{"required":true}`) is not an encryption *configuration* to return here.
-        let advertised = doc.as_ref().and_then(|d| {
-            let v: serde_json::Value = serde_json::from_str(&d.0).ok()?;
-            let alg = v.get("algorithm").and_then(|a| a.as_str())?;
-            let alg = if alg.eq_ignore_ascii_case(SSE_AES256) {
-                SSE_AES256
-            } else if alg.eq_ignore_ascii_case(SSE_AWS_KMS) {
-                SSE_AWS_KMS
-            } else {
-                return None;
-            };
-            let key_id = v
-                .get("kms_key_id")
-                .and_then(|k| k.as_str())
-                .map(str::to_owned);
-            let bucket_key_enabled = v
-                .get("bucket_key_enabled")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            Some((alg, key_id, bucket_key_enabled))
+        // A corrupt stored document fails closed (500), never reads as "no configuration" (SEC-10).
+        let config = self.stored_bucket_encryption(&bucket.name).await?;
+        // A document that names no default algorithm (e.g. `{"required":true}`) is not an
+        // encryption *configuration* to return here.
+        let advertised = config.as_ref().and_then(|config| {
+            let alg = config.algorithm.as_deref()?;
+            Some((
+                if alg.eq_ignore_ascii_case(SSE_AES256) {
+                    SSE_AES256
+                } else {
+                    SSE_AWS_KMS
+                },
+                config.kms_key_id.clone(),
+                config.bucket_key_enabled,
+            ))
         });
         match advertised {
             Some((alg, key_id, bucket_key_enabled)) => {
@@ -4476,8 +4523,10 @@ impl S3Service {
                 .map_err(|_| Error::Internal("config (de)serialization failed".to_owned()))?,
             None => default_owner_acl(&bucket.owner_id),
         };
-        Ok(S3Response::xml(StatusCode::OK, acl_to_xml(&acl))
-            .with_header("x-amz-request-id", &req.request_id))
+        Ok(
+            S3Response::xml(StatusCode::OK, cairn_xml::access_control_policy(&acl))
+                .with_header("x-amz-request-id", &req.request_id),
+        )
     }
 
     /// `PutBucketAcl` (ARCH 13.2, 15.4): set the bucket ACL from either a canned `x-amz-acl`
@@ -4511,8 +4560,10 @@ impl S3Service {
         let acl = row
             .acl
             .unwrap_or_else(|| default_owner_acl(&bucket.owner_id));
-        Ok(S3Response::xml(StatusCode::OK, acl_to_xml(&acl))
-            .with_header("x-amz-request-id", &req.request_id))
+        Ok(
+            S3Response::xml(StatusCode::OK, cairn_xml::access_control_policy(&acl))
+                .with_header("x-amz-request-id", &req.request_id),
+        )
     }
 
     /// `GetObjectAttributes` (ARCH 21.3, 34.3): render the attributes the request selected in
@@ -4637,7 +4688,7 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
         let doc = drain_body(body, 64 * 1024).await?;
-        let bpa = parse_public_access_block(&doc);
+        let bpa = cairn_xml::parse_public_access_block_configuration(&doc)?;
         let json = serde_json::to_string(&bpa)
             .map_err(|_| Error::Internal("config (de)serialization failed".to_owned()))?;
         self.meta
@@ -4665,8 +4716,7 @@ impl S3Service {
     ) -> Result<S3Response> {
         let bucket = self.fetch_bucket(&req).await?;
         let doc = drain_body(body, 64 * 1024).await?;
-        let mode = parse_ownership(&doc)
-            .ok_or_else(|| Error::InvalidArgument("invalid request body".to_owned()))?;
+        let mode = cairn_xml::parse_ownership_controls(&doc)?;
         self.meta
             .submit(Mutation::SetOwnership {
                 bucket: bucket.name,
@@ -5962,62 +6012,6 @@ fn default_owner_acl(owner: &cairn_types::id::UserId) -> Acl {
     }
 }
 
-/// Serialize an ACL to an S3 `AccessControlPolicy` document.
-fn acl_to_xml(acl: &Acl) -> String {
-    let mut grants = String::new();
-    for g in &acl.grants {
-        let (gtype, ident) = match &g.grantee {
-            Grantee::User(u) => ("CanonicalUser", format!("<ID>{}</ID>", u.0)),
-            Grantee::AllUsers => (
-                "Group",
-                "<URI>http://acs.amazonaws.com/groups/global/AllUsers</URI>".to_owned(),
-            ),
-            Grantee::AuthenticatedUsers => (
-                "Group",
-                "<URI>http://acs.amazonaws.com/groups/global/AuthenticatedUsers</URI>".to_owned(),
-            ),
-            Grantee::LogDelivery => (
-                "Group",
-                "<URI>http://acs.amazonaws.com/groups/s3/LogDelivery</URI>".to_owned(),
-            ),
-        };
-        let perm = match g.permission {
-            Permission::FullControl => "FULL_CONTROL",
-            Permission::Read => "READ",
-            Permission::Write => "WRITE",
-            Permission::ReadAcp => "READ_ACP",
-            Permission::WriteAcp => "WRITE_ACP",
-        };
-        grants.push_str(&format!(
-            "<Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"{gtype}\">{ident}</Grantee><Permission>{perm}</Permission></Grant>"
-        ));
-    }
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><AccessControlPolicy xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Owner><ID>{}</ID></Owner><AccessControlList>{grants}</AccessControlList></AccessControlPolicy>",
-        acl.owner.0
-    )
-}
-
-/// Parse the four toggles of a `PublicAccessBlockConfiguration` document (tolerant scan).
-fn parse_public_access_block(doc: &[u8]) -> PublicAccessBlock {
-    let s = String::from_utf8_lossy(doc);
-    let flag = |tag: &str| -> bool {
-        match s.find(&format!("<{tag}>")) {
-            Some(i) => s[i + tag.len() + 2..]
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("true"),
-            None => false,
-        }
-    };
-    PublicAccessBlock {
-        block_public_acls: flag("BlockPublicAcls"),
-        ignore_public_acls: flag("IgnorePublicAcls"),
-        block_public_policy: flag("BlockPublicPolicy"),
-        restrict_public_buckets: flag("RestrictPublicBuckets"),
-    }
-}
-
 fn public_access_block_to_xml(b: &PublicAccessBlock) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PublicAccessBlockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><BlockPublicAcls>{}</BlockPublicAcls><IgnorePublicAcls>{}</IgnorePublicAcls><BlockPublicPolicy>{}</BlockPublicPolicy><RestrictPublicBuckets>{}</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
@@ -6034,19 +6028,6 @@ fn ownership_to_xml(mode: OwnershipMode) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><OwnershipControls xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ObjectOwnership>{m}</ObjectOwnership></Rule></OwnershipControls>"
     )
-}
-
-fn parse_ownership(doc: &[u8]) -> Option<OwnershipMode> {
-    let s = String::from_utf8_lossy(doc);
-    if s.contains("BucketOwnerEnforced") {
-        Some(OwnershipMode::BucketOwnerEnforced)
-    } else if s.contains("BucketOwnerPreferred") {
-        Some(OwnershipMode::BucketOwnerPreferred)
-    } else if s.contains("ObjectWriter") {
-        Some(OwnershipMode::ObjectWriter)
-    } else {
-        None
-    }
 }
 
 /// Map a bucket-level request to the S3 action it requires.
@@ -6389,9 +6370,17 @@ fn requested_sse(req: &S3Request) -> Result<SseRequest> {
             "x-amz-server-side-encryption-aws-kms-key-id is malformed".to_owned(),
         ));
     }
-    let bucket_key_enabled = req
-        .header("x-amz-server-side-encryption-bucket-key-enabled")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    // PR-12: reject a malformed boolean instead of coercing any non-"true" value to false.
+    let bucket_key_enabled = match req.header("x-amz-server-side-encryption-bucket-key-enabled") {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("false") => false,
+        Some(_) => {
+            return Err(Error::InvalidArgument(
+                "x-amz-server-side-encryption-bucket-key-enabled must be true or false".to_owned(),
+            ));
+        }
+    };
     match req.header("x-amz-server-side-encryption") {
         None => {
             // A KMS key id without an algorithm is a malformed request (S3: InvalidArgument).
@@ -6424,55 +6413,101 @@ fn requested_sse(req: &S3Request) -> Result<SseRequest> {
     }
 }
 
+/// A bucket's stored `Encryption` config aspect. Strictly decoded: unknown keys, wrong field
+/// types, impossible combinations, or unknown algorithms are corruption and fail closed (SEC-10).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBucketEncryption {
+    #[serde(default)]
+    algorithm: Option<String>,
+    #[serde(default)]
+    kms_key_id: Option<String>,
+    #[serde(default)]
+    bucket_key_enabled: bool,
+    #[serde(default)]
+    required: bool,
+}
+
+impl StoredBucketEncryption {
+    fn parse(document: &str) -> Result<Self> {
+        let config: Self = serde_json::from_str(document)
+            .map_err(|_| Error::Internal("invalid bucket encryption configuration".to_owned()))?;
+        match config.algorithm.as_deref() {
+            Some(algorithm) if algorithm.eq_ignore_ascii_case(SSE_AES256) => {
+                if config.kms_key_id.is_some() || config.bucket_key_enabled {
+                    return Err(Error::Internal(
+                        "invalid bucket encryption configuration".to_owned(),
+                    ));
+                }
+            }
+            Some(algorithm) if algorithm.eq_ignore_ascii_case(SSE_AWS_KMS) => {
+                if config.kms_key_id.as_deref().is_some_and(str::is_empty) {
+                    return Err(Error::Internal(
+                        "invalid bucket encryption configuration".to_owned(),
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(Error::Internal(
+                    "invalid bucket encryption configuration".to_owned(),
+                ));
+            }
+            None => {
+                if config.kms_key_id.is_some() || config.bucket_key_enabled {
+                    return Err(Error::Internal(
+                        "invalid bucket encryption configuration".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(config)
+    }
+}
+
 impl S3Service {
-    /// The bucket's default server-side encryption (the `encryption` config aspect), or `None` when
-    /// none is configured. `AES256` maps to [`BucketDefaultSse::SseS3`]; `aws:kms` (with an optional
-    /// `kms_key_id`) to [`BucketDefaultSse::Kms`]. A malformed or unrecognized document counts as
-    /// "off" rather than failing the upload — the setting is operator-managed and validated on write.
-    async fn bucket_default_sse(&self, bucket: &BucketName) -> Result<Option<BucketDefaultSse>> {
-        let doc = self
+    /// Read and validate the stored bucket encryption config aspect. Absent is `None`; a corrupt
+    /// document is an opaque internal error rather than silently switching encryption off.
+    async fn stored_bucket_encryption(
+        &self,
+        bucket: &BucketName,
+    ) -> Result<Option<StoredBucketEncryption>> {
+        let Some(doc) = self
             .meta
             .get_bucket_config(bucket, ConfigAspect::Encryption)
-            .await?;
-        Ok(doc.and_then(|d| {
-            let v: serde_json::Value = serde_json::from_str(&d.0).ok()?;
-            let alg = v.get("algorithm").and_then(|a| a.as_str())?;
-            if alg.eq_ignore_ascii_case(SSE_AES256) {
-                Some(BucketDefaultSse::SseS3)
-            } else if alg.eq_ignore_ascii_case(SSE_AWS_KMS) {
-                Some(BucketDefaultSse::Kms {
-                    key_id: v
-                        .get("kms_key_id")
-                        .and_then(|k| k.as_str())
-                        .map(str::to_owned),
-                    bucket_key_enabled: v
-                        .get("bucket_key_enabled")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                })
-            } else {
-                None
-            }
-        }))
+            .await?
+        else {
+            return Ok(None);
+        };
+        StoredBucketEncryption::parse(&doc.0).map(Some)
+    }
+
+    /// The bucket's default server-side encryption (the `encryption` config aspect), or `None` when
+    /// none is configured. `AES256` maps to [`BucketDefaultSse::SseS3`]; `aws:kms` (with an optional
+    /// `kms_key_id`) to [`BucketDefaultSse::Kms`]. A malformed stored document fails closed (SEC-10).
+    async fn bucket_default_sse(&self, bucket: &BucketName) -> Result<Option<BucketDefaultSse>> {
+        let Some(config) = self.stored_bucket_encryption(bucket).await? else {
+            return Ok(None);
+        };
+        Ok(match config.algorithm.as_deref() {
+            Some(alg) if alg.eq_ignore_ascii_case(SSE_AES256) => Some(BucketDefaultSse::SseS3),
+            Some(alg) if alg.eq_ignore_ascii_case(SSE_AWS_KMS) => Some(BucketDefaultSse::Kms {
+                key_id: config.kms_key_id,
+                bucket_key_enabled: config.bucket_key_enabled,
+            }),
+            _ => None,
+        })
     }
 
     /// Whether the bucket *mandates* server-side encryption — the `encryption` config aspect with a
     /// `"required": true` flag. When set, a PUT whose resolved encryption is "none" is refused for a
     /// client write and force-encrypted for an inbound replica (so the bucket never holds a plaintext
-    /// object yet replication cannot be broken by enabling the policy). Fail-safe: a malformed
-    /// document counts as "not required" — the same lenient reading as `bucket_default_sse`, and the
-    /// setting is validated by the management API on write.
+    /// object yet replication cannot be broken by enabling the policy). A corrupt document fails
+    /// closed (`Internal`) instead of silently disabling the mandate (SEC-10).
     async fn bucket_sse_required(&self, bucket: &BucketName) -> Result<bool> {
-        let doc = self
-            .meta
-            .get_bucket_config(bucket, ConfigAspect::Encryption)
-            .await?;
-        Ok(doc.is_some_and(|d| {
-            serde_json::from_str::<serde_json::Value>(&d.0)
-                .ok()
-                .and_then(|v| v.get("required").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false)
-        }))
+        Ok(self
+            .stored_bucket_encryption(bucket)
+            .await?
+            .is_some_and(|config| config.required))
     }
 
     /// Enforce a bucket's MANDATORY-SSE contract on an already-resolved encryption plan. A bucket
@@ -7109,10 +7144,11 @@ fn parse_copy_source_range(header: Option<&str>, total: u64) -> Result<Option<By
     let (start_s, end_s) = spec.split_once('-').ok_or(Error::InvalidRange)?;
     let start: u64 = start_s.trim().parse().map_err(|_| Error::InvalidRange)?;
     let end: u64 = end_s.trim().parse().map_err(|_| Error::InvalidRange)?;
-    if start > end || start >= total {
+    // PR-12: reject a range whose end lies past the object instead of silently clamping it.
+    if start > end || start >= total || end >= total {
         return Err(Error::InvalidRange);
     }
-    let length = (end.min(total - 1) - start) + 1;
+    let length = (end - start) + 1;
     Ok(Some(ByteRange {
         offset: start,
         length,
@@ -7952,6 +7988,49 @@ fn is_streaming_payload(req: &S3Request) -> bool {
         .is_some_and(|value| value.starts_with("STREAMING"))
 }
 
+/// Validate the declared object size for a PUT (PR-10).
+///
+/// For a plain body `Content-Length` is the object length and must fit the ceiling. For an
+/// `aws-chunked` streaming body `Content-Length` is the larger framed length, so only the declared
+/// decoded length is checked against the object ceiling; the raw framing itself gets a bounded
+/// allowance (`raw_input_limit`) and the decoder enforces the decoded payload ceiling.
+fn validate_declared_object_size(req: &S3Request, ceiling: u64) -> Result<()> {
+    if is_streaming_payload(req) {
+        if let Some(decoded) = req
+            .header("x-amz-decoded-content-length")
+            .and_then(|value| value.parse::<u64>().ok())
+            && decoded > ceiling
+        {
+            return Err(Error::EntityTooLarge);
+        }
+        let raw_ceiling = crate::chunked::raw_input_limit(ceiling);
+        if let Some(raw) = req
+            .header("content-length")
+            .and_then(|value| value.parse::<u64>().ok())
+            && raw > raw_ceiling
+        {
+            return Err(Error::EntityTooLarge);
+        }
+        return Ok(());
+    }
+    if let Some(length) = req
+        .header("content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+        && length > ceiling
+    {
+        return Err(Error::EntityTooLarge);
+    }
+    Ok(())
+}
+
+/// The decoded payload bound handed to the SigV4 streaming decoder: the smaller of the configured
+/// object ceiling and a present numeric `x-amz-decoded-content-length`.
+fn streaming_payload_ceiling(req: &S3Request, ceiling: u64) -> u64 {
+    req.header("x-amz-decoded-content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(ceiling, |declared| declared.min(ceiling))
+}
+
 /// Buffer a (small, XML) request body up to `limit` bytes.
 async fn drain_body(body: cairn_types::BodyStream, limit: usize) -> Result<Vec<u8>> {
     use futures_util::StreamExt;
@@ -7985,37 +8064,45 @@ fn strip_quotes(s: &str) -> &str {
 }
 
 /// Parse `x-amz-copy-source`: `/bucket/key` or `bucket/key`, optionally `?versionId=...`.
+/// Strict: malformed percent escapes, non-UTF-8 decoded text, unknown query parameters, and an
+/// empty versionId are rejected rather than silently lossy-decoded (PR-12).
 fn parse_copy_source(raw: &str) -> Option<(String, String, Option<String>)> {
     let s = raw.strip_prefix('/').unwrap_or(raw);
-    let (path, version) = match s.split_once("?versionId=") {
-        Some((p, v)) => (p, Some(copy_pct_decode(v))),
+    let (path, version) = match s.split_once('?') {
+        Some((p, query)) => {
+            let value = query.strip_prefix("versionId=")?;
+            if value.is_empty() || value.contains('&') {
+                return None;
+            }
+            (p, Some(copy_pct_decode(value)?))
+        }
         None => (s, None),
     };
     let (bucket, key) = path.split_once('/')?;
     if bucket.is_empty() || key.is_empty() {
         return None;
     }
-    Some((copy_pct_decode(bucket), copy_pct_decode(key), version))
+    Some((copy_pct_decode(bucket)?, copy_pct_decode(key)?, version))
 }
 
-fn copy_pct_decode(s: &str) -> String {
+fn copy_pct_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hi = (b[i + 1] as char).to_digit(16);
-            let lo = (b[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' {
+            let hi = *b.get(i + 1)? as char;
+            let lo = *b.get(i + 2)? as char;
+            let high = hi.to_digit(16)?;
+            let low = lo.to_digit(16)?;
+            out.push((high * 16 + low) as u8);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
