@@ -195,9 +195,10 @@ fn signed_header_pairs(view: &RequestView<'_>, names: &[String]) -> Vec<(String,
         .map(|n| {
             let name = n.to_ascii_lowercase();
             let value = if name == "host" {
-                view.header("host")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| view.host.to_owned())
+                // SEC-09: canonicalize against the ONE resolved authority the adapter validated,
+                // never the raw first Host header (which may be missing, duplicated, or disagree
+                // with HTTP/2 `:authority`).
+                view.host.to_owned()
             } else {
                 view.header(&name).unwrap_or("").to_owned()
             };
@@ -662,6 +663,27 @@ mod tests {
         }
         // A timestamp inside the window still passes.
         assert!(check_skew("20250101T120100Z", now).is_ok());
+    }
+
+    #[test]
+    fn signed_host_uses_canonical_resolved_authority_not_raw_header() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let headers = vec![
+            ("host".to_owned(), "attacker.example".to_owned()),
+            ("x-amz-date".to_owned(), "20250101T000000Z".to_owned()),
+        ];
+        let view = RequestView {
+            method: "GET",
+            path: "/b/k",
+            query: "",
+            headers: &headers,
+            host: "cairn.example.com",
+            source: ClientSource::Direct(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            secure_transport: true,
+        };
+        let pairs = signed_header_pairs(&view, &["host".to_owned(), "x-amz-date".to_owned()]);
+        assert!(pairs.contains(&("host".to_owned(), "cairn.example.com".to_owned())));
+        assert!(!pairs.iter().any(|(_, value)| value == "attacker.example"));
     }
 
     #[test]

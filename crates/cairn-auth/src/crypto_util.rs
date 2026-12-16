@@ -81,6 +81,9 @@ fn hex_upper(nibble: u8) -> char {
 }
 
 /// Parse an `amz-date` (`YYYYMMDDTHHMMSSZ`) to milliseconds since the Unix epoch.
+///
+/// Strict fixed grammar: ASCII digits only, delimiter positions exactly `T` and `Z`, a real
+/// Gregorian calendar day (including leap years), valid clock fields, and checked arithmetic.
 #[must_use]
 pub fn parse_amz_date(s: &str) -> Option<i64> {
     // Format: 8 date digits, 'T', 6 time digits, 'Z' (16 chars).
@@ -88,18 +91,52 @@ pub fn parse_amz_date(s: &str) -> Option<i64> {
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
         return None;
     }
-    let num = |range: std::ops::Range<usize>| -> Option<i64> { s.get(range)?.parse::<i64>().ok() };
-    let year = num(0..4)?;
-    let month = num(4..6)?;
-    let day = num(6..8)?;
-    let hour = num(9..11)?;
-    let min = num(11..13)?;
-    let sec = num(13..15)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let bytes = &b[range];
+        if bytes.iter().any(|byte| !byte.is_ascii_digit()) {
+            return None;
+        }
+        // Every slice here is 2-4 ASCII digits, so this cannot overflow.
+        std::str::from_utf8(bytes).ok()?.parse::<i64>().ok()
+    };
+    let year = digits(0..4)?;
+    let month = digits(4..6)?;
+    let day = digits(6..8)?;
+    let hour = digits(9..11)?;
+    let min = digits(11..13)?;
+    let sec = digits(13..15)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || day > days_in_month(year, month as u32)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
         return None;
     }
     let days = days_from_civil(year, month as u32, day as u32);
-    Some((days * 86400 + hour * 3600 + min * 60 + sec) * 1000)
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?;
+    seconds.checked_mul(1_000)
+}
+
+/// Whether `year` is a Gregorian leap year.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Number of days in a validated `(year, month)` pair.
+fn days_in_month(year: i64, month: u32) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 /// Days from the Unix epoch for a civil (proleptic Gregorian) date (Hinnant's algorithm).
@@ -152,5 +189,21 @@ mod tests {
         assert_eq!(ms, 1_440_938_160_000);
         assert!(parse_amz_date("bogus").is_none());
         assert!(parse_amz_date("20150830T123600X").is_none());
+        // PR-08: rejects signed/whitespace fields, impossible dates, and out-of-range fields.
+        for bad in [
+            "-0150830T123600Z",
+            "2015-830T123600Z",
+            "20150229T123600Z",
+            "20150230T123600Z",
+            "20151301T123600Z",
+            "20150101T243600Z",
+            "20150101T126600Z",
+            "20150101T123660Z",
+            "20150101T12360+Z",
+        ] {
+            assert!(parse_amz_date(bad).is_none(), "{bad:?} must be rejected");
+        }
+        // Valid leap day still parses.
+        assert!(parse_amz_date("20240229T123600Z").is_some());
     }
 }
