@@ -7,12 +7,14 @@ domain types to and from the XML wire shapes S3 clients expect. Pure: depends on
 ## Layout (`src/`)
 - `lib.rs` — the response **generators**: listings (`list_objects_v2`/`_v1`/`list_object_versions`),
   multipart results, `error_document`, `delete_result`, tagging, versioning, object-lock/retention/
-  legal-hold, `get_object_attributes`, copy results, `server_side_encryption_configuration`
+  legal-hold, `get_object_attributes`, copy results, `access_control_policy`,
+  `bucket_location`, `server_side_encryption_configuration`
   (GetBucketEncryption). Also the **AWS-STS** docs (own `STS_NAMESPACE`): `get_session_token_response`/
   `assume_role_response` (shared `sts_credentials` block) + `sts_error_document`. Plus the
   `new_doc`/`finish`/`leaf`/`etag_leaf` writer helpers.
 - `parse.rs` — the request **parsers**: complete-multipart, delete, tagging (+ `validate_tags`),
   versioning, retention, legal-hold, object-lock-configuration, CORS, ACL,
+  `parse_public_access_block_configuration`, `parse_ownership_controls`,
   `parse_server_side_encryption_configuration` (PutBucketEncryption → `ServerSideEncryptionRule`).
   `CorsRule` and `ServerSideEncryptionRule` are defined here.
 - `timefmt.rs` — hand-rolled ISO-8601 UTC formatter/parser (`format_iso8601`/`parse_iso8601`); no
@@ -36,7 +38,10 @@ domain types to and from the XML wire shapes S3 clients expect. Pure: depends on
   (RUSTSEC-2026-0194/-0195).
 - Parsers drive quick-xml through the `Sax`/`drive` helper, **not** `read_event` directly: quick-xml
   treats a body that hits EOF with elements still open as a *clean* EOF, so `drive` tracks element
-  depth and rejects an unbalanced body. New parsers MUST go through `drive`.
+  depth and rejects an unbalanced body, an empty document, multiple roots, DOCTYPE, and processing
+  instructions. New parsers MUST go through `drive`. PAB and ownership controls use exact,
+  structural event-driven matching (never substring scans), and versioning accepts only explicit
+  `Enabled`/`Suspended` values.
 - `drive` **coalesces** consecutive `Text`/`CData` into one `Sax::Text` per contiguous run — quick-xml
   splits character data around CDATA boundaries, and emitting chunks separately corrupted keys/ETags
   and split CORS origins (audit #24). Don't reintroduce per-chunk text events.

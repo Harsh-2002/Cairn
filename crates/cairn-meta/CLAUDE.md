@@ -56,7 +56,10 @@ metadata commit is **the single linearization point of control-plane and multipa
   Normalise it at the S3 handler too; keep both backends' scans identical (async `contract.rs`).
 - `cache.rs` — `CachedMetadataStore`, a decorator that memoises exactly three auth-path reads
   (`get_bucket`, `get_bucket_config`, `get_account_public_access_block`; F-10). Sharded, byte-budgeted,
-  caches negatives; `submit` invalidates affected entries (when unsure, the whole bucket).
+  caches negatives; `submit` precomputes the invalidation plan, invalidates affected entries (when
+  unsure, the whole bucket), and moves the mutation into the inner store without cloning it. New
+  import-job reads (such as `expired_running_import_job_ids`) must be mirrored through cache/shard/
+  SQLite/libSQL/in-memory like any shared read.
 - `shard.rs` — `ShardedMetadataStore`: bucket-partitioned routing (`CAIRN_META_SHARDS`, default `1`
   = byte-for-byte pass-through). Account-global tables (users, activity, metrics, shares) live on
   shard 0; per-bucket tables on `shard_for_bucket`. The global share table intentionally has no

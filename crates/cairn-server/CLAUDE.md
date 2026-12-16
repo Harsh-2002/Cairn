@@ -214,10 +214,16 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   `docs/delivery.md` (31). #29 key-rotation runbook: `docs/operations.md`.
 - See the root `../../CLAUDE.md` for the gate, the 4(+1)-site mutation rule, and workspace invariants.
 
-- Scrub prefers the internal ingest SHA-256, then legacy FULL_OBJECT checksums, then single-part
-  MD5. Composite-only legacy rows remain counted skips; never invent a baseline by scrubbing.
+- Scrub prefers the internal ingest BLAKE3/SHA-256, then legacy FULL_OBJECT checksums, then single-part
+  MD5. Composite-only legacy rows remain counted skips; never invent a baseline by scrubbing. A
+  missing blob is `superseded` only when re-reading the exact version shows the row was removed or
+  its storage path changed; an unchanged row/path still counts as `missing_blob` corruption.
   `CAIRN_SCRUB_BYTES_PER_SEC=0` preserves unthrottled behavior; positive values pace logical bytes
   and shutdown cancels both reads and sleeps.
+- Shutdown joins the overlay fold task after draining acknowledged writes and before the final
+  checkpoint; the WAL admission pause is an RAII guard so task abort/panic resumes writers. Import
+  startup reclaim retries transient metadata errors and a periodic reaper resets expired non-active
+  running leases.
 
 Schema/storage compatibility is validated before metadata maintenance. Sharded SQLite preflights
 every existing file before opening any Writer; snapshots and restore staging use the same read-only

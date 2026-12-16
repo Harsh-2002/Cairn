@@ -160,9 +160,12 @@ waits for its pending fold; both listings and the bucket-emptiness check drain t
 `DeleteObject` and each distinct key in `DeleteObjects` use the per-key wait, so an unrelated key's
 slow fold no longer stalls a delete. The fold task submits rows in FIFO order through the
 Writer and retries a failed row a bounded number of times. An entry belongs to the bucket
-incarnation that acknowledged it: a bucket deleted and re-created under the same name never serves
-the previous incarnation's row, and a fold that can no longer apply is forgotten instead of retried
-forever. A barrier reports failure if a fold failed while it was draining. Startup runs the index
+incarnation that acknowledged it: the overlay compares both the bucket creation timestamp and owner
+id, so a bucket deleted and re-created under the same name or owner never serves the previous
+incarnation's row, and a fold that can no longer apply is forgotten instead of retried forever.
+Names alone are not an identity; a same-millisecond recreation by the same owner still requires a
+durable immutable bucket-incarnation UUID in the metadata schema (tracked as a follow-up with
+STO-19). A barrier reports failure if a fold failed while it was draining. Startup runs the index
 rebuild after migrations and before readiness.
 
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current

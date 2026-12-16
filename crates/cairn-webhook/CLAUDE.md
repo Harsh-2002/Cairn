@@ -36,6 +36,16 @@ the row done / rescheduled-with-backoff / terminally failed.
 - **The 4(+1)-site rule applies.** `EnqueueWebhooks`, `MarkWebhookDone`, `MarkWebhookFailed`, and the
   `claim_webhook_batch` read are mirrored in `cairn-meta/apply.rs`, `cairn-meta-async/apply.rs`, and
   the in-memory double — keep them in lockstep. The claim lease lives in the metadata layer, not here.
+- **Single-worker invariant (NV-02).** `ClaimWebhookBatch` leases rows but records no owner token or
+  fencing generation; a claimed row can be completed/rescheduled by any worker that holds its id.
+  The supported deployment is exactly one webhook delivery loop (`webhook_loop` in
+  `cairn-server/background.rs`) per metadata store. Do not run concurrent webhook workers until
+  claim fencing is added to the metadata schema/mutations.
+- **Shutdown vs lease (NV-04).** A claimed batch carries a 300 s lease. If shutdown's 30 s grace
+  cancels an in-flight delivery, the row remains `claimed` until the lease expires and is then
+  delivered again; this is at-least-once behavior with no lost notification, and there is no eager
+  release on shutdown. The sink's per-delivery timeout is shorter than the lease, so a live worker's
+  own request cannot normally outlive its claim.
 - **Webhook-native, NOT S3 SNS/SQS/Lambda.** Per-bucket config is set via the management API
   (`PUT /api/v1/buckets/{name}/notifications`, `ConfigAspect::Notification`); the S3 `?notification`
   subresource stays `NotImplemented`.
