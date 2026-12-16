@@ -7,104 +7,19 @@
 
 import { useEffect, useRef } from "react";
 import { api } from "@/lib/api";
+import { LiveCore } from "@/lib/live-core";
 
-type Listener = (data: unknown) => void;
+const live = new LiveCore({
+  eventsTicket: () => api.eventsTicket(),
+  createSource: (url) => new EventSource(url),
+});
 
-const listeners = new Map<string, Set<Listener>>();
-let source: EventSource | null = null;
-let openTopics = "";
-let reopenTimer: ReturnType<typeof setTimeout> | null = null;
-let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
-// Consecutive connection failures, for exponential reconnect backoff. Reset to 0 once a stream
-// opens successfully so a healthy reconnect (e.g. the server's periodic stream close) is prompt.
-let failures = 0;
-// Set true while the tab is hidden so a backgrounded console stops driving the refresh cadence.
-let paused = false;
-
-/** Backoff for the Nth consecutive failure: 1s, 2s, 4s, … capped at 30s, with ±20% jitter. */
-function backoffMs(n: number): number {
-  const base = Math.min(30_000, 1000 * 2 ** Math.min(n, 5));
-  return Math.round(base * (0.8 + Math.random() * 0.4));
-}
-
-/** The topics with at least one live subscriber, as a stable comma-joined key. */
-function activeTopics(): string {
-  return [...listeners.keys()]
-    .filter((t) => (listeners.get(t)?.size ?? 0) > 0)
-    .sort()
-    .join(",");
-}
-
-function closeStream() {
-  if (source) {
-    source.close();
-    source = null;
-  }
-  openTopics = "";
-}
-
-function scheduleReopen(delayMs: number) {
-  if (reopenTimer != null) return;
-  reopenTimer = setTimeout(() => {
-    reopenTimer = null;
-    void openStream();
-  }, delayMs);
-}
-
-async function openStream() {
-  if (paused) return; // hidden tab: don't hold a stream open
-  const topics = activeTopics();
-  if (topics === "") {
-    closeStream();
-    return;
-  }
-  // Already streaming exactly these topics — nothing to do.
-  if (source && topics === openTopics) return;
-  closeStream();
-
-  let ticket: string;
-  try {
-    ticket = (await api.eventsTicket()).ticket;
-  } catch {
-    // Not authed yet, or the server has no SSE — retry with backoff; views keep working via their
-    // Refresh button in the meantime.
-    failures += 1;
-    scheduleReopen(backoffMs(failures));
-    return;
-  }
-  // Topics may have changed while awaiting the ticket; re-check.
-  const want = activeTopics();
-  if (want === "") return;
-
-  const url = `/api/v1/events/stream?ticket=${encodeURIComponent(ticket)}&topics=${encodeURIComponent(want)}`;
-  const src = new EventSource(url);
-  source = src;
-  openTopics = want;
-  // A clean open clears the failure count so a normal reconnect doesn't inherit a long backoff.
-  src.onopen = () => {
-    if (source === src) failures = 0;
-  };
-  for (const topic of want.split(",")) {
-    src.addEventListener(topic, (e: MessageEvent) => {
-      let data: unknown;
-      try {
-        data = JSON.parse(e.data);
-      } catch {
-        data = undefined;
-      }
-      listeners.get(topic)?.forEach((fn) => fn(data));
-    });
-  }
-  // EventSource auto-reconnect would reuse the now-consumed single-use ticket, so drive reconnection
-  // ourselves: close and reopen with a fresh ticket after an exponential, jittered backoff (so a
-  // persistently failing endpoint is not hammered every few seconds).
-  src.onerror = () => {
-    if (source === src) {
-      closeStream();
-      failures += 1;
-      scheduleReopen(backoffMs(failures));
-    }
-  };
+// Pause the stream while the tab is hidden (no user is watching, so don't drive the refresh
+// cadence), and resume on return. Registered once at module load.
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    live.setPaused(document.hidden);
+  });
 }
 
 /**
@@ -113,52 +28,7 @@ async function openStream() {
  * intact (mounted views re-open the stream); a logout unmounts them anyway.
  */
 export function stopLive() {
-  closeStream();
-  if (reopenTimer != null) {
-    clearTimeout(reopenTimer);
-    reopenTimer = null;
-  }
-  if (coalesceTimer != null) {
-    clearTimeout(coalesceTimer);
-    coalesceTimer = null;
-  }
-  failures = 0;
-}
-
-// Pause the stream while the tab is hidden (no user is watching, so don't drive the refresh
-// cadence), and resume on return. Registered once at module load.
-if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => {
-    paused = document.hidden;
-    if (paused) {
-      closeStream();
-    } else {
-      reconcileSoon();
-    }
-  });
-}
-
-/** Coalesce a burst of subscribe/unsubscribe (e.g. a route change) into one reopen. */
-function reconcileSoon() {
-  if (coalesceTimer != null) return;
-  coalesceTimer = setTimeout(() => {
-    coalesceTimer = null;
-    if (activeTopics() !== openTopics) void openStream();
-  }, 50);
-}
-
-function subscribe(topic: string, fn: Listener): () => void {
-  let set = listeners.get(topic);
-  if (!set) {
-    set = new Set();
-    listeners.set(topic, set);
-  }
-  set.add(fn);
-  reconcileSoon();
-  return () => {
-    listeners.get(topic)?.delete(fn);
-    reconcileSoon();
-  };
+  live.stop();
 }
 
 /**
@@ -199,7 +69,7 @@ export function useLiveTopic(
         }, wait);
       }
     };
-    const unsub = subscribe(topic, fire);
+    const unsub = live.subscribe(topic, fire);
     return () => {
       unsub();
       if (trailing != null) clearTimeout(trailing);
