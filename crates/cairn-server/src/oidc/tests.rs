@@ -493,6 +493,10 @@ async fn provider_sign_in_settings_priority_and_session_lifecycle() {
     let mut invalid = settings(&provider, 0);
     invalid["allowed_groups"] = json!([]);
     assert_eq!(save(&client, &app, &invalid).await.status(), 400);
+    let mut missing_issuer = settings(&provider, 0);
+    missing_issuer["enabled"] = json!(false);
+    missing_issuer["issuer"] = json!("");
+    assert_eq!(save(&client, &app, &missing_issuer).await.status(), 400);
     assert_eq!(mock.requests.load(Ordering::Relaxed), 0);
     let saved = save(&client, &app, &settings(&provider, 0)).await;
     assert_eq!(saved.status(), 200);

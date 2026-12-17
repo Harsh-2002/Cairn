@@ -251,6 +251,9 @@ impl ControlService {
             group_claim: update.group_claim,
             allowed_groups: update.allowed_groups,
         };
+        if settings.issuer.is_empty() || settings.client_id.trim().is_empty() {
+            return ControlResponse::bad_request("OIDC issuer and client_id are required");
+        }
         if let Err(message) = validate_oidc_settings(&mut settings, has_secret) {
             return ControlResponse::bad_request(message);
         }

@@ -1200,11 +1200,12 @@ CREATE INDEX idx_oidc_sessions_user ON oidc_sessions(user_id);
 CREATE INDEX idx_oidc_sessions_expiry ON oidc_sessions(expires_at);
 -- The new stream is empty, so adding it cannot invalidate already-completed retirement proofs.
 INSERT INTO rewrap_progress (stream, done_active_id)
-SELECT 'oidc_config.client_secret', CASE WHEN COUNT(*) = 6 THEN MIN(done_active_id) ELSE 0 END
+SELECT 'oidc_config.client_secret', MIN(done_active_id)
 FROM rewrap_progress WHERE stream IN (
     'object_versions.sse_descriptor', 'users.sigv4_secret', 'bucket_config.replication_targets',
     'bucket_config.notifications', 'session_credentials.secret', 'import_jobs.secret'
-);
+)
+HAVING COUNT(*) = 6 AND MIN(done_active_id) > 0;
 "#,
     },
 ];
