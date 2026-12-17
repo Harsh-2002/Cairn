@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Tags,
   Users,
   type LucideIcon,
@@ -54,6 +55,12 @@ const PAGES: { label: string; path: string; icon: LucideIcon; keywords?: string 
     path: "/system/network",
     icon: Network,
     keywords: "system endpoints bind public url tls",
+  },
+  {
+    label: "Authentication",
+    path: "/system/authentication",
+    icon: ShieldCheck,
+    keywords: "system sign in login sso oidc openid single sign-on identity provider groups",
   },
 ];
 

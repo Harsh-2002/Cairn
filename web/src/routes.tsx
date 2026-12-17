@@ -132,6 +132,13 @@ export const router = createHashRouter([
           return { Component: NetworkAccess };
         },
       },
+      {
+        path: "system/authentication",
+        lazy: async () => {
+          const { Authentication } = await import("@/views/authentication");
+          return { Component: Authentication };
+        },
+      },
       // Parity with the old router: anything unknown lands on the overview.
       { path: "*", element: <Navigate to="/overview" replace /> },
     ],

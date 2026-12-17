@@ -271,6 +271,7 @@ try {
     { path: "/replication", heading: "Replication", title: "Replication" },
     { path: "/imports", heading: "Import", title: "Import" },
     { path: "/system/network", heading: "Network & Access", title: "Network & Access" },
+    { path: "/system/authentication", heading: "Authentication", title: "Authentication" },
   ];
 
   for (const route of routes) await inspectRoute(route);
