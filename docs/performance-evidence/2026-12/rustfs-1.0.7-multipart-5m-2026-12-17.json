@@ -1,0 +1,1589 @@
+{
+  "schema": 2,
+  "cases": [
+    [
+      "multipart_5m",
+      "multipart",
+      "5MiB",
+      16,
+      [
+        "--parts",
+        "100",
+        "--part.size",
+        "5MiB"
+      ]
+    ]
+  ],
+  "pairs": 1,
+  "duration": 12,
+  "host_capacity": {
+    "memtotal_kib": 32659148,
+    "swaptotal_kib": 16553208,
+    "logical_cpus": 6
+  },
+  "allow_ballooning": false,
+  "metrics_drain_seconds": 0,
+  "diagnostic_sync_probe": false,
+  "engine_selection": "both",
+  "strict_settings": {
+    "cairn": {
+      "CAIRN_META_SYNCHRONOUS": "full",
+      "CAIRN_META_SHARDS": "1",
+      "CAIRN_META_GROUP_COMMIT_LINGER_MICROS": "0"
+    },
+    "rustfs": {
+      "RUSTFS_DURABILITY_MODE": "strict",
+      "RUSTFS_NEW_BUCKET_DURABILITY_MODE": "strict",
+      "RUSTFS_DRIVE_SYNC_ENABLE": "true"
+    }
+  },
+  "max_seconds": 1800,
+  "max_bytes": 10000000000,
+  "binary_sha256": {
+    "cairn": "481c69fa7aeeb9487c2f8966d0e26df9671d02d032392fe643747119f96bd415",
+    "rustfs": "8b131651c6d348389b983dd9aa1d9cddce50480307ef2eb6835d88593e28a102",
+    "warp": "118c359e4bafa292a61712b22141d0283855f38686a96a4aa4b95f7a9e59b488"
+  },
+  "arms": [
+    {
+      "case": "multipart_5m",
+      "engine": "cairn",
+      "order": 1,
+      "duration_requested_seconds": 12,
+      "concurrency": 16,
+      "command": [
+        "/var/tmp/cairn-perf-tools/warp-rdma/warp",
+        "multipart",
+        "--host",
+        "127.0.0.1:18001",
+        "--region",
+        "us-east-1",
+        "--lookup",
+        "path",
+        "--bucket",
+        "cairn-benchmark",
+        "--concurrent",
+        "16",
+        "--duration",
+        "12s",
+        "--no-color",
+        "--benchdata",
+        "/var/tmp/cairn-performance-run-2026-12-17/multipart_5m/01-cairn-multipart_5m-us8nq_ee/warp",
+        "--parts",
+        "100",
+        "--part.size",
+        "5MiB"
+      ],
+      "durability": {
+        "bucket": "cairn-benchmark",
+        "mode": "full-metadata"
+      },
+      "prefill": null,
+      "strict_settings": {
+        "CAIRN_META_SYNCHRONOUS": "full",
+        "CAIRN_META_SHARDS": "1",
+        "CAIRN_META_GROUP_COMMIT_LINGER_MICROS": "0"
+      },
+      "warp_exit": 0,
+      "limit_hit": false,
+      "load_elapsed_seconds": 18.33581259706989,
+      "host_capacity_before": {
+        "memtotal_kib": 32659148,
+        "swaptotal_kib": 16553208,
+        "logical_cpus": 6
+      },
+      "host_capacity_after": {
+        "memtotal_kib": 32659148,
+        "swaptotal_kib": 16553208,
+        "logical_cpus": 6
+      },
+      "load_start_unix_seconds": 1797481815.8471315,
+      "load_end_unix_seconds": 1797481834.1830873,
+      "warp_operation_timeline": {
+        "status": "unavailable: only standalone PUT is aligned"
+      },
+      "host_io_pressure_delta_us": {
+        "some": 1519741,
+        "full": 1179365
+      },
+      "host_volume_device": {
+        "major": 259,
+        "minor": 2
+      },
+      "host_volume_identity": {
+        "major": 259,
+        "minor": 2,
+        "model": "SAMSUNG MZVLQ512HALU-000H1",
+        "rotational": "0",
+        "write_cache": "write back",
+        "filesystem": "xfs",
+        "mount_options": "rw,noatime,inode64,logbufs=8,logbsize=32k,noquota"
+      },
+      "host_volume_diskstats_before": {
+        "reads": 14321702,
+        "read_sectors": 919639710,
+        "read_ms": 7702218,
+        "writes": 25185212,
+        "write_sectors": 1903395828,
+        "write_ms": 230122729,
+        "io_ms": 17208476,
+        "weighted_io_ms": 243634528,
+        "name": "nvme0n1p2"
+      },
+      "host_volume_diskstats_after": {
+        "reads": 14325870,
+        "read_sectors": 920664198,
+        "read_ms": 7710350,
+        "writes": 25189653,
+        "write_sectors": 1904436385,
+        "write_ms": 230564826,
+        "io_ms": 17211636,
+        "weighted_io_ms": 244084757,
+        "name": "nvme0n1p2"
+      },
+      "host_volume_diskstats_load_delta": {
+        "reads": 4168,
+        "read_sectors": 1024488,
+        "read_ms": 8132,
+        "writes": 4441,
+        "write_sectors": 1040557,
+        "write_ms": 442097,
+        "io_ms": 3160,
+        "weighted_io_ms": 450229
+      },
+      "server_process_io_load_delta": {
+        "rchar": 62343987201,
+        "wchar": 62354806114,
+        "syscr": 945501,
+        "syscw": 252712,
+        "read_bytes": 524288000,
+        "write_bytes": 530264064
+      },
+      "load_samples": [
+        {
+          "elapsed_seconds": 2.056121984962374,
+          "unix_seconds": 1797481817.9032536,
+          "processes": {
+            "server": {
+              "cpu_seconds": 2.57,
+              "rss_bytes": 41070592
+            },
+            "client": {
+              "cpu_seconds": 1.65,
+              "rss_bytes": 94298112
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.32,
+            "top": [
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 31,
+                "name": "ksoftirqd/2",
+                "cpu_seconds": 0.01
+              }
+            ],
+            "processes_seen": 599,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14641971852,
+            "full": 10987286175
+          },
+          "host_volume_diskstats": {
+            "reads": 14321703,
+            "read_sectors": 919639718,
+            "read_ms": 7702218,
+            "writes": 25188458,
+            "write_sectors": 1904178878,
+            "write_ms": 230405656,
+            "io_ms": 17210084,
+            "weighted_io_ms": 243917456,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 592113,
+            "wchar": 423096338,
+            "syscr": 209,
+            "syscw": 3658,
+            "read_bytes": 0,
+            "write_bytes": 423342080
+          }
+        },
+        {
+          "elapsed_seconds": 4.08812517602928,
+          "unix_seconds": 1797481819.9352567,
+          "processes": {
+            "server": {
+              "cpu_seconds": 3.46,
+              "rss_bytes": 41926656
+            },
+            "client": {
+              "cpu_seconds": 2.04,
+              "rss_bytes": 94818304
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.38,
+            "top": [
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3555337,
+                "name": "python3",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 599,
+            "exited_since_previous": 3
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642365016,
+            "full": 10987649818
+          },
+          "host_volume_diskstats": {
+            "reads": 14321703,
+            "read_sectors": 919639718,
+            "read_ms": 7702218,
+            "writes": 25189595,
+            "write_sectors": 1904434545,
+            "write_ms": 230564546,
+            "io_ms": 17211104,
+            "weighted_io_ms": 244076346,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 525084913,
+            "wchar": 530001036,
+            "syscr": 2259,
+            "syscw": 5260,
+            "read_bytes": 0,
+            "write_bytes": 530321408
+          }
+        },
+        {
+          "elapsed_seconds": 6.114929697010666,
+          "unix_seconds": 1797481821.9620607,
+          "processes": {
+            "server": {
+              "cpu_seconds": 3.46,
+              "rss_bytes": 41926656
+            },
+            "client": {
+              "cpu_seconds": 2.04,
+              "rss_bytes": 94818304
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.39,
+            "top": [
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3556772,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 599,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642365750,
+            "full": 10987650516
+          },
+          "host_volume_diskstats": {
+            "reads": 14321703,
+            "read_sectors": 919639718,
+            "read_ms": 7702218,
+            "writes": 25189598,
+            "write_sectors": 1904434577,
+            "write_ms": 230564569,
+            "io_ms": 17211108,
+            "weighted_io_ms": 244076368,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 525084913,
+            "wchar": 530001068,
+            "syscr": 2259,
+            "syscw": 5264,
+            "read_bytes": 0,
+            "write_bytes": 530321408
+          }
+        },
+        {
+          "elapsed_seconds": 8.194695334066637,
+          "unix_seconds": 1797481824.041827,
+          "processes": {
+            "server": {
+              "cpu_seconds": 8.84,
+              "rss_bytes": 72024064
+            },
+            "client": {
+              "cpu_seconds": 5.9,
+              "rss_bytes": 84660224
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.41000000000000003,
+            "top": [
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3731952,
+                "name": "selkies",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 599,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642688610,
+            "full": 10987797906
+          },
+          "host_volume_diskstats": {
+            "reads": 14325867,
+            "read_sectors": 920663718,
+            "read_ms": 7710341,
+            "writes": 25189598,
+            "write_sectors": 1904434577,
+            "write_ms": 230564569,
+            "io_ms": 17211544,
+            "weighted_io_ms": 244084491,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 10220415217,
+            "wchar": 10221886218,
+            "syscr": 150228,
+            "syscw": 48680,
+            "read_bytes": 524288000,
+            "write_bytes": 530321408
+          }
+        },
+        {
+          "elapsed_seconds": 10.291110686026514,
+          "unix_seconds": 1797481826.1382422,
+          "processes": {
+            "server": {
+              "cpu_seconds": 14.6,
+              "rss_bytes": 74416128
+            },
+            "client": {
+              "cpu_seconds": 10.0,
+              "rss_bytes": 93577216
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 1.94,
+            "top": [
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.79
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.63
+              },
+              {
+                "pid": 761477,
+                "name": "ollama",
+                "cpu_seconds": 0.07
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.04
+              }
+            ],
+            "processes_seen": 601,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642693582,
+            "full": 10987798006
+          },
+          "host_volume_diskstats": {
+            "reads": 14325870,
+            "read_sectors": 920664198,
+            "read_ms": 7710350,
+            "writes": 25189602,
+            "write_sectors": 1904434727,
+            "write_ms": 230564583,
+            "io_ms": 17211564,
+            "weighted_io_ms": 244084514,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 20291594481,
+            "wchar": 20296138260,
+            "syscr": 303902,
+            "syscw": 88299,
+            "read_bytes": 524288000,
+            "write_bytes": 530321408
+          }
+        },
+        {
+          "elapsed_seconds": 12.384928775019944,
+          "unix_seconds": 1797481828.2320602,
+          "processes": {
+            "server": {
+              "cpu_seconds": 20.42,
+              "rss_bytes": 76038144
+            },
+            "client": {
+              "cpu_seconds": 14.1,
+              "rss_bytes": 96317440
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 1.7,
+            "top": [
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.69
+              },
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.62
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.06
+              },
+              {
+                "pid": 3744387,
+                "name": "opencode",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.03
+              }
+            ],
+            "processes_seen": 594,
+            "exited_since_previous": 9
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642695174,
+            "full": 10987798008
+          },
+          "host_volume_diskstats": {
+            "reads": 14325870,
+            "read_sectors": 920664198,
+            "read_ms": 7710350,
+            "writes": 25189637,
+            "write_sectors": 1904435004,
+            "write_ms": 230564713,
+            "io_ms": 17211584,
+            "weighted_io_ms": 244084643,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 30757824753,
+            "wchar": 30763513430,
+            "syscr": 463604,
+            "syscw": 129350,
+            "read_bytes": 524288000,
+            "write_bytes": 530321408
+          }
+        },
+        {
+          "elapsed_seconds": 14.460891457041726,
+          "unix_seconds": 1797481830.3080232,
+          "processes": {
+            "server": {
+              "cpu_seconds": 26.68,
+              "rss_bytes": 76165120
+            },
+            "client": {
+              "cpu_seconds": 18.56,
+              "rss_bytes": 105156608
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.5700000000000001,
+            "top": [
+              {
+                "pid": 3555337,
+                "name": "python3",
+                "cpu_seconds": 0.09
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3681783,
+                "name": "opencloud",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.04
+              }
+            ],
+            "processes_seen": 594,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642700862,
+            "full": 10987798008
+          },
+          "host_volume_diskstats": {
+            "reads": 14325870,
+            "read_sectors": 920664198,
+            "read_ms": 7710350,
+            "writes": 25189641,
+            "write_sectors": 1904435388,
+            "write_ms": 230564742,
+            "io_ms": 17211588,
+            "weighted_io_ms": 244084673,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 41832753393,
+            "wchar": 41838337680,
+            "syscr": 632594,
+            "syscw": 172202,
+            "read_bytes": 524288000,
+            "write_bytes": 530321408
+          }
+        },
+        {
+          "elapsed_seconds": 16.546439819037914,
+          "unix_seconds": 1797481832.3935711,
+          "processes": {
+            "server": {
+              "cpu_seconds": 33.14,
+              "rss_bytes": 80916480
+            },
+            "client": {
+              "cpu_seconds": 23.26,
+              "rss_bytes": 117731328
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.64,
+            "top": [
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.12
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.06
+              },
+              {
+                "pid": 3556531,
+                "name": "frigate.detecto",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.03
+              }
+            ],
+            "processes_seen": 594,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14642725334,
+            "full": 10987798008
+          },
+          "host_volume_diskstats": {
+            "reads": 14325870,
+            "read_sectors": 920664198,
+            "read_ms": 7710350,
+            "writes": 25189647,
+            "write_sectors": 1904436208,
+            "write_ms": 230564793,
+            "io_ms": 17211608,
+            "weighted_io_ms": 244084723,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 53222656241,
+            "wchar": 53226201965,
+            "syscr": 806422,
+            "syscw": 217099,
+            "read_bytes": 524288000,
+            "write_bytes": 530333696
+          }
+        }
+      ],
+      "load_samples_dropped": 0,
+      "unrelated_process_cpu_final_interval": {
+        "sampled_cpu_seconds": 0.81,
+        "top": [
+          {
+            "pid": 3336695,
+            "name": "dockerd",
+            "cpu_seconds": 0.23
+          },
+          {
+            "pid": 3335789,
+            "name": "containerd",
+            "cpu_seconds": 0.22
+          },
+          {
+            "pid": 3555328,
+            "name": "go2rtc",
+            "cpu_seconds": 0.04
+          },
+          {
+            "pid": 3740744,
+            "name": "openviking-serv",
+            "cpu_seconds": 0.03
+          },
+          {
+            "pid": 832,
+            "name": "beszel-agent",
+            "cpu_seconds": 0.02
+          }
+        ],
+        "processes_seen": 593,
+        "exited_since_previous": 2
+      },
+      "unrelated_process_cpu_observed_seconds": 7.16,
+      "unrelated_process_cpu_valid_intervals": 9,
+      "server_cpu_seconds": 38.51,
+      "client_cpu_seconds": 23.240000000000002,
+      "server_peak_rss": 81563648,
+      "client_peak_rss": 117731328,
+      "peak_bytes": 533184512,
+      "peak_inodes": 91,
+      "server_last_cpu": 33.14,
+      "client_last_cpu": 23.26,
+      "summary": "* Average: 4897.83 MiB/s, 979.57 obj/s",
+      "analyzed_seconds": 9.0,
+      "objects_per_second": 979.57,
+      "mib_per_second": 4897.83,
+      "reports": {
+        "GET": {
+          "summary": "* Average: 4897.83 MiB/s, 979.57 obj/s",
+          "analyzed_seconds": 9.0,
+          "request_latency_ms": {
+            "avg": 16.1,
+            "p50": 15.1,
+            "p90": 23.7,
+            "p99": 37.2
+          }
+        }
+      },
+      "reported_errors": 0,
+      "error_line_count": 0,
+      "warp_output": "\nReport: GET. Concurrency: 16. Ran: 9s\n * Average: 4897.83 MiB/s, 979.57 obj/s\n * Reqs: Avg: 16.1ms, 50%: 15.1ms, 90%: 23.7ms, 99%: 37.2ms, Fastest: 1.9ms, Slowest: 87.2ms, StdDev: 6.5ms\n * TTFB: Avg: 5ms, Best: 0s, 25th: 3ms, Median: 5ms, 75th: 7ms, 90th: 9ms, 99th: 17ms, Worst: 45ms StdDev: 3ms\n\nThroughput, split into 9 x 1s:\n * Fastest: 5431.9MiB/s, 1086.38 obj/s\n * 50% Median: 5107.4MiB/s, 1021.49 obj/s\n * Slowest: 3944.4MiB/s, 788.87 obj/s\n\n\n",
+      "warp_output_truncated": false,
+      "status": "PASS"
+    },
+    {
+      "case": "multipart_5m",
+      "engine": "rustfs",
+      "order": 2,
+      "duration_requested_seconds": 12,
+      "concurrency": 16,
+      "command": [
+        "/var/tmp/cairn-perf-tools/warp-rdma/warp",
+        "multipart",
+        "--host",
+        "127.0.0.1:18002",
+        "--region",
+        "us-east-1",
+        "--lookup",
+        "path",
+        "--bucket",
+        "cairn-benchmark",
+        "--concurrent",
+        "16",
+        "--duration",
+        "12s",
+        "--no-color",
+        "--benchdata",
+        "/var/tmp/cairn-performance-run-2026-12-17/multipart_5m/02-rustfs-multipart_5m-5zg93cm_/warp",
+        "--parts",
+        "100",
+        "--part.size",
+        "5MiB"
+      ],
+      "durability": {
+        "bucket": "cairn-benchmark",
+        "mode": "strict"
+      },
+      "prefill": null,
+      "strict_settings": {
+        "RUSTFS_DURABILITY_MODE": "strict",
+        "RUSTFS_NEW_BUCKET_DURABILITY_MODE": "strict",
+        "RUSTFS_DRIVE_SYNC_ENABLE": "true"
+      },
+      "warp_exit": 0,
+      "limit_hit": false,
+      "load_elapsed_seconds": 18.944149905932136,
+      "host_capacity_before": {
+        "memtotal_kib": 32659148,
+        "swaptotal_kib": 16553208,
+        "logical_cpus": 6
+      },
+      "host_capacity_after": {
+        "memtotal_kib": 32659148,
+        "swaptotal_kib": 16553208,
+        "logical_cpus": 6
+      },
+      "load_start_unix_seconds": 1797481834.507894,
+      "load_end_unix_seconds": 1797481853.4522223,
+      "warp_operation_timeline": {
+        "status": "unavailable: only standalone PUT is aligned"
+      },
+      "host_io_pressure_delta_us": {
+        "some": 1014742,
+        "full": 638211
+      },
+      "host_volume_device": {
+        "major": 259,
+        "minor": 2
+      },
+      "host_volume_identity": {
+        "major": 259,
+        "minor": 2,
+        "model": "SAMSUNG MZVLQ512HALU-000H1",
+        "rotational": "0",
+        "write_cache": "write back",
+        "filesystem": "xfs",
+        "mount_options": "rw,noatime,inode64,logbufs=8,logbsize=32k,noquota"
+      },
+      "host_volume_diskstats_before": {
+        "reads": 14325870,
+        "read_sectors": 920664198,
+        "read_ms": 7710350,
+        "writes": 25189751,
+        "write_sectors": 1904438984,
+        "write_ms": 230565013,
+        "io_ms": 17211836,
+        "weighted_io_ms": 244084943,
+        "name": "nvme0n1p2"
+      },
+      "host_volume_diskstats_after": {
+        "reads": 14325873,
+        "read_sectors": 920664222,
+        "read_ms": 7710356,
+        "writes": 25195148,
+        "write_sectors": 1905486712,
+        "write_ms": 230717734,
+        "io_ms": 17215548,
+        "weighted_io_ms": 244237671,
+        "name": "nvme0n1p2"
+      },
+      "host_volume_diskstats_load_delta": {
+        "reads": 3,
+        "read_sectors": 24,
+        "read_ms": 6,
+        "writes": 5397,
+        "write_sectors": 1047728,
+        "write_ms": 152721,
+        "io_ms": 3712,
+        "weighted_io_ms": 152728
+      },
+      "server_process_io_load_delta": {
+        "rchar": 18347071978,
+        "wchar": 18320261588,
+        "syscr": 11379,
+        "syscw": 19665,
+        "read_bytes": 8192,
+        "write_bytes": 525246464
+      },
+      "load_samples": [
+        {
+          "elapsed_seconds": 2.073322569951415,
+          "unix_seconds": 1797481836.5812168,
+          "processes": {
+            "server": {
+              "cpu_seconds": 3.67,
+              "rss_bytes": 178216960
+            },
+            "client": {
+              "cpu_seconds": 1.48,
+              "rss_bytes": 94695424
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.63,
+            "top": [
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.1
+              },
+              {
+                "pid": 762183,
+                "name": "python3",
+                "cpu_seconds": 0.09
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.06
+              },
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.03
+              }
+            ],
+            "processes_seen": 595,
+            "exited_since_previous": 1
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643183685,
+            "full": 10988089657
+          },
+          "host_volume_diskstats": {
+            "reads": 14325870,
+            "read_sectors": 920664198,
+            "read_ms": 7710350,
+            "writes": 25192439,
+            "write_sectors": 1905030792,
+            "write_ms": 230639114,
+            "io_ms": 17213508,
+            "weighted_io_ms": 244159045,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 354383420,
+            "wchar": 362877232,
+            "syscr": 1596,
+            "syscw": 1235,
+            "read_bytes": 0,
+            "write_bytes": 363524096
+          }
+        },
+        {
+          "elapsed_seconds": 4.105102402972989,
+          "unix_seconds": 1797481838.6129966,
+          "processes": {
+            "server": {
+              "cpu_seconds": 5.52,
+              "rss_bytes": 178339840
+            },
+            "client": {
+              "cpu_seconds": 2.09,
+              "rss_bytes": 89948160
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.53,
+            "top": [
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.06
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3556531,
+                "name": "frigate.detecto",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 2796718,
+                "name": "orva",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 594,
+            "exited_since_previous": 3
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643661335,
+            "full": 10988427844
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25194454,
+            "write_sectors": 1905477642,
+            "write_ms": 230715051,
+            "io_ms": 17215368,
+            "weighted_io_ms": 244234988,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 525372755,
+            "wchar": 524410492,
+            "syscr": 2000,
+            "syscw": 2288,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 6.137557507026941,
+          "unix_seconds": 1797481840.6454518,
+          "processes": {
+            "server": {
+              "cpu_seconds": 5.53,
+              "rss_bytes": 178397184
+            },
+            "client": {
+              "cpu_seconds": 2.09,
+              "rss_bytes": 89948160
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.43,
+            "top": [
+              {
+                "pid": 668767,
+                "name": "music",
+                "cpu_seconds": 0.09
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.06
+              },
+              {
+                "pid": 3556235,
+                "name": "python3",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 594,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643666193,
+            "full": 10988432398
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195041,
+            "write_sectors": 1905485554,
+            "write_ms": 230717363,
+            "io_ms": 17215404,
+            "weighted_io_ms": 244237299,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 525373399,
+            "wchar": 524410532,
+            "syscr": 2001,
+            "syscw": 2293,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 8.226957618957385,
+          "unix_seconds": 1797481842.734852,
+          "processes": {
+            "server": {
+              "cpu_seconds": 11.19,
+              "rss_bytes": 283533312
+            },
+            "client": {
+              "cpu_seconds": 2.89,
+              "rss_bytes": 85499904
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 1.27,
+            "top": [
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.43
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.34
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.07
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.04
+              }
+            ],
+            "processes_seen": 590,
+            "exited_since_previous": 7
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643687364,
+            "full": 10988438736
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195042,
+            "write_sectors": 1905485562,
+            "write_ms": 230717370,
+            "io_ms": 17215408,
+            "weighted_io_ms": 244237307,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 2389555079,
+            "wchar": 2358527274,
+            "syscr": 3066,
+            "syscw": 4084,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 10.32106633496005,
+          "unix_seconds": 1797481844.8289604,
+          "processes": {
+            "server": {
+              "cpu_seconds": 20.11,
+              "rss_bytes": 270110720
+            },
+            "client": {
+              "cpu_seconds": 3.98,
+              "rss_bytes": 83550208
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 2.16,
+            "top": [
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.82
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.81
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.07
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 762517,
+                "name": "runc:[2:INIT]",
+                "cpu_seconds": 0.03
+              }
+            ],
+            "processes_seen": 591,
+            "exited_since_previous": 3
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643696489,
+            "full": 10988438736
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195042,
+            "write_sectors": 1905485562,
+            "write_ms": 230717370,
+            "io_ms": 17215408,
+            "weighted_io_ms": 244237307,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 5178033195,
+            "wchar": 5157417295,
+            "syscr": 4670,
+            "syscw": 6845,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 12.422305534011684,
+          "unix_seconds": 1797481846.9302003,
+          "processes": {
+            "server": {
+              "cpu_seconds": 30.41,
+              "rss_bytes": 263077888
+            },
+            "client": {
+              "cpu_seconds": 5.21,
+              "rss_bytes": 83996672
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.57,
+            "top": [
+              {
+                "pid": 3555337,
+                "name": "python3",
+                "cpu_seconds": 0.1
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.09
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3556531,
+                "name": "frigate.detecto",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.03
+              }
+            ],
+            "processes_seen": 589,
+            "exited_since_previous": 4
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643718728,
+            "full": 10988438736
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195081,
+            "write_sectors": 1905485867,
+            "write_ms": 230717508,
+            "io_ms": 17215436,
+            "weighted_io_ms": 244237445,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 8386608059,
+            "wchar": 8352702206,
+            "syscr": 6513,
+            "syscw": 9981,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 14.49983120104298,
+          "unix_seconds": 1797481849.0077255,
+          "processes": {
+            "server": {
+              "cpu_seconds": 40.86,
+              "rss_bytes": 250306560
+            },
+            "client": {
+              "cpu_seconds": 6.45,
+              "rss_bytes": 85942272
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.55,
+            "top": [
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3335789,
+                "name": "containerd",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3556573,
+                "name": "frigate.output",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 589,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643728121,
+            "full": 10988438736
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195116,
+            "write_sectors": 1905486158,
+            "write_ms": 230717637,
+            "io_ms": 17215456,
+            "weighted_io_ms": 244237574,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 11636947099,
+            "wchar": 11544841218,
+            "syscr": 8350,
+            "syscw": 13143,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 16.573189229005948,
+          "unix_seconds": 1797481851.081084,
+          "processes": {
+            "server": {
+              "cpu_seconds": 50.92,
+              "rss_bytes": 276533248
+            },
+            "client": {
+              "cpu_seconds": 7.66,
+              "rss_bytes": 93605888
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.75,
+            "top": [
+              {
+                "pid": 3571205,
+                "name": "next-server (v",
+                "cpu_seconds": 0.19
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.08
+              },
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.04
+              },
+              {
+                "pid": 3336695,
+                "name": "dockerd",
+                "cpu_seconds": 0.03
+              }
+            ],
+            "processes_seen": 589,
+            "exited_since_previous": 3
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643744886,
+            "full": 10988438736
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195119,
+            "write_sectors": 1905486170,
+            "write_ms": 230717647,
+            "io_ms": 17215460,
+            "weighted_io_ms": 244237583,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 14761421263,
+            "wchar": 14690839141,
+            "syscr": 10136,
+            "syscw": 16239,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        },
+        {
+          "elapsed_seconds": 18.665685568004847,
+          "unix_seconds": 1797481853.17358,
+          "processes": {
+            "server": {
+              "cpu_seconds": 61.53,
+              "rss_bytes": 268414976
+            },
+            "client": {
+              "cpu_seconds": 8.91,
+              "rss_bytes": 91598848
+            }
+          },
+          "unrelated_process_cpu": {
+            "sampled_cpu_seconds": 0.41000000000000003,
+            "top": [
+              {
+                "pid": 3555328,
+                "name": "go2rtc",
+                "cpu_seconds": 0.05
+              },
+              {
+                "pid": 3556643,
+                "name": "frigate.process",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3740744,
+                "name": "openviking-serv",
+                "cpu_seconds": 0.03
+              },
+              {
+                "pid": 3556702,
+                "name": "frigate.capture",
+                "cpu_seconds": 0.02
+              },
+              {
+                "pid": 3556759,
+                "name": "ffmpeg",
+                "cpu_seconds": 0.02
+              }
+            ],
+            "processes_seen": 589,
+            "exited_since_previous": 2
+          },
+          "host_io_pressure_totals_us": {
+            "some": 14643747196,
+            "full": 10988438736
+          },
+          "host_volume_diskstats": {
+            "reads": 14325873,
+            "read_sectors": 920664222,
+            "read_ms": 7710356,
+            "writes": 25195120,
+            "write_sectors": 1905486178,
+            "write_ms": 230717654,
+            "io_ms": 17215464,
+            "weighted_io_ms": 244237591,
+            "name": "nvme0n1p2"
+          },
+          "server_process_io": {
+            "rchar": 18064567039,
+            "wchar": 18028743601,
+            "syscr": 12039,
+            "syscw": 19530,
+            "read_bytes": 8192,
+            "write_bytes": 525340672
+          }
+        }
+      ],
+      "load_samples_dropped": 0,
+      "unrelated_process_cpu_final_interval": {
+        "sampled_cpu_seconds": 0.13,
+        "top": [
+          {
+            "pid": 3700177,
+            "name": "containerd-shim",
+            "cpu_seconds": 0.02
+          },
+          {
+            "pid": 31,
+            "name": "ksoftirqd/2",
+            "cpu_seconds": 0.01
+          },
+          {
+            "pid": 727426,
+            "name": "kworker/u24:0-xfs-cil/nvme0n1p2",
+            "cpu_seconds": 0.01
+          },
+          {
+            "pid": 3336695,
+            "name": "dockerd",
+            "cpu_seconds": 0.01
+          },
+          {
+            "pid": 3514059,
+            "name": "next-server (v",
+            "cpu_seconds": 0.01
+          }
+        ],
+        "processes_seen": 589,
+        "exited_since_previous": 1
+      },
+      "unrelated_process_cpu_observed_seconds": 7.430000000000001,
+      "unrelated_process_cpu_valid_intervals": 10,
+      "server_cpu_seconds": 62.690000000000005,
+      "client_cpu_seconds": 8.89,
+      "server_peak_rss": 308432896,
+      "client_peak_rss": 95055872,
+      "peak_bytes": 1050361856,
+      "peak_inodes": 464,
+      "server_last_cpu": 61.53,
+      "client_last_cpu": 8.91,
+      "summary": "* Average: 1427.97 MiB/s, 285.59 obj/s",
+      "analyzed_seconds": 9.0,
+      "objects_per_second": 285.59,
+      "mib_per_second": 1427.97,
+      "reports": {
+        "GET": {
+          "summary": "* Average: 1427.97 MiB/s, 285.59 obj/s",
+          "analyzed_seconds": 9.0,
+          "request_latency_ms": {
+            "avg": 55.4,
+            "p50": 53.7,
+            "p90": 75.2,
+            "p99": 96.7
+          }
+        }
+      },
+      "reported_errors": 0,
+      "error_line_count": 0,
+      "warp_output": "\nReport: GET. Concurrency: 16. Ran: 9s\n * Average: 1427.97 MiB/s, 285.59 obj/s\n * Reqs: Avg: 55.4ms, 50%: 53.7ms, 90%: 75.2ms, 99%: 96.7ms, Fastest: 22.0ms, Slowest: 151.0ms, StdDev: 14.7ms\n * TTFB: Avg: 47ms, Best: 15ms, 25th: 37ms, Median: 45ms, 75th: 55ms, 90th: 66ms, 99th: 84ms, Worst: 124ms StdDev: 14ms\n\nThroughput, split into 9 x 1s:\n * Fastest: 1495.2MiB/s, 299.04 obj/s\n * 50% Median: 1457.3MiB/s, 291.46 obj/s\n * Slowest: 1187.9MiB/s, 237.58 obj/s\n\n\n",
+      "warp_output_truncated": false,
+      "durability_after": {
+        "bucket": "cairn-benchmark",
+        "mode": "strict"
+      },
+      "status": "PASS"
+    }
+  ],
+  "elapsed_seconds": 38.25745925400406
+}

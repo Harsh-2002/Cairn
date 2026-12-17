@@ -1921,3 +1921,55 @@ file SQLite, no network, no concurrent writers.
 
 No broad benchmark, throughput, or soak coverage is claimed; these measurements cover only the
 targeted changed paths above on one shared host.
+
+## 18. Current-head Warp comparison vs RustFS 1.0.7 (2026-12-17)
+
+A diagnostic pass after the audit-remediation close-out compared Cairn `0.1.0-dev+g31416a89`
+(release binary from `31416a8`, SHA-256 `481c69fa…bd415`) against the latest RustFS release 1.0.7
+(binary SHA-256 `8b131651…a102`, publisher zip `4cd2ee55…a201`) using Warp v1.8.2 RDMA
+(`118c359e…b488`) through `conformance/rustfs_compare.py`. Both engines ran the strict harness
+settings: Cairn `CAIRN_META_SYNCHRONOUS=full`, `CAIRN_META_SHARDS=1`,
+`CAIRN_META_GROUP_COMMIT_LINGER_MICROS=0`; RustFS `RUSTFS_DURABILITY_MODE=strict`,
+`RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict`, `RUSTFS_DRIVE_SYNC_ENABLE=true` (the bucket-durability
+readback was `strict` after every RustFS arm). Arms ran sequentially under
+`flock /tmp/cairn-deep-perf.lock` on the shared 6-core i5-9400T / XFS NVMe host, 12-second requested
+duration. Unrelated homelab services kept 1-minute load averages roughly 5–13 during the pass;
+absolute rates are far below the 2026-11-08 session for both engines, so do not pool these
+absolutes with §15.6. `put_4k` ran three interleaved pairs; the other nine rows are one interleaved
+pair each in this spot check and are directional, not a statistical capacity claim. This head also
+includes STO-01 post-publication metadata finalization (§17.1), adding one durable metadata step to
+PUT before ACK.
+
+| Workload | Cairn | RustFS 1.0.7 | Ratio (Cairn/RustFS) | Pairs |
+|---|---:|---:|---|---:|
+| PUT 4 KiB, c32 | 291.68 / 273.33 / 266.07 obj/s (median 273.33) | 234.77 / 243.31 / 192.30 obj/s (median 234.77) | 1.24 / 1.12 / 1.38 (mean **1.25×**) | 3 |
+| PUT 1 MiB, c16 | 84.79 obj/s (84.79 MiB/s) | 69.00 obj/s (69.00 MiB/s) | **1.23×** | 1 |
+| GET 4 KiB, c16 | 14,695.66 obj/s | 12,990.01 obj/s | **1.13×** | 1 |
+| GET 1 MiB, c16 | 3,923.74 obj/s (3,923.74 MiB/s) | 1,673.13 obj/s (1,673.13 MiB/s) | **2.35×** | 1 |
+| HEAD 4 KiB, c16 | 18,409.42 obj/s | 16,646.44 obj/s | **1.11×** | 1 |
+| LIST 1,000 keys, c16 | 159,045.82 obj/s | 92,953.50 obj/s | **1.71×** | 1 |
+| Mixed 1 MiB, c16 | 398.83 obj/s (238.91 MiB/s) | 186.56 obj/s (111.59 MiB/s) | **2.14×** | 1 |
+| Multipart part GET, 5 MiB, c16 | 979.57 obj/s (4,897.83 MiB/s) | 285.59 obj/s (1,427.97 MiB/s) | **3.43×** | 1 |
+| Multipart part upload (`PUTPART`), 5 MiB, 4×4 | 20.49 part-ops/s (102.47 MiB/s) | 18.31 part-ops/s (91.53 MiB/s) | **1.12×** | 1 |
+| Bulk unversioned DELETE, 4 KiB, batch 100, c16 | 2,463.97 obj/s | 55.72 obj/s | **44.22×** | 1 |
+
+Cairn was at or above RustFS on every row. The clear wins in this pass are GET 1 MiB, mixed,
+multipart part GET, LIST, bulk DELETE and the three-pair PUT 4 KiB result; the 1 MiB PUT, 4 KiB
+GET/HEAD and multipart upload rows are single-pair modest leads/noise-level differences and should
+not be over-interpreted on a shared host. The bulk DELETE prefill (100,000 objects, excluded from
+the scored window) took 410.9 s for Cairn and 599.7 s for RustFS; RustFS's strict batch requests
+averaged 28.7 s and completed at 55.72 obj/s. That DELETE row is as-configured under the pinned
+strict settings, not a new equal-durability proof; the specialized single-key and versioned DELETE
+scripts and `multipart_complete.py` were not rerun in this quick pass. All arms completed with
+`PASS`, zero operation errors, strict durability readback, and requested-size/limit checks.
+
+Evidence: [`rustfs-1.0.7-put-4k`](performance-evidence/2026-12/rustfs-1.0.7-put-4k-2026-12-17.json),
+[`put-1m`](performance-evidence/2026-12/rustfs-1.0.7-put-1m-2026-12-17.json),
+[`get-4k`](performance-evidence/2026-12/rustfs-1.0.7-get-4k-2026-12-17.json),
+[`get-1m`](performance-evidence/2026-12/rustfs-1.0.7-get-1m-2026-12-17.json),
+[`head-4k`](performance-evidence/2026-12/rustfs-1.0.7-head-4k-2026-12-17.json),
+[`list-4k`](performance-evidence/2026-12/rustfs-1.0.7-list-4k-2026-12-17.json),
+[`mixed-1m`](performance-evidence/2026-12/rustfs-1.0.7-mixed-1m-2026-12-17.json),
+[`multipart-5m`](performance-evidence/2026-12/rustfs-1.0.7-multipart-5m-2026-12-17.json),
+[`multipart-put-5m`](performance-evidence/2026-12/rustfs-1.0.7-multipart-put-5m-2026-12-17.json)
+and [`delete-4k`](performance-evidence/2026-12/rustfs-1.0.7-delete-4k-2026-12-17.json).
