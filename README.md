@@ -5,9 +5,13 @@ Self-hosted, S3-compatible object storage with an embedded web console.
 Cairn runs as one binary. It stores each object as durable files on the local filesystem — a
 plaintext object is one file, its payload followed by a metadata trailer — and keeps its index in
 embedded SQLite, rebuildable from those files. No external database or storage service to operate.
-It is designed for a single node; asynchronous bucket replication provides copies on other hosts.
+Asynchronous bucket replication provides copies on other hosts.
 
 [![Cairn web console](https://harsh-2002.github.io/Cairn/screenshots/overview-dashboard.webp)](https://harsh-2002.github.io/Cairn/)
+
+[Install](#install) · [Features](#what-it-supports) · [Configuration](#configuration-and-operation) ·
+[Performance](#performance-and-planned-work) · [Stability](#stability) ·
+[Contributing](#build-and-contribute) · [License](#license)
 
 ## What it supports
 
@@ -89,6 +93,19 @@ Docker's `--env-file` supplies those variables; Cairn itself does not read a con
 The container sets its data root and database to `/data` and `/data/cairn.db`.
 Health (`/healthz`), readiness (`/readyz`) and metrics (`/metrics`) use the S3 port.
 
+### API and console endpoints
+
+Use `http://localhost:7373` for both S3 clients and Cairn administration. The console at
+`http://localhost:7374` has its own session API and public download links. Set
+`CAIRN_CONSOLE_ADDR=off` for API-only operation. Closing the console port does not restrict
+native administrator access on the API port.
+
+Behind a reverse proxy, set both `CAIRN_API_PUBLIC_URL` and `CAIRN_CONSOLE_PUBLIC_URL` to distinct
+HTTP(S) origins. See [deployment examples](docs/operations.md#api-and-console-ingress) and the
+[configuration migration](docs/upgrade-rollback.md#api-and-console-configuration-migration).
+
+More guides:
+
 - [All configuration settings](docs/configuration.md)
 - [Backup and restore](docs/backup-restore.md) · [Upgrades and rollback](docs/upgrade-rollback.md)
 - [Replication](docs/replication.md) · [Import from another S3 store](docs/migration.md)
@@ -96,6 +113,49 @@ Health (`/healthz`), readiness (`/readyz`) and metrics (`/metrics`) use the S3 p
 
 Replication is asynchronous and can lag. Use backups and appropriate underlying disk redundancy
 for your durability requirements.
+
+## Performance and planned work
+
+[Benchmarks and reproduction commands](docs/benchmarks.md) cover workload, hardware and
+measurement limits. In a 2026-12-17 strict-durability spot check against RustFS 1.0.7 (Cairn
+`0.1.0-dev+g31416a89`, Warp v1.8.2, shared host), Cairn was at or above parity on every row:
+
+| Workload | Cairn | RustFS 1.0.7 | Ratio |
+|---|---:|---:|---:|
+| PUT 4 KiB (upload) | 273.3 obj/s | 234.8 obj/s | **1.25×** |
+| PUT 1 MiB (upload) | 84.8 obj/s | 69.0 obj/s | **1.23×** |
+| GET 4 KiB (download) | 14,696 obj/s | 12,990 obj/s | **1.13×** |
+| GET 1 MiB (download) | 3,924 obj/s | 1,673 obj/s | **2.35×** |
+| HEAD 4 KiB (metadata) | 18,409 obj/s | 16,646 obj/s | **1.11×** |
+| LIST 1,000 keys | 159,046 obj/s | 92,954 obj/s | **1.71×** |
+| Mixed 1 MiB | 398.8 obj/s | 186.6 obj/s | **2.14×** |
+| Multipart GET 5 MiB | 979.6 obj/s | 285.6 obj/s | **3.43×** |
+| Multipart PUT 5 MiB | 20.5 parts/s | 18.3 parts/s | **1.12×** |
+| Bulk DELETE 4 KiB | 2,464 obj/s | 55.7 obj/s | **44.22×** |
+
+`obj/s` = operations per second; `Multipart PUT` counts 5 MiB part uploads, not completed objects.
+PUT 4 KiB uses three paired runs; other rows use one on a shared host (directional). Bulk DELETE
+is RustFS strict as configured, not a new equal-durability proof. Raw evidence and limits are in
+[§18](docs/benchmarks.md#18-current-head-warp-comparison-vs-rustfs-107-2026-12-17); the earlier
+[RustFS 1.0.4 scoreboard](docs/benchmarks.md#156-rustfs-104-paired-scoreboard-2026-11-08) remains
+the historical three-pair record. Do not pool absolutes across sessions.
+
+Optional io_uring writes, plaintext sendfile and kTLS encryption offload are experimental and
+disabled in standard builds; see
+[the I/O reference](docs/data-plane.md#76-the-read-data-path-and-zero-copy).
+
+[Planned work](docs/delivery.md#32-phased-implementation-roadmap) includes external KMS integration,
+remote cold-tier transition/restore and zero-copy HTTPS reads.
+
+## Stability
+
+Current status: **1.0** with backups and a tested restore (declared 2026-11-07, released as
+`v2026.11.16`). On the current schema the 24-hour soak passed with 1,734,228 PUTs, 0 errors,
+0 replication mismatches and 137,487 byte-verified reads, with anonymous RSS
+1,368.2 → 1,357.3 MiB (−0.8%). The full scoreboard, upgrade/rollback drill, replication baseline,
+abrupt-process-kill drill and independent review are recorded in
+[the stability record](docs/stability-2026-11-05.md). The supported deployment scope and known
+limits are in [the support statement](docs/support.md).
 
 ## Build and contribute
 
@@ -107,64 +167,7 @@ The [engineering specification](docs/CLAUDE.md) describes the architecture and i
 [CONTRACT.md](CONTRACT.md) records architectural constraints.
 [Open issues](https://github.com/Harsh-2002/Cairn/issues) track work and bug reports.
 
-## Performance and planned work
-
-[Benchmarks and reproduction commands](docs/benchmarks.md) include workload, hardware and
-measurement limits. A 2026-12-17 strict-durability spot check against the latest RustFS 1.0.7
-(Cairn `0.1.0-dev+g31416a89`, Warp v1.8.2, 12-second arms, interleaved pairs; PUT 4 KiB has three
-pairs, the other rows one pair each, shared host) put Cairn at or above parity on all ten workloads:
-
-| Workload | Cairn | RustFS 1.0.7 | Ratio (Cairn/RustFS) | Pairs |
-|---|---:|---:|---:|---:|
-| PUT 4 KiB (upload, c32) | 273.3 obj/s median (266–292) | 234.8 obj/s median (192–243) | **1.25×** mean (1.12–1.38) | 3 |
-| PUT 1 MiB (upload, c16) | 84.8 obj/s (84.8 MiB/s) | 69.0 obj/s | **1.23×** | 1 |
-| GET 4 KiB (download, c16) | 14,695.7 obj/s | 12,990.0 obj/s | **1.13×** | 1 |
-| GET 1 MiB (download, c16) | 3,923.7 obj/s | 1,673.1 obj/s | **2.35×** | 1 |
-| HEAD 4 KiB (metadata check, c16) | 18,409.4 obj/s | 16,646.4 obj/s | **1.11×** | 1 |
-| LIST 1,000 keys (c16) | 159,045.8 obj/s | 92,953.5 obj/s | **1.71×** | 1 |
-| Mixed 1 MiB (c16) | 398.8 obj/s (238.9 MiB/s) | 186.6 obj/s | **2.14×** | 1 |
-| Multipart part GET 5 MiB (c16) | 979.6 obj/s (4,897.8 MiB/s) | 285.6 obj/s | **3.43×** | 1 |
-| Multipart upload — PUTPART 5 MiB (4×4) | 20.5 part-ops/s (102.5 MiB/s) | 18.3 part-ops/s | **1.12×** | 1 |
-| Bulk unversioned DELETE 4 KiB (batch 100, c16) | 2,464.0 obj/s | 55.7 obj/s | **44.22×** | 1 |
-
-`obj/s` = operations per second; `MiB/s` = throughput; `PUTPART` counts 5 MiB part operations,
-not completed objects. The standout gaps are bulk DELETE, multipart part GET, GET 1 MiB, mixed and
-LIST; single-pair rows are directional on the shared host, and the DELETE row is as-configured
-strict mode, not a new equal-durability proof. Raw evidence and limits are in
-[§18](docs/benchmarks.md#18-current-head-warp-comparison-vs-rustfs-107-2026-12-17). The earlier
-[RustFS 1.0.4 scoreboard](docs/benchmarks.md#156-rustfs-104-paired-scoreboard-2026-11-08)
-remains the historical three-pair record (Cairn 1.73× on 4 KiB PUT, 1.07× on 1 MiB PUT parity,
-1.64× on 1 MiB GET, 5.13× on LIST, 1.08× on multipart upload, 19.95×/16.53×/32.49× on the
-bulk/single-key/versioned DELETE rows); do not pool absolutes across sessions.
-Optional io_uring writes, plaintext sendfile and kTLS encryption offload are experimental and
-disabled in standard builds; see
-[the I/O reference](docs/data-plane.md#76-the-read-data-path-and-zero-copy).
-
-## Stability
-
-Current status: **1.0** for a single node with backups (declared 2026-11-07, released as
-`v2026.11.16`). On the current schema the
-24-hour soak passed with 1,734,228 PUTs, 0 errors, 0 replication mismatches and 137,487
-byte-verified reads, with anonymous RSS 1,368.2 → 1,357.3 MiB (−0.8%). The full scoreboard, upgrade/rollback drill,
-replication baseline, abrupt-process-kill drill and independent review are recorded in
-[the stability record](docs/stability-2026-11-05.md). The supported deployment scope and known
-limits are in [the support statement](docs/support.md).
-
-[Planned work](docs/delivery.md#32-phased-implementation-roadmap) includes external KMS integration,
-remote cold-tier transition/restore and zero-copy HTTPS reads.
-
 ## License
 
 [Apache-2.0](LICENSE). See [governance](GOVERNANCE.md), the [security policy](SECURITY.md) and the
 [code of conduct](CODE_OF_CONDUCT.md).
-
-### API and console endpoints
-
-Use `http://localhost:7373` for both S3 clients and Cairn administration. The console at
-`http://localhost:7374` has its own session API and public download links. Set
-`CAIRN_CONSOLE_ADDR=off` for API-only operation. Closing the console port does not restrict
-native administrator access on the API port.
-
-Behind a reverse proxy, set both `CAIRN_API_PUBLIC_URL` and `CAIRN_CONSOLE_PUBLIC_URL` to distinct
-HTTP(S) origins. See [deployment examples](docs/operations.md#api-and-console-ingress) and the
-[configuration migration](docs/upgrade-rollback.md#api-and-console-configuration-migration).
