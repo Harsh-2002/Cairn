@@ -16,8 +16,9 @@
 //! from `cairn_control::wire`, whose `wire` module is private to that crate; mirroring keeps this
 //! client decoupled and avoids widening another crate's surface.
 
-use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use clap::{ArgGroup, Args, Subcommand};
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bytes::Bytes;
@@ -29,7 +30,8 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// The default API endpoint (native administration and S3).
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7373";
@@ -89,8 +91,64 @@ pub enum RemoteCommand {
         #[command(subcommand)]
         cmd: ImportCmd,
     },
+    /// OpenID Connect settings and provider discovery.
+    Oidc {
+        #[command(subcommand)]
+        cmd: OidcCmd,
+    },
     /// Print the store overview (`GET /api/v1/overview`).
     Overview,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OidcCmd {
+    /// Show effective settings and whether a client secret is configured.
+    Status,
+    /// Update settings and revoke existing Cairn OIDC sessions.
+    ///
+    /// Settings managed by CAIRN_OIDC_* are read-only here (HTTP 409 Conflict).
+    Set(OidcSetArgs),
+    /// Check provider discovery and signing keys without saving settings.
+    Test {
+        /// Test this issuer instead of the configured issuer.
+        #[arg(long, value_name = "URL")]
+        issuer: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("changes").required(true).multiple(true)))]
+pub struct OidcSetArgs {
+    /// Enable or disable OIDC sign-in.
+    #[arg(long, value_name = "true|false", group = "changes")]
+    enabled: Option<bool>,
+    /// Provider name shown on the login page.
+    #[arg(long, group = "changes")]
+    display_name: Option<String>,
+    /// Provider issuer URL.
+    #[arg(long, value_name = "URL", group = "changes")]
+    issuer: Option<String>,
+    /// Client ID registered with the provider.
+    #[arg(long, group = "changes")]
+    client_id: Option<String>,
+    /// Read the UTF-8 client secret from a file, or use '-' for piped stdin.
+    ///
+    /// One trailing LF or CRLF is removed. Omit this option or pass empty input to keep
+    /// the saved secret.
+    #[arg(long, value_name = "PATH", group = "changes")]
+    client_secret_file: Option<PathBuf>,
+    /// Comma-separated list of scopes.
+    #[arg(long, group = "changes")]
+    scopes: Option<String>,
+    /// Name of the ID token claim containing group membership.
+    #[arg(long, group = "changes")]
+    group_claim: Option<String>,
+    /// Comma-separated list of permitted groups; pass an empty value to clear the list.
+    #[arg(long, group = "changes")]
+    allowed_groups: Option<String>,
+    /// Expected settings revision. Defaults to the revision fetched before saving.
+    #[arg(long)]
+    revision: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -463,6 +521,48 @@ struct ErrorResp {
     error: String,
     #[serde(default)]
     request_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OidcFields {
+    enabled: bool,
+    display_name: String,
+    issuer: String,
+    client_id: String,
+    scopes: Vec<String>,
+    group_claim: String,
+    allowed_groups: Vec<String>,
+}
+
+// Allowlist the response fields even for JSON output; never forward a raw settings body.
+#[derive(Deserialize, Serialize)]
+struct OidcSettings {
+    #[serde(flatten)]
+    fields: OidcFields,
+    source: String,
+    editable: bool,
+    has_client_secret: bool,
+    callback_url: String,
+    revision: u64,
+}
+
+#[derive(Serialize)]
+struct OidcUpdate<'a> {
+    #[serde(flatten)]
+    fields: OidcFields,
+    revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OidcDiscovery {
+    ok: bool,
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    scopes_supported: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -972,6 +1072,7 @@ async fn dispatch(
         RemoteCommand::Object { cmd } => object(client, cfg, cmd).await,
         RemoteCommand::Share { cmd } => share(client, cfg, cmd).await,
         RemoteCommand::Import { cmd } => import(client, cfg, cmd).await,
+        RemoteCommand::Oidc { cmd } => oidc(client, cfg, cmd).await,
         RemoteCommand::Overview => overview(client, cfg).await,
     }
 }
@@ -1945,6 +2046,226 @@ fn encode_query(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------------------
+// OpenID Connect
+// ---------------------------------------------------------------------------------------
+
+const OIDC_SETTINGS_PATH: &str = "/settings/oidc";
+const OIDC_ENV_MANAGED: &str = "OIDC settings are managed by CAIRN_OIDC_* on the server; change the environment and restart Cairn";
+
+async fn oidc(client: &HttpClient, cfg: &ClientConfig, cmd: OidcCmd) -> Result<(), String> {
+    let settings = match cmd {
+        OidcCmd::Status => oidc_settings(client, cfg).await?,
+        OidcCmd::Set(args) => oidc_set(client, cfg, args).await?,
+        OidcCmd::Test { issuer } => {
+            let discovery = oidc_test(client, cfg, issuer.as_deref()).await?;
+            if cfg.json {
+                return print_oidc_json(&discovery);
+            }
+            println!("Issuer:                 {}", discovery.issuer);
+            println!(
+                "Authorization endpoint: {}",
+                discovery.authorization_endpoint
+            );
+            println!("Token endpoint:         {}", discovery.token_endpoint);
+            println!("JWKS URI:               {}", discovery.jwks_uri);
+            if let Some(scopes) = discovery.scopes_supported {
+                println!("Supported scopes:       {}", scopes.join(", "));
+            }
+            return Ok(());
+        }
+    };
+    if cfg.json {
+        return print_oidc_json(&settings);
+    }
+    println!("Enabled:        {}", settings.fields.enabled);
+    println!("Source:         {}", settings.source);
+    println!("Editable:       {}", settings.editable);
+    println!("Display name:   {}", settings.fields.display_name);
+    println!("Issuer:         {}", settings.fields.issuer);
+    println!("Client ID:      {}", settings.fields.client_id);
+    println!(
+        "Client secret:  {}",
+        if settings.has_client_secret {
+            "configured"
+        } else {
+            "not configured"
+        }
+    );
+    println!("Scopes:         {}", settings.fields.scopes.join(", "));
+    println!("Group claim:    {}", settings.fields.group_claim);
+    println!(
+        "Allowed groups: {}",
+        settings.fields.allowed_groups.join(", ")
+    );
+    println!("Callback URL:   {}", settings.callback_url);
+    println!("Revision:       {}", settings.revision);
+    Ok(())
+}
+
+fn print_oidc_json(value: &impl Serialize) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|_| "could not format OIDC response as JSON".to_owned())?;
+    println!("{json}");
+    Ok(())
+}
+
+async fn oidc_settings(client: &HttpClient, cfg: &ClientConfig) -> Result<OidcSettings, String> {
+    let resp = api_get(client, cfg, OIDC_SETTINGS_PATH).await?;
+    decode_oidc(&resp)
+}
+
+async fn oidc_set(
+    client: &HttpClient,
+    cfg: &ClientConfig,
+    args: OidcSetArgs,
+) -> Result<OidcSettings, String> {
+    let current = oidc_settings(client, cfg).await?;
+    if current.source == "environment" {
+        return Err(OIDC_ENV_MANAGED.to_owned());
+    }
+    if !current.editable {
+        return Err("OIDC settings are read-only on the server".to_owned());
+    }
+
+    let fields = current.fields;
+    let secret = args
+        .client_secret_file
+        .as_deref()
+        .map(read_oidc_secret)
+        .transpose()?;
+    let client_secret = secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty())
+        .map(|secret| {
+            std::str::from_utf8(secret).map_err(|_| "the client secret must be UTF-8".to_owned())
+        })
+        .transpose()?;
+    let update = OidcUpdate {
+        fields: OidcFields {
+            enabled: args.enabled.unwrap_or(fields.enabled),
+            display_name: args.display_name.unwrap_or(fields.display_name),
+            issuer: args.issuer.unwrap_or(fields.issuer),
+            client_id: args.client_id.unwrap_or(fields.client_id),
+            scopes: args.scopes.map_or(fields.scopes, oidc_list),
+            group_claim: args.group_claim.unwrap_or(fields.group_claim),
+            allowed_groups: args.allowed_groups.map_or(fields.allowed_groups, oidc_list),
+        },
+        revision: args.revision.unwrap_or(current.revision),
+        client_secret,
+    };
+    let mut body = OidcRequestBody(Zeroizing::new(Vec::new()));
+    serde_json::to_writer(&mut *body.0, &update)
+        .map_err(|_| "could not encode OIDC settings".to_owned())?;
+    let sends_secret = client_secret.is_some();
+    drop(secret);
+    let response = api_request(
+        client,
+        cfg,
+        Method::PUT,
+        OIDC_SETTINGS_PATH,
+        Some(Bytes::from_owner(body)),
+    )
+    .await?;
+    match response.status {
+        200..300 => decode_oidc(&response),
+        409 => {
+            if let Ok(error) = serde_json::from_slice::<ErrorResp>(&response.body)
+                && error.error.contains("CAIRN_OIDC_")
+            {
+                return Err(OIDC_ENV_MANAGED.to_owned());
+            }
+            Err("OIDC settings conflict (HTTP 409); run 'cairn oidc status' and retry with the current revision".to_owned())
+        }
+        // A proxy or server that rejects the request could echo its body. When supplying
+        // a secret, report the HTTP status without relaying that response.
+        status if sends_secret => Err(format!(
+            "OIDC settings update failed (HTTP {status}); check the settings and server logs"
+        )),
+        _ => Err(format_api_error(&response)),
+    }
+}
+
+// Let the HTTP body own a buffer that is scrubbed when the last reference is dropped.
+struct OidcRequestBody(Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for OidcRequestBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn oidc_list(value: String) -> Vec<String> {
+    if value.trim().is_empty() {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(|item| item.trim().to_owned())
+        .collect()
+}
+
+fn read_oidc_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    // Bound the local read independently of the API's validation.
+    const MAX_INPUT_BYTES: usize = 64 * 1024;
+    let input: Box<dyn Read> = if path == Path::new("-") {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return Err("pipe the client secret to stdin or provide a secret file".to_owned());
+        }
+        Box::new(stdin)
+    } else {
+        Box::new(
+            std::fs::File::open(path)
+                .map_err(|error| format!("cannot open client secret file: {error}"))?,
+        )
+    };
+    let mut secret = Zeroizing::new(Vec::new());
+    input
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut secret)
+        .map_err(|error| format!("cannot read client secret: {error}"))?;
+    if secret.len() > MAX_INPUT_BYTES {
+        return Err("client secret input exceeds 64 KiB".to_owned());
+    }
+    let trimmed = secret
+        .strip_suffix(b"\r\n")
+        .or_else(|| secret.strip_suffix(b"\n"));
+    if let Some(trimmed) = trimmed {
+        let len = trimmed.len();
+        secret.truncate(len);
+    }
+    Ok(secret)
+}
+
+async fn oidc_test(
+    client: &HttpClient,
+    cfg: &ClientConfig,
+    issuer: Option<&str>,
+) -> Result<OidcDiscovery, String> {
+    let body = match issuer {
+        Some(issuer) => serde_json::json!({ "issuer": issuer }).to_string(),
+        None => "{}".to_owned(),
+    };
+    let resp = api_send(
+        client,
+        cfg,
+        Method::POST,
+        "/settings/oidc/test",
+        Some(Bytes::from(body)),
+    )
+    .await?;
+    let discovery: OidcDiscovery = decode_oidc(&resp)?;
+    if !discovery.ok {
+        return Err("OIDC provider discovery failed".to_owned());
+    }
+    Ok(discovery)
+}
+
+fn decode_oidc<T: for<'de> Deserialize<'de>>(response: &HttpResponse) -> Result<T, String> {
+    serde_json::from_slice(&response.body).map_err(|_| "malformed OIDC server response".to_owned())
+}
+
+// ---------------------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------------------
 
@@ -1987,12 +2308,7 @@ async fn api_send(
     subpath: &str,
     body: Option<Bytes>,
 ) -> Result<HttpResponse, String> {
-    let url = cfg.api_url(subpath);
-    let (ct, payload) = match body {
-        Some(b) => (Some("application/json"), b),
-        None => (None, Bytes::new()),
-    };
-    let resp = send(client, cfg, method, &url, ct, payload).await?;
+    let resp = api_request(client, cfg, method, subpath, body).await?;
     if (200..300).contains(&resp.status) {
         Ok(resp)
     } else {
@@ -2000,13 +2316,30 @@ async fn api_send(
     }
 }
 
+/// Issue a management request whose caller needs to handle specific HTTP statuses.
+async fn api_request(
+    client: &HttpClient,
+    cfg: &ClientConfig,
+    method: Method,
+    subpath: &str,
+    body: Option<Bytes>,
+) -> Result<HttpResponse, String> {
+    let url = cfg.api_url(subpath);
+    let (ct, payload) = match body {
+        Some(b) => (Some("application/json"), b),
+        None => (None, Bytes::new()),
+    };
+    send(client, cfg, method, &url, ct, payload).await
+}
+
 // ---------------------------------------------------------------------------------------
-// Tests (no live server: arg parsing, URL construction, header building, helpers)
+// Tests (argument parsing, request construction, and loopback HTTP peers)
 // ---------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn opts(endpoint: &str, ak: Option<&str>, sk: Option<&str>, json: bool) -> RemoteOpts {
         RemoteOpts {
@@ -2015,6 +2348,304 @@ mod tests {
             secret_key: sk.map(str::to_owned),
             json,
         }
+    }
+
+    struct OidcExchange {
+        method: Method,
+        path: &'static str,
+        request: Option<Value>,
+        status: u16,
+        response: Value,
+    }
+
+    impl OidcExchange {
+        fn settings(response: Value) -> Self {
+            Self {
+                method: Method::GET,
+                path: "/api/v1/settings/oidc",
+                request: None,
+                status: 200,
+                response,
+            }
+        }
+
+        fn save(request: Value, status: u16, response: Value) -> Self {
+            Self {
+                method: Method::PUT,
+                path: "/api/v1/settings/oidc",
+                request: Some(request),
+                status,
+                response,
+            }
+        }
+    }
+
+    async fn mock_oidc<const N: usize>(
+        exchanges: [OidcExchange; N],
+    ) -> (ClientConfig, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let cfg = ClientConfig::resolve(&opts(&endpoint, Some("admin"), Some("test-key"), true));
+        let peer = tokio::spawn(async move {
+            for exchange in exchanges {
+                let (socket, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("expected a CLI request")
+                        .unwrap();
+                let exchange = &exchange;
+                let service = hyper::service::service_fn(
+                    move |request: Request<hyper::body::Incoming>| async move {
+                        assert_eq!(request.method(), exchange.method);
+                        assert_eq!(request.uri().path(), exchange.path);
+                        assert_eq!(
+                            request.headers()[http::header::AUTHORIZATION],
+                            "Bearer admin.test-key"
+                        );
+                        if exchange.request.is_some() {
+                            assert_eq!(
+                                request.headers()[http::header::CONTENT_TYPE],
+                                "application/json"
+                            );
+                        }
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        if let Some(expected) = &exchange.request {
+                            let body: Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(&body, expected);
+                        } else {
+                            assert!(body.is_empty());
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(exchange.status)
+                                .body(Full::new(Bytes::from(exchange.response.to_string())))
+                                .unwrap(),
+                        )
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        (cfg, peer)
+    }
+
+    fn oidc_status_fixture() -> Value {
+        json!({
+            "enabled": true,
+            "source": "database",
+            "editable": true,
+            "display_name": "Pocket ID",
+            "issuer": "https://id.test",
+            "client_id": "cairn",
+            "has_client_secret": true,
+            "scopes": ["openid", "groups"],
+            "group_claim": "groups",
+            "allowed_groups": ["admins"],
+            "callback_url": "https://console.test/api/v1/session/oidc/callback",
+            "revision": 12
+        })
+    }
+
+    fn oidc_set_args(flags: &[&str]) -> OidcSetArgs {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(
+            ["cairn", "oidc", "set"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .expect("OIDC set flags parse");
+        let Some(crate::Command::Oidc {
+            cmd: OidcCmd::Set(args),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected OIDC set");
+        };
+        args
+    }
+
+    #[tokio::test]
+    async fn oidc_status_and_set_preserve_wire_fields_without_exposing_secrets() {
+        let current = oidc_status_fixture();
+        let mut unexpected = current.clone();
+        unexpected["client_secret"] = json!("unexpected-secret");
+        let update = json!({
+            "enabled": false,
+            "display_name": "New name",
+            "issuer": "https://new-id.test",
+            "client_id": "cairn",
+            "scopes": ["openid", "email"],
+            "group_claim": "roles",
+            "allowed_groups": [],
+            "revision": 12
+        });
+        let mut updated = current.clone();
+        updated
+            .as_object_mut()
+            .unwrap()
+            .extend(update.as_object().unwrap().clone());
+        updated["revision"] = json!(13);
+        let mut updated_reply = updated.clone();
+        updated_reply["client_secret_sealed"] = json!("unexpected-sealed-secret");
+        let (cfg, peer) = mock_oidc([
+            OidcExchange::settings(unexpected),
+            OidcExchange::settings(current.clone()),
+            OidcExchange::save(update, 200, updated_reply),
+        ])
+        .await;
+        let client = build_client();
+        let status = oidc_settings(&client, &cfg).await.unwrap();
+        assert_eq!(serde_json::to_value(status).unwrap(), current);
+
+        let args = oidc_set_args(&[
+            "--enabled",
+            "false",
+            "--display-name",
+            "New name",
+            "--issuer",
+            "https://new-id.test",
+            "--scopes",
+            "openid, email",
+            "--group-claim",
+            "roles",
+            "--allowed-groups",
+            "",
+        ]);
+        let result = oidc_set(&client, &cfg, args).await.unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), updated);
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_secret_file_and_explicit_revision_do_not_leak_a_rejected_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oidc-secret");
+        std::fs::write(&path, b" test-secret \r\n").unwrap();
+        let current = oidc_status_fixture();
+        let update = json!({
+            "enabled": true,
+            "display_name": "Pocket ID",
+            "issuer": "https://id.test",
+            "client_id": "new-client",
+            "client_secret": " test-secret ",
+            "scopes": ["openid", "groups"],
+            "group_claim": "groups",
+            "allowed_groups": ["admins"],
+            "revision": 11
+        });
+        let (cfg, peer) = mock_oidc([
+            OidcExchange::settings(current),
+            OidcExchange::save(
+                update,
+                400,
+                json!({"error": "invalid input: test-secret", "request_id": "test-secret"}),
+            ),
+        ])
+        .await;
+        let args = oidc_set_args(&[
+            "--client-id",
+            "new-client",
+            "--client-secret-file",
+            path.to_str().unwrap(),
+            "--revision",
+            "11",
+        ]);
+        let Err(error) = oidc_set(&build_client(), &cfg, args).await else {
+            panic!("the rejected save must fail");
+        };
+        assert!(error.contains("HTTP 400"));
+        assert!(!error.contains("test-secret"));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_set_distinguishes_environment_management_and_revision_conflicts() {
+        let mut env = oidc_status_fixture();
+        env["source"] = json!("environment");
+        env["editable"] = json!(false);
+        let (cfg, peer) = mock_oidc([OidcExchange::settings(env)]).await;
+        let client = build_client();
+        let args = oidc_set_args(&["--client-secret-file", "/must-not-be-read"]);
+        assert_eq!(
+            oidc_set(&client, &cfg, args).await.err().as_deref(),
+            Some(OIDC_ENV_MANAGED)
+        );
+        peer.await.unwrap();
+
+        let current = oidc_status_fixture();
+        for (message, expected_error) in [
+            ("settings are managed by CAIRN_OIDC_*", OIDC_ENV_MANAGED),
+            ("revision mismatch", "current revision"),
+        ] {
+            let update = json!({
+                "enabled": false,
+                "display_name": "Pocket ID",
+                "issuer": "https://id.test",
+                "client_id": "cairn",
+                "scopes": ["openid", "groups"],
+                "group_claim": "groups",
+                "allowed_groups": ["admins"],
+                "revision": 12
+            });
+            let (cfg, peer) = mock_oidc([
+                OidcExchange::settings(current.clone()),
+                OidcExchange::save(
+                    update,
+                    409,
+                    json!({"error": message, "request_id": "req-409"}),
+                ),
+            ])
+            .await;
+            let args = oidc_set_args(&["--enabled", "false"]);
+            let Err(error) = oidc_set(&client, &cfg, args).await else {
+                panic!("a conflict must fail");
+            };
+            assert!(error.contains(expected_error), "unexpected error: {error}");
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_test_posts_optional_issuer_and_surfaces_provider_failure() {
+        let discovery = json!({
+            "ok": true,
+            "issuer": "https://id.test",
+            "authorization_endpoint": "https://id.test/authorize",
+            "token_endpoint": "https://id.test/token",
+            "jwks_uri": "https://id.test/jwks",
+            "scopes_supported": ["openid", "groups"]
+        });
+        let (cfg, peer) = mock_oidc([
+            OidcExchange {
+                method: Method::POST,
+                path: "/api/v1/settings/oidc/test",
+                request: Some(json!({})),
+                status: 200,
+                response: discovery.clone(),
+            },
+            OidcExchange {
+                method: Method::POST,
+                path: "/api/v1/settings/oidc/test",
+                request: Some(json!({"issuer": "https://other-id.test"})),
+                status: 502,
+                response: json!({"error": "provider discovery failed", "request_id": "req-502"}),
+            },
+        ])
+        .await;
+        let client = build_client();
+        let result = oidc_test(&client, &cfg, None).await.unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), discovery);
+        let Err(error) = oidc_test(&client, &cfg, Some("https://other-id.test")).await else {
+            panic!("provider failure must fail the command");
+        };
+        assert!(error.contains("502"));
+        assert!(error.contains("provider discovery failed"));
+        assert!(error.contains("req-502"));
+        peer.await.unwrap();
     }
 
     #[test]
