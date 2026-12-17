@@ -1162,6 +1162,51 @@ UPDATE buckets SET incarnation_id = lower(hex(randomblob(16)));
 CREATE UNIQUE INDEX idx_buckets_incarnation_id ON buckets (incarnation_id);
 "#,
     },
+    Migration {
+        version: 49,
+        name: "OIDC provider settings, identities and console sessions",
+        sql: r#"
+CREATE TABLE oidc_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    display_name TEXT NOT NULL DEFAULT 'Single sign-on',
+    issuer TEXT NOT NULL DEFAULT '',
+    client_id TEXT NOT NULL DEFAULT '',
+    client_secret_sealed BLOB,
+    scopes TEXT NOT NULL DEFAULT '["openid","profile","email","groups"]',
+    group_claim TEXT NOT NULL DEFAULT 'groups',
+    allowed_groups TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE oidc_identities (
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_login_at INTEGER NOT NULL,
+    PRIMARY KEY (issuer, subject),
+    UNIQUE (user_id, issuer)
+);
+CREATE TABLE oidc_sessions (
+    token_hash TEXT NOT NULL PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_oidc_sessions_user ON oidc_sessions(user_id);
+CREATE INDEX idx_oidc_sessions_expiry ON oidc_sessions(expires_at);
+-- The new stream is empty, so adding it cannot invalidate already-completed retirement proofs.
+INSERT INTO rewrap_progress (stream, done_active_id)
+SELECT 'oidc_config.client_secret', CASE WHEN COUNT(*) = 6 THEN MIN(done_active_id) ELSE 0 END
+FROM rewrap_progress WHERE stream IN (
+    'object_versions.sse_descriptor', 'users.sigv4_secret', 'bucket_config.replication_targets',
+    'bucket_config.notifications', 'session_credentials.secret', 'import_jobs.secret'
+);
+"#,
+    },
 ];
 
 /// Highest schema version understood by this build.
@@ -2860,6 +2905,32 @@ mod tests {
             duplicate.is_err(),
             "the unique index must reject a duplicate incarnation id"
         );
+    }
+
+    #[test]
+    fn migration_v49_preserves_completed_retirement_proof_for_empty_oidc_stream() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_fixture_through(&conn, 48);
+        conn.execute_batch(
+            "INSERT INTO rewrap_progress (stream, done_active_id) VALUES
+                ('object_versions.sse_descriptor', 3), ('users.sigv4_secret', 3),
+                ('bucket_config.replication_targets', 3), ('bucket_config.notifications', 3),
+                ('session_credentials.secret', 3), ('import_jobs.secret', 2);",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        let floor: i64 = conn
+            .query_row(
+                "SELECT done_active_id FROM rewrap_progress WHERE stream='oidc_config.client_secret'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(floor, 2);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM oidc_config", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

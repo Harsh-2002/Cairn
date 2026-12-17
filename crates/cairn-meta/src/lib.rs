@@ -8,6 +8,7 @@ mod apply;
 mod baseline;
 mod cache;
 mod model;
+mod oidc;
 mod range;
 mod replication_upload;
 mod schema;

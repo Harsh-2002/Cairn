@@ -26,6 +26,33 @@ use serde::Deserialize;
 type R<T> = Result<T, MetaError>;
 type MultipartInitialColumns = (String, Option<String>, Option<i64>, Option<i64>, i64);
 
+pub(crate) fn insert_user(conn: &Connection, rec: &cairn_types::meta::UserRecord) -> R<()> {
+    conn.execute("DELETE FROM user_quotas WHERE user_id=?1", [&rec.user.id.0])
+        .map_err(engine_err)?;
+    let c = model::user_record_columns(rec);
+    conn.execute(
+        "INSERT INTO users
+         (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
+          sigv4_secret_ciphertext, sigv4_secret_nonce, role, is_active, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            c.id,
+            c.display_name,
+            c.access_key_id,
+            c.secret_hash,
+            c.sigv4_access_key_id,
+            c.sigv4_secret_ciphertext,
+            c.sigv4_secret_nonce,
+            c.role,
+            c.is_active,
+            c.created_at,
+            c.updated_at,
+        ],
+    )
+    .map_err(engine_err)?;
+    Ok(())
+}
+
 /// Apply a mutation, returning its typed outcome or a typed error.
 pub fn apply(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
     match m {
@@ -1027,6 +1054,7 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
                 params![user_id.0.as_str(), policy],
             )
             .map_err(engine_err)?;
+            crate::oidc::revoke_user(conn, user_id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetUserQuota {
@@ -1314,24 +1342,7 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateUser(rec) => {
-            conn.execute(
-                "DELETE FROM user_quotas WHERE user_id=?1",
-                params![rec.user.id.0.as_str()],
-            )
-            .map_err(engine_err)?;
-            let c = model::user_record_columns(rec);
-            conn.execute(
-                "INSERT INTO users
-                 (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
-                  sigv4_secret_ciphertext, sigv4_secret_nonce, role, is_active, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    c.id, c.display_name, c.access_key_id, c.secret_hash, c.sigv4_access_key_id,
-                    c.sigv4_secret_ciphertext, c.sigv4_secret_nonce, c.role, c.is_active,
-                    c.created_at, c.updated_at
-                ],
-            )
-            .map_err(engine_err)?;
+            insert_user(conn, rec)?;
             Ok(MutationOutcome::UserCreated(rec.user.id.clone()))
         }
         Mutation::UpdateUser(rec) => {
@@ -1361,11 +1372,13 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
                 ],
             )
             .map_err(engine_err)?;
+            crate::oidc::revoke_user(conn, &rec.user.id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeactivateUser(id) => {
             conn.execute("UPDATE users SET is_active=0 WHERE id=?1", params![id.0])
                 .map_err(engine_err)?;
+            crate::oidc::revoke_user(conn, id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::PatchUser {
@@ -1418,6 +1431,7 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
             if rows != 1 {
                 return Err(MetaError::PreconditionFailed);
             }
+            crate::oidc::revoke_user(conn, user_id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::RotateUserCredentials {
@@ -1443,6 +1457,7 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
             if rows != 1 {
                 return Err(MetaError::PreconditionFailed);
             }
+            crate::oidc::revoke_user(conn, user_id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeleteUser(id) => {
@@ -1464,6 +1479,34 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
             conn.execute("DELETE FROM users WHERE id=?1", params![id.0])
                 .map_err(engine_err)?;
             conn.execute("DELETE FROM user_quotas WHERE user_id=?1", params![id.0])
+                .map_err(engine_err)?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::SetOidcConfig(record) => crate::oidc::set_config(conn, record),
+        Mutation::FinishOidcLogin(login) => crate::oidc::finish_login(conn, login),
+        Mutation::RewrapOidcSecret {
+            expected,
+            replacement,
+        } => {
+            let count = conn
+                .execute(
+                    "UPDATE oidc_config SET client_secret_sealed=?1
+                     WHERE id=1 AND client_secret_sealed=?2",
+                    params![replacement, expected],
+                )
+                .map_err(engine_err)?;
+            if count != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::DeleteOidcSession(hash) => {
+            conn.execute("DELETE FROM oidc_sessions WHERE token_hash=?1", [hash])
+                .map_err(engine_err)?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RevokeOidcSessions => {
+            conn.execute("DELETE FROM oidc_sessions", [])
                 .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }

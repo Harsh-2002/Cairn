@@ -1116,6 +1116,26 @@ impl MetadataStore for AsyncMetadataStore {
             .collect())
     }
 
+    async fn oidc_config(&self) -> Result<Option<cairn_types::meta::OidcConfigRecord>, MetaError> {
+        crate::oidc::config(&**self.reader().await).await
+    }
+
+    async fn oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<cairn_types::meta::OidcIdentity>, MetaError> {
+        crate::oidc::identity(&**self.reader().await, issuer, subject).await
+    }
+
+    async fn oidc_session_user(
+        &self,
+        token_hash: &str,
+        now: Timestamp,
+    ) -> Result<Option<cairn_types::meta::OidcSessionUser>, MetaError> {
+        crate::oidc::session_user(&**self.reader().await, token_hash, now).await
+    }
+
     async fn count_users(&self) -> Result<u64, MetaError> {
         let row = query_one(&**self.reader().await, "SELECT COUNT(*) FROM users", vec![]).await?;
         Ok(row.map_or(0, |r| r.get_i64(0)) as u64)

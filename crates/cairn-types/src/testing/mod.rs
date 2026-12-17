@@ -6,6 +6,7 @@ mod blob;
 mod clock;
 mod crypto;
 mod meta;
+mod oidc_contract;
 mod publication_fixture;
 mod replication;
 
@@ -13,6 +14,7 @@ pub use blob::{FixtureBlobStore, InMemoryBlobStore, fixture_storage_cleanup, fix
 pub use clock::TestClock;
 pub use crypto::{StubCrypto, StubPublicUrl};
 pub use meta::{InMemoryMetadataStore, SetReconcileOracle};
+pub use oidc_contract::assert_oidc_metadata;
 pub use publication_fixture::{FixtureMetadataStore, PublicationFixture};
 pub use replication::{
     FakeReplicationSink, RecordedIntent, ReplicationClaims, SinkBehavior,

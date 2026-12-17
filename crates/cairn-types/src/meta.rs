@@ -614,6 +614,22 @@ pub enum Mutation {
     /// quota ledger. Callers must first ensure the user owns no buckets (buckets cannot be orphaned)
     /// and is not the last administrator.
     DeleteUser(UserId),
+    /// Save provider settings under a revision fence and revoke all OIDC console sessions.
+    /// A missing replacement envelope keeps the existing envelope.
+    SetOidcConfig(Box<OidcConfigRecord>),
+    /// Rewrap only the current ciphertext without changing the effective settings or sessions.
+    RewrapOidcSecret {
+        /// Ciphertext observed by the rewrap pass.
+        expected: Vec<u8>,
+        /// New CRK1 envelope.
+        replacement: Vec<u8>,
+    },
+    /// Resolve or provision the provider identity and mint its console session in one savepoint.
+    FinishOidcLogin(Box<OidcLogin>),
+    /// Revoke a console session by its domain-separated token hash.
+    DeleteOidcSession(String),
+    /// Revoke existing OIDC sessions when starting with authoritative environment settings.
+    RevokeOidcSessions,
     /// Mint an STS-style temporary session credential scoped to a parent user (ARCH 14).
     CreateSessionCredential(Box<SessionCredentialRecord>),
     /// Delete all session credentials that expired before `before` (the background cleanup sweep).
@@ -998,6 +1014,8 @@ pub enum Mutation {
 /// The typed result of applying a [`Mutation`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum MutationOutcome {
+    /// The linked OIDC account is disabled or no longer an administrator.
+    OidcUserNotAllowed,
     StorageBaselineUpdated(crate::storage_baseline::StorageBaselineTransition),
     StorageBaselineClassified(Vec<crate::storage_baseline::StorageBaselineDisposition>),
     StorageBaselineLegacyPage {
@@ -2004,6 +2022,124 @@ pub struct UserRecord {
     pub sigv4_secret_ciphertext: Option<Vec<u8>>,
     /// The nonce for the SigV4 secret ciphertext.
     pub sigv4_secret_nonce: Option<Vec<u8>>,
+}
+
+/// Public settings shared by the environment and database OIDC sources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcSettings {
+    /// Whether sign-in is enabled.
+    pub enabled: bool,
+    /// Label displayed at sign-in.
+    pub display_name: String,
+    /// Exact provider issuer identifier.
+    pub issuer: String,
+    /// OAuth client identifier.
+    pub client_id: String,
+    /// Requested OAuth scopes.
+    pub scopes: Vec<String>,
+    /// ID-token claim identifying the provider groups.
+    pub group_claim: String,
+    /// Groups permitted to sign in.
+    pub allowed_groups: Vec<String>,
+}
+
+impl Default for OidcSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            display_name: "Single sign-on".to_owned(),
+            issuer: String::new(),
+            client_id: String::new(),
+            scopes: ["openid", "profile", "email", "groups"]
+                .map(str::to_owned)
+                .into(),
+            group_claim: "groups".to_owned(),
+            allowed_groups: Vec::new(),
+        }
+    }
+}
+
+/// Database provider configuration; revision zero represents an absent row.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OidcConfigRecord {
+    /// Public provider settings.
+    pub settings: OidcSettings,
+    /// CRK1 client-secret envelope, never plaintext.
+    pub client_secret_sealed: Option<Vec<u8>>,
+    /// Current revision on reads, expected revision on writes.
+    pub revision: i64,
+    /// Time of the last configuration save.
+    pub updated_at: Timestamp,
+}
+
+impl std::fmt::Debug for OidcConfigRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfigRecord")
+            .field("settings", &self.settings)
+            .field("has_client_secret", &self.client_secret_sealed.is_some())
+            .field("revision", &self.revision)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Default for OidcConfigRecord {
+    fn default() -> Self {
+        Self {
+            settings: OidcSettings::default(),
+            client_secret_sealed: None,
+            revision: 0,
+            updated_at: Timestamp::EPOCH,
+        }
+    }
+}
+
+/// External identity link, keyed only by issuer and subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcIdentity {
+    /// Exact issuer from the verified ID token.
+    pub issuer: String,
+    /// Stable provider subject.
+    pub subject: String,
+    /// Linked Cairn account.
+    pub user_id: UserId,
+    /// Provider profile email, never an account-linking key.
+    pub email: String,
+    /// Provider profile display name.
+    pub display_name: String,
+    /// First successful sign-in.
+    pub created_at: Timestamp,
+    /// Most recent successful sign-in.
+    pub last_login_at: Timestamp,
+}
+
+/// Writer input for atomic OIDC user provisioning and console-session creation.
+#[derive(Debug, Clone)]
+pub struct OidcLogin {
+    /// Provider link. Its user id is the new candidate user's id.
+    pub identity: OidcIdentity,
+    /// Candidate user, created only when no identity exists for this issuer and subject.
+    pub user: UserRecord,
+    /// Domain-separated lookup hash, never the browser's raw token.
+    pub token_hash: String,
+    /// Session expiry (epoch milliseconds).
+    pub expires_at: Timestamp,
+    /// Database configuration revision, or None when the immutable environment controls OIDC.
+    pub database_revision: Option<i64>,
+}
+
+/// Successful point lookup of an unexpired OIDC session for an active administrator.
+#[derive(Debug, Clone)]
+pub struct OidcSessionUser {
+    /// Linked, currently active administrator.
+    pub user_id: UserId,
+    /// Current display name.
+    pub display_name: String,
+    /// Stable access-key id used for activity records.
+    pub access_key_id: String,
+    /// Current identity policy from the same read snapshot as the user.
+    pub policy: Option<String>,
 }
 
 /// A user looked up by Bearer key, with the stored secret hash for verification.

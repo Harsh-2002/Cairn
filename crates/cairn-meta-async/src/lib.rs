@@ -18,6 +18,7 @@ mod baseline;
 mod driver;
 mod libsql_driver;
 mod model;
+mod oidc;
 mod range;
 mod replication_upload;
 mod schema;
