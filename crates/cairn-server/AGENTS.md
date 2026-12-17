@@ -10,8 +10,10 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   `backup <dir>`, `restore <dir>`, `storage-baseline <empty-backup-dir>`. `healthcheck` reads config
   but bypasses the node lock and storage: `healthcheck.rs` probes the configured S3 readiness
   endpoint, with bounded HTTP and exact configured-certificate TLS pinning. Remote-admin commands (`bucket`/`user`/`replication`/`object`/
-  `share`/`overview`, ARCH 24.2) are a thin HTTP client — dispatched **before** `Config::load()`,
-  they never touch the local data dir. **One exception**: `replication audit` is NODE-LOCAL (a
+  `share`/`overview`/`oidc`, ARCH 24.2) are a thin HTTP client — dispatched **before**
+  `Config::load()`, they never touch the local data dir. `cairn oidc status|set|test` manage the
+  remote OIDC settings API; `set` reads the client secret from a file/stdin, never prints it, and
+  uses the server revision for optimistic concurrency. **One exception**: `replication audit` is NODE-LOCAL (a
   dispatch guard lets it fall through to `Config::load()`), because it reads the durable version-row
   ledger no API exposes; `--verify` additionally re-derives each source plaintext MD5 and GETs the
   replica. See `replication_audit.rs`.
@@ -72,6 +74,9 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   `CAIRN_STS_ENABLED` (opt-out, default on), `CAIRN_ENCRYPT_AT_REST` (opt-in transparent at-rest),
   `CAIRN_KMS_KEY_IDS` (comma-separated SSE-KMS allow-list → `parse_kms_key_ids`; unset = accept-all),
   `CAIRN_REPLICATION_AUDIT_BEFORE` (the encrypted-suspect audit cutoff; unset = the loop is off).
+  `CAIRN_OIDC_*` provider variables are the sole approved runtime-setting exception (ARCH 14.8):
+  any of them makes the environment authoritative over SQLite OIDC settings; validate via
+  `cairn_control::oidc::validate_oidc_settings` and keep `CAIRN_OIDC_CLIENT_SECRET` opaque/redacted.
 - `stack.rs` — `build()` assembles `AppStack`; `open_meta` honours `CAIRN_META_BACKEND`
   (`sqlite`|`libsql`|`turso`) and `CAIRN_META_SHARDS`; `build_crypto` builds the key ring;
   `initialize_key_state` is the #29 startup identity/retire check. It preflights the durable
@@ -122,10 +127,18 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   plaintext fast path must use the same resolver and fall back when that result is unavailable.
 - `adapter.rs` — hyper ⇄ `S3Request`/`S3Response`; this is where the closed listener route matrix
   runs before authentication/body processing and path-style addressing enters the S3 service; also
-  the management adapter, durable-session console presigner, persistent-share mint/redemption, and
-  `crypto-status`. Share mint returns the bearer token/absolute URL once and persists only its
-  domain-separated lookup hash; redemption must hash the path token, while management uses the
-  stable non-secret share id.
+  the management adapter, console session cookie authentication/logout, OIDC public browser route
+  dispatch, durable-session console presigner, persistent-share mint/redemption, and
+  `crypto-status`. Console OIDC cookies carry an opaque prefixed token resolved through
+  `oidc::session_principal`; local access-key cookies keep the existing Bearer path. Share mint
+  returns the bearer token/absolute URL once and persists only its domain-separated lookup hash;
+  redemption must hash the path token, while management uses the stable non-secret share id.
+- `oidc.rs` (with `oidc/provider.rs`, `oidc/token.rs`) — console-only OIDC status/start/callback:
+  sealed short-lived transaction cookie (state/nonce/PKCE S256), guarded discovery/JWKS/token
+  exchange, asymmetric ID-token verification, exact group policy, atomic `FinishOidcLogin`
+  provisioning/session creation, and per-client login rate limiting. Never log codes/tokens/claims/
+  secrets; callback failures use fixed `oidc_error` codes. `config.rs` owns the `CAIRN_OIDC_*`
+  environment source (authoritative when any variable is set).
 - `background.rs` — `spawn()` starts the loops: multipart sweeper, lifecycle scanner, webhook,
   integrity scrub, WAL checkpointer, replication worker pool, the #29 re-wrap + counter-sync, and the
   **opt-in, 6-hourly** encrypted-suspect audit pass — spawned only when `CAIRN_REPLICATION_AUDIT_BEFORE`
@@ -152,8 +165,10 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   so a rotation never drops them (an at-rest object must not silently start advertising `AES256`).
   `SEALED_SECRET_STREAMS` is the single exhaustive registry shared by the worker, startup gate, and
   crypto-status endpoint: object versions, user SigV4 secrets, replication-target credentials,
-  notification HMAC keys, temporary-session secrets, and import-job source secrets. Import history
-  remains covered until pruned. A separate pre-bind migration seals legacy plaintext notification
+  notification HMAC keys, temporary-session secrets, import-job source secrets, and the OIDC client
+  secret. Import history remains covered until pruned. OIDC sessions store only domain-separated
+  token hashes; the client secret re-wrap path must preserve the singleton config revision and
+  every other field. A separate pre-bind migration seals legacy plaintext notification
   keys on **every** metadata backend even when periodic rewrap is disabled. Every periodic config
   write is CAS-protected and invalidates the raw-store-bypassed cache entry; a read/open/CAS failure
   leaves that stream incomplete.

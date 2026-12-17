@@ -13,6 +13,7 @@ import {
   PanelLeft,
   RefreshCw,
   Search,
+  ShieldCheck,
   Tags,
   Users,
   type LucideIcon,
@@ -89,6 +90,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     label: "System",
     items: [
       { label: "Network & Access", path: "/system/network", icon: Network },
+      { label: "Authentication", path: "/system/authentication", icon: ShieldCheck },
     ],
   },
 ];

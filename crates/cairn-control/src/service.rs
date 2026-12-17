@@ -63,6 +63,9 @@ const REQUEUE_BATCH_KEYS: u32 = 500;
 /// bucket of five hundred million keys.
 const REQUEUE_MAX_BATCHES: u32 = 1_000_000;
 
+#[path = "oidc.rs"]
+pub mod oidc;
+
 /// A management-API response: an HTTP status, a JSON body, and a per-request id. The caller sets
 /// `content-type: application/json` and emits `request_id` as the `x-amz-request-id` header on
 /// every response, success or error (ARCH 25.1).
@@ -109,6 +112,11 @@ impl ControlResponse {
             body,
             request_id: String::new(),
         }
+    }
+
+    /// Build the standard envelope when the server adapter rejects a request before routing it.
+    pub fn adapter_error(status: StatusCode, message: &str, request_id: &str) -> Self {
+        Self::error(status, message).stamp_request_id(request_id)
     }
 
     fn forbidden() -> Self {
@@ -211,6 +219,7 @@ pub struct ControlService {
     meta: Arc<dyn MetadataStore>,
     crypto: Arc<dyn Crypto>,
     clock: Arc<dyn Clock>,
+    oidc: Option<oidc::OidcControl>,
     system: Arc<SystemInfo>,
     /// Optional runtime-agnostic callback that wakes the replication worker pool. Operator actions
     /// that enqueue or requeue outbox work (resync/backfill, retry-failed) call it so the drain
@@ -281,6 +290,7 @@ impl ControlService {
             meta,
             crypto,
             clock,
+            oidc: None,
             system: Arc::new(system),
             replication_wake: None,
             import_wake: None,
@@ -291,6 +301,13 @@ impl ControlService {
             overlay_drain: None,
             background_tasks: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Wire authoritative environment settings and the guarded provider discovery probe.
+    #[must_use]
+    pub fn with_oidc(mut self, oidc: oidc::OidcControl) -> Self {
+        self.oidc = Some(oidc);
+        self
     }
 
     /// Share the bucket/user write fence with the S3 data plane.
@@ -438,10 +455,26 @@ impl ControlService {
         principal: Option<&Principal>,
         body: Bytes,
     ) -> ControlResponse {
+        self.handle_with_console_origin(method, subpath, query, principal, body, None)
+            .await
+    }
+
+    /// Route a request with its resolved public console origin for callback URLs.
+    pub async fn handle_with_console_origin(
+        &self,
+        method: &Method,
+        subpath: &str,
+        query: &[(String, String)],
+        principal: Option<&Principal>,
+        body: Bytes,
+        console_origin: Option<&str>,
+    ) -> ControlResponse {
         // One id per control request, carried into the JSON error envelope and emitted as the
         // `x-amz-request-id` response header on every response (ARCH 25.1).
         let request_id = Uuid::new_v4().simple().to_string();
-        let resp = self.route(method, subpath, query, principal, body).await;
+        let resp = self
+            .route(method, subpath, query, principal, body, console_origin)
+            .await;
         resp.stamp_request_id(&request_id)
     }
 
@@ -458,6 +491,7 @@ impl ControlService {
         query: &[(String, String)],
         principal: Option<&Principal>,
         body: Bytes,
+        console_origin: Option<&str>,
     ) -> ControlResponse {
         let segments = split_path(subpath);
 
@@ -475,6 +509,12 @@ impl ControlService {
             (&Method::GET, ["overview"]) => self.overview().await,
             (&Method::GET, ["overview", "buckets"]) => self.overview_buckets().await,
             (&Method::GET, ["system"]) => self.system(),
+            (&Method::GET, ["settings", "oidc"]) => self.oidc_settings(console_origin).await,
+            (&Method::PUT, ["settings", "oidc"]) => {
+                self.update_oidc_settings(&body, principal, console_origin)
+                    .await
+            }
+            (&Method::POST, ["settings", "oidc", "test"]) => self.test_oidc_settings(&body).await,
             (&Method::GET, ["metrics", "requests"]) => self.request_metrics(query).await,
 
             (&Method::GET, ["tags"]) => self.list_tags(query).await,

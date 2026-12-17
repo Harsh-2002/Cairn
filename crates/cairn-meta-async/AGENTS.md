@@ -16,7 +16,7 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   quiescence resolution, bounded intent recovery and leased cleanup. Validate the normalized
   path/upload/reservation index against each persisted plan; mirror SQL and typed outcomes across
   both metadata crates and the in-memory double.
-- `schema.rs` — the migration table. Must mirror `cairn-meta/src/schema.rs` (latest is v45 — the
+- `schema.rs` — the migration table. Must mirror `cairn-meta/src/schema.rs` (latest is v46 — the
   multipart SSE columns `sse_requested` v15, `encrypt_parts`/`part_dek` v21, `sse_kms_*` v22;
   `object_versions.replicated_at` + `idx_outbox_bucket_key` v23; bounded import
   scheduling/history/retention indexes v24; hash-only object-share capabilities and retryable
@@ -28,7 +28,7 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   v41; BLAKE3 internal integrity baselines, sidecar v3 and storage protocol floor 3 v42;
   sharded quota projection, import run fencing and multipart bucket index v43; replication/webhook
   outbox predecessor and claim-order indexes v44; immutable unique bucket `incarnation_id` with
-  unique backfill for existing rows v45). It deliberately stops short of the SQLite-only
+  unique backfill for existing rows v45; OIDC config/identities/sessions tables v46). It deliberately stops short of the SQLite-only
   `WITHOUT ROWID` clustered layout (v44–v45) and libSQL keeps its v28 partial `latest_cover` for
   O(1) current-version access; the outbox indexes are shared because they are not
   SQLite-layout-specific.
@@ -107,7 +107,7 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   guardrail doesn't apply). libSQL mirrors the rusqlite store: `wal_autocheckpoint=0` + a background
   checkpointer.
 - Auto re-wrap, durable id→hash binding/retirement gate, and the durable seal counter (#29) are
-  **not** implemented — rotate-and-read only. The SQLite six-stream registry must not be presented
+  **not** implemented — rotate-and-read only. The SQLite seven-stream registry must not be presented
   as an async-backend retirement guarantee; operators keep every historical key id in the ring.
 - `OpenOptions` mirrors `cairn-meta`: WAL + `synchronous=NORMAL` by default, `FULL` opt-in.
 - Spec: `docs/metadata.md` (11), concurrency model `docs/data-plane.md` (7.2/7.3). See the root
@@ -180,3 +180,5 @@ Schema v45 mirrors SQLite v48's immutable unique `buckets.incarnation_id` (32-he
 backfilled for existing rows, fresh UUIDv7 per create). `BUCKET_COLS`/`bucket_from_row` carry the id
 and reject malformed rows; admission, publication and overlay fold checks compare the exact id for
 new plans and keep the conservative owner+creation-time fallback only for legacy serialized plans.
+Schema v46 mirrors SQLite v49's OIDC config, identity-link, and hashed console-session tables and
+their account-global Writer operations.

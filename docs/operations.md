@@ -185,6 +185,39 @@ Prometheus metrics `/metrics`. Signals to watch:
 - **out-of-space (507) rate** vs capacity.
 - **replication lag and failures** — the health of redundancy.
 
+### Single sign-on (OIDC)
+
+The console can sign administrators in through one external OIDC provider (Pocket ID is the
+reference local provider) while local access-key sign-in remains available as break-glass. Configure
+it either entirely through `CAIRN_OIDC_*` environment variables (authoritative when any is set;
+restart to apply) or, when none is set, at **System → Authentication** in the console, through
+`GET`/`PUT /api/v1/settings/oidc` + `POST /api/v1/settings/oidc/test`, or with the remote CLI:
+
+```sh
+cairn oidc status
+cairn oidc test --issuer https://auth.example.test
+printf '%s' "$CLIENT_SECRET" | cairn oidc set \
+  --enabled true --display-name "Pocket ID" --issuer https://auth.example.test \
+  --client-id cairn --scopes openid,profile,email,groups \
+  --allowed-groups infrastructure-admins --client-secret-file -
+```
+
+Register the **Callback URL** shown by `status`/Settings with the provider
+(`https://<console-origin>/api/v1/session/oidc/callback`, derived from `CAIRN_CONSOLE_PUBLIC_URL`
+or the verified console request origin). The provider client must be confidential with client
+secret authentication enabled, allow PKCE `S256`, include the `groups` scope/claim, and restrict
+client access to the same allowed groups; the deployment reverse proxy must preserve the external
+console Host/scheme as for local console login. On a local node, a loopback/private Pocket ID
+requires `CAIRN_ALLOW_INTERNAL_ENDPOINTS=true` and a loopback `http://` issuer is accepted only for
+local development. Every allowed OIDC user is provisioned as an active Cairn administrator (the
+console is administrator-only); email is never used for linking. If the provider is down or
+misconfigured, use local access-key sign-in, correct the settings/test result, and save again
+(saving/revoking settings invalidates all OIDC sessions immediately). Cairn logout is local only
+and does not sign out the provider. A restart with `CAIRN_OIDC_*` present revokes all existing
+OIDC console sessions; database-managed sessions survive an ordinary restart while the database
+remains the source. Back up the database and master key together so the sealed OIDC
+client secret remains recoverable and rotatable.
+
 ### Per-object TTL
 
 Per-object TTL is opt-in per bucket (`PUT /api/v1/buckets/{name}/object-ttl`, the console's
@@ -321,7 +354,8 @@ the index, and rerun with `--upgrade-v1` until `candidates=0`.
 
 Secrets at rest — per-object data keys (SSE-S3, `aws:kms`, and transparent at-rest), users' SigV4
 secrets, replication-target credentials, notification HMAC keys, temporary-session signing
-secrets, and S3-import source credentials — are sealed under a 32-byte master key. A single key is
+secrets, S3-import source credentials, and database-managed OIDC client secrets — are sealed under
+a 32-byte master key. A single key is
 fine for most deployments (`CAIRN_MASTER_KEY`, 64 hex chars). To rotate the master key without
 re-encrypting object data, use a **key ring** and follow this procedure. The whole flow is online;
 no downtime and no re-upload of objects.
@@ -358,10 +392,11 @@ backend.
    `[{"id":1,"key":"<current CAIRN_MASTER_KEY>"}]`.)
 2. **Let re-wrap run.** A background worker immediately runs once at startup and then follows the
    configured cadence. One exhaustive registry drives the worker, startup gate, and status API. It
-   re-seals six durable streams onto the active key: object DEKs, user SigV4 secrets,
-   replication-target credentials, webhook HMAC keys, temporary-session secrets, and import-job
-   source secrets (including terminal import history retained in metadata), resumably and
-   idempotently. Legacy plaintext webhook keys are handled even earlier by a mandatory pre-bind,
+   re-seals seven durable streams onto the active key: object DEKs, user SigV4 secrets,
+   replication-target credentials, webhook HMAC keys, temporary-session secrets, import-job
+   source secrets (including terminal import history retained in metadata), and database-managed
+   OIDC client secrets (environment-provided OIDC secrets are re-sealed at each startup), resumably
+   and idempotently. Legacy plaintext webhook keys are handled even earlier by a mandatory pre-bind,
    cross-backend migration, so disabling periodic rewrap cannot leave them exposed. The worker
    never deletes or rewrites data it cannot open; it only re-seals.
 3. **Wait for completion.** Poll the admin endpoint:
@@ -373,7 +408,7 @@ backend.
    It reports the active id, the seal count vs the 75%/95% thresholds, per-key state (with only the
    short eight-hex display fingerprint, never the durable full hash or key material), per-stream
    re-wrap completion, and a
-   `retire_eligible` flag per key. **Wait until the old key shows `retire_eligible: true`** (all six
+   `retire_eligible` flag per key. **Wait until the old key shows `retire_eligible: true`** (all seven
    registry streams re-wrapped onto the active key, on every shard, with no read/open/write
    failures or config CAS misses). A status read error returns an opaque 500; it never reports
    eligibility from partial state.

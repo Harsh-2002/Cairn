@@ -11,8 +11,14 @@ in-memory doubles).
   (overview/system/metrics, buckets + per-bucket config aspects, replication targets, users,
   temporary STS credentials, object-share list/revoke, tag browsing, activity, **S3 import jobs**:
   create/list/detail/resume/cancel plus a `POST imports/source/buckets` probe that lists a candidate
-  source's buckets without persisting anything). Also `ControlResponse` (status + JSON body) and
+  source's buckets without persisting anything, and OIDC settings `GET`/`PUT /settings/oidc` plus
+  `POST /settings/oidc/test`). Also `ControlResponse` (status + JSON body) and
   `SystemInfo` (config snapshot taken once at startup).
+- `oidc.rs` — shared provider-settings validation, `OidcControl` environment authority/guarded
+  discovery probe, admin settings read/write/test handlers, and `CALLBACK_PATH`. `CAIRN_OIDC_*`
+  environment settings win; otherwise SQLite config uses revision CAS, write-only sealed client
+  secrets, and atomic session revocation. Never return/log the secret; keep OIDC browser routes in
+  the server adapter because they own cookies.
 - `wire.rs` — the serde request/response DTOs and small parsers (`parse_role`, `parse_versioning`, …);
   the JSON contract lives here, not in `service.rs`.
 
@@ -25,11 +31,15 @@ in-memory doubles).
   **only** at mint time (`create_user`, `rotate_credentials`, `mint_session_credential`). SigV4 secrets
   and notification HMAC keys are sealed via `crypto.seal` (CRK1 envelope — nonce lives inside the
   ciphertext, store NULL/empty `nonce`, audit #29); only the *hash* of a Bearer secret is persisted.
-  Notification input uses a separate wire DTO so a caller can submit plaintext once but cannot
-  inject the persisted envelope; omitted keys preserve the stored envelope and `""` clears it.
-  GET/list endpoints return a presence flag, **never** the value. Never log or echo key material.
-  Persistent-share minting likewise returns its bearer token and absolute URL once; share list/get
-  responses contain only the stable non-secret share id and metadata, and revoke addresses that id.
+  The OIDC client secret is write-only as well: omitted/empty preserves the stored sealed value,
+  GET returns only `has_client_secret`, and a successful OIDC settings save atomically deletes every
+  `oidc_sessions` row through the same Writer savepoint. Environment-managed OIDC settings reject
+  `PUT` with 409. Notification input uses a separate wire DTO so a caller can submit plaintext once
+  but cannot inject the persisted envelope; omitted keys preserve the stored envelope and `""`
+  clears it. GET/list endpoints return a presence flag, **never** the value. Never log or echo key
+  material. Persistent-share minting likewise returns its bearer token and absolute URL once; share
+  list/get responses contain only the stable non-secret share id and metadata, and revoke addresses
+  that id.
 - **A temporary-session policy is a boundary, not a replacement.** Before storing an
   administrator-derived session, compose its requested boundary with every Deny in the parent's
   identity policy via `cairn_authz::intersect_admin_session_policy`. A policy read/parse failure is

@@ -144,7 +144,7 @@ with each other or with Writer batch samples.
 
 ### 26.3 Audit log
 
-Mutating actions across both the S3 and management surfaces are recorded in an audit log with the actor, the action, the resource, and the salient attributes, retained in the metadata store and surfaced through the management API and web console. This serves both the operational need to see recent activity and the security need to have a record of who changed or accessed what, and it is distinct from the operational metrics in that it is per-event and attributable rather than aggregate.
+Mutating actions across both the S3 and management surfaces are recorded in an audit log with the actor, the action, the resource, and the salient attributes, retained in the metadata store and surfaced through the management API and web console. This serves both the operational need to see recent activity and the security need to have a record of who changed or accessed what, and it is distinct from the operational metrics in that it is per-event and attributable rather than aggregate. OIDC settings saves record `UpdateOIDCConfig`; the OIDC browser flow logs only a fixed stage and `oidc_error` code on failure, and never logs authorization codes, tokens, claims, the transaction cookie, or the client secret. OIDC console logins and session revocations are observable through the same user/activity records and authentication failures through request status metrics.
 
 ### 26.4 Health, readiness, and optional scrub
 

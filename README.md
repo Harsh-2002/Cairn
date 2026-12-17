@@ -23,7 +23,9 @@ Asynchronous bucket replication provides copies on other hosts.
 - **Security:** native TLS, bucket policies, scoped temporary credentials, SSE-S3 and transparent
   object encryption at rest (`CAIRN_ENCRYPT_AT_REST=true`). The `aws:kms` interface uses key labels
   backed by the node's master-key ring; it does not integrate with an external KMS or provide
-  independent cryptographic isolation between key IDs.
+  independent cryptographic isolation between key IDs. Console sign-in can use external OpenID
+  Connect (for example Pocket ID), configured in the dashboard/CLI or with `CAIRN_OIDC_*`; local
+  access-key sign-in remains the break-glass path.
 - **Storage and operations:** block compression, durable writes, asynchronous replication,
   webhooks, S3 import, quotas, object expiry, integrity checks, backup/restore and Prometheus
   metrics.

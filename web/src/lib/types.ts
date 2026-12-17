@@ -27,6 +27,51 @@ export interface SystemResp {
   release_url: string | null;
 }
 
+/** Public, unauthenticated: whether the login screen should offer single sign-on. */
+export interface OidcStatus {
+  enabled: boolean;
+  display_name: string;
+}
+
+/** The OIDC sign-in configuration. The client secret is write-only: only `has_client_secret` is returned. */
+export interface OidcSettings {
+  enabled: boolean;
+  /** `environment` settings come from `CAIRN_OIDC_*` and cannot be edited here. */
+  source: "environment" | "database";
+  editable: boolean;
+  display_name: string;
+  issuer: string;
+  client_id: string;
+  has_client_secret: boolean;
+  scopes: string[];
+  group_claim: string;
+  allowed_groups: string[];
+  callback_url: string;
+  revision: number;
+}
+
+export interface OidcSettingsUpdate {
+  enabled: boolean;
+  display_name: string;
+  issuer: string;
+  client_id: string;
+  /** Omitted or empty keeps the saved secret. */
+  client_secret?: string;
+  scopes: string[];
+  group_claim: string;
+  allowed_groups: string[];
+  revision: number;
+}
+
+export interface OidcTestResult {
+  ok: boolean;
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  scopes_supported?: string[];
+}
+
 export interface BucketUsageEntry {
   name: string;
   objects: number;

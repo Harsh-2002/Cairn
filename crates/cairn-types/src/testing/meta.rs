@@ -3,6 +3,7 @@
 //! submission order, versioning/delete-marker bookkeeping, and bounded listing — without the
 //! group-commit machinery (mutations apply atomically under one lock).
 
+use crate::auth::Role;
 use crate::authz::PublicAccessBlock;
 use crate::bucket::{
     Bucket, ConfigAspect, ConfigDoc, DefaultRetention, ObjectLockConfiguration, RetentionPeriod,
@@ -17,12 +18,12 @@ use crate::meta::{
     IfNoneMatch, ImportJob, ImportJobListQuery, ImportJobPage, ImportJobRecord, ImportState,
     LATENCY_BUCKETS, ListPage, ListQuery, MAX_IMPORT_JOB_PRUNE_BATCH, MetricsRange,
     MultipartCleanup, MultipartReservation, MultipartSession, MultipartStatus,
-    MultipartTerminalOutcome, Mutation, MutationOutcome, ObjectSummary, OpCount, OutboxEntry,
-    PartRecord, Precondition, ReplicationCounts, ReplicationStatus, ReplicationTargetCounts,
-    RequestMetricsSeries, SessionCredentialRecord, SessionCredentialSummary, ShareLookupHash,
-    ShareRow, StatusCount, StoreCounts, TagSummary, TaggedObject, TimePoint, User, UserRecord,
-    UserSessionCredentials, UserSigV4Credentials, UserWithBearerHash, WebhookEntry, WebhookStatus,
-    latency_quantile_ms,
+    MultipartTerminalOutcome, Mutation, MutationOutcome, ObjectSummary, OidcConfigRecord,
+    OidcIdentity, OidcLogin, OidcSessionUser, OpCount, OutboxEntry, PartRecord, Precondition,
+    ReplicationCounts, ReplicationStatus, ReplicationTargetCounts, RequestMetricsSeries,
+    SessionCredentialRecord, SessionCredentialSummary, ShareLookupHash, ShareRow, StatusCount,
+    StoreCounts, TagSummary, TaggedObject, TimePoint, User, UserRecord, UserSessionCredentials,
+    UserSigV4Credentials, UserWithBearerHash, WebhookEntry, WebhookStatus, latency_quantile_ms,
 };
 use crate::object::{
     ETag, ExplicitObjectLockIntent, GovernanceBypass, ObjectLockMode, ObjectLockState,
@@ -82,6 +83,9 @@ struct State {
     webhook_outbox: Vec<WebhookEntry>,
     users: BTreeMap<String, UserRecord>,
     session_creds: BTreeMap<String, SessionCredentialRecord>,
+    oidc_config: Option<OidcConfigRecord>,
+    oidc_identities: BTreeMap<(String, String), OidcIdentity>,
+    oidc_sessions: BTreeMap<String, (UserId, Timestamp)>,
     /// Per-user identity policy JSON (`users.policy`), keyed by user id. Absent when the user has no
     /// attached policy; mirrors the real stores' nullable `policy` column without touching the
     /// shared `UserRecord` type.
@@ -97,6 +101,70 @@ struct State {
     import_jobs: BTreeMap<String, ImportJobRecord>,
     /// Active import run claim tokens (`import_jobs.run_token`).
     import_run_tokens: BTreeMap<String, String>,
+}
+
+impl State {
+    fn revoke_oidc_user(&mut self, id: &UserId) {
+        self.oidc_sessions.retain(|_, (user, _)| user != id);
+    }
+
+    fn finish_oidc_login(&mut self, login: &OidcLogin) -> Result<MutationOutcome, MetaError> {
+        if let Some(revision) = login.database_revision
+            && !self
+                .oidc_config
+                .as_ref()
+                .is_some_and(|record| record.revision == revision && record.settings.enabled)
+        {
+            return Err(MetaError::PreconditionFailed);
+        }
+        let link = &login.identity;
+        let key = (link.issuer.clone(), link.subject.clone());
+        let expires_at = login.expires_at;
+        let id = if let Some(existing) = self.oidc_identities.get(&key) {
+            if !self
+                .users
+                .get(&existing.user_id.0)
+                .is_some_and(|r| r.user.is_active && r.user.role == Role::Administrator)
+            {
+                return Ok(MutationOutcome::OidcUserNotAllowed);
+            }
+            existing.user_id.clone()
+        } else {
+            let user = &login.user.user;
+            if user.id != link.user_id || !user.is_active || user.role != Role::Administrator {
+                return Err(MetaError::Integrity);
+            }
+            if self.users.contains_key(&user.id.0)
+                || self
+                    .users
+                    .values()
+                    .any(|r| r.user.access_key_id == user.access_key_id)
+            {
+                return Err(MetaError::Conflict);
+            }
+            user.id.clone()
+        };
+        if self
+            .oidc_sessions
+            .get(&login.token_hash)
+            .is_some_and(|(_, expiry)| *expiry > link.last_login_at)
+        {
+            return Err(MetaError::Conflict);
+        }
+        if let Some(existing) = self.oidc_identities.get_mut(&key) {
+            existing.email.clone_from(&link.email);
+            existing.display_name.clone_from(&link.display_name);
+            existing.last_login_at = link.last_login_at;
+        } else {
+            self.users.insert(id.0.clone(), login.user.clone());
+            self.oidc_identities.insert(key, link.clone());
+        }
+        self.oidc_sessions
+            .retain(|_, (_, expiry)| *expiry > link.last_login_at);
+        self.oidc_sessions
+            .insert(login.token_hash.clone(), (id, expires_at));
+        Ok(MutationOutcome::Ack)
+    }
 }
 
 /// The accumulated metrics for one rollup key in the in-memory double (mirrors the SQL columns).
@@ -2100,6 +2168,49 @@ impl MetadataStore for InMemoryMetadataStore {
         Ok(out)
     }
 
+    async fn oidc_config(&self) -> Result<Option<OidcConfigRecord>, MetaError> {
+        Ok(self.state.lock().unwrap().oidc_config.clone())
+    }
+
+    async fn oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<OidcIdentity>, MetaError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .oidc_identities
+            .get(&(issuer.to_owned(), subject.to_owned()))
+            .cloned())
+    }
+
+    async fn oidc_session_user(
+        &self,
+        token_hash: &str,
+        now: Timestamp,
+    ) -> Result<Option<OidcSessionUser>, MetaError> {
+        let state = self.state.lock().unwrap();
+        let Some((id, _)) = state
+            .oidc_sessions
+            .get(token_hash)
+            .filter(|(_, expiry)| *expiry > now)
+        else {
+            return Ok(None);
+        };
+        Ok(state
+            .users
+            .get(&id.0)
+            .filter(|r| r.user.is_active && r.user.role == Role::Administrator)
+            .map(|r| OidcSessionUser {
+                user_id: r.user.id.clone(),
+                display_name: r.user.display_name.clone(),
+                access_key_id: r.user.access_key_id.clone(),
+                policy: state.user_policies.get(&id.0).cloned(),
+            }))
+    }
+
     async fn count_users(&self) -> Result<u64, MetaError> {
         Ok(self.state.lock().unwrap().users.len() as u64)
     }
@@ -3691,6 +3802,7 @@ impl State {
                 Ok(MutationOutcome::Ack)
             }
             Mutation::SetUserPolicy { user_id, policy } => {
+                st.revoke_oidc_user(user_id);
                 match policy {
                     Some(doc) => st
                         .user_policies
@@ -3907,6 +4019,7 @@ impl State {
                 Ok(MutationOutcome::UserCreated(id))
             }
             Mutation::UpdateUser(rec) => {
+                st.revoke_oidc_user(&rec.user.id);
                 st.users.insert(rec.user.id.to_string(), (**rec).clone());
                 Ok(MutationOutcome::Ack)
             }
@@ -3914,6 +4027,7 @@ impl State {
                 if let Some(u) = st.users.get_mut(&id.to_string()) {
                     u.user.is_active = false;
                 }
+                st.revoke_oidc_user(id);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::PatchUser {
@@ -3938,6 +4052,7 @@ impl State {
                     record.user.is_active = *active;
                 }
                 record.user.updated_at = *updated_at;
+                st.revoke_oidc_user(user_id);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::RotateUserCredentials {
@@ -3957,6 +4072,7 @@ impl State {
                 }
                 record.bearer_secret_hash = secret_hash.clone();
                 record.user.updated_at = *updated_at;
+                st.revoke_oidc_user(user_id);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::DeleteUser(id) => {
@@ -3967,6 +4083,49 @@ impl State {
                 st.users.remove(&id.to_string());
                 st.user_policies.remove(id.0.as_str());
                 st.session_creds.retain(|_, r| &r.parent_user_id != id);
+                st.revoke_oidc_user(id);
+                st.oidc_identities.retain(|_, link| &link.user_id != id);
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::SetOidcConfig(record) => {
+                let current = st.oidc_config.as_ref();
+                if current.map_or(0, |r| r.revision) != record.revision {
+                    return Err(MetaError::PreconditionFailed);
+                }
+                let mut updated = (**record).clone();
+                updated.revision = record
+                    .revision
+                    .checked_add(1)
+                    .ok_or(MetaError::PreconditionFailed)?;
+                if updated.client_secret_sealed.is_none() {
+                    updated.client_secret_sealed =
+                        current.and_then(|r| r.client_secret_sealed.clone());
+                }
+                st.oidc_config = Some(updated);
+                st.oidc_sessions.clear();
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::RewrapOidcSecret {
+                expected,
+                replacement,
+            } => {
+                let Some(record) = st
+                    .oidc_config
+                    .as_mut()
+                    .filter(|record| record.client_secret_sealed.as_ref() == Some(expected))
+                else {
+                    return Err(MetaError::PreconditionFailed);
+                };
+                record.client_secret_sealed = Some(replacement.clone());
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::FinishOidcLogin(login) => st.finish_oidc_login(login),
+            Mutation::DeleteOidcSession(hash) => {
+                st.oidc_sessions.remove(hash);
+                Ok(MutationOutcome::Ack)
+            }
+            Mutation::RevokeOidcSessions => {
+                st.oidc_sessions.clear();
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateSessionCredential(rec) => {

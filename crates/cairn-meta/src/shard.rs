@@ -933,6 +933,11 @@ impl MetadataStore for ShardedMetadataStore {
             | Mutation::PatchUser { .. }
             | Mutation::RotateUserCredentials { .. }
             | Mutation::DeactivateUser(_)
+            | Mutation::SetOidcConfig(_)
+            | Mutation::RewrapOidcSecret { .. }
+            | Mutation::FinishOidcLogin(_)
+            | Mutation::DeleteOidcSession(_)
+            | Mutation::RevokeOidcSessions
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
             | Mutation::DeleteSessionCredential { .. }
@@ -1349,6 +1354,26 @@ impl MetadataStore for ShardedMetadataStore {
         self.global().list_session_credentials(now).await
     }
 
+    async fn oidc_config(&self) -> Result<Option<cairn_types::meta::OidcConfigRecord>, MetaError> {
+        self.global().oidc_config().await
+    }
+
+    async fn oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<cairn_types::meta::OidcIdentity>, MetaError> {
+        self.global().oidc_identity(issuer, subject).await
+    }
+
+    async fn oidc_session_user(
+        &self,
+        token_hash: &str,
+        now: Timestamp,
+    ) -> Result<Option<cairn_types::meta::OidcSessionUser>, MetaError> {
+        self.global().oidc_session_user(token_hash, now).await
+    }
+
     async fn count_users(&self) -> Result<u64, MetaError> {
         self.global().count_users().await
     }
@@ -1564,6 +1589,11 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         | Mutation::RotateUserCredentials { .. }
         | Mutation::DeactivateUser(_)
         | Mutation::DeleteUser(_)
+        | Mutation::SetOidcConfig(_)
+        | Mutation::RewrapOidcSecret { .. }
+        | Mutation::FinishOidcLogin(_)
+        | Mutation::DeleteOidcSession(_)
+        | Mutation::RevokeOidcSessions
         | Mutation::CreateSessionCredential(_)
         | Mutation::DeleteExpiredSessionCredentials { .. }
         | Mutation::DeleteSessionCredential { .. }
