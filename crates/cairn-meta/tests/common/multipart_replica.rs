@@ -9,6 +9,7 @@ pub async fn preserves_replica_intent(store: &dyn MetadataStore) {
             name: bucket.clone(),
             owner_id: owner.clone(),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),

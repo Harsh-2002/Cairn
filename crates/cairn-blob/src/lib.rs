@@ -297,6 +297,11 @@ impl LocalBlobStore {
         data_path: &StoragePath,
         record: &ObjectMetadataRecord,
     ) -> Result<bool, BlobError> {
+        if record.is_staged() {
+            return Err(BlobError::Io(
+                "metadata backfill requires a committed record".into(),
+            ));
+        }
         let mut components = data_path.as_str().split('/');
         let bucket = components.next().unwrap_or_default();
         let name = components.next().unwrap_or_default();
@@ -376,6 +381,11 @@ impl LocalBlobStore {
         data_path: &StoragePath,
         record: &ObjectMetadataRecord,
     ) -> Result<(), BlobError> {
+        if record.is_staged() {
+            return Err(BlobError::Io(
+                "metadata replacement requires a committed record".into(),
+            ));
+        }
         let is_generation = match record.format_version {
             cairn_types::storage::OBJECT_METADATA_V2_FORMAT_VERSION => {
                 record.multipart_parts.is_some() && record.internal_blake3.is_none()
@@ -434,6 +444,12 @@ impl LocalBlobStore {
         })?;
         let existing = ObjectMetadataRecord::decode(&bytes)
             .map_err(|error| BlobError::Io(format!("existing metadata sidecar: {error}")))?;
+        if existing.is_staged() {
+            return Err(BlobError::Io(
+                "existing metadata sidecar is a staged/uncommitted record and is not upgraded"
+                    .into(),
+            ));
+        }
         if existing.format_version != cairn_types::storage::OBJECT_METADATA_V1_FORMAT_VERSION {
             return Err(BlobError::Io(
                 "metadata sidecar already carries a newer record generation".into(),
@@ -2063,6 +2079,116 @@ impl BlobStore for LocalBlobStore {
         drop(durability_timing);
         fail::fail_point!("blob_after_assemble");
         Ok(staged)
+    }
+
+    async fn finalize_object_metadata(
+        &self,
+        plan: &cairn_types::storage::StorageWritePlan,
+        record: &cairn_types::storage::ObjectMetadataRecord,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), BlobError> {
+        use cairn_types::storage::{
+            INLINE_TRAILER_FIXED, INLINE_TRAILER_MAGIC, object_metadata_path,
+        };
+        if record.is_staged() {
+            return Err(BlobError::Io(
+                "metadata finalization requires a committed record".into(),
+            ));
+        }
+        plan.validate()
+            .map_err(|error| BlobError::Io(error.to_string()))?;
+        let encoded = record
+            .encode()
+            .map_err(|error| BlobError::Io(error.to_string()))?;
+        let paths =
+            crate::namespace::AdmittedPaths::open_existing(&self.data_root, plan, lease).await?;
+        let storage_path = paths.storage_path.clone();
+        let sidecar_path = object_metadata_path(&storage_path)
+            .ok_or_else(|| BlobError::Io("object storage path has no sidecar name".into()))?;
+        let root = self.data_root.clone();
+        let sidecar_exists = {
+            let operation = paths.lease.try_child()?;
+            let root = root.clone();
+            let sidecar_path = sidecar_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<bool, BlobError> {
+                let _operation = operation;
+                match crate::namespace::read_file(&root, &sidecar_path) {
+                    Ok(_) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(io_err(error)),
+                }
+            })
+            .await
+            .map_err(|error| BlobError::Io(error.to_string()))?
+        }?;
+        if sidecar_exists {
+            let staging = paths
+                .metadata_staging
+                .clone()
+                .ok_or_else(|| BlobError::Io("storage plan lacks a metadata alias".into()))?;
+            let destination = paths.metadata_file.clone().ok_or_else(|| {
+                BlobError::Io("storage plan lacks an object metadata path".into())
+            })?;
+            let lease = paths.lease;
+            let mut sink = Staging::create(staging, false, None, lease.try_child()?).await?;
+            sink.write_all(&encoded).await?;
+            sink.commit_replacing(&destination).await?;
+            self.dir_sync
+                .sync_file(destination.parent.clone(), &lease)
+                .await?;
+        } else {
+            // Plaintext objects are one file: rewrite the inline trailer in place. The payload is
+            // already durable and unchanged; the new trailer is fsynced before acknowledgement.
+            let payload_len = record.size_physical;
+            let trailer = record
+                .encode_inline_trailer(payload_len)
+                .map_err(|error| BlobError::Io(error.to_string()))?;
+            let operation = paths.lease.try_child()?;
+            let data_path = storage_path.clone();
+            let root = self.data_root.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), BlobError> {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let _operation = operation;
+                let mut file = crate::namespace::open_rw_file(&root, &data_path).map_err(io_err)?;
+                let len = file.metadata().map_err(io_err)?.len();
+                let fixed_len = INLINE_TRAILER_FIXED as u64;
+                if len < fixed_len {
+                    return Err(BlobError::Corruption(
+                        "object file is too short for an inline metadata trailer".into(),
+                    ));
+                }
+                let mut fixed = [0u8; INLINE_TRAILER_FIXED];
+                file.seek(SeekFrom::End(-(INLINE_TRAILER_FIXED as i64)))
+                    .map_err(io_err)?;
+                file.read_exact(&mut fixed).map_err(io_err)?;
+                if fixed[12..16] != INLINE_TRAILER_MAGIC {
+                    return Err(BlobError::Corruption(
+                        "object file has no inline metadata trailer".into(),
+                    ));
+                }
+                let old_meta_len = u64::from(u32::from_le_bytes(
+                    fixed[0..4].try_into().expect("four bytes"),
+                ));
+                let old_payload_len =
+                    u64::from_le_bytes(fixed[4..12].try_into().expect("eight bytes"));
+                let expected_len = old_payload_len
+                    .checked_add(old_meta_len)
+                    .and_then(|total| total.checked_add(fixed_len));
+                if old_payload_len != payload_len || expected_len != Some(len) {
+                    return Err(BlobError::Corruption(
+                        "inline metadata trailer does not match the staged object".into(),
+                    ));
+                }
+                file.set_len(payload_len).map_err(io_err)?;
+                file.seek(SeekFrom::Start(payload_len)).map_err(io_err)?;
+                file.write_all(&trailer).map_err(io_err)?;
+                file.sync_all().map_err(io_err)?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| BlobError::Io(error.to_string()))??;
+        }
+        Ok(())
     }
 
     async fn reconcile(

@@ -11,56 +11,88 @@ Cairn guarantees that after a crash during normal operation, on restart it conve
 ### 8.2 The commit sequence
 
 Every physical object or part write starts with a bounded, immutable storage plan: attempt and
-server-generation tokens, the exact target identity, the authorized bucket owner and creation time,
-and every possible temporary, final and index spool filename. Multipart parts and assemblies are
+server-generation tokens, the exact target identity, the authorized bucket owner, creation time and
+immutable incarnation id, and every possible temporary, final and index spool filename. Multipart
+parts and assemblies are
 still durably admitted before creation: the reservation or exact-token completion claim and the
 storage plan commit in one Writer savepoint, and a matching typed `StorageCreationPermit` and
 `StorageIoLease` are mandatory at `stage_part` and `assemble`.
 
 An ordinary object plan is not journaled before creation. The request consumes a move-only
 `ObjectCreationPermit`, and its single publication savepoint re-establishes the current generation,
-the exact bucket incarnation (owner and creation time), the absence of an intent for the attempt,
+the exact bucket incarnation (the immutable id, or the conservative owner+creation-time snapshot
+only for a legacy serialized plan without that field), the absence of an intent for the attempt,
 and that every planned path is free of authoritative references, intent ownership and cleanup debt.
 A plan that fails any fence returns `StoragePublicationNotApplied` and its files are reclaimed by
 the recovery scan. A cancelled request abandons the plan only after proven backend quiescence; the
 resulting exact cleanup debt makes a late publication of that attempt impossible. Bucket
 delete/recreate is serialized by the same Writer: a delete that commits first makes the publication
 fail, and a publication that commits first makes the delete report the bucket non-empty. A
-same-owner recreation is refused by the creation-time comparison even though the name is equal.
+same-owner, same-millisecond recreation is refused by the immutable incarnation-id comparison even
+though the name and creation time are equal.
 
 Object publication then follows one ordered sequence, and the order is the durability design.
 
-First, the object's bytes are streamed to a staging file in the staging directory, with hashes computed inline and, where compression is enabled, the framed compressed form and its index trailer produced during the same pass. After buffered writes complete, any unused preallocation beyond the staged descriptor's actual EOF is released under the same retained I/O ownership; errors prevent publication. Second, the staging file is fsynced, which makes its data and inode durable. Third, the staging file is renamed into its final per-bucket directory under its UUID name; rename is atomic within the filesystem, which is why the staging directory must share the filesystem with the data directory. Fourth, and this is the step a naive temp-then-rename omits, the destination directory is fsynced, which makes the rename itself durable,; a successful publication leaves no provisional alias debt, and a crash that resurrects one in the staging directory leaves an unreferenced alias that the mandatory full scan reclaims; without this the directory entry can be lost on power failure even though the file data is safe. Fifth, the computed hashes are validated against any client-supplied checksums, and on mismatch publication fails and the admitted paths enter exact recovery, with no visible object metadata written. Sixth, the metadata transaction is submitted to the writer with the exact admitted plan and committed; this is the single linearization point, and for conditional writes the precondition is evaluated inside this transaction so the check and the upsert are inseparable. For a multipart write, conditional write, quota-governed write, Object-Lock write or replicated write the operation is acknowledged only after this commit. For an ordinary unconditional object write the acknowledgement follows the durable file barrier and the index row folds asynchronously. Seventh, exact cleanup debt recorded with publication reclaims superseded blobs and any provisional alias left by a failed attempt, and the activity and metrics are recorded. A successful `PutObject` may carry its activity row in the publication transaction itself: it then commits atomically with the object, and a multi-shard store submits that row to the global shard after publication. A duplicate activity id is ignored because the audit intent is already satisfied; any other activity error fails the publication rather than acknowledging an object from a transaction whose state is no longer trustworthy. A single-object DELETE follows the same rule: `DeleteWithActivity` commits the inner `DeleteVersion` or `CreateDeleteMarker` and its activity row in one savepoint, so a single-shard node acknowledges after one FULL commit; with more than one shard the delete applies on the bucket shard and the row is submitted to the global activity shard afterwards, and a `DeleteProtected` outcome records no activity at all. Physical cleanup is retried independently; its failure cannot revoke an already committed object.
+First, the object's bytes are streamed to a staging file in the staging directory, with hashes computed inline and, where compression is enabled, the framed compressed form and its index trailer produced during the same pass. After buffered writes complete, any unused preallocation beyond the staged descriptor's actual EOF is released under the same retained I/O ownership; errors prevent publication. Second, the staging file is fsynced, which makes its data and inode durable. Third, the staging file is renamed into its final per-bucket directory under its UUID name; rename is atomic within the filesystem, which is why the staging directory must share the filesystem with the data directory. Fourth, and this is the step a naive temp-then-rename omits, the destination directory is fsynced, which makes the rename itself durable,; a successful publication leaves no provisional alias debt, and a crash that resurrects one in the staging directory leaves an unreferenced alias that the mandatory full scan reclaims; without this the directory entry can be lost on power failure even though the file data is safe. Fifth, the computed hashes are validated against any client-supplied checksums. The initially staged durable record (inline trailer for plaintext objects, `.meta` sidecar otherwise) is explicitly marked staged/uncommitted (`"staged":true`); legacy records without the field default to committed, committed records omit the field so their JSON stays byte-identical to the existing v3 record, and `format_version` remains 3. An older `deny_unknown_fields` reader therefore rejects transient staged records rather than treating them as committed (STO-03). A mismatch or post-stage rejection synchronously proves backend quiescence and commits exact `AbandonObjectWrite` cleanup debt before the error response returns while the record stays staged, so a rejected upload cannot be resurrected by startup rebuild; an in-process cancellation still uses the bounded recovery queue and its record also stays staged until a committed finalization. Sixth, the metadata transaction is submitted to the writer with the exact admitted plan and committed; this is the single linearization point, and for conditional writes the precondition is evaluated inside this transaction so the check and the upsert are inseparable. For a multipart write, conditional write, quota-governed write, Object-Lock write or replicated write the operation is acknowledged only after this commit. On a successful synchronous publication (non-overlay PUT, Copy, CompleteMultipartUpload) the cleanup guard is disarmed first, then the durable record is finalized from the exact commit row before ACK: the trailer or sidecar is rewritten without the staged marker with the final commit timestamp, UUIDv7 row identity, resolved TTL deadline and resolved Object Lock intent (explicit grant or the commit-time bucket default), with its own file/rename/directory barrier. A finalization failure after the Writer commit returns an internal error with no ACK but never abandons or deletes the live row or file; the live row and still-staged record remain, and cancellation is likewise harmless once cleanup is disarmed. For an ordinary unconditional overlay-fast object write, every bucket-incarnation, authorization, quota and Object-Lock check runs under the shared bucket/user fence, the overlay fold-queue slot is reserved before the committed record is finalized, and the in-memory acknowledgement follows finalization synchronously; all of that happens before ACK, the index row folds asynchronously afterwards, and a shared bucket/user write fence serializes the checks with bucket delete/recreate and quota configuration changes. A crash after that overlay finalization but before the in-memory ACK may surface an unconditional lost-ACK PUT on restart, which S3 clients resolve by retrying; same-key fold retries are ordered behind earlier writes for the key. Seventh, exact cleanup debt recorded with publication reclaims superseded blobs and any provisional alias left by a failed attempt, and the activity and metrics are recorded. A successful `PutObject` may carry its activity row in the publication transaction itself: it then commits atomically with the object, and a multi-shard store submits that row to the global shard after publication. A duplicate activity id is ignored because the audit intent is already satisfied; any other activity error fails the publication rather than acknowledging an object from a transaction whose state is no longer trustworthy. A single-object DELETE follows the same rule: `DeleteWithActivity` commits the inner `DeleteVersion` or `CreateDeleteMarker` and its activity row in one savepoint, so a single-shard node acknowledges after one FULL commit; with more than one shard the delete applies on the bucket shard and the row is submitted to the global activity shard afterwards, and a `DeleteProtected` outcome records no activity at all. Physical cleanup is retried independently; its failure cannot revoke an already committed object.
 
-The invariant this produces is that a committed, visible row never references a blob that is not already durable, because blob durability (steps two through four) strictly precedes metadata commit (step six). A crash may instead leave a durable object file with no index row; startup rebuild inserts the missing row before readiness, so no acknowledged object is lost. A crash between step four and step six leaves a durable blob without a visible object row, whose admitted intent is resolved into exact cleanup during recovery; a crash after step six leaves a consistent state. There is no ordering in which a visible row points at a blob that the filesystem has not promised to keep.
+The invariant this produces is that a committed, visible row never references a blob that is not already durable, because blob durability (steps two through four) strictly precedes metadata commit (step six). A crash may instead leave a durable object file with no index row; startup rebuild inserts the missing row before readiness only from a committed record, so no acknowledged object is lost. A staged/uncommitted record is an expected rebuild skip: it never invents a row, while a live row that already references its staged sidecar keeps both row and file intact (a crash between a synchronous Writer commit and finalization). A crash between step four and step six leaves a durable blob without a visible object row, whose admitted intent is resolved into exact cleanup during recovery; a crash after step six leaves a consistent state. There is no ordering in which a visible row points at a blob that the filesystem has not promised to keep.
 
 Protocol 3 moves that metadata into the object's own durable file. A plaintext (uncompressed,
 unencrypted) object is one file: the payload at offset 0, then the `format_version=3` record as
 JSON, a `u32` metadata length, a `u64` payload length and the `CRNI` magic. The record carries the
 object identity, sizes, ETag, content fields, storage path, compression and storage class, owner,
 user metadata, ACL, persisted checksums, the sealed SSE descriptor, the internal plaintext BLAKE3
-baseline, timestamps, tags and explicit Object Lock intent; it never carries key material.
+baseline, commit-time timestamps, tags and resolved Object Lock intent (explicit grant or the
+bucket default recorded at commit); it never carries key material.
 Compressed and encrypted objects keep a `<uuid>.meta` sidecar beside the data file, because the CRNB
 container trailer must stay last; the sidecar is written, fsynced and renamed with the data file and
-covered by the same coalesced destination-directory barrier. Multipart parts keep neither. A
-completed multipart object writes the same `<uuid>.meta` sidecar for every encoding, so startup
-rebuild can restore its row, its BLAKE3 baseline and its part layout; `?partNumber` therefore
-survives index loss for objects completed by this version. Its record is also `format_version=3`,
-which requires the BLAKE3 baseline and makes the ordered part numbers and plaintext sizes optional
-(absent for an ordinary object). Both generations are bounded by the same 1 MiB limit. The decode
-rules are generation-specific: v1 forbids a layout and a BLAKE3 baseline, v2 requires a layout and
-forbids a BLAKE3 baseline, and v3 requires a BLAKE3 baseline; no record may carry two baselines. A
-silently downgraded record therefore cannot lose its layout or have its digest algorithm
-misinterpreted. A v1 or v2 sidecar left by an earlier version still restores the row (and, for v2,
-the layout), but it carries the legacy SHA-256 baseline, so scrub and rebuild keep verifying it with
-SHA-256. Assembled objects written before the sidecar existed can be backfilled offline with
-`cairn backfill-sidecars` (see [`operations.md`](operations.md)); that pass writes v3 for a row with
-a BLAKE3 baseline and keeps v1/v2 for legacy rows. Startup rebuild walks the bucket directories, reads each trailer or
-sidecar,
-validates it against its data file, and inserts missing index rows before readiness; it never
-invents or deletes rows (Section 8.5). When the index already holds a row for the same version, the
-rebuild keeps the newer generation — commit time first, then the UUIDv7 row id — and republishes it,
-so a lost index tail can never revert an acknowledged overwrite to the previous object.
+
+covered by the same coalesced destination-directory barrier, then finalized from the commit row after
+
+the publication decision as described above. Multipart parts keep neither. A completed multipart
+object writes the same `<uuid>.meta` sidecar for every encoding, so startup rebuild can restore its
+row, its BLAKE3 baseline and its part layout; `?partNumber` therefore survives index loss for objects
+completed by this version. Its record is also `format_version=3`, which requires the BLAKE3 baseline
+and makes the ordered part numbers and plaintext sizes optional (absent for an ordinary object). Both
+generations are bounded by the same 1 MiB limit. The decode rules are generation-specific: v1 forbids
+a layout and a BLAKE3 baseline, v2 requires a layout and forbids a BLAKE3 baseline, and v3 requires a
+BLAKE3 baseline; no record may carry two baselines. A silently downgraded record therefore cannot
+lose its layout or have its digest algorithm misinterpreted. The optional `staged` marker is orthogonal
+to the format generation: legacy records missing it are committed, committed records omit it, and
+transient staged records serialize `"staged":true` so older strict readers reject them rather than
+treat them as committed. A v1 or v2 sidecar left by an earlier version still restores the row (and,
+for v2, the layout), but it carries the legacy SHA-256 baseline, so scrub and rebuild keep verifying
+it with SHA-256. Assembled objects written before the sidecar existed can be backfilled offline with
+`cairn backfill-sidecars` (see [`operations.md`](operations.md)); that pass writes v3 for a row with a
+BLAKE3 baseline and keeps v1/v2 for legacy rows, and refuses to backfill or upgrade a staged/uncommitted
+record (a staged record is reported as a conflict and left untouched). Startup rebuild walks the
+bucket directories, reads each trailer or sidecar, skips staged/uncommitted records as expected skips
+(not failures), rejects symlinks/non-regular files and records whose bucket/path basename, exact data
+length or trailer span disagree, conservatively rejects records from a previous bucket incarnation
+(different owner or record timestamp predating the current bucket; the sidecar format intentionally
+remains without an incarnation id and the rebuild publication binds the current incarnation id at its
+savepoint), and inserts missing index rows before readiness; it never invents or deletes rows
+(Section 8.5). Metadata backend read/write errors
+abort startup rather than becoming silent skips. A missing historical version is restored with
+`is_latest` false whenever a newer version is current, so it cannot demote that version. Rebuild
+always resolves and validates Object Lock state and replacement protection even for the quota-exempt
+rebuild publication, restoring the record's resolved lock state. When the index already holds a row
+for the same version, the rebuild keeps the newer generation — commit time first, then the UUIDv7 row
+id — and republishes it, so a lost index tail can never revert an acknowledged overwrite to the
+previous object.
+The durable record carries the same resolved TTL deadline (including relative writes and copied TTLs)
+that the live row receives. A corrupt or mismatched sidecar/trailer is reported as failed and its
+exact data ownership path (normalizing the `.meta` alias the same way reconciliation does) is added
+to the rebuild's protected set. Startup continues, logs a warning and exposes
+`cairn_index_rebuild_protected_paths`, and wraps the reconcile oracle so those paths are reported
+live/undeletable (data and `.meta` pair preserved byte-for-byte) while unrelated orphans and cleanup
+debt remain reclaimable (STO-20/NV-01). The failed set includes unreadable `.meta`, unreadable or
+invalid inline trailers, bucket/path mismatches, data-length mismatches, missing data companions and
+rebuild publication failures; staged skips are never protected. Subsequent startups re-derive the set
+from the files still present, so repairing or removing a bad file returns it to normal rebuild or
+reclaim. The same derived protection is applied by startup, the stored `AppStack` oracle, and the
+offline `integrity` and `restore` reconciliation paths; other offline namespace operations such as
+`storage-baseline` do not run rebuild and classify the namespace independently.
 
 On a reflink-capable filesystem, a completed multipart object whose every part is known-plaintext
 and whose completion applies no compression or encryption may share the part files' extents instead
@@ -149,9 +181,13 @@ The metadata database's own durability is governed by its synchronous setting, a
 
 Reconciliation compares on-disk artifacts with metadata using bounded pages and bucket workers
 (F-8, F-9); total work remains proportional to stored artifacts. Membership protects authoritative
-object and part references, every outstanding storage intent alias, and every cleanup-debt path,
-including pending, claimed and expired claims. Root staging aliases are checked across metadata
-shards. Session absence alone never authorizes recursive deletion. The walker reclaims only
+object and part references, every outstanding storage intent alias, every cleanup-debt path (including
+pending, claimed and expired claims), and every failed metadata ownership path derived by the
+startup/offline index rebuild (normalized `.meta` aliases resolve to their data path, so the data and
+sidecar pair is preserved byte-for-byte). The protected-path set wraps the reconcile oracle at
+startup, in the stored stack oracle, and in the offline `integrity` and `restore` reconciliation
+paths; unrelated orphans and cleanup debt remain reclaimable. Root staging aliases are checked across
+metadata shards. Session absence alone never authorizes recursive deletion. The walker reclaims only
 recognized, unprotected files older than the safety margin and prunes empty directories; unknown
 layouts and symlinks are preserved and reported. A missing directory-entry type (`DT_UNKNOWN`) is
 resolved with descriptor-relative, no-follow metadata lookup; lookup failure fails the scan rather
@@ -227,7 +263,7 @@ the Phase 3C performance evaluation did not qualify journal-only startup for act
 
 ### 8.6 Single-node durability guidance for operators
 
-Because Cairn does not implement drive redundancy, its single-node durability is exactly the durability of the storage beneath it. The guidance, stated in the operations section, is to place the data filesystem on redundant storage: a checksumming, redundant filesystem such as ZFS gives both redundancy and silent-corruption detection, software or hardware RAID gives redundancy, and a cloud block volume gives provider-level redundancy. Cairn's contribution is that it never lies about durability: it acknowledges a write only when the kernel has acknowledged the underlying writes per the configured synchronous settings, so whatever guarantee the storage layer provides is faithfully reflected to the client. Cairn also detects silent bit-rot of its own stored bytes. Two mechanisms, and they are not interchangeable. On the **read** path, encrypted and compressed blobs are integrity-checked on every read (per-block AES-GCM authentication and the self-describing CRNB format both fail closed on a tampered or rotted block) — but that only ever covers bytes somebody actually GETs. Cold data is exactly what a scrub is for, so the **opt-in background scrub** (`CAIRN_SCRUB_INTERVAL_SECS`, **off by default**) re-reads *every* stored blob on its schedule and verifies it against the internal plaintext BLAKE3 baseline recorded at ingest (SHA-256 for legacy rows), or for legacy rows a stored full-object supplementary checksum or single-part ETag: plaintext, compressed, **and encrypted** — an encrypted version is re-read through its own unsealed DEK, so a node running `CAIRN_ENCRYPT_AT_REST` (where every version carries an SSE descriptor) is fully covered, and the ETag comparison holds because the ETag is the plaintext MD5 under encryption too (Section 27). A detected mismatch is logged and counted as `cairn_scrub_corruption_total` rather than served to a client. Six residues are counted rather than verified, and reported as `cairn_scrub_skipped_total{reason}` so coverage is never overstated: a version whose key is temporarily off the master ring (`key_unavailable` — a rotation window, retried, not alarmed); a legacy multipart object lacking both an internal digest and a full-object supplementary checksum, whose composite `{md5}-{n}` ETag cannot be hash-compared (`composite_etag`, Section 26.4); a transient filesystem read failure (`io_error` — the blob is left untouched and retried on the next scrub, never counted as corruption); a version referencing no blob (`no_blob`); a delete marker (`delete_marker`); and a version whose metadata could not be loaded (`metadata_unavailable`). A checksumming, redundant filesystem such as ZFS remains the recommended defense-in-depth (it also repairs, which Cairn does not).
+Because Cairn does not implement drive redundancy, its single-node durability is exactly the durability of the storage beneath it. The guidance, stated in the operations section, is to place the data filesystem on redundant storage: a checksumming, redundant filesystem such as ZFS gives both redundancy and silent-corruption detection, software or hardware RAID gives redundancy, and a cloud block volume gives provider-level redundancy. Cairn's contribution is that it never lies about durability: it acknowledges a write only when the kernel has acknowledged the underlying writes per the configured synchronous settings, so whatever guarantee the storage layer provides is faithfully reflected to the client. Cairn also detects silent bit-rot of its own stored bytes. Two mechanisms, and they are not interchangeable. On the **read** path, encrypted and compressed blobs are integrity-checked on every read (per-block AES-GCM authentication and the self-describing CRNB format both fail closed on a tampered or rotted block) — but that only ever covers bytes somebody actually GETs. Cold data is exactly what a scrub is for, so the **opt-in background scrub** (`CAIRN_SCRUB_INTERVAL_SECS`, **off by default**) re-reads *every* stored blob on its schedule and verifies it against the internal plaintext BLAKE3 baseline recorded at ingest (SHA-256 for legacy rows), or for legacy rows a stored full-object supplementary checksum or single-part ETag: plaintext, compressed, **and encrypted** — an encrypted version is re-read through its own unsealed DEK, so a node running `CAIRN_ENCRYPT_AT_REST` (where every version carries an SSE descriptor) is fully covered, and the ETag comparison holds because the ETag is the plaintext MD5 under encryption too (Section 27). A detected mismatch is logged and counted as `cairn_scrub_corruption_total` rather than served to a client. Seven residues are counted rather than verified, and reported as `cairn_scrub_skipped_total{reason}` so coverage is never overstated: a version whose key is temporarily off the master ring (`key_unavailable` — a rotation window, retried, not alarmed); a legacy multipart object lacking both an internal digest and a full-object supplementary checksum, whose composite `{md5}-{n}` ETag cannot be hash-compared (`composite_etag`, Section 26.4); a transient filesystem read failure (`io_error` — the blob is left untouched and retried on the next scrub, never counted as corruption); a version concurrently deleted or overwritten with a different storage path before its absent blob was read (`superseded`, established by re-reading the exact version; a missing blob with the same row/path still present is `missing_blob` corruption); a version referencing no blob (`no_blob`); a delete marker (`delete_marker`); and a version whose metadata could not be loaded (`metadata_unavailable`). A checksumming, redundant filesystem such as ZFS remains the recommended defense-in-depth (it also repairs, which Cairn does not).
 
 ---
 
@@ -251,9 +287,11 @@ through them. Identity checks also precede pruning. Empty removal uses `rmdir` s
 
 ### 9.2.1 One-file object commit
 
-An ordinary unconditional plaintext write commits one file: payload, then the trailer, then the
-file sync, then the rename, then the destination-directory barrier. The trailer is what makes the
-file self-describing, so a file with no valid trailer is not an object.
+An ordinary unconditional plaintext write commits one file: payload, then the staged inline
+trailer, then the file sync, then the rename, then the destination-directory barrier. The trailer is
+what makes the file self-describing, so a file with no valid trailer is not an object. The staged
+trailer carries `"staged":true`; only the finalization after the publication decision writes the
+committed trailer without that marker.
 
 | Crash point | Restart state |
 |---|---|
@@ -261,7 +299,9 @@ file self-describing, so a file with no valid trailer is not an object.
 | After the trailer write, before the file fsync | Same: the file is not durable and is ignored. |
 | After the fsync, before the rename | Same: the staging alias is reclaimed. |
 | After the rename, before the directory barrier | The name may vanish; it was never acknowledged. |
-| After the directory barrier, before the ACK | The row is absent; rebuild inserts it. It was not acknowledged, so the client may retry. |
+| After the directory barrier, before publication commit | The file is staged/uncommitted: rebuild skips it as an expected skip, and unreferenced staged files are reclaimed by reconciliation. |
+| After synchronous Writer commit, before committed finalization | The live row exists and the staged sidecar/trailer stays uncommitted; rebuild skips the staged record without treating it as corrupt or deleting it, and the live row keeps the file protected from reconciliation. No ACK was sent; the client may retry. |
+| After committed finalization, before ACK | The durable record is committed (overlay-fast queue capacity was reserved first; synchronous cleanup is disarmed). A crash may surface an unconditional lost-ACK PUT whose row rebuild restores; clients resolve it by retrying. |
 
 ### 9.3 The blob file format
 

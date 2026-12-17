@@ -24,9 +24,10 @@ use cairn_types::meta::{
 use cairn_types::object::GovernanceBypass;
 use cairn_types::time::Timestamp;
 use cairn_types::traits::{BlobStore, Clock, Crypto, MetadataStore};
+use cairn_types::{PendingWriteDrain, WriteFence};
 use http::{Method, StatusCode};
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// The bound on a single management-API listing page, and the batch size used when paging a
@@ -40,6 +41,10 @@ const MAX_PAGES: u32 = 100_000;
 /// Cap on the per-item error list a single force-delete-prefix response carries, so a prefix that
 /// fails to delete cannot accumulate an unbounded error list in memory (audit #26).
 const MAX_DELETE_PREFIX_ERRORS: usize = 1_000;
+
+/// Bounded retries for compare-and-swap read-modify-write control-plane updates (rewrap or a
+/// concurrent administrator edit can advance the document between the read and the CAS).
+const MAX_CONFIG_CAS_RETRIES: usize = 8;
 
 /// Distinct **keys** a single `RequeueReplicationVersions` batch may page over. A forced resync is
 /// otherwise an unbounded UPDATE running inside one group-commit transaction on the single Writer —
@@ -227,6 +232,33 @@ pub struct ControlService {
     ssrf_guard: cairn_net::GuardConfig,
     /// Network deadlines for the one-shot import source probe.
     import_timeouts: cairn_import::ImportTimeouts,
+    /// Shared with the S3 plane so control force-delete/create/quota changes cannot interleave
+    /// with an overlay-fast acknowledgement (STO-04).
+    fence: Arc<WriteFence>,
+    /// Acknowledged-write overlay drain seam used before force-delete reads/deletes object rows.
+    overlay_drain: Option<Arc<dyn PendingWriteDrain>>,
+    /// Retained handles for control-plane background tasks (forced replication resync). The
+    /// server joins these on shutdown instead of leaving them detached.
+    background_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+/// Shutdown result for control-plane background tasks joined by [`ControlService::stop_background_tasks`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ControlTaskShutdownReport {
+    /// Tasks that finished within the grace window.
+    pub completed: usize,
+    /// Tasks aborted because they exceeded the grace window.
+    pub cancelled: usize,
+    /// Tasks that panicked or failed.
+    pub failed: usize,
+}
+
+impl ControlTaskShutdownReport {
+    /// Whether every tracked control background task finished cleanly.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.cancelled == 0 && self.failed == 0
+    }
 }
 
 impl std::fmt::Debug for ControlService {
@@ -255,7 +287,90 @@ impl ControlService {
             root_access_key: None,
             ssrf_guard: cairn_net::GuardConfig::default(),
             import_timeouts: cairn_import::ImportTimeouts::default(),
+            fence: Arc::new(WriteFence::new()),
+            overlay_drain: None,
+            background_tasks: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Share the bucket/user write fence with the S3 data plane.
+    #[must_use]
+    pub fn with_write_fence(mut self, fence: Arc<WriteFence>) -> Self {
+        self.fence = fence;
+        self
+    }
+
+    /// Attach the acknowledged-write overlay drain used before force-delete operations.
+    #[must_use]
+    pub fn with_pending_write_drain(mut self, drain: Arc<dyn PendingWriteDrain>) -> Self {
+        self.overlay_drain = Some(drain);
+        self
+    }
+
+    async fn drain_pending_writes(&self) -> Result<(), String> {
+        if let Some(drain) = &self.overlay_drain {
+            drain.drain_pending().await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Spawn a control-plane background task while retaining its join handle for shutdown.
+    fn spawn_background_task<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.background_tasks.lock().unwrap();
+        // Drop handles for already-finished tasks so repeated resync requests do not grow the
+        // retained set without bound.
+        tasks.retain(|handle| !handle.is_finished());
+        tasks.push(tokio::spawn(task));
+    }
+
+    /// Join all retained control-plane background tasks, aborting any that outrun `grace`.
+    /// Called by the server shutdown path so a forced replication resync cannot run past the
+    /// final writer checkpoint and be silently truncated when the runtime drops.
+    pub async fn stop_background_tasks(
+        &self,
+        grace: std::time::Duration,
+    ) -> ControlTaskShutdownReport {
+        let mut handles = std::mem::take(&mut *self.background_tasks.lock().unwrap());
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut report = ControlTaskShutdownReport::default();
+        let mut index = 0;
+        while index < handles.len() {
+            match tokio::time::timeout_at(deadline, &mut handles[index]).await {
+                Ok(Ok(())) => {
+                    report.completed += 1;
+                    index += 1;
+                }
+                Ok(Err(_)) => {
+                    report.failed += 1;
+                    index += 1;
+                }
+                Err(_) => {
+                    for handle in &handles[index..] {
+                        handle.abort();
+                    }
+                    for handle in &mut handles[index..] {
+                        match handle.await {
+                            Ok(()) => report.completed += 1,
+                            Err(error) if error.is_cancelled() => report.cancelled += 1,
+                            Err(_) => report.failed += 1,
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if !report.is_complete() {
+            tracing::warn!(
+                completed = report.completed,
+                cancelled = report.cancelled,
+                failed = report.failed,
+                "control background tasks did not all finish cleanly during shutdown"
+            );
+        }
+        report
     }
 
     /// Attach a callback that wakes the background import worker (mirrors `with_replication_wake`).
@@ -759,6 +874,7 @@ impl ControlService {
             Ok(n) => n,
             Err(e) => return ControlResponse::bad_request(&e.to_string()),
         };
+        let _bucket_fence = self.fence.write_bucket(name.as_str()).await;
 
         // Distinguish "already exists" (409) from a creation attempt up front: the store
         // returns a generic Conflict that we surface as 409 per the contract.
@@ -769,19 +885,19 @@ impl ControlService {
         let owner_id = UserId("admin".to_owned());
         // Object Lock can only be turned on at creation and forces versioning Enabled (a WORM
         // guarantee is meaningless without it), mirroring the S3 create path.
-        let bucket = Bucket {
-            name: name.clone(),
+        let bucket = Bucket::new(
+            name.clone(),
             owner_id,
-            created_at: self.clock.now(),
-            versioning: if req.object_lock {
+            self.clock.now(),
+            if req.object_lock {
                 VersioningState::Enabled
             } else {
                 VersioningState::Unversioned
             },
-            ownership_mode: cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
-            region: "us-east-1".to_owned(),
-            compression: None,
-        };
+            cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
+            "us-east-1".to_owned(),
+            None,
+        );
 
         let mutation = if req.object_lock {
             Mutation::CreateObjectLockBucket(Box::new(bucket))
@@ -884,10 +1000,14 @@ impl ControlService {
             Ok(n) => n,
             Err(_) => return ControlResponse::not_found(),
         };
+        let _bucket_fence = self.fence.write_bucket(bucket_name.as_str()).await;
         match self.meta.get_bucket(&bucket_name).await {
             Ok(Some(_)) => {}
             Ok(None) => return ControlResponse::not_found(),
             Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        }
+        if let Err(error) = self.drain_pending_writes().await {
+            return ControlResponse::error_internal(&error);
         }
 
         // Force-empty: page every version (and delete marker) forward exactly once. Protected rows
@@ -1018,10 +1138,14 @@ impl ControlService {
             Ok(n) => n,
             Err(_) => return ControlResponse::not_found(),
         };
+        let _bucket_fence = self.fence.write_bucket(bucket_name.as_str()).await;
         match self.meta.get_bucket(&bucket_name).await {
             Ok(Some(_)) => {}
             Ok(None) => return ControlResponse::not_found(),
             Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        }
+        if let Err(error) = self.drain_pending_writes().await {
+            return ControlResponse::error_internal(&error);
         }
 
         let mut deleted: u64 = 0;
@@ -1326,6 +1450,11 @@ impl ControlService {
         body: &Bytes,
         principal: Option<&Principal>,
     ) -> ControlResponse {
+        let bucket_name = match BucketName::parse(name) {
+            Ok(n) => n,
+            Err(_) => return ControlResponse::not_found(),
+        };
+        let _bucket_fence = self.fence.write_bucket(bucket_name.as_str()).await;
         let bucket_name = match self.require_bucket(name).await {
             Ok(n) => n,
             Err(resp) => return resp,
@@ -1622,90 +1751,102 @@ impl ControlService {
         // Secrets are write-only. An omitted value inherits the stored envelope for the same id,
         // so editing a URL does not erase its key; an empty string explicitly clears it. Stored
         // config read/parse failures abort the replacement rather than risking a silent key loss.
-        let existing = match self
-            .meta
-            .get_bucket_config(&bucket_name, ConfigAspect::Notification)
-            .await
-        {
-            Ok(Some(doc)) => {
-                match serde_json::from_str::<cairn_types::NotificationConfig>(&doc.0) {
-                    Ok(config) => config,
-                    Err(_) => {
-                        return ControlResponse::error_internal(
-                            "stored notification configuration is invalid",
-                        );
-                    }
-                }
-            }
-            Ok(None) => cairn_types::NotificationConfig::default(),
-            Err(e) => return ControlResponse::error_internal(&e.to_string()),
-        };
-
-        let mut endpoints = Vec::with_capacity(input.endpoints.len());
-        for ep in input.endpoints {
-            let secret = match ep.secret {
-                None => match existing
-                    .endpoints
-                    .iter()
-                    .find(|stored| stored.id == ep.id)
-                    .and_then(|stored| stored.secret.as_ref())
-                {
-                    Some(cairn_types::WebhookSecret::LegacyPlaintext(plaintext)) => {
-                        match self.crypto.seal(plaintext.expose_secret().as_bytes()) {
-                            Ok(sealed) => Some(cairn_types::WebhookSecret::from_sealed(sealed)),
-                            Err(_) => {
-                                return ControlResponse::error_internal(
-                                    "webhook signing secret could not be sealed",
-                                );
-                            }
+        // The write is a CAS against the exact document read, so a concurrent key rewrap or edit
+        // forces a fresh read/rebuild instead of clobbering it.
+        for _ in 0..MAX_CONFIG_CAS_RETRIES {
+            let (existing, expected) = match self
+                .meta
+                .get_bucket_config(&bucket_name, ConfigAspect::Notification)
+                .await
+            {
+                Ok(Some(doc)) => {
+                    match serde_json::from_str::<cairn_types::NotificationConfig>(&doc.0) {
+                        Ok(config) => (config, Some(doc)),
+                        Err(_) => {
+                            return ControlResponse::error_internal(
+                                "stored notification configuration is invalid",
+                            );
                         }
                     }
-                    Some(sealed) => Some(sealed.clone()),
-                    None => None,
-                },
-                Some(secret) if secret.is_empty() => None,
-                Some(secret) => match self.crypto.seal(secret.expose_secret().as_bytes()) {
-                    Ok(sealed) => Some(cairn_types::WebhookSecret::from_sealed(sealed)),
-                    Err(_) => {
-                        return ControlResponse::error_internal(
-                            "webhook signing secret could not be sealed",
-                        );
-                    }
-                },
+                }
+                Ok(None) => (cairn_types::NotificationConfig::default(), None),
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
             };
-            endpoints.push(cairn_types::WebhookEndpoint {
-                id: ep.id,
-                url: ep.url,
-                events: ep.events,
-                prefix: ep.prefix,
-                suffix: ep.suffix,
-                secret,
-            });
+
+            let mut endpoints = Vec::with_capacity(input.endpoints.len());
+            for ep in &input.endpoints {
+                let secret = match &ep.secret {
+                    None => match existing
+                        .endpoints
+                        .iter()
+                        .find(|stored| stored.id == ep.id)
+                        .and_then(|stored| stored.secret.as_ref())
+                    {
+                        Some(cairn_types::WebhookSecret::LegacyPlaintext(plaintext)) => {
+                            match self.crypto.seal(plaintext.expose_secret().as_bytes()) {
+                                Ok(sealed) => Some(cairn_types::WebhookSecret::from_sealed(sealed)),
+                                Err(_) => {
+                                    return ControlResponse::error_internal(
+                                        "webhook signing secret could not be sealed",
+                                    );
+                                }
+                            }
+                        }
+                        Some(sealed) => Some(sealed.clone()),
+                        None => None,
+                    },
+                    Some(secret) if secret.is_empty() => None,
+                    Some(secret) => match self.crypto.seal(secret.expose_secret().as_bytes()) {
+                        Ok(sealed) => Some(cairn_types::WebhookSecret::from_sealed(sealed)),
+                        Err(_) => {
+                            return ControlResponse::error_internal(
+                                "webhook signing secret could not be sealed",
+                            );
+                        }
+                    },
+                };
+                endpoints.push(cairn_types::WebhookEndpoint {
+                    id: ep.id.clone(),
+                    url: ep.url.clone(),
+                    events: ep.events.clone(),
+                    prefix: ep.prefix.clone(),
+                    suffix: ep.suffix.clone(),
+                    secret,
+                });
+            }
+            let config = cairn_types::NotificationConfig { endpoints };
+            let doc = match serde_json::to_string(&config) {
+                Ok(s) => ConfigDoc(s),
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
+            };
+            match self
+                .meta
+                .submit(Mutation::SetBucketConfigCas {
+                    bucket: bucket_name.clone(),
+                    aspect: ConfigAspect::Notification,
+                    expected,
+                    doc: Some(doc),
+                })
+                .await
+            {
+                Ok(_) => {
+                    self.record_activity(
+                        "SetBucketNotifications",
+                        Some(bucket_name.as_str()),
+                        None,
+                        principal,
+                    )
+                    .await;
+                    return ControlResponse::no_content();
+                }
+                Err(cairn_types::MetaError::PreconditionFailed) => continue,
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
+            }
         }
-        let config = cairn_types::NotificationConfig { endpoints };
-        let doc = match serde_json::to_string(&config) {
-            Ok(s) => ConfigDoc(s),
-            Err(e) => return ControlResponse::error_internal(&e.to_string()),
-        };
-        if let Err(e) = self
-            .meta
-            .submit(Mutation::SetBucketConfig {
-                bucket: bucket_name.clone(),
-                aspect: ConfigAspect::Notification,
-                doc: Some(doc),
-            })
-            .await
-        {
-            return ControlResponse::error_internal(&e.to_string());
-        }
-        self.record_activity(
-            "SetBucketNotifications",
-            Some(bucket_name.as_str()),
-            None,
-            principal,
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "bucket configuration changed concurrently; retry",
         )
-        .await;
-        ControlResponse::no_content()
     }
 
     /// `DELETE /buckets/{name}/notifications`: remove all webhook endpoints for the bucket.
@@ -1758,8 +1899,21 @@ impl ControlService {
             Ok(s) => s,
             Err(_) => return ControlResponse::bad_request("policy must be valid UTF-8 JSON"),
         };
-        if let Err(e) = cairn_authz::parse_policy(policy_json) {
-            return ControlResponse::bad_request(&format!("invalid policy: {e}"));
+        let policy = match cairn_authz::parse_policy(policy_json) {
+            Ok(policy) => policy,
+            Err(e) => return ControlResponse::bad_request(&format!("invalid policy: {e}")),
+        };
+        if cairn_authz::policy_grants_public(&policy) {
+            let bpa = match self.effective_public_access_block(&bucket_name).await {
+                Ok(bpa) => bpa,
+                Err(e) => return ControlResponse::error_internal(&e),
+            };
+            if bpa.block_public_policy {
+                return ControlResponse::error(
+                    StatusCode::FORBIDDEN,
+                    "Block Public Access prevents storing a public bucket policy",
+                );
+            }
         }
 
         if let Err(e) = self
@@ -1811,6 +1965,31 @@ impl ControlService {
         )
         .await;
         ControlResponse::no_content()
+    }
+
+    /// Effective Block Public Access settings for `bucket` (account OR bucket-level toggles).
+    async fn effective_public_access_block(
+        &self,
+        bucket: &BucketName,
+    ) -> Result<cairn_types::authz::PublicAccessBlock, String> {
+        let account = self
+            .meta
+            .get_account_public_access_block()
+            .await
+            .map_err(|e| e.to_string())?;
+        let bucket_bpa = self
+            .meta
+            .get_bucket_public_access_block(bucket)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        Ok(cairn_types::authz::PublicAccessBlock {
+            block_public_acls: account.block_public_acls || bucket_bpa.block_public_acls,
+            ignore_public_acls: account.ignore_public_acls || bucket_bpa.ignore_public_acls,
+            block_public_policy: account.block_public_policy || bucket_bpa.block_public_policy,
+            restrict_public_buckets: account.restrict_public_buckets
+                || bucket_bpa.restrict_public_buckets,
+        })
     }
 
     /// Parse a bucket name and confirm the bucket exists, mapping the two failure modes to the
@@ -2124,95 +2303,85 @@ impl ControlService {
         }
 
         let user_id = UserId(id.to_owned());
-        // Load the current full record so the unchanged fields (display name, credentials,
-        // SigV4 material) survive the update intact.
-        let mut record = match self.load_user_record(&user_id).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return ControlResponse::not_found(),
-            Err(resp) => return resp,
-        };
+        // Read-modify-write with a column-scoped CAS on the observed `updated_at`: guards are
+        // evaluated against each fresh read, unchanged fields are never rewritten, and a
+        // concurrent deactivation/role/credential change forces a retry instead of resurrection.
+        for _ in 0..MAX_CONFIG_CAS_RETRIES {
+            let record = match self.load_user_record(&user_id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => return ControlResponse::not_found(),
+                Err(resp) => return resp,
+            };
 
-        // Break-glass guards (mirroring delete_user): a PATCH that DEACTIVATES or DEMOTES an admin
-        // strands the control plane exactly like a delete, and a user-identity mutation bumps the
-        // auth epoch so it takes effect on the next request. Evaluate on the CURRENT record state,
-        // before the in-place edits below. (Audit 2026-07: patch_user had none of these, so any
-        // secondary admin could neutralize root or the last admin.)
-        let removes_admin_access = req.is_active == Some(false) || new_role == Some(Role::Member);
-        if removes_admin_access {
-            // Guard 1: don't deactivate/demote the identity you're signed in as.
-            if principal.is_some_and(|p| p.user_id == user_id) {
-                return ControlResponse::bad_request(
-                    "You can't deactivate or demote the user you're signed in as. Sign in as another administrator to change this one.",
-                );
-            }
-            // Guard 2: the root administrator is the deployment's break-glass identity.
-            if self
-                .root_access_key
-                .as_deref()
-                .is_some_and(|root| root == record.user.access_key_id.as_str())
-            {
-                return ControlResponse::bad_request(
-                    "The root administrator can't be deactivated or demoted — it's the built-in break-glass account for this deployment.",
-                );
-            }
-            // Guard 3: never remove the last active administrator (best-effort pre-check, as in
-            // delete_user; the undeletable root admin guarantees a node can't reach zero admins).
-            if record.user.role == Role::Administrator && record.user.is_active {
-                let users = match self.meta.list_users().await {
-                    Ok(u) => u,
-                    Err(e) => return ControlResponse::error_internal(&e.to_string()),
-                };
-                let other_active_admins = users
-                    .iter()
-                    .filter(|u| u.role == Role::Administrator && u.is_active && u.id != user_id)
-                    .count();
-                if other_active_admins == 0 {
+            let removes_admin_access =
+                req.is_active == Some(false) || new_role == Some(Role::Member);
+            if removes_admin_access {
+                if principal.is_some_and(|p| p.user_id == user_id) {
                     return ControlResponse::bad_request(
-                        "This is the last active administrator. Create or promote another administrator before deactivating or demoting it.",
+                        "You can't deactivate or demote the user you're signed in as. Sign in as another administrator to change this one.",
                     );
                 }
+                if self
+                    .root_access_key
+                    .as_deref()
+                    .is_some_and(|root| root == record.user.access_key_id.as_str())
+                {
+                    return ControlResponse::bad_request(
+                        "The root administrator can't be deactivated or demoted — it's the built-in break-glass account for this deployment.",
+                    );
+                }
+                if record.user.role == Role::Administrator && record.user.is_active {
+                    let users = match self.meta.list_users().await {
+                        Ok(u) => u,
+                        Err(e) => return ControlResponse::error_internal(&e.to_string()),
+                    };
+                    let other_active_admins = users
+                        .iter()
+                        .filter(|u| u.role == Role::Administrator && u.is_active && u.id != user_id)
+                        .count();
+                    if other_active_admins == 0 {
+                        return ControlResponse::bad_request(
+                            "This is the last active administrator. Create or promote another administrator before deactivating or demoting it.",
+                        );
+                    }
+                }
             }
-        }
 
-        if let Some(role) = new_role {
-            record.user.role = role;
-        }
-        if let Some(active) = req.is_active {
-            record.user.is_active = active;
-        }
-        record.user.updated_at = self.clock.now();
-
-        // A pure deactivation (no role change) goes through the dedicated mutation; any field
-        // that the record-preserving path must carry goes through UpdateUser.
-        if new_role.is_none() && req.is_active == Some(false) {
-            if let Err(e) = self
+            match self
                 .meta
-                .submit(Mutation::DeactivateUser(user_id.clone()))
+                .submit(Mutation::PatchUser {
+                    user_id: user_id.clone(),
+                    role: new_role,
+                    is_active: req.is_active,
+                    updated_at: Timestamp(
+                        self.clock
+                            .now()
+                            .0
+                            .max(record.user.updated_at.0.saturating_add(1)),
+                    ),
+                    expected_updated_at: record.user.updated_at,
+                })
                 .await
             {
-                return ControlResponse::error_internal(&e.to_string());
+                Ok(_) => {
+                    self.record_activity("UpdateUser", None, None, principal)
+                        .await;
+                    return ControlResponse::json(
+                        StatusCode::OK,
+                        &wire::PatchUserResp {
+                            id: record.user.id.to_string(),
+                            display_name: record.user.display_name,
+                            access_key_id: record.user.access_key_id,
+                            role: wire::role_str(new_role.unwrap_or(record.user.role)),
+                            is_active: req.is_active.unwrap_or(record.user.is_active),
+                        },
+                    );
+                }
+                Err(cairn_types::MetaError::PreconditionFailed) => continue,
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
             }
-        } else if let Err(e) = self
-            .meta
-            .submit(Mutation::UpdateUser(Box::new(record.clone())))
-            .await
-        {
-            return ControlResponse::error_internal(&e.to_string());
         }
-
-        self.record_activity("UpdateUser", None, None, principal)
-            .await;
-
-        ControlResponse::json(
-            StatusCode::OK,
-            &wire::PatchUserResp {
-                id: record.user.id.to_string(),
-                display_name: record.user.display_name,
-                access_key_id: record.user.access_key_id,
-                role: wire::role_str(record.user.role),
-                is_active: record.user.is_active,
-            },
-        )
+        ControlResponse::error(StatusCode::CONFLICT, "user changed concurrently; retry")
     }
 
     /// `DELETE /users/{id}`: permanently delete a user — its record (and identity policy), its
@@ -2303,23 +2472,42 @@ impl ControlService {
     /// persist only its hash, and return the plaintext exactly once.
     async fn rotate_credentials(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
         let user_id = UserId(id.to_owned());
-        let mut record = match self.load_user_record(&user_id).await {
+        let record = match self.load_user_record(&user_id).await {
             Ok(Some(r)) => r,
             Ok(None) => return ControlResponse::not_found(),
             Err(resp) => return resp,
         };
 
         let secret = generate_secret();
-        record.bearer_secret_hash = cairn_auth::hash_bearer_secret(&secret);
-        record.user.updated_at = self.clock.now();
+        let secret_hash = cairn_auth::hash_bearer_secret(&secret);
         let access_key_id = record.user.access_key_id.clone();
 
-        if let Err(e) = self
+        match self
             .meta
-            .submit(Mutation::UpdateUser(Box::new(record)))
+            .submit(Mutation::RotateUserCredentials {
+                user_id,
+                secret_hash,
+                updated_at: Timestamp(
+                    self.clock
+                        .now()
+                        .0
+                        .max(record.user.updated_at.0.saturating_add(1)),
+                ),
+                expected_updated_at: record.user.updated_at,
+                expected_secret_hash: record.bearer_secret_hash,
+            })
             .await
         {
-            return ControlResponse::error_internal(&e.to_string());
+            Ok(_) => {}
+            Err(cairn_types::MetaError::PreconditionFailed) => {
+                // Another rotation or identity edit won; do not return a secret that lost its
+                // hash race. The row's credentials/active state remain authoritative.
+                return ControlResponse::error(
+                    StatusCode::CONFLICT,
+                    "user changed concurrently; retry",
+                );
+            }
+            Err(e) => return ControlResponse::error_internal(&e.to_string()),
         }
 
         self.record_activity("RotateCredentials", None, None, principal)
@@ -2512,6 +2700,7 @@ impl ControlService {
         principal: Option<&Principal>,
     ) -> ControlResponse {
         let user_id = UserId(id.to_owned());
+        let _user_fence = self.fence.write_user(user_id.0.as_str()).await;
         // Confirm the user exists so a missing user is a clean 404 rather than a silent no-op.
         match self.load_user_record(&user_id).await {
             Ok(Some(_)) => {}
@@ -2576,37 +2765,46 @@ impl ControlService {
     // -----------------------------------------------------------------------------------
 
     /// Read and parse a bucket's stored `ReplicationTargets` config-aspect document into the typed
-    /// target list. An unset aspect parses to an empty list. Maps a store/parse failure to a
-    /// `500` error response.
+    /// target list, retaining the exact raw document as the CAS witness. An unset aspect parses
+    /// to an empty list. Maps a store/parse failure to a `500` error response.
     async fn load_replication_targets(
         &self,
         bucket: &BucketName,
-    ) -> Result<Vec<RemoteTarget>, ControlResponse> {
+    ) -> Result<(Vec<RemoteTarget>, Option<ConfigDoc>), ControlResponse> {
         let doc = self
             .meta
             .get_bucket_config(bucket, ConfigAspect::ReplicationTargets)
             .await
             .map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
-        let bytes = doc.map(|d| d.0).unwrap_or_default();
-        parse_targets(bytes.as_bytes()).map_err(|e| ControlResponse::error_internal(&e.to_string()))
+        let bytes = doc.as_ref().map(|d| d.0.as_str()).unwrap_or_default();
+        let targets = parse_targets(bytes.as_bytes())
+            .map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
+        Ok((targets, doc))
     }
 
-    /// Serialize the target set and store it back as the bucket's `ReplicationTargets` aspect.
-    async fn store_replication_targets(
+    /// Store the target set with a compare-and-swap against the document that was read. Returns
+    /// `Ok(false)` on a concurrent change (caller retries from a fresh read).
+    async fn store_replication_targets_cas(
         &self,
         bucket: &BucketName,
         targets: &[RemoteTarget],
-    ) -> Result<(), ControlResponse> {
+        expected: Option<ConfigDoc>,
+    ) -> Result<bool, ControlResponse> {
         let doc = serialize_targets(targets);
-        self.meta
-            .submit(Mutation::SetBucketConfig {
+        match self
+            .meta
+            .submit(Mutation::SetBucketConfigCas {
                 bucket: bucket.clone(),
                 aspect: ConfigAspect::ReplicationTargets,
+                expected,
                 doc: Some(ConfigDoc(doc)),
             })
             .await
-            .map_err(|e| ControlResponse::error_internal(&e.to_string()))?;
-        Ok(())
+        {
+            Ok(_) => Ok(true),
+            Err(cairn_types::MetaError::PreconditionFailed) => Ok(false),
+            Err(e) => Err(ControlResponse::error_internal(&e.to_string())),
+        }
     }
 
     /// `POST /imports`: create an S3 import job. The source secret is sealed under the master key and
@@ -2654,6 +2852,7 @@ impl ControlService {
                     m.dest.clone()
                 },
                 objects_done: 0,
+                objects_failed: 0,
                 objects_total: 0,
                 bytes_done: 0,
                 bytes_total: 0,
@@ -2796,57 +2995,125 @@ impl ControlService {
         }
     }
 
-    /// `DELETE /imports/{id}`: request cancellation. The worker observes it at the next page boundary.
+    /// `DELETE /imports/{id}`: request cancellation. The worker observes it at the next page
+    /// boundary. The transition is a CAS from the observed live state, so a concurrent claim
+    /// cannot be overwritten by a stale cancel and vice versa.
     async fn cancel_import(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
-        match self.meta.get_import_job(id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return ControlResponse::not_found(),
-            Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        use cairn_types::MetaError;
+        use cairn_types::meta::ImportState;
+        for _ in 0..8 {
+            let job = match self.meta.get_import_job(id).await {
+                Ok(Some(job)) => job,
+                Ok(None) => return ControlResponse::not_found(),
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
+            };
+            match job.state {
+                ImportState::Cancelled => {
+                    return ControlResponse::no_content();
+                }
+                ImportState::Completed | ImportState::Failed => {
+                    return ControlResponse::error(
+                        StatusCode::CONFLICT,
+                        "import job already finished",
+                    );
+                }
+                from @ (ImportState::Pending | ImportState::Running) => {
+                    match self
+                        .meta
+                        .submit(Mutation::SetImportJobState {
+                            id: id.to_owned(),
+                            state: ImportState::Cancelled,
+                            last_error: None,
+                            lease_until: None,
+                            updated_at: self.clock.now(),
+                            allowed_from: vec![from],
+                            expected_run_token: None,
+                            new_run_token: None,
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            self.record_activity("CancelImportJob", None, None, principal)
+                                .await;
+                            return ControlResponse::no_content();
+                        }
+                        Err(MetaError::PreconditionFailed) => continue,
+                        Err(e) => return ControlResponse::error_internal(&e.to_string()),
+                    }
+                }
+            }
         }
-        if let Err(e) = self
-            .meta
-            .submit(Mutation::SetImportJobState {
-                id: id.to_owned(),
-                state: cairn_types::meta::ImportState::Cancelled,
-                last_error: None,
-                lease_until: None,
-                updated_at: self.clock.now(),
-            })
-            .await
-        {
-            return ControlResponse::error_internal(&e.to_string());
-        }
-        self.record_activity("CancelImportJob", None, None, principal)
-            .await;
-        ControlResponse::no_content()
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "import job changed concurrently; retry",
+        )
     }
 
-    /// `POST /imports/{id}/resume`: move a failed/cancelled job back to pending and wake the worker.
+    /// `POST /imports/{id}/resume`: move a failed/cancelled job back to pending and wake the
+    /// worker. A Running job is refused (never spawn a second active run); a concurrent state
+    /// change makes the CAS retry against the freshly observed state.
     async fn resume_import(&self, id: &str, principal: Option<&Principal>) -> ControlResponse {
-        match self.meta.get_import_job(id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return ControlResponse::not_found(),
-            Err(e) => return ControlResponse::error_internal(&e.to_string()),
+        use cairn_types::MetaError;
+        use cairn_types::meta::ImportState;
+        for _ in 0..8 {
+            let job = match self.meta.get_import_job(id).await {
+                Ok(Some(job)) => job,
+                Ok(None) => return ControlResponse::not_found(),
+                Err(e) => return ControlResponse::error_internal(&e.to_string()),
+            };
+            match job.state {
+                ImportState::Pending => {
+                    self.pulse_import();
+                    return ControlResponse::json(
+                        StatusCode::ACCEPTED,
+                        &wire::CreateImportResp { id: id.to_owned() },
+                    );
+                }
+                ImportState::Running => {
+                    return ControlResponse::error(
+                        StatusCode::CONFLICT,
+                        "import job is already running",
+                    );
+                }
+                ImportState::Completed => {
+                    return ControlResponse::error(
+                        StatusCode::CONFLICT,
+                        "import job already completed",
+                    );
+                }
+                from @ (ImportState::Failed | ImportState::Cancelled) => {
+                    match self
+                        .meta
+                        .submit(Mutation::SetImportJobState {
+                            id: id.to_owned(),
+                            state: ImportState::Pending,
+                            last_error: None,
+                            lease_until: None,
+                            updated_at: self.clock.now(),
+                            allowed_from: vec![from],
+                            expected_run_token: None,
+                            new_run_token: None,
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            self.record_activity("ResumeImportJob", None, None, principal)
+                                .await;
+                            self.pulse_import();
+                            return ControlResponse::json(
+                                StatusCode::ACCEPTED,
+                                &wire::CreateImportResp { id: id.to_owned() },
+                            );
+                        }
+                        Err(MetaError::PreconditionFailed) => continue,
+                        Err(e) => return ControlResponse::error_internal(&e.to_string()),
+                    }
+                }
+            }
         }
-        if let Err(e) = self
-            .meta
-            .submit(Mutation::SetImportJobState {
-                id: id.to_owned(),
-                state: cairn_types::meta::ImportState::Pending,
-                last_error: None,
-                lease_until: None,
-                updated_at: self.clock.now(),
-            })
-            .await
-        {
-            return ControlResponse::error_internal(&e.to_string());
-        }
-        self.record_activity("ResumeImportJob", None, None, principal)
-            .await;
-        self.pulse_import();
-        ControlResponse::json(
-            StatusCode::ACCEPTED,
-            &wire::CreateImportResp { id: id.to_owned() },
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "import job changed concurrently; retry",
         )
     }
 
@@ -2908,25 +3175,36 @@ impl ControlService {
         };
         let arn = target.arn.clone();
 
-        let mut targets = match self.load_replication_targets(&bucket_name).await {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        };
-        targets.push(target);
-        if let Err(resp) = self.store_replication_targets(&bucket_name, &targets).await {
-            return resp;
+        for _ in 0..MAX_CONFIG_CAS_RETRIES {
+            let (mut targets, expected) = match self.load_replication_targets(&bucket_name).await {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            targets.push(target.clone());
+            match self
+                .store_replication_targets_cas(&bucket_name, &targets, expected)
+                .await
+            {
+                Ok(true) => {
+                    self.record_activity(
+                        "AddReplicationTarget",
+                        Some(bucket_name.as_str()),
+                        None,
+                        principal,
+                    )
+                    .await;
+                    return ControlResponse::json(
+                        StatusCode::CREATED,
+                        &wire::CreateReplicationTargetResp { arn },
+                    );
+                }
+                Ok(false) => continue,
+                Err(resp) => return resp,
+            }
         }
-
-        self.record_activity(
-            "AddReplicationTarget",
-            Some(bucket_name.as_str()),
-            None,
-            principal,
-        )
-        .await;
-        ControlResponse::json(
-            StatusCode::CREATED,
-            &wire::CreateReplicationTargetResp { arn },
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "bucket configuration changed concurrently; retry",
         )
     }
 
@@ -2937,7 +3215,7 @@ impl ControlService {
             Ok(n) => n,
             Err(resp) => return resp,
         };
-        let targets = match self.load_replication_targets(&bucket_name).await {
+        let (targets, _) = match self.load_replication_targets(&bucket_name).await {
             Ok(t) => t,
             Err(resp) => return resp,
         };
@@ -2972,26 +3250,37 @@ impl ControlService {
         // The ARN arrives as a single path segment; it may have been percent-encoded by the
         // client (it contains colons), so decode before matching.
         let arn = percent_decode(arn);
-        let mut targets = match self.load_replication_targets(&bucket_name).await {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        };
-        if resolve_target(&targets, &arn).is_none() {
-            return ControlResponse::not_found();
+        for _ in 0..MAX_CONFIG_CAS_RETRIES {
+            let (mut targets, expected) = match self.load_replication_targets(&bucket_name).await {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            };
+            if resolve_target(&targets, &arn).is_none() {
+                return ControlResponse::not_found();
+            }
+            targets.retain(|t| t.arn != arn);
+            match self
+                .store_replication_targets_cas(&bucket_name, &targets, expected)
+                .await
+            {
+                Ok(true) => {
+                    self.record_activity(
+                        "DeleteReplicationTarget",
+                        Some(bucket_name.as_str()),
+                        None,
+                        principal,
+                    )
+                    .await;
+                    return ControlResponse::no_content();
+                }
+                Ok(false) => continue,
+                Err(resp) => return resp,
+            }
         }
-        targets.retain(|t| t.arn != arn);
-        if let Err(resp) = self.store_replication_targets(&bucket_name, &targets).await {
-            return resp;
-        }
-
-        self.record_activity(
-            "DeleteReplicationTarget",
-            Some(bucket_name.as_str()),
-            None,
-            principal,
+        ControlResponse::error(
+            StatusCode::CONFLICT,
+            "bucket configuration changed concurrently; retry",
         )
-        .await;
-        ControlResponse::no_content()
     }
 
     /// `POST /buckets/{name}/replication/retry`: requeue this bucket's terminally-failed outbox
@@ -3142,7 +3431,7 @@ impl ControlService {
         let bucket = bucket_name.clone();
         let wake = self.replication_wake.clone();
         let actor = principal.map(|p| p.access_key_id.clone());
-        tokio::spawn(async move {
+        self.spawn_background_task(async move {
             if force {
                 requeue_all(&meta, &clock, &bucket, only_encrypted, actor).await;
                 // The requeued entries are due immediately; wake the worker so the repair starts
@@ -3882,5 +4171,101 @@ mod resync_incident_tests {
             );
             assert_eq!(e.actor.as_deref(), Some("AKIAOPERATOR"));
         }
+    }
+
+    /// RUN-06: control-plane background work (forced resync) is retained and joined under the
+    /// shutdown supervisor; an overrunning task is aborted and awaited rather than detached.
+    #[tokio::test]
+    async fn background_task_registry_joins_completed_and_cancels_overruns_on_shutdown() {
+        use super::{ControlService, SystemInfo};
+        use cairn_types::testing::{InMemoryBlobStore, StubCrypto};
+        use cairn_types::traits::{BlobStore, Crypto, MetadataStore};
+        use std::time::Duration;
+
+        let svc = ControlService::new(
+            Arc::new(InMemoryMetadataStore::new()) as Arc<dyn MetadataStore>,
+            Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStore>,
+            Arc::new(StubCrypto) as Arc<dyn Crypto>,
+            Arc::new(TestClock::default()) as Arc<dyn Clock>,
+            SystemInfo {
+                version: "test".to_owned(),
+                api_addr: "127.0.0.1:7373".to_owned(),
+                console_addr: "off".to_owned(),
+                api_public_url: None,
+                console_public_url: None,
+                tls: false,
+                data_dir: std::env::temp_dir(),
+                started_at: std::time::Instant::now(),
+                update_status: Default::default(),
+            },
+        );
+        svc.spawn_background_task(std::future::pending::<()>());
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            svc.stop_background_tasks(Duration::from_millis(20)),
+        )
+        .await
+        .expect("shutdown join must not hang on an overrunning task");
+        assert_eq!(report.cancelled, 1);
+        assert!(!report.is_complete());
+
+        svc.spawn_background_task(async {});
+        let report = svc.stop_background_tasks(Duration::from_secs(1)).await;
+        assert_eq!(report.completed, 1);
+        assert!(report.is_complete());
+    }
+
+    /// NV-06: replication-target edits use the conditional writer mutation against the snapshot
+    /// they read; a stale snapshot is rejected instead of clobbering a concurrent change.
+    #[tokio::test]
+    async fn replication_target_edit_cas_rejects_stale_snapshot() {
+        use super::{ControlService, SystemInfo};
+        use cairn_types::bucket::{ConfigAspect, ConfigDoc};
+        use cairn_types::testing::{InMemoryBlobStore, StubCrypto};
+        use cairn_types::traits::{BlobStore, Crypto, MetadataStore};
+
+        let meta = Arc::new(InMemoryMetadataStore::new());
+        let svc = ControlService::new(
+            meta.clone() as Arc<dyn MetadataStore>,
+            Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStore>,
+            Arc::new(StubCrypto) as Arc<dyn Crypto>,
+            Arc::new(TestClock::default()) as Arc<dyn Clock>,
+            SystemInfo {
+                version: "test".to_owned(),
+                api_addr: "127.0.0.1:7373".to_owned(),
+                console_addr: "off".to_owned(),
+                api_public_url: None,
+                console_public_url: None,
+                tls: false,
+                data_dir: std::env::temp_dir(),
+                started_at: std::time::Instant::now(),
+                update_status: Default::default(),
+            },
+        );
+        let bucket = BucketName::parse("cas-targets").unwrap();
+        assert!(
+            svc.store_replication_targets_cas(&bucket, &[], None)
+                .await
+                .unwrap(),
+            "unset aspect matches expected None"
+        );
+        assert!(
+            !svc.store_replication_targets_cas(&bucket, &[], None)
+                .await
+                .unwrap(),
+            "stale None snapshot must not overwrite the stored document"
+        );
+        assert_eq!(
+            meta.get_bucket_config(&bucket, ConfigAspect::ReplicationTargets)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("[]".to_owned()))
+        );
+        assert!(
+            svc.store_replication_targets_cas(&bucket, &[], Some(ConfigDoc("[]".to_owned())))
+                .await
+                .unwrap(),
+            "matching snapshot applies"
+        );
     }
 }

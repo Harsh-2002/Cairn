@@ -351,6 +351,13 @@ impl MetadataStore for AsyncMetadataStore {
         self.writer.submit(mutation).await
     }
 
+    async fn submit_shared(
+        &self,
+        mutation: std::sync::Arc<Mutation>,
+    ) -> Result<MutationOutcome, MetaError> {
+        self.writer.submit_shared(mutation).await
+    }
+
     async fn read_probe(&self) -> Result<(), MetaError> {
         self.reader()
             .await
@@ -1181,6 +1188,26 @@ impl MetadataStore for AsyncMetadataStore {
         )
         .await?;
         Ok(row.map(|r| r.get_text(0)))
+    }
+
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        let rows = self
+            .reader()
+            .await
+            .query(
+                "SELECT id FROM import_jobs \
+                 WHERE state=?1 AND lease_until IS NOT NULL AND lease_until < ?2 \
+                 ORDER BY created_at ASC, id ASC",
+                vec![
+                    Value::Text(model::import_state_str(ImportState::Running).to_owned()),
+                    Value::Int(now.0),
+                ],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get_text(0)).collect())
     }
 
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {

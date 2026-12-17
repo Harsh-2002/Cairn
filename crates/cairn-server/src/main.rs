@@ -401,6 +401,37 @@ fn integrity(cfg: Config, repair: bool, node_lock: Arc<node_lock::NodeLock>) -> 
             Ok(generation) => generation,
             Err(error) => { eprintln!("storage recovery failed: {error}"); return ExitCode::FAILURE; }
         };
+        // Derive the exact failed metadata paths before the forward scan, exactly as startup
+        // does, and preserve them through reconciliation (STO-20/NV-01).
+        let rebuilt = match crate::sidecar_rebuild::rebuild_missing_object_rows(
+            meta.as_ref(),
+            &cfg.data_dir,
+            &generation,
+        )
+        .await
+        {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                eprintln!("object index rebuild failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let protected_paths = rebuilt.protected_paths;
+        if !protected_paths.is_empty() {
+            eprintln!(
+                "warning: preserving {} unreadable or inconsistent metadata path(s) from reconciliation",
+                protected_paths.len()
+            );
+        }
+        let oracle: Box<dyn cairn_types::traits::ReconcileOracle + Send + Sync> =
+            if protected_paths.is_empty() {
+                oracle
+            } else {
+                Box::new(crate::sidecar_rebuild::ProtectedReconcileOracle::new(
+                    oracle,
+                    protected_paths,
+                ))
+            };
 
         // First, the always-on forward pass: reclaim orphaned blobs (blobs with no metadata row).
         // `integrity` is an explicit, on-demand reconcile run against a quiesced store (no in-flight
@@ -1845,9 +1876,40 @@ fn restore(cfg: Config, dir: &std::path::Path, node_lock: Arc<node_lock::NodeLoc
                     return ExitCode::FAILURE;
                 }
             };
+        // Derive and protect failed metadata paths before the restored target is reconciled, so a
+        // corrupt or unreadable sidecar surviving in the snapshot is preserved rather than reclaimed.
+        let rebuilt = match crate::sidecar_rebuild::rebuild_missing_object_rows(
+            &store,
+            &cfg.data_dir,
+            &generation,
+        )
+        .await
+        {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                eprintln!("restored object index rebuild failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let protected_paths = rebuilt.protected_paths;
+        if !protected_paths.is_empty() {
+            eprintln!(
+                "warning: preserving {} unreadable or inconsistent metadata path(s) from reconciliation",
+                protected_paths.len()
+            );
+        }
+        let oracle: Box<dyn cairn_types::traits::ReconcileOracle + Send + Sync> =
+            if protected_paths.is_empty() {
+                Box::new(oracle)
+            } else {
+                Box::new(crate::sidecar_rebuild::ProtectedReconcileOracle::new(
+                    Box::new(oracle),
+                    protected_paths,
+                ))
+            };
         match blob
             .reconcile(
-                &oracle,
+                oracle.as_ref(),
                 ReconcileOpts {
                     staging_safety_margin_secs: 0,
                     ..ReconcileOpts::default()
@@ -2878,6 +2940,7 @@ mod tests {
                 name: bucket.clone(),
                 owner_id: cairn_types::UserId("admin".into()),
                 created_at: Timestamp(0),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: cairn_types::VersioningState::Enabled,
                 ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),
@@ -3008,6 +3071,7 @@ mod tests {
             name: bucket_name.clone(),
             owner_id: cairn_types::UserId("admin".to_owned()),
             created_at: cairn_types::Timestamp::from_secs(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: cairn_types::VersioningState::Enabled,
             ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),

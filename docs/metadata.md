@@ -88,7 +88,7 @@ marker for every stream on every shard.
 
 ### 11.4 Query shapes that matter
 
-Two query patterns are performance-critical and are designed explicitly. Listing the current objects of a bucket under a prefix is expressed as a half-open range over the indexed key column, seeking directly to the greater of the continuation point and the prefix and stopping at the computed upper bound of the prefix, with the latest-version and not-a-delete-marker conditions applied, and a limit one larger than the page size to detect truncation; this lets the index seek and stop early rather than scanning and filtering (F-11). Migration v44 clusters `object_versions` `WITHOUT ROWID` on `(bucket_name, key, version_id)`, so the table itself serves the ordered current listing with no per-row fetch and no separate `UNIQUE` key index; the internal immutable row identifier remains a uniquely indexed plain column for lifecycle compare-and-delete. Migration v45 adds the slim partial `idx_object_versions_current` on `(bucket_name, key) WHERE is_latest = 1`: single-key current-version lookups, conditional-write checks and the PUT demote name it with `INDEXED BY`, and a current listing of a bucket that is or was versioned seeks it, so deep version history never turns a current read into a scan of a key's versions; an unversioned bucket's listing keeps the clustered scan, where the index would only add a lookup. The libSQL backend keeps the rowid layout and the partial latest-row covering index (migration v28), because its engine rejects `WITHOUT ROWID` as experimental; current listings there remain index-only through that cover. Listing object versions is the same range seek without the latest-only condition, ordered by key and then by version recency as S3 requires. A page that ends within one key returns a paired key and version-id marker; the next query applies that ordered-pair predicate in SQL before its internal limit, so even a single key with thousands of versions advances monotonically without gaps, duplicates, or a batch-sized memory spike. Reconciliation and empty-bucket enumerate storage paths in bounded pages over the same index, never materialising a whole bucket (F-8). Readiness checks out a real WAL read-pool connection and executes a constant-row `SELECT 1`; it never reuses a cached success or lists application rows, so probe cost is independent of bucket and object counts. A sharded deployment probes every configured read pool, whose count is a validated deployment bound. The helpers that compute an exclusive successor of a continuation key and the upper bound of a prefix operate on the byte representation of keys and are unit-tested against empty, maximal, and multibyte inputs, because their correctness is the correctness of listing and of pagination.
+Two query patterns are performance-critical and are designed explicitly. Listing the current objects of a bucket under a prefix is expressed as a half-open range over the indexed key column, seeking directly to the greater of the continuation point and the prefix and stopping at the computed upper bound of the prefix, with the latest-version and not-a-delete-marker conditions applied, and a limit one larger than the page size to detect truncation; this lets the index seek and stop early rather than scanning and filtering (F-11). Migration v44 clusters `object_versions` `WITHOUT ROWID` on `(bucket_name, key, version_id)`, so the table itself serves the ordered current listing with no per-row fetch and no separate `UNIQUE` key index; the internal immutable row identifier remains a uniquely indexed plain column for lifecycle compare-and-delete. Migration v45 adds the slim partial `idx_object_versions_current` on `(bucket_name, key) WHERE is_latest = 1`: single-key current-version lookups, conditional-write checks and the PUT demote name it with `INDEXED BY`, and a current listing of a bucket that is or was versioned seeks it, so deep version history never turns a current read into a scan of a key's versions; an unversioned bucket's listing keeps the clustered scan, where the index would only add a lookup. The libSQL backend keeps the rowid layout and the partial latest-row covering index (migration v28), because its engine rejects `WITHOUT ROWID` as experimental; current listings there remain index-only through that cover. Migration v46 (SQLite) and v43 (libSQL) add the sharded per-user quota projection, the `import_jobs.run_token` claim fence, and the bucket-scoped multipart listing index; migration v47 (SQLite) and v44 (libSQL) add the shared replication/webhook outbox indexes: `idx_outbox_predecessor` covers a key's per-target predecessor check and the two claim-order indexes `idx_outbox_claim_due`/`idx_events_outbox_claim_due` serve due claims in `status`, `priority DESC`, `next_attempt_at`, `lease_until` order without sorting the due set. Listing object versions is the same range seek without the latest-only condition, ordered by key and then by version recency as S3 requires. A page that ends within one key returns a paired key and version-id marker; the next query applies that ordered-pair predicate in SQL before its internal limit, so even a single key with thousands of versions advances monotonically without gaps, duplicates, or a batch-sized memory spike. Reconciliation and empty-bucket enumerate storage paths in bounded pages over the same index, never materialising a whole bucket (F-8). Readiness checks out a real WAL read-pool connection and executes a constant-row `SELECT 1`; it never reuses a cached success or lists application rows, so probe cost is independent of bucket and object counts. A sharded deployment probes every configured read pool, whose count is a validated deployment bound. The helpers that compute an exclusive successor of a continuation key and the upper bound of a prefix operate on the byte representation of keys and are unit-tested against empty, maximal, and multibyte inputs, because their correctness is the correctness of listing and of pagination.
 
 Import history follows the same bounded rule. Management reads at most 1,000 secret-free rows
 ordered by `(created_at DESC, id DESC)` and resumes through that exact keyset. The scheduler selects
@@ -108,7 +108,8 @@ all-version semantics. Sharded reads sum the corresponding per-shard results.
 
 ### 11.5 The metadata cache
 
-A concurrent, sharded, size-bounded cache fronts the store for hot reads of bucket metadata and of the small configuration documents consulted on every request, such as a bucket's policy and ACL and CORS and public-access-block settings. Object-version metadata is intentionally not cached; current-version, version, and listing reads go straight through to the read-connection pool. The cache holds reference-counted values, so a hit returns a cheap shared handle rather than copying the record, which removes both the global-lock contention and the per-hit allocation churn of a naive global cache (F-10). It is sized by an approximate byte budget and can be disabled. After any write transaction commits, the writer invalidates the specific entries the transaction affected, and bucket-configuration changes invalidate the relevant configuration entries so the next request sees the new policy or ACL immediately; because the cache holds only hot entries rather than the whole keyspace, even invalidating all object entries of a deleted bucket is bounded work. The cache is a decorator over the store interface, so it composes with any metadata backend and can be tested independently.
+
+A concurrent, sharded, size-bounded cache fronts the store for hot reads of bucket metadata and of the small configuration documents consulted on every request, such as a bucket's policy and ACL and CORS and public-access-block settings, plus the bucket/user quota-presence lookups used by the ordinary-write overlay decision (invalidated on every quota or user-row mutation). Object-version metadata is intentionally not cached; current-version, version, and listing reads go straight through to the read-connection pool. The cache holds reference-counted values, so a hit returns a cheap shared handle rather than copying the record, which removes both the global-lock contention and the per-hit allocation churn of a naive global cache (F-10). Hot security configuration (bucket policy, ACL, and public-access-block) is cached in its parsed typed form alongside the raw document, parsed lazily on first use and invalidated together with the configuration aspect, so request authorization does not clone and re-parse JSON on every request. It is sized by an approximate byte budget and can be disabled. After any write transaction commits, the writer invalidates the specific entries the transaction affected, and bucket-configuration changes invalidate the relevant configuration entries so the next request sees the new policy or ACL immediately; because the cache holds only hot entries rather than the whole keyspace, even invalidating all object entries of a deleted bucket is bounded work. The cache is a decorator over the store interface, so it composes with any metadata backend and can be tested independently. Metadata connections (the writer and every WAL read-pool connection) each keep a 64-statement prepared-statement cache, and hot point reads and claim queries use `prepare_cached` so repeated lookups reuse compiled statements instead of recompiling under the rusqlite default 16-statement LRU.
 
 ### 11.6 Transactions, group commit, and conditional logic
 
@@ -129,7 +130,9 @@ consumed by the blob layer (Section 12.1).
 
 An ordinary PUT/Copy plan is not journaled. It is consumed as an `ObjectCreationPermit` and fenced
 by `PublishObjectWrite`, which in one savepoint checks the current generation, the authorized
-bucket owner and creation time, that no intent exists for the attempt, and that every planned path
+bucket incarnation (the exact immutable `incarnation_id` for new plans; the conservative
+owner+creation-time snapshot only for a legacy serialized plan without it), that no intent exists
+for the attempt, and that every planned path
 is free of object/part references, intent ownership and cleanup debt before applying the object
 upsert. The same savepoint records exact cleanup debt for every planned path that remains
 unreferenced. An abandoned plan is resolved only after proven I/O quiescence through
@@ -139,15 +142,22 @@ abandonment or can never be enqueued afterwards, so cleanup cannot race a visibl
 
 Protocol 3 takes the object index off the acknowledgement path. An ordinary unconditional write
 publishes its durable object file first — the payload with its inline trailer, or the data file with
-its `.meta` sidecar — and acknowledges after that barrier; the index row folds afterwards. The fold
-is a bounded in-memory overlay keyed by object, with per-key stripes serializing every mutation of
-that key and a FIFO fold task submitting rows through the Writer. When the overlay is full the
-request falls back to the synchronous path. Conditional, quota-governed, Object-Lock, TTL, replica
-and replicated writes keep the synchronous Writer publication, so their preconditions, counters and
-lock decisions remain inseparable from the row they guard. Multipart keeps durable admission:
-`AdmitStorageWrite` joins the reservation or exact-token completion claim in one savepoint, and a
-matching admission plus a live I/O lease is still required before any file is created. The
-deterministic `<uuid>.meta` names are derived from the attempt instead of adding
+its `.meta` sidecar — and acknowledges after that barrier; the index row folds afterwards. The
+initially staged trailer/sidecar is marked uncommitted (`"staged":true`); the committed record omits
+the marker, so committed JSON stays byte-identical and legacy records missing the field default to
+committed (STO-03). Every precondition/authorization/bucket-incarnation/quota/Object-Lock decision
+runs before that record becomes committed. An overlay-fast write reserves its fold-queue slot before
+finalizing the committed record, then acknowledges synchronously, so an acknowledgement cannot fail
+after commit; synchronous writes commit the Writer row first, disarm cleanup, and finalize committed
+metadata before ACK, leaving the live row and a staged record (never an abandoned file) if
+finalization fails. The fold is a bounded in-memory overlay keyed by object, with per-key stripes
+serializing every mutation of that key and a FIFO fold task submitting rows through the Writer. When
+the overlay is full the request falls back to the synchronous path. Conditional, quota-governed,
+Object-Lock, TTL, replica and replicated writes keep the synchronous Writer publication, so their
+preconditions, counters and lock decisions remain inseparable from the row they guard. Multipart
+keeps durable admission: `AdmitStorageWrite` joins the reservation or exact-token completion claim in
+one savepoint, and a matching admission plus a live I/O lease is still required before any file is
+created. The deterministic `<uuid>.meta` names are derived from the attempt instead of adding
 `storage_intent_paths` roles, so schema v39 and all four metadata backends keep their current
 mutation and savepoint semantics. A successful publication owes no cleanup debt for a consumed
 staging alias: a plaintext object's plan owns three journal names — the staging alias, the final
@@ -155,15 +165,31 @@ data file and the index spool — not five. Legacy protocol-2 plans remain decod
 intents can still be recovered. Section 8.2 defines the ordering.
 
 An acknowledged row is visible immediately: GET/HEAD read the newest row from a bounded in-memory
-overlay keyed by (bucket, key) before the index. Every key mutation takes that key's stripe and
-waits for its pending fold; both listings and the bucket-emptiness check drain the whole overlay.
+overlay keyed by (bucket, key) before the index. The overlay carries the acknowledged version's
+initial tag set too: all current and named-version lookups (copy/UploadPartCopy sources, tag and
+ACL reads, and tag-conditioned authorization) observe it rather than stale index rows. Every key
+mutation takes that key's stripe and waits for its pending fold; tag/ACL mutations serialize behind
+that fold so they target the exact authoritative row, and both listings and the bucket-emptiness
+check drain the whole overlay.
 `DeleteObject` and each distinct key in `DeleteObjects` use the per-key wait, so an unrelated key's
 slow fold no longer stalls a delete. The fold task submits rows in FIFO order through the
-Writer and retries a failed row a bounded number of times. An entry belongs to the bucket
-incarnation that acknowledged it: a bucket deleted and re-created under the same name never serves
-the previous incarnation's row, and a fold that can no longer apply is forgotten instead of retried
-forever. A barrier reports failure if a fold failed while it was draining. Startup runs the index
-rebuild after migrations and before readiness.
+Writer and retries a failed row a bounded number of times. Each fold entry holds one
+`Arc<Mutation>` and submits it through `MetadataStore::submit_shared`; the initial attempt and every
+retry clone only the `Arc`, never the full mutation (PERF-16). `submit(Mutation)` remains the owned
+entry point for other callers, while the SQLite, libSQL/Turso, cache/shard decorators and in-memory
+double override `submit_shared` to apply the borrowed mutation directly; the trait default clones
+only for unmodified implementations. A multi-shard publication with a global activity row
+reconstructs the per-bucket mutation without its activity on the split path; single-shard and
+direct per-bucket routes forward the same `Arc` unchanged. An entry belongs to the bucket
+incarnation that acknowledged it: the overlay compares the bucket's immutable `incarnation_id`,
+a durable unique 32-hex UUID minted at bucket creation and never rewritten (migration v48 in
+SQLite, v45 in libSQL/Turso; existing rows are backfilled uniquely). A bucket deleted and
+re-created under the same name, owner, or millisecond therefore never serves the previous
+incarnation's row, and a fold that can no longer apply is forgotten instead of retried forever.
+Object publication and admission compare the same exact id; storage plans serialized before the
+field existed recover through the conservative owner+creation-time fallback, while new plans
+always carry and require the exact id. A barrier reports failure if a fold failed while it was
+draining. Startup runs the index rebuild after migrations and before readiness.
 
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current
 generation, exact persisted intent and normalized ownership index, and the cancellation flag.
@@ -172,10 +198,12 @@ An absent, stale or cancelled owner returns `StoragePublicationNotApplied`. Dire
 publication preserves the original preconditions, tags, Object Lock and outbox behavior; its
 savepoint commits those effects, consumes the intent and records cleanup for unreferenced planned
 paths, except an index-spool alias the caller reports it never opened. A successful publication may
-also carry the operator activity row: it commits in the same savepoint, a duplicate activity id is
-ignored because the audit intent is already satisfied, and any other activity error fails the
-publication instead of acknowledging a transaction whose state is no longer trustworthy. A
-multi-shard router submits the row to the global shard after publication. A single-object DELETE
+also carry the operator activity row and event-notification outbox entries: both commit in the same
+savepoint, duplicate activity ids are ignored because the audit intent is already satisfied, and any
+other activity error fails the publication instead of acknowledging a transaction whose state is no
+longer trustworthy. A multi-shard router submits the activity row to the global shard after
+publication while webhook entries stay on the bucket shard; a bulk DeleteObjects accumulates all
+matching webhook entries into one EnqueueWebhooks mutation instead of one per key. A single-object DELETE
 uses the same rule through `DeleteWithActivity`: the inner `DeleteVersion` or `CreateDeleteMarker`
 and its activity row commit in one savepoint, so a single-shard node needs one FULL commit and
 never acknowledges a delete from a transaction whose activity insert failed; with more than one
@@ -201,7 +229,11 @@ authorize physical deletion or quota release. Immutable row identity and attempt
 paths prevent delayed recovery from confusing a replacement with its predecessor.
 
 Multipart completion still claims `active -> completing` under a fresh persisted token, Abort
-removes only `active`, and release/final completion require the exact token. The final claim check,
+removes only `active`, and release/final completion require the exact token. Completion validates
+cheaply before claiming, then re-reads the authoritative part rows under the claim before assembly;
+a replacement that committed between the pre-claim check and the claim records cleanup debt for its
+predecessor, and the claimed authoritative snapshot ensures cleanup cannot unlink an old part under
+assembly or publish superseded part bytes. The final claim check,
 Object Lock resolution, object upsert, session retirement and staging accounting share the
 publication savepoint. Abort or claim release cannot remove storage ownership while its backend
 I/O remains live. Terminal and superseded part bytes retain their v26 charge until every linked

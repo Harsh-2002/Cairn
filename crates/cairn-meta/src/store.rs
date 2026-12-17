@@ -25,6 +25,7 @@ use cairn_types::traits::MetadataStore;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::Arc;
 
 const LIST_BATCH: usize = 1024;
 /// Constant-row query used by readiness to exercise a real read-pool connection without touching
@@ -82,6 +83,10 @@ const REPLICATION_LEASE_SECS: i64 = 300;
 pub struct SqliteMetadataStore {
     pub(crate) writer: Writer,
     pub(crate) pool: Pool<SqliteConnectionManager>,
+    /// Async checkout budget matching the read pool size. Acquired before `spawn_blocking` so a
+    /// burst of metadata reads waits on a worker future rather than occupying the shared blocking
+    /// pool (blob file I/O) while queued on a pooled connection.
+    pub(crate) read_permits: Arc<tokio::sync::Semaphore>,
     /// The on-disk database path, used to stat the `-wal` sidecar. `None` for in-memory stores.
     pub(crate) db_path: Option<std::path::PathBuf>,
 }
@@ -120,6 +125,7 @@ impl SqliteMetadataStore {
             writer,
             pool,
             db_path: _,
+            read_permits: _,
         } = self;
         drop(pool);
         writer.checkpoint_and_shutdown().await
@@ -224,8 +230,15 @@ impl SqliteMetadataStore {
         F: FnOnce(&Connection) -> Result<T, MetaError> + Send + 'static,
         T: Send + 'static,
     {
+        let permit = self
+            .read_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MetaError::Engine(e.to_string()))?;
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = pool.get().map_err(|e| MetaError::Engine(e.to_string()))?;
             f(&conn)
         })
@@ -817,8 +830,24 @@ fn list_impl(
         if rows.is_empty() {
             break;
         }
-        let exhausted = rows.len() <= batch;
+        let mut exhausted = rows.len() <= batch;
         for summary in rows.into_iter().take(batch + 1) {
+            let key = summary.key.as_str().to_owned();
+            // An empty delimiter is "no delimiter" (S3): guard against `"".find` matching at 0.
+            let cp = if let Some(delim) = query.delimiter.as_deref().filter(|d| !d.is_empty()) {
+                let rest = &key[prefix.len()..];
+                rest.find(delim)
+                    .map(|idx| format!("{}{}{}", prefix, &rest[..idx], delim))
+            } else {
+                None
+            };
+            if let Some(cp) = &cp
+                && seen_cp.contains(cp)
+            {
+                // A prefetched row from a group already emitted on this page: it cannot produce
+                // a new result, so never let it trigger truncation or a misleading next cursor.
+                continue;
+            }
             if page.items.len() + page.common_prefixes.len() >= limit {
                 page.truncated = true;
                 if latest_only {
@@ -856,24 +885,20 @@ fn list_impl(
                 }
                 break 'outer;
             }
-            let key = summary.key.as_str().to_owned();
-            // An empty delimiter is "no delimiter" (S3): guard against `"".find` matching at 0.
-            if let Some(delim) = query.delimiter.as_deref().filter(|d| !d.is_empty()) {
-                let rest = &key[prefix.len()..];
-                if let Some(idx) = rest.find(delim) {
-                    let cp = format!("{}{}{}", prefix, &rest[..idx], delim);
-                    if seen_cp.insert(cp.clone()) {
-                        page.common_prefixes.push(cp.clone());
-                    }
-                    // Skip every key under this common prefix.
-                    match prefix_upper_bound(&cp) {
-                        Some(next) => {
-                            seek = next;
-                            continue 'outer;
-                        }
-                        None => break 'outer,
+            if let Some(cp) = cp {
+                seen_cp.insert(cp.clone());
+                page.common_prefixes.push(cp.clone());
+                // Skip every key under this common prefix, including the remaining prefetched
+                // rows of this batch: advance the SQL seek past the group and keep consuming the
+                // rows already in hand instead of re-querying after every prefix.
+                match prefix_upper_bound(&cp) {
+                    Some(next) => seek = next,
+                    None => {
+                        exhausted = true;
+                        break;
                     }
                 }
+                continue;
             }
             seek = successor(&key);
             page.items.push(summary);
@@ -883,6 +908,11 @@ fn list_impl(
         }
     }
     Ok(page)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FETCH_ROWS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[expect(
@@ -900,6 +930,8 @@ fn fetch_rows(
     visible_at: Option<Timestamp>,
     limit: usize,
 ) -> Result<Vec<ObjectSummary>, MetaError> {
+    #[cfg(test)]
+    FETCH_ROWS_CALLS.with(|calls| calls.set(calls.get() + 1));
     let visible_at = visible_at.map_or(i64::MAX, Timestamp::as_millis);
     let mut sql = String::from(
         "SELECT key, version_id, is_latest, is_delete_marker, etag, size_logical, updated_at, \
@@ -1015,6 +1047,13 @@ impl MetadataStore for SqliteMetadataStore {
         self.writer.submit(mutation).await
     }
 
+    async fn submit_shared(
+        &self,
+        mutation: std::sync::Arc<Mutation>,
+    ) -> Result<MutationOutcome, MetaError> {
+        self.writer.submit_shared(mutation).await
+    }
+
     async fn read_probe(&self) -> Result<(), MetaError> {
         self.with_read(|conn| {
             conn.query_row(READ_PROBE_SQL, [], |_| Ok(()))
@@ -1047,7 +1086,7 @@ impl MetadataStore for SqliteMetadataStore {
                 ),
                 None => ("SELECT * FROM buckets ORDER BY name", vec![]),
             };
-            let mut stmt = conn.prepare(sql).map_err(engine_err)?;
+            let mut stmt = conn.prepare_cached(sql).map_err(engine_err)?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bind), model::bucket_from_row)
                 .map_err(engine_err)?;
@@ -1322,13 +1361,11 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> Result<Option<MultipartSession>, MetaError> {
         let id = upload.as_str().to_owned();
         self.with_read(move |conn| {
-            conn.query_row(
-                "SELECT * FROM multipart_uploads WHERE id=?1",
-                params![id],
-                model::multipart_from_row,
-            )
-            .optional()
-            .map_err(engine_err)
+            conn.prepare_cached("SELECT * FROM multipart_uploads WHERE id=?1")
+                .map_err(engine_err)?
+                .query_row(params![id], model::multipart_from_row)
+                .optional()
+                .map_err(engine_err)
         })
         .await
     }
@@ -1522,11 +1559,11 @@ impl MetadataStore for SqliteMetadataStore {
         );
         self.with_read(move |conn| {
             let s: Option<String> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT replication_status FROM object_versions WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
-                    params![b, k, v],
-                    |r| r.get(0),
                 )
+                .map_err(engine_err)?
+                .query_row(params![b, k, v], |r| r.get(0))
                 .optional()
                 .map_err(engine_err)?
                 .flatten();
@@ -1560,13 +1597,13 @@ impl MetadataStore for SqliteMetadataStore {
             // is worse. Scoped to the entry's own target (`target_arn IS ?4` is null-safe so the
             // legacy unstamped/env path matches NULL), so a slow target never blocks a healthy one.
             let exists: bool = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM replication_outbox \
                      WHERE bucket_name=?1 AND key=?2 AND version_id<?3 AND target_arn IS ?4 \
                      AND status NOT IN ('completed','failed'))",
-                    params![b, k, v, t],
-                    |r| r.get(0),
                 )
+                .map_err(engine_err)?
+                .query_row(params![b, k, v, t], |r| r.get(0))
                 .map_err(engine_err)?;
             Ok(exists)
         })
@@ -1646,7 +1683,7 @@ impl MetadataStore for SqliteMetadataStore {
             let mut counts = ReplicationCounts::default();
             // Totals by status — one indexed GROUP BY. `?1 IS NULL` makes the bucket filter optional.
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT status, COUNT(*) FROM replication_outbox \
                      WHERE status IN ('pending','claimed','failed') \
                        AND (?1 IS NULL OR bucket_name = ?1) GROUP BY status",
@@ -1670,16 +1707,16 @@ impl MetadataStore for SqliteMetadataStore {
             // Completed rows are retained for the retention window but are not active work.
             // Count them on the status index instead of scanning the whole outbox.
             counts.completed = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT COUNT(*) FROM replication_outbox \
                      WHERE status='completed' AND (?1 IS NULL OR bucket_name = ?1)",
-                    params![b],
-                    |r| r.get::<_, i64>(0),
                 )
+                .map_err(engine_err)?
+                .query_row(params![b], |r| r.get::<_, i64>(0))
                 .map_err(engine_err)? as u64;
             // Per-target waiting/active/failed breakdown (idle targets are dropped below).
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT target_arn, \
                      SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), \
                      SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), \
@@ -1890,7 +1927,7 @@ impl MetadataStore for SqliteMetadataStore {
     async fn list_users(&self) -> Result<Vec<User>, MetaError> {
         self.with_read(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT * FROM users ORDER BY created_at")
+                .prepare_cached("SELECT * FROM users ORDER BY created_at")
                 .map_err(engine_err)?;
             stmt.query_map([], model::user_from_row)
                 .map_err(engine_err)?
@@ -1928,7 +1965,7 @@ impl MetadataStore for SqliteMetadataStore {
             let fetch = i64::from(limit) + 1;
             let jobs = if let Some(cursor) = query.cursor {
                 let mut stmt = conn
-                    .prepare(&format!(
+                    .prepare_cached(&format!(
                         "SELECT {COLS} FROM import_jobs \
                          WHERE created_at < ?1 OR (created_at = ?1 AND id < ?2) \
                          ORDER BY created_at DESC, id DESC LIMIT ?3"
@@ -1943,7 +1980,7 @@ impl MetadataStore for SqliteMetadataStore {
                 .map_err(engine_err)?
             } else {
                 let mut stmt = conn
-                    .prepare(&format!(
+                    .prepare_cached(&format!(
                         "SELECT {COLS} FROM import_jobs \
                          ORDER BY created_at DESC, id DESC LIMIT ?1"
                     ))
@@ -1969,6 +2006,27 @@ impl MetadataStore for SqliteMetadataStore {
             )
             .optional()
             .map_err(engine_err)
+        })
+        .await
+    }
+
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        let state = model::import_state_str(ImportState::Running).to_owned();
+        self.with_read(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM import_jobs \
+                     WHERE state=?1 AND lease_until IS NOT NULL AND lease_until < ?2 \
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(engine_err)?;
+            stmt.query_map(params![state, now.0], |row| row.get(0))
+                .map_err(engine_err)?
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(engine_err)
         })
         .await
     }
@@ -2548,6 +2606,7 @@ mod listing_batch_tests {
                 name: bucket.clone(),
                 owner_id: UserId::generate(),
                 created_at: Timestamp(1),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".to_owned(),
@@ -2783,6 +2842,64 @@ mod listing_batch_tests {
         assert!(
             pages > 1,
             "the delimiter case must page through every batch"
+        );
+    }
+
+    #[test]
+    fn thousand_prefix_delimiter_page_is_one_linear_batch() {
+        // 1000 delimiter groups (one key each) plus one lookahead item: the page must collapse
+        // every group from one prefetched batch instead of re-querying after every prefix.
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO buckets
+             (name, owner_id, created_at, versioning_state, ownership_mode, region, incarnation_id)
+             VALUES ('b', 'owner', 1, 'unversioned', 'bucket_owner_enforced', 'us-east-1',
+                     '0123456789abcdef0123456789abcdef')",
+            [],
+        )
+        .unwrap();
+        for i in 0..1000 {
+            conn.execute(
+                "INSERT INTO object_versions
+                 (id, bucket_name, key, version_id, is_latest, is_delete_marker, size_logical,
+                  size_physical, etag, content_type, compression, storage_class, owner_id,
+                  user_metadata, checksums, created_at, updated_at)
+                 VALUES (?1, 'b', ?2, 'null', 1, 0, 1, 1, 'e', 'text/plain', 'Uncompressed',
+                         'Standard', 'owner', '[]', '[]', 1, 1)",
+                rusqlite::params![format!("row-{i:04}"), format!("p{i:04}/leaf")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO object_versions
+             (id, bucket_name, key, version_id, is_latest, is_delete_marker, size_logical,
+              size_physical, etag, content_type, compression, storage_class, owner_id,
+              user_metadata, checksums, created_at, updated_at)
+             VALUES ('tail', 'b', 'zzz', 'null', 1, 0, 1, 1, 'e', 'text/plain', 'Uncompressed',
+                     'Standard', 'owner', '[]', '[]', 1, 1)",
+            [],
+        )
+        .unwrap();
+        FETCH_ROWS_CALLS.with(|calls| calls.set(0));
+        let page = list_impl(
+            &conn,
+            "b",
+            &ListQuery {
+                delimiter: Some("/".to_owned()),
+                limit: 1000,
+                ..ListQuery::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(page.common_prefixes.len(), 1000);
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert_eq!(
+            FETCH_ROWS_CALLS.with(std::cell::Cell::get),
+            1,
+            "all 1000 prefixes must be collapsed from the single prefetched batch"
         );
     }
 }

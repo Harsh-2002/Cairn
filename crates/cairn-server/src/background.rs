@@ -292,17 +292,31 @@ impl StoppedBackgroundTasks {
             );
         }
         self.worker_report.merge(tail_report);
-        let finalization = match tokio::time::timeout(
-            final_flush_grace,
-            finalize_shutdown(&self.stack, self.request_metrics_retention_secs),
-        )
+        let finalization = match tokio::time::timeout(final_flush_grace, async {
+            // RUN-07: join the detached overlay fold task after draining acknowledged writes,
+            // before the final checkpoint can observe a stale index.
+            let mut overlay_failed = false;
+            if let Some(overlay) = self.stack.overlay.as_ref()
+                && let Err(error) = overlay.shutdown().await
+            {
+                overlay_failed = true;
+                tracing::error!(%error, "overlay fold task shutdown incomplete");
+            }
+            let report = finalize_shutdown(&self.stack, self.request_metrics_retention_secs).await;
+            (overlay_failed, report)
+        })
         .await
         {
-            Ok(report) => report,
+            Ok((overlay_failed, report)) => {
+                if overlay_failed {
+                    self.worker_report.failed += 1;
+                }
+                report
+            }
             Err(_) => {
                 tracing::error!(
                     timeout_seconds = final_flush_grace.as_secs(),
-                    "final metrics/counter flush and WAL checkpoint exceeded the shutdown deadline"
+                    "final overlay join, metrics/counter flush and WAL checkpoint exceeded the shutdown deadline"
                 );
                 FinalizeReport {
                     timed_out: true,
@@ -373,6 +387,10 @@ pub(crate) fn spawn(
             shutdown.clone(),
         ),
     );
+    // Single-worker invariant (NV-02): this is the ONLY webhook delivery loop/claim site. The
+    // webhook-outbox claim lease carries no owner token or fencing generation, and done/failed are
+    // keyed only by entry id. Do not spawn a second loop, process, or concurrent claimer against
+    // the same metadata store until claim-token fencing is implemented.
     tasks.spawn(
         "webhook delivery",
         webhook_loop(
@@ -468,7 +486,7 @@ pub(crate) fn spawn(
         }
     } else {
         tracing::info!(
-            "WAL checkpointer disabled: the active metadata backend self-manages its WAL"
+            "no external WAL checkpointer: libSQL uses SQLite's built-in autocheckpoint; Turso self-manages its WAL"
         );
     }
 
@@ -861,7 +879,7 @@ async fn replication_prune_loop(
 ) {
     let clock = SystemClock::new();
     let interval = Duration::from_secs(retention_secs.clamp(60, 3600));
-    let retention_ms = (retention_secs as i64).saturating_mul(1000);
+    let retention_ms = retention_ms_from_secs(retention_secs);
     while wait_for_interval_or_shutdown(interval, &mut shutdown).await {
         let before_ms = clock.now().as_millis().saturating_sub(retention_ms);
         if let Err(e) = stack
@@ -872,6 +890,14 @@ async fn replication_prune_loop(
             tracing::warn!(error = %e, "replication outbox prune failed");
         }
     }
+}
+
+/// Convert a configured retention in seconds to milliseconds without `as` wrap (RUN-08). Values
+/// above `i64::MAX` seconds clamp to `i64::MAX` milliseconds, which keeps every real row.
+fn retention_ms_from_secs(retention_secs: u64) -> i64 {
+    i64::try_from(retention_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000)
 }
 
 /// Periodically reclaim terminally-failed webhook-outbox (`events_outbox`) rows older than the
@@ -886,7 +912,7 @@ async fn events_outbox_prune_loop(
 ) {
     let clock = SystemClock::new();
     let interval = Duration::from_secs(retention_secs.clamp(60, 3600));
-    let retention_ms = (retention_secs as i64).saturating_mul(1000);
+    let retention_ms = retention_ms_from_secs(retention_secs);
     while wait_for_interval_or_shutdown(interval, &mut shutdown).await {
         let before_ms = clock.now().as_millis().saturating_sub(retention_ms);
         if let Err(e) = stack
@@ -987,65 +1013,100 @@ async fn replication_loop(
     // reading its body, so the replica receives plaintext rather than raw ciphertext.
     let engine = cairn_replication::ReplicationEngine::new(opts, stack.crypto.clone());
     let clock = SystemClock::new();
+    // Cache the built default sink + strict rule->destination map keyed by the resolved map, and the
+    // stored per-bucket target sinks keyed by their raw config documents (PERF-09). A write pulse
+    // triggers a drain but no longer rebuilds TLS connectors or re-reads CA bundles unless config
+    // actually changed.
+    let mut cached_default_sink: Option<(RuleDestinations, Arc<HttpS3Sink>)> = None;
+    let mut stored_cache = StoredSinkCache::default();
     while wait_for_drain_trigger(interval, &notify, &mut shutdown).await {
-        // Resolve the per-source destination map from each bucket's replication rule.
-        let dest_buckets = resolve_dest_buckets(&stack).await;
-        let mut sink_cfg = base_cfg.clone();
-        sink_cfg.dest_buckets = dest_buckets;
-        let default_sink = match cairn_replication::HttpS3Sink::new(sink_cfg, sink_runtime.clone())
-        {
-            Ok(s) => Some(Arc::new(s)),
-            Err(e) => {
-                tracing::error!(error = %e, "replication sink construction failed; skipping drain");
+        // Resolve `(source bucket, rule id) -> destination bucket` from every enabled rule. Read or
+        // parse failures omit that bucket's rules so its outbox entries fail closed (retry) rather
+        // than shipping to a default destination.
+        let rule_destinations = match resolve_rule_destinations(&stack).await {
+            Ok(map) => map,
+            Err(error) => {
+                tracing::warn!(%error, "replication: rule destination resolution failed; skipping drain");
                 continue;
+            }
+        };
+        let default_sink = match &cached_default_sink {
+            Some((cached_map, sink)) if cached_map == &rule_destinations => Some(Arc::clone(sink)),
+            _ => {
+                let mut sink_cfg = base_cfg.clone();
+                sink_cfg.dest_buckets = HashMap::new();
+                match cairn_replication::HttpS3Sink::new(sink_cfg, sink_runtime.clone()) {
+                    Ok(sink) => {
+                        let sink = Arc::new(sink.with_rule_destinations(rule_destinations.clone()));
+                        cached_default_sink = Some((rule_destinations, Arc::clone(&sink)));
+                        Some(sink)
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "replication sink construction failed; skipping drain");
+                        continue;
+                    }
+                }
             }
         };
 
         // Build the router for this drain: stored per-bucket remote targets take precedence; any
         // bucket without one falls back to this env-configured default sink (the unchanged
         // node->node path).
-        let stored = resolve_stored_target_sinks(&stack, &sink_runtime).await;
+        let stored = resolve_stored_target_sinks(&stack, &sink_runtime, &mut stored_cache).await;
         let router = build_router(default_sink, &stored);
         drain_with_router(&engine, &stack, &router, &clock, &shutdown).await;
     }
 }
 
-/// Build the `source bucket name -> destination bucket name` map by reading each bucket's stored
-/// `ConfigAspect::Replication` document and taking the first enabled rule's destination bucket
-/// (ARN prefix stripped). Buckets with no replication config, an unparseable document, or no
-/// destination are simply omitted, so they fall back to the sink's default destination.
-async fn resolve_dest_buckets(stack: &Arc<AppStack>) -> HashMap<String, String> {
+/// `(source bucket name, rule id) -> destination bucket name` for strict env rule routing.
+type RuleDestinations = HashMap<(String, String), String>;
+
+/// Build the `(source bucket name, rule id) -> destination bucket name` map from every bucket's
+/// stored replication configuration, one entry per enabled rule that names a destination bucket.
+/// A config read or parse failure is logged and that bucket's rules are omitted: strict rule
+/// routing then fails closed for its queued entries instead of falling back to a default bucket.
+async fn resolve_rule_destinations(stack: &Arc<AppStack>) -> Result<RuleDestinations, String> {
+    let buckets = stack
+        .meta
+        .list_buckets(None)
+        .await
+        .map_err(|e| format!("listing buckets for dest resolution: {e}"))?;
     let mut map = HashMap::new();
-    let buckets = match stack.meta.list_buckets(None).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = %e, "replication: listing buckets for dest resolution failed");
-            return map;
-        }
-    };
     for b in buckets {
-        if let Some(dest) = bucket_rule_dest(stack, &b.name).await {
-            map.insert(b.name.as_str().to_owned(), dest);
+        let doc = match stack
+            .meta
+            .get_bucket_config(&b.name, ConfigAspect::Replication)
+            .await
+        {
+            Ok(Some(doc)) => doc,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(bucket = %b.name.as_str(), %error,
+                    "replication: reading rule destinations failed; rule routes unavailable");
+                continue;
+            }
+        };
+        let cfg = match cairn_replication::parse_replication(doc.0.as_bytes()) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                tracing::warn!(bucket = %b.name.as_str(), %error,
+                    "replication: parsing rule destinations failed; rule routes unavailable");
+                continue;
+            }
+        };
+        for rule in cfg.rules.iter().filter(|rule| rule.enabled) {
+            let Some(dest) = rule.destination.bucket() else {
+                tracing::warn!(bucket = %b.name.as_str(), rule = %rule.id,
+                    "replication: enabled rule has no destination bucket; rule route unavailable");
+                continue;
+            };
+            map.insert(
+                (b.name.as_str().to_owned(), rule.id.clone()),
+                dest.to_owned(),
+            );
         }
     }
-    map
-}
-
-/// Read a single bucket's first enabled replication rule's destination bucket (ARN prefix
-/// stripped), or `None` when the bucket has no replication config, an unparseable document, or no
-/// enabled rule naming a destination.
-async fn bucket_rule_dest(stack: &Arc<AppStack>, bucket: &BucketName) -> Option<String> {
-    let doc = stack
-        .meta
-        .get_bucket_config(bucket, ConfigAspect::Replication)
-        .await
-        .ok()??;
-    let cfg = cairn_replication::parse_replication(doc.0.as_bytes()).ok()?;
-    cfg.rules
-        .iter()
-        .find(|r| r.enabled)
-        .and_then(|r| r.destination.bucket())
-        .map(ToOwned::to_owned)
+    Ok(map)
 }
 
 /// Drain the replication outbox across many named targets on an interval (ARCH 20). Each source
@@ -1111,13 +1172,28 @@ async fn multi_target_replication_loop(
         tracing::debug!("no env replication sinks; serving per-bucket stored targets only");
     }
 
+    let mut stored_cache = StoredSinkCache::default();
     while wait_for_drain_trigger(interval, &notify, &mut shutdown).await {
-        // Resolve `source bucket -> target sink` from the current bucket rules each drain. Stored
-        // per-bucket remote targets are layered on top and win over the env-named targets.
-        let routes = resolve_target_routes(&stack, &target_sinks).await;
-        let stored = resolve_stored_target_sinks(&stack, &sink_runtime).await;
-        // `routes` are the env-named per-source routes; fold them in over the stored ones.
-        let router = build_router(default_sink.clone(), &stored).with_env_routes(routes);
+        // Resolve `(source bucket, rule id) -> target sink` from the current bucket rules each
+        // drain. Stored per-bucket remote targets are layered on top and win over env-named ones.
+        let (routes, blocked_buckets) = match resolve_target_routes(
+            &stack,
+            &target_sinks,
+            default_sink.as_ref(),
+        )
+        .await
+        {
+            Ok(routes) => routes,
+            Err(error) => {
+                tracing::warn!(%error, "replication: target route resolution failed; skipping drain");
+                continue;
+            }
+        };
+        let stored = resolve_stored_target_sinks(&stack, &sink_runtime, &mut stored_cache).await;
+        // `routes` are the env-named per-rule routes; fold them in over the stored ones.
+        let router = build_router(default_sink.clone(), &stored)
+            .with_env_routes(routes)
+            .with_blocked_buckets(blocked_buckets);
         drain_with_router(&engine, &stack, &router, &clock, &shutdown).await;
     }
 }
@@ -1189,18 +1265,28 @@ async fn drain_with_router(
 /// cost) and the target set is small, so this keeps a fresh view of operator edits each pass without
 /// a long-lived cache to invalidate. An entry whose ARN resolves to no sink here is terminated by
 /// the engine (target removed), rather than silently misrouted.
+#[derive(Default)]
+struct StoredSinkCache {
+    /// Raw `(bucket, document)` pairs observed when `sinks` was built.
+    signature: Option<Vec<(String, String)>>,
+    sinks: Option<HashMap<String, Arc<HttpS3Sink>>>,
+}
+
 async fn resolve_stored_target_sinks(
     stack: &Arc<AppStack>,
     sink_runtime: &cairn_replication::ReplicationSinkRuntime,
+    cache: &mut StoredSinkCache,
 ) -> HashMap<String, Arc<HttpS3Sink>> {
-    let mut by_arn: HashMap<String, Arc<HttpS3Sink>> = HashMap::new();
     let buckets = match stack.meta.list_buckets(None).await {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "replication: listing buckets for stored-target resolution failed");
-            return by_arn;
+            return cache.sinks.clone().unwrap_or_default();
         }
     };
+    let mut signature: Vec<(String, String)> = Vec::with_capacity(buckets.len());
+    let mut parsed: Vec<Vec<cairn_replication::RemoteTarget>> = Vec::new();
+    let mut unstable = false;
     for b in buckets {
         let doc = match stack
             .meta
@@ -1212,6 +1298,7 @@ async fn resolve_stored_target_sinks(
             Err(e) => {
                 tracing::warn!(bucket = %b.name.as_str(), error = %e,
                     "replication: reading stored targets failed");
+                unstable = true;
                 continue;
             }
         };
@@ -1220,11 +1307,24 @@ async fn resolve_stored_target_sinks(
             Err(e) => {
                 tracing::warn!(bucket = %b.name.as_str(), error = %e,
                     "replication: parsing stored targets failed");
+                unstable = true;
                 continue;
             }
         };
+        signature.push((b.name.as_str().to_owned(), doc.0.clone()));
+        parsed.push(targets);
+    }
+    if !unstable
+        && cache.signature.as_deref() == Some(signature.as_slice())
+        && let Some(cached) = &cache.sinks
+    {
+        return cached.clone();
+    }
+    let mut by_arn: HashMap<String, Arc<HttpS3Sink>> = HashMap::new();
+    let mut all_built = true;
+    for targets in &parsed {
         // Build a sink for every distinct target ARN (a bucket may name several).
-        for target in &targets {
+        for target in targets {
             if by_arn.contains_key(&target.arn) {
                 continue;
             }
@@ -1233,6 +1333,7 @@ async fn resolve_stored_target_sinks(
                 Err(e) => {
                     tracing::warn!(arn = %target.arn, error = %e,
                         "replication: unsealing stored target failed");
+                    all_built = false;
                     continue;
                 }
             };
@@ -1248,9 +1349,14 @@ async fn resolve_stored_target_sinks(
                 Err(e) => {
                     tracing::warn!(arn = %target.arn, error = %e,
                         "replication: building sink for stored target failed");
+                    all_built = false;
                 }
             }
         }
+    }
+    if !unstable && all_built {
+        cache.signature = Some(signature);
+        cache.sinks = Some(by_arn.clone());
     }
     by_arn
 }
@@ -1268,6 +1374,7 @@ fn build_router(
         by_arn: by_arn.clone(),
         env_routes: HashMap::new(),
         default,
+        blocked_buckets: std::collections::HashSet::new(),
     }
 }
 
@@ -1295,37 +1402,87 @@ fn target_sink_cfg(
     }
 }
 
-/// Resolve the `source bucket name -> target sink` routing for this drain. For each bucket with an
-/// enabled replication rule, the destination bucket the rule names is matched against each target's
-/// `dest_bucket` first, then its `name`; the first match wins. Buckets that match no target are
-/// omitted so they fall back to the default sink.
+/// Resolve `(source bucket, rule id) -> target sink` for this drain. Each enabled rule's named
+/// destination bucket is matched against each target's `dest_bucket` first, then its `name`; when
+/// no named target matches, the explicit single-target default sink is used if configured.
+/// Buckets whose config cannot be read/parsed are returned in `blocked` so the router fails closed
+/// for their entries instead of shipping them to the default endpoint/bucket.
 async fn resolve_target_routes(
     stack: &Arc<AppStack>,
     target_sinks: &[(ReplicationTarget, Arc<HttpS3Sink>)],
-) -> HashMap<String, Arc<HttpS3Sink>> {
+    default_sink: Option<&Arc<HttpS3Sink>>,
+) -> Result<
+    (
+        HashMap<(String, String), Arc<HttpS3Sink>>,
+        std::collections::HashSet<String>,
+    ),
+    String,
+> {
     let mut routes = HashMap::new();
-    let buckets = match stack.meta.list_buckets(None).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = %e, "replication: listing buckets for target routing failed");
-            return routes;
-        }
-    };
+    let mut blocked = std::collections::HashSet::new();
+    let buckets = stack
+        .meta
+        .list_buckets(None)
+        .await
+        .map_err(|e| format!("listing buckets for target routing: {e}"))?;
     for b in buckets {
-        let Some(dest) = bucket_rule_dest(stack, &b.name).await else {
-            continue;
+        let doc = match stack
+            .meta
+            .get_bucket_config(&b.name, ConfigAspect::Replication)
+            .await
+        {
+            Ok(Some(doc)) => doc,
+            Ok(None) => {
+                blocked.insert(b.name.as_str().to_owned());
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(bucket = %b.name.as_str(), %error,
+                    "replication: reading target routing config failed; failing closed");
+                blocked.insert(b.name.as_str().to_owned());
+                continue;
+            }
         };
-        if let Some(sink) = match_target(target_sinks, &dest) {
-            routes.insert(b.name.as_str().to_owned(), sink);
-        } else {
-            tracing::warn!(
-                bucket = %b.name.as_str(),
-                destination = %dest,
-                "replication: no named target matches this bucket's destination; using default"
-            );
+        let cfg = match cairn_replication::parse_replication(doc.0.as_bytes()) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                tracing::warn!(bucket = %b.name.as_str(), %error,
+                    "replication: parsing target routing config failed; failing closed");
+                blocked.insert(b.name.as_str().to_owned());
+                continue;
+            }
+        };
+        for rule in cfg.rules.iter().filter(|rule| rule.enabled) {
+            let Some(dest) = rule.destination.bucket() else {
+                tracing::warn!(bucket = %b.name.as_str(), rule = %rule.id,
+                    "replication: enabled rule has no destination bucket; failing closed");
+                blocked.insert(b.name.as_str().to_owned());
+                continue;
+            };
+            let sink = match_target(target_sinks, dest).or_else(|| {
+                default_sink.cloned().inspect(|_| {
+                    tracing::warn!(
+                        bucket = %b.name.as_str(),
+                        rule = %rule.id,
+                        destination = %dest,
+                        "replication: no named target matches this bucket's destination; using default"
+                    );
+                })
+            });
+            if let Some(sink) = sink {
+                routes.insert((b.name.as_str().to_owned(), rule.id.clone()), sink);
+            } else {
+                tracing::warn!(
+                    bucket = %b.name.as_str(),
+                    rule = %rule.id,
+                    destination = %dest,
+                    "replication: no target matches this rule destination and no default sink is configured"
+                );
+                blocked.insert(b.name.as_str().to_owned());
+            }
         }
     }
-    routes
+    Ok((routes, blocked))
 }
 
 /// Pick the target sink for a destination named by a bucket's replication rule: match the target's
@@ -1362,28 +1519,48 @@ fn match_target(
 struct StoredTargetRouter {
     /// `target ARN -> sink` for the per-bucket stored remote targets — the primary path.
     by_arn: HashMap<String, Arc<HttpS3Sink>>,
-    /// `source bucket -> sink` resolved from the env named targets (legacy path for ARN-less entries).
-    env_routes: HashMap<String, Arc<HttpS3Sink>>,
+    /// `(source bucket, rule id) -> sink` for env-routed ARN-less entries. Exact rule matching
+    /// ensures multiple plain-destination rules for one bucket never ship to each other's target.
+    env_routes: HashMap<(String, String), Arc<HttpS3Sink>>,
     /// The env single-target default sink (legacy fallback for ARN-less entries).
     default: Option<Arc<HttpS3Sink>>,
+    /// Buckets whose routing config could not be resolved this drain; their entries fail closed
+    /// instead of falling back to `default`.
+    blocked_buckets: std::collections::HashSet<String>,
 }
 
 impl StoredTargetRouter {
-    /// Fold the env-named per-source routes in (used by the multi-target worker shape).
-    fn with_env_routes(mut self, routes: HashMap<String, Arc<HttpS3Sink>>) -> Self {
+    /// Fold the env-named per-rule routes in (used by the multi-target worker shape).
+    fn with_env_routes(mut self, routes: HashMap<(String, String), Arc<HttpS3Sink>>) -> Self {
         self.env_routes = routes;
         self
     }
 
-    /// Resolve the sink for an ARN-less (legacy/env) entry by its source bucket: env route, then
-    /// the env default.
-    fn sink_for_bucket(&self, source_bucket: &str) -> Result<&Arc<HttpS3Sink>, ReplicationError> {
+    /// Fail closed for buckets whose routing configuration could not be resolved.
+    fn with_blocked_buckets(mut self, blocked: std::collections::HashSet<String>) -> Self {
+        self.blocked_buckets = blocked;
+        self
+    }
+
+    /// Resolve the sink for an ARN-less (legacy/env) entry by exact `(source bucket, rule id)`:
+    /// env rule route, then the env default. A blocked bucket fails closed with `Unavailable` so
+    /// its work stays owed/retries rather than shipping to a default destination.
+    fn sink_for_bucket(
+        &self,
+        source_bucket: &str,
+        rule_id: &str,
+    ) -> Result<&Arc<HttpS3Sink>, ReplicationError> {
+        if self.blocked_buckets.contains(source_bucket) {
+            return Err(ReplicationError::Unavailable(format!(
+                "replication route for source bucket {source_bucket:?} could not be resolved"
+            )));
+        }
         self.env_routes
-            .get(source_bucket)
+            .get(&(source_bucket.to_owned(), rule_id.to_owned()))
             .or(self.default.as_ref())
             .ok_or_else(|| {
                 ReplicationError::Terminal(format!(
-                    "no replication target for source bucket {source_bucket:?}"
+                    "no replication target for source bucket {source_bucket:?} rule {rule_id:?}"
                 ))
             })
     }
@@ -1410,30 +1587,101 @@ impl BucketRoutedSink for StoredTargetRouter {
         &self,
         upload: &cairn_types::replication_upload::RemoteMultipartUpload,
     ) -> Result<(), ReplicationError> {
-        self.sink_for_bucket(upload.destination.bucket.as_str())?
-            .abort_multipart(upload)
-            .await
+        let destination = &upload.destination;
+        let source_bucket = destination.bucket.as_str();
+        if self.blocked_buckets.contains(source_bucket) {
+            return Err(ReplicationError::Unavailable(format!(
+                "replication route for source bucket {source_bucket:?} could not be resolved"
+            )));
+        }
+        // The remote upload journal has no rule id, so find any candidate sink that still matches
+        // the exact endpoint + destination bucket; each `abort_multipart` re-checks it.
+        let candidate = self
+            .default
+            .iter()
+            .chain(self.env_routes.values())
+            .find(|sink| sink.matches_remote_cleanup_destination(destination))
+            .ok_or_else(|| {
+                ReplicationError::Unavailable(
+                    "saved replication target removed; remote cleanup retained".to_owned(),
+                )
+            })?;
+        candidate.abort_multipart(upload).await
     }
 
     async fn put_object(
         &self,
         source_bucket: &BucketName,
+        rule_id: &str,
         object: ReplicatedObject<'_>,
     ) -> Result<(), ReplicationError> {
-        self.sink_for_bucket(source_bucket.as_str())?
-            .put_object(source_bucket, object)
+        self.sink_for_bucket(source_bucket.as_str(), rule_id)?
+            .put_object(source_bucket, rule_id, object)
             .await
     }
 
     async fn delete_marker(
         &self,
         source_bucket: &BucketName,
+        rule_id: &str,
         key: &ObjectKey,
         version: &VersionId,
     ) -> Result<(), ReplicationError> {
-        self.sink_for_bucket(source_bucket.as_str())?
-            .delete_marker(source_bucket, key, version)
+        self.sink_for_bucket(source_bucket.as_str(), rule_id)?
+            .delete_marker(source_bucket, rule_id, key, version)
             .await
+    }
+}
+
+/// RAII backpressure gate for the WAL checkpointer (NV-03): aborting or panicking the checkpoint
+/// task while writes are paused still resumes admission, so in-flight requests can drain and the
+/// writer never remains permanently closed.
+struct WalWritePause {
+    stores: Vec<Arc<cairn_meta::SqliteMetadataStore>>,
+    paused: Vec<bool>,
+}
+
+impl WalWritePause {
+    fn new(stores: &[Arc<cairn_meta::SqliteMetadataStore>]) -> Self {
+        Self {
+            stores: stores.to_vec(),
+            paused: vec![false; stores.len()],
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.iter().any(|paused| *paused)
+    }
+
+    fn any_paused(&self) -> bool {
+        self.is_paused()
+    }
+
+    #[cfg(test)]
+    fn pause(&mut self) {
+        for (idx, paused) in self.paused.iter_mut().enumerate() {
+            if !*paused {
+                self.stores[idx].set_writes_paused(true);
+                *paused = true;
+            }
+        }
+        metrics::gauge!("cairn_wal_write_paused").set(1.0);
+    }
+
+    fn resume(&mut self) {
+        for (idx, paused) in self.paused.iter_mut().enumerate() {
+            if *paused {
+                self.stores[idx].set_writes_paused(false);
+                *paused = false;
+            }
+        }
+        metrics::gauge!("cairn_wal_write_paused").set(0.0);
+    }
+}
+
+impl Drop for WalWritePause {
+    fn drop(&mut self) {
+        self.resume();
     }
 }
 
@@ -1456,18 +1704,22 @@ async fn checkpoint_loop(
     if stores.is_empty() {
         return;
     }
-    // Sum the WAL footprint across all shards for the gauge and the size trigger.
-    let total_wal_bytes = |stores: &[Arc<cairn_meta::SqliteMetadataStore>]| {
+    // Probe each shard's WAL size independently for the combined gauge/size trigger and for the
+    // per-shard backpressure gate.
+    let probe_wal_bytes = |stores: &[Arc<cairn_meta::SqliteMetadataStore>]| {
         let stores = stores.to_vec();
         async move {
-            let mut total = 0u64;
+            let mut sizes = Vec::with_capacity(stores.len());
             for s in &stores {
                 match s.wal_size_bytes().await {
-                    Ok(bytes) => total += bytes,
-                    Err(e) => tracing::warn!(error = %e, "wal size probe failed"),
+                    Ok(bytes) => sizes.push(Some(bytes)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "wal size probe failed");
+                        sizes.push(None);
+                    }
                 }
             }
-            total
+            sizes
         }
     };
     // A ten-second size probe allowed a busy single-node WAL to overshoot the 64-MiB trigger by
@@ -1477,49 +1729,56 @@ async fn checkpoint_loop(
     // Resume below a quarter of the high-water mark. The hysteresis keeps the gate from opening
     // and closing on the same checkpoint boundary.
     let resume_bytes = backpressure_bytes / 4;
-    let mut writes_paused = false;
+    let mut writes_paused = WalWritePause::new(&stores);
     let mut elapsed = Duration::ZERO;
     while wait_for_interval_or_shutdown(poll, &mut shutdown).await {
         elapsed += poll;
 
-        // Probe the total WAL size every tick so the gauge stays live and the size trigger can fire.
-        let wal_bytes = total_wal_bytes(&stores).await;
+        // Probe every shard's WAL size so the gauge stays live, the size trigger can fire, and one
+        // shard's growth never pauses an unrelated shard's writer.
+        let wal_sizes = probe_wal_bytes(&stores).await;
+        let wal_bytes: u64 = wal_sizes.iter().flatten().sum();
         metrics::gauge!("cairn_wal_bytes").set(wal_bytes as f64);
 
-        // The size trigger asks the checkpointer to act; this gate is the hard bound when it cannot.
-        // Pausing admission is the only safe response to a reader that pins the log for longer than
-        // a checkpoint can wait: the WAL cannot be allowed to grow without limit, and dropping the
-        // write would be worse than delaying it. In-flight mutations still finish.
-        if backpressure_bytes > 0 && wal_bytes >= backpressure_bytes && !writes_paused {
-            for store in &stores {
-                store.set_writes_paused(true);
+        // The size trigger asks the checkpointer to act; this per-shard gate is the hard bound
+        // when it cannot. Pausing admission is the only safe response to a reader that pins one
+        // shard's log for longer than a checkpoint can wait: the WAL cannot be allowed to grow
+        // without limit, and dropping the write would be worse than delaying it. In-flight
+        // mutations still finish, and healthy shards keep accepting writes.
+        if backpressure_bytes > 0 {
+            for (shard, pause) in apply_shard_backpressure(
+                &wal_sizes,
+                &mut writes_paused.paused,
+                backpressure_bytes,
+                resume_bytes,
+            ) {
+                stores[shard].set_writes_paused(pause);
+                if pause {
+                    tracing::warn!(
+                        shard,
+                        wal_bytes = wal_sizes[shard].unwrap_or(0),
+                        threshold = backpressure_bytes,
+                        "WAL backpressure high-water mark reached; pausing new metadata writes on shard"
+                    );
+                } else {
+                    tracing::info!(
+                        shard,
+                        wal_bytes = wal_sizes[shard].unwrap_or(0),
+                        resume_at = resume_bytes,
+                        "WAL backpressure drained; resuming metadata writes on shard"
+                    );
+                }
             }
-            writes_paused = true;
-            metrics::gauge!("cairn_wal_write_paused").set(1.0);
-            tracing::warn!(
-                wal_bytes,
-                threshold = backpressure_bytes,
-                "WAL backpressure high-water mark reached; pausing new metadata writes"
-            );
-        } else if writes_paused && wal_bytes <= resume_bytes {
-            for store in &stores {
-                store.set_writes_paused(false);
-            }
-            writes_paused = false;
-            metrics::gauge!("cairn_wal_write_paused").set(0.0);
-            tracing::info!(
-                wal_bytes,
-                resume_at = resume_bytes,
-                "WAL backpressure drained; resuming metadata writes"
-            );
         }
+        let any_paused = writes_paused.any_paused();
+        metrics::gauge!("cairn_wal_write_paused").set(f64::from(u8::from(any_paused)));
 
         // Checkpoint when the interval has elapsed, the combined WAL has grown past the configured
-        // size threshold (ARCH 8.4), or the backpressure gate is holding writers. The last case
-        // retries every tick so a reader gap is taken as soon as it appears.
+        // size threshold (ARCH 8.4), or any shard is under backpressure. The last case retries
+        // every tick so a reader gap is taken as soon as it appears.
         let interval_due = elapsed >= interval;
         let size_due = size_threshold_bytes > 0 && wal_bytes >= size_threshold_bytes;
-        if !interval_due && !size_due && !writes_paused {
+        if !interval_due && !size_due && !any_paused {
             continue;
         }
         if size_due && !interval_due {
@@ -1551,30 +1810,62 @@ async fn checkpoint_loop(
                 Err(e) => tracing::warn!(error = %e, "wal checkpoint failed"),
             }
         }
-        // Refresh the gauge post-checkpoint so a truncating checkpoint's effect is visible.
-        let after = total_wal_bytes(&stores).await;
+        // Refresh the gauge post-checkpoint so a truncating checkpoint's effect is visible, and
+        // resume only the shards whose own WAL has drained below the low-water mark.
+        let after_sizes = probe_wal_bytes(&stores).await;
+        let after: u64 = after_sizes.iter().flatten().sum();
         metrics::gauge!("cairn_wal_bytes").set(after as f64);
-        if writes_paused && after <= resume_bytes {
-            for store in &stores {
-                store.set_writes_paused(false);
+        if backpressure_bytes > 0 {
+            // A shard below `resume_bytes` cannot satisfy the high-water check, so a single
+            // transition call applies only resume actions for paused shards.
+            for (shard, resume) in apply_shard_backpressure(
+                &after_sizes,
+                &mut writes_paused.paused,
+                u64::MAX,
+                resume_bytes,
+            ) {
+                if !resume {
+                    stores[shard].set_writes_paused(false);
+                    tracing::info!(
+                        shard,
+                        wal_bytes = after_sizes[shard].unwrap_or(0),
+                        resume_at = resume_bytes,
+                        "WAL backpressure drained; resuming metadata writes on shard"
+                    );
+                }
             }
-            writes_paused = false;
-            metrics::gauge!("cairn_wal_write_paused").set(0.0);
-            tracing::info!(
-                wal_bytes = after,
-                resume_at = resume_bytes,
-                "WAL backpressure drained; resuming metadata writes"
-            );
+        }
+        let any_paused = writes_paused.any_paused();
+        metrics::gauge!("cairn_wal_write_paused").set(f64::from(u8::from(any_paused)));
+    }
+    // `WalWritePause::drop` also releases admission on normal exit, cooperative shutdown, task
+    // abort, or panic; this explicit call keeps normal shutdown immediate.
+    writes_paused.resume();
+}
+
+/// Apply per-shard backpressure hysteresis to `paused`, returning `(shard index, now_paused)`
+/// transitions. Each shard is evaluated solely against its own WAL size; an unrelated shard's
+/// growth never pauses it.
+fn apply_shard_backpressure(
+    sizes: &[Option<u64>],
+    paused: &mut [bool],
+    high_water: u64,
+    resume_bytes: u64,
+) -> Vec<(usize, bool)> {
+    let mut transitions = Vec::new();
+    for (idx, size) in sizes.iter().enumerate() {
+        let Some(size) = *size else {
+            continue;
+        };
+        if !paused[idx] && size >= high_water {
+            paused[idx] = true;
+            transitions.push((idx, true));
+        } else if paused[idx] && size <= resume_bytes {
+            paused[idx] = false;
+            transitions.push((idx, false));
         }
     }
-    // Never leave admission closed when the loop exits (including shutdown). In-flight requests
-    // waiting behind the gate must be able to finish their drain.
-    if writes_paused {
-        for store in &stores {
-            store.set_writes_paused(false);
-        }
-        metrics::gauge!("cairn_wal_write_paused").set(0.0);
-    }
+    transitions
 }
 
 /// Probe once a second whenever either WAL bound is enabled: the size trigger needs a recent
@@ -1924,6 +2215,10 @@ enum SkipReason {
     /// here is a false alarm on a healthy store. Re-tried next pass. A blob that is *missing*
     /// (`BlobError::NotFound`) is a different thing and IS reported corrupt.
     IoError,
+    /// The listed version was superseded or deleted before its blob could be opened (STO-10): a
+    /// concurrent delete/overwrite removed the row or replaced its storage path, so the vanished
+    /// file is normal lifecycle rather than corruption.
+    Superseded,
 }
 
 impl SkipReason {
@@ -1936,16 +2231,18 @@ impl SkipReason {
             Self::DeleteMarker => "delete_marker",
             Self::MetadataUnavailable => "metadata_unavailable",
             Self::IoError => "io_error",
+            Self::Superseded => "superseded",
         }
     }
     /// Every variant, in tally order.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::KeyUnavailable,
         Self::CompositeEtag,
         Self::NoBlob,
         Self::DeleteMarker,
         Self::MetadataUnavailable,
         Self::IoError,
+        Self::Superseded,
     ];
     const fn index(self) -> usize {
         match self {
@@ -1955,6 +2252,7 @@ impl SkipReason {
             Self::DeleteMarker => 3,
             Self::MetadataUnavailable => 4,
             Self::IoError => 5,
+            Self::Superseded => 6,
         }
     }
 }
@@ -2121,7 +2419,7 @@ async fn scrub_loop(
                         {
                             Ok(Some(row)) => {
                                 tokio::select! {
-                                    outcome = scrub_version_paced(&*stack.blob, &*stack.crypto, &row, bytes_per_sec) => outcome,
+                                    outcome = scrub_version_paced(&*stack.blob, &*stack.crypto, Some(&*stack.meta), &row, bytes_per_sec) => outcome,
                                     _ = shutdown.changed() => return,
                                 }
                             }
@@ -2198,6 +2496,7 @@ async fn scrub_loop(
             skipped_delete_marker = tally.skipped_for(SkipReason::DeleteMarker),
             skipped_metadata_unavailable = tally.skipped_for(SkipReason::MetadataUnavailable),
             skipped_io_error = tally.skipped_for(SkipReason::IoError),
+            skipped_superseded = tally.skipped_for(SkipReason::Superseded),
             enumeration_errors = enum_errors,
             "scrub pass complete"
         );
@@ -2223,7 +2522,7 @@ async fn scrub_version(
     crypto: &dyn cairn_types::traits::Crypto,
     row: &cairn_types::object::ObjectVersionRow,
 ) -> ScrubOutcome {
-    scrub_version_paced(blobs, crypto, row, 0).await
+    scrub_version_paced(blobs, crypto, None, row, 0).await
 }
 
 /// Pace logical bytes between chunks without accumulating credit while another object is opened.
@@ -2231,6 +2530,7 @@ async fn scrub_version(
 async fn scrub_version_paced(
     blobs: &dyn cairn_types::traits::BlobStore,
     crypto: &dyn cairn_types::traits::Crypto,
+    meta: Option<&dyn cairn_types::traits::MetadataStore>,
     row: &cairn_types::object::ObjectVersionRow,
     bytes_per_sec: u64,
 ) -> ScrubOutcome {
@@ -2267,11 +2567,26 @@ async fn scrub_version_paced(
         .await
     {
         Ok(h) => h,
-        // A blob missing from under its row is real damage (`cairn integrity --repair` would drop the
-        // dangling row), reported as corruption with its own kind. But a transient FS failure — fd
-        // exhaustion, a full or flaky disk — is not bit rot; skip-and-count so it does not page an
-        // operator, and re-try next pass.
-        Err(BlobError::NotFound) => return ScrubOutcome::Corrupt("missing_blob"),
+        // A blob missing from under its row can be real damage — or the listed version was
+        // concurrently deleted/overwritten and its superseded blob reclaimed before this open
+        // (STO-10). Re-read the exact version row; only a row still pointing at this same path is
+        // genuine missing-blob corruption. A transient FS failure — fd exhaustion, a full or flaky
+        // disk — is not bit rot; skip-and-count so it does not page an operator, and re-try.
+        Err(BlobError::NotFound) => {
+            let Some(meta) = meta else {
+                return ScrubOutcome::Corrupt("missing_blob");
+            };
+            return match meta
+                .get_version(&row.bucket, &row.key, &row.version_id)
+                .await
+            {
+                Ok(Some(current)) if current.storage_path.as_ref() == Some(path) => {
+                    ScrubOutcome::Corrupt("missing_blob")
+                }
+                Ok(_) => ScrubOutcome::Skipped(SkipReason::Superseded),
+                Err(_) => ScrubOutcome::Skipped(SkipReason::MetadataUnavailable),
+            };
+        }
         Err(BlobError::Io(_) | BlobError::OutOfSpace) => {
             return ScrubOutcome::Skipped(SkipReason::IoError);
         }
@@ -2506,6 +2821,12 @@ async fn ttl_loop(stack: Arc<AppStack>, interval: Duration, mut shutdown: watch:
 /// The webhook event-notification delivery worker: drains the `events_outbox` to the configured
 /// per-bucket endpoints on a fixed interval (ARCH 20-style). The claim is a cheap indexed query, so
 /// the loop is harmless when no bucket has notifications configured (it claims nothing and sleeps).
+///
+/// Single-worker precondition (NV-02): one sequential loop per metadata store under the single-node
+/// node lock. `ClaimWebhookBatch` records no owner token/fencing generation, so a second loop,
+/// process, or concurrent claimer could duplicate deliveries or overwrite settlement; claim-token
+/// fencing is required first. A claimed row cancelled by shutdown keeps its 300 s lease and is
+/// redelivered after expiry (at-least-once, NV-04).
 async fn webhook_loop(
     stack: Arc<AppStack>,
     interval: Duration,
@@ -2554,6 +2875,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// Structural guard for NV-02: the webhook outbox has no claim fencing, so the server must
+    /// keep exactly one delivery loop spawn site and keep the single-worker invariant documented.
+    #[test]
+    fn webhook_delivery_has_a_single_spawn_site() {
+        let source = include_str!("background.rs");
+        let loop_name = concat!("webhook", "_loop(");
+        assert_eq!(
+            source.matches(loop_name).count(),
+            2,
+            "expected one webhook_loop definition and one spawn call; a second worker requires claim fencing (NV-02)"
+        );
+        let delivery_label = concat!("\"webhook", " delivery\"");
+        assert_eq!(
+            source.matches(delivery_label).count(),
+            1,
+            "only one webhook delivery task may be spawned (NV-02)"
+        );
+        assert!(source.contains(concat!("Single-worker", " invariant (NV-02)")));
+    }
+
     #[test]
     fn wal_size_trigger_probes_each_second_without_changing_interval_only_mode() {
         let interval = Duration::from_secs(300);
@@ -2566,6 +2907,102 @@ mod tests {
             checkpoint_poll_interval(Duration::from_millis(250), 1),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+
+    fn wal_backpressure_gate_is_per_shard_not_combined() {
+        let mut paused = vec![false, false, false];
+        // Only shard 0 is over the high-water mark: only shard 0 pauses; the combined sum being
+        // above the threshold must not stall unrelated healthy shards.
+        let actions = apply_shard_backpressure(&[Some(300), Some(10), None], &mut paused, 256, 64);
+        assert_eq!(actions, vec![(0, true)]);
+        assert_eq!(paused, vec![true, false, false]);
+
+        // Shard 0 resumes at its low-water mark; shard 1 crossing high pauses only shard 1.
+        let actions =
+            apply_shard_backpressure(&[Some(64), Some(256), Some(500)], &mut paused, 256, 64);
+        assert_eq!(actions, vec![(0, false), (1, true), (2, true)]);
+        assert_eq!(paused, vec![false, true, true]);
+    }
+
+    #[test]
+    fn retention_seconds_convert_without_wraparound() {
+        assert_eq!(retention_ms_from_secs(0), 0);
+        assert_eq!(retention_ms_from_secs(1), 1_000);
+        assert_eq!(retention_ms_from_secs(u64::MAX), i64::MAX);
+        assert_eq!(
+            retention_ms_from_secs(i64::MAX as u64 / 1000),
+            9_223_372_036_854_775_000
+        );
+        assert_eq!(
+            retention_ms_from_secs(9_223_372_036_854_775),
+            9_223_372_036_854_775_000
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_write_pause_guard_releases_writer_on_drop() {
+        use cairn_types::traits::MetadataStore;
+        let store = Arc::new(cairn_meta::open_in_memory().unwrap());
+        let stores = [store.clone()];
+        let mut pause = WalWritePause::new(&stores);
+        pause.pause();
+        assert!(pause.is_paused());
+        let mut submit = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .submit(Mutation::SetAccountPublicAccessBlock(Default::default()))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !submit.is_finished(),
+            "paused writer must hold new mutations until admission resumes"
+        );
+        drop(pause);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut submit)
+            .await
+            .expect("drop must resume admission")
+            .expect("submit task")
+            .expect("submit succeeds");
+        assert!(matches!(outcome, MutationOutcome::Ack));
+    }
+
+    #[tokio::test]
+    async fn aborting_a_task_holding_wal_write_pause_resumes_writer() {
+        use cairn_types::traits::MetadataStore;
+        let store = Arc::new(cairn_meta::open_in_memory().unwrap());
+        let stores = [store.clone()];
+        let mut pause = WalWritePause::new(&stores);
+        pause.pause();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _pause = pause;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        let mut submit = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .submit(Mutation::SetAccountPublicAccessBlock(Default::default()))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!submit.is_finished(), "paused task blocks admission");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut submit)
+            .await
+            .expect("aborting the paused task must drop the guard and resume writes")
+            .expect("submit task")
+            .expect("submit succeeds");
+        assert!(matches!(outcome, MutationOutcome::Ack));
     }
 
     struct DropFlag(Arc<AtomicBool>);
@@ -2670,6 +3107,7 @@ mod tests {
                     name: BucketName::parse("sweep").unwrap(),
                     owner_id: UserId("owner".into()),
                     created_at: Timestamp(1),
+                    incarnation_id: cairn_types::BucketIncarnationId::generate(),
                     versioning: cairn_types::VersioningState::Unversioned,
                     ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
                     region: "us-east-1".into(),
@@ -2678,6 +3116,74 @@ mod tests {
                 .await
                 .unwrap();
             (dir, cfg, stack)
+        }
+
+        /// PERF-09: unchanged stored target documents reuse the already-built TLS sinks; a
+        /// changed document invalidates the signature and rebuilds from the new target.
+        #[tokio::test]
+        async fn stored_target_sink_cache_reuses_sinks_until_target_config_changes() {
+            use cairn_types::bucket::ConfigDoc;
+            let (_dir, cfg, stack) = fixture().await;
+            let bucket = BucketName::parse("sweep").unwrap();
+            let runtime = cfg.replication_sink_runtime();
+            let make_target = |endpoint: &str, dest_bucket: &str| {
+                cairn_replication::seal_target(
+                    &stack.crypto,
+                    cairn_replication::RemoteTargetInput {
+                        endpoint: endpoint.to_owned(),
+                        region: "us-east-1".to_owned(),
+                        dest_bucket: dest_bucket.to_owned(),
+                        access_key_id: "AKIACACHE".to_owned(),
+                        secret: cairn_types::SecretString::from("secret-key"),
+                        ca_cert_pem: None,
+                        insecure_skip_verify: false,
+                        reject_ttl_objects: false,
+                    },
+                )
+                .unwrap()
+            };
+            let target = make_target("https://one.example.com:9000", "dest-one");
+            stack
+                .meta
+                .submit(Mutation::SetBucketConfig {
+                    bucket: bucket.clone(),
+                    aspect: ConfigAspect::ReplicationTargets,
+                    doc: Some(ConfigDoc(cairn_replication::serialize_targets(
+                        std::slice::from_ref(&target),
+                    ))),
+                })
+                .await
+                .unwrap();
+            let mut cache = StoredSinkCache::default();
+            let first = resolve_stored_target_sinks(&stack, &runtime, &mut cache).await;
+            let first_sink = first.get(&target.arn).expect("target sink built");
+            let second = resolve_stored_target_sinks(&stack, &runtime, &mut cache).await;
+            let second_sink = second.get(&target.arn).expect("cached target sink");
+            assert!(
+                Arc::ptr_eq(first_sink, second_sink),
+                "unchanged target config must reuse the built sink"
+            );
+            assert_eq!(first_sink.dest_for("sweep"), "dest-one");
+
+            let changed = make_target("https://two.example.com:9000", "dest-two");
+            stack
+                .meta
+                .submit(Mutation::SetBucketConfig {
+                    bucket: bucket.clone(),
+                    aspect: ConfigAspect::ReplicationTargets,
+                    doc: Some(ConfigDoc(cairn_replication::serialize_targets(
+                        std::slice::from_ref(&changed),
+                    ))),
+                })
+                .await
+                .unwrap();
+            let third = resolve_stored_target_sinks(&stack, &runtime, &mut cache).await;
+            let third_sink = third.get(&changed.arn).expect("rebuilt changed target");
+            assert_eq!(third_sink.dest_for("sweep"), "dest-two");
+            assert!(
+                !Arc::ptr_eq(first_sink, third_sink),
+                "changed target config must invalidate the cached sink"
+            );
         }
 
         fn cleanup_counts(cfg: &Config) -> (u64, u64) {
@@ -2828,6 +3334,7 @@ mod tests {
                         }),
                         index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                         activity: None,
+                        webhooks: Vec::new(),
                     })
                     .await
                     .unwrap(),
@@ -3088,31 +3595,87 @@ mod tests {
         );
 
         let mut routes = HashMap::new();
-        routes.insert("logs".to_owned(), Arc::clone(&west));
+        routes.insert(("logs".to_owned(), "rule-1".to_owned()), Arc::clone(&west));
         let sink = StoredTargetRouter {
             by_arn: HashMap::new(),
             env_routes: routes,
             default: Some(default),
+            blocked_buckets: std::collections::HashSet::new(),
         };
 
-        // Routed bucket -> its target sink; unrouted -> the default sink.
+        // Routed (bucket, rule) -> its target sink; unrouted -> the default sink.
         assert_eq!(
-            sink.sink_for_bucket("logs").unwrap().dest_for("x"),
+            sink.sink_for_bucket("logs", "rule-1")
+                .unwrap()
+                .dest_for("x"),
             "mirror-west"
         );
         assert_eq!(
-            sink.sink_for_bucket("other").unwrap().dest_for("x"),
+            sink.sink_for_bucket("other", "rule-1")
+                .unwrap()
+                .dest_for("x"),
             "fallback"
         );
+
+        // A blocked bucket fails closed as retryable `Unavailable` even when a default exists,
+        // instead of shipping to the wrong default destination.
+        let blocked = StoredTargetRouter {
+            by_arn: HashMap::new(),
+            env_routes: HashMap::new(),
+            default: sink.default.clone(),
+            blocked_buckets: std::collections::HashSet::from(["broken".to_owned()]),
+        };
+        assert!(matches!(
+            blocked.sink_for_bucket("broken", "rule-1").unwrap_err(),
+            ReplicationError::Unavailable(_)
+        ));
 
         // With no default, an unrouted bucket is a terminal failure.
         let sink = StoredTargetRouter {
             by_arn: HashMap::new(),
             env_routes: HashMap::new(),
             default: None,
+            blocked_buckets: std::collections::HashSet::new(),
         };
-        let err = sink.sink_for_bucket("orphan").unwrap_err();
+        let err = sink.sink_for_bucket("orphan", "rule-1").unwrap_err();
         assert!(matches!(err, ReplicationError::Terminal(_)));
+    }
+
+    /// Two plain-destination rules for the same source bucket route their own entries to their own
+    /// destinations instead of the first enabled rule swallowing both.
+    #[test]
+    fn router_routes_by_exact_rule_id_not_first_bucket_rule() {
+        let sink_a = test_sink("https://a.example:9000", "dest-a");
+        let sink_b = test_sink("https://b.example:9000", "dest-b");
+        let mut env_routes = HashMap::new();
+        env_routes.insert(
+            ("logs".to_owned(), "rule-a".to_owned()),
+            Arc::clone(&sink_a),
+        );
+        env_routes.insert(
+            ("logs".to_owned(), "rule-b".to_owned()),
+            Arc::clone(&sink_b),
+        );
+        let router = StoredTargetRouter {
+            by_arn: HashMap::new(),
+            env_routes,
+            default: Some(test_sink("https://default.example:9000", "fallback")),
+            blocked_buckets: std::collections::HashSet::new(),
+        };
+        assert_eq!(
+            router
+                .sink_for_bucket("logs", "rule-a")
+                .unwrap()
+                .dest_for("logs"),
+            "dest-a"
+        );
+        assert_eq!(
+            router
+                .sink_for_bucket("logs", "rule-b")
+                .unwrap()
+                .dest_for("logs"),
+            "dest-b"
+        );
     }
 
     #[tokio::test]
@@ -3166,6 +3729,7 @@ mod tests {
             by_arn: HashMap::new(),
             env_routes: HashMap::new(),
             default: Some(sink),
+            blocked_buckets: std::collections::HashSet::new(),
         };
         let mut upload = RemoteMultipartUpload {
             id: "attempt".to_owned(),
@@ -3247,11 +3811,15 @@ mod tests {
             Arc::clone(&target_b),
         );
         let mut env_routes = HashMap::new();
-        env_routes.insert("metrics".to_owned(), Arc::clone(&env_sink));
+        env_routes.insert(
+            ("metrics".to_owned(), "rule-1".to_owned()),
+            Arc::clone(&env_sink),
+        );
         let router = StoredTargetRouter {
             by_arn,
             env_routes,
             default: Some(Arc::clone(&default_sink)),
+            blocked_buckets: std::collections::HashSet::new(),
         };
 
         // Two different ARNs resolve (so one source fans out to several distinct targets), each to
@@ -3283,14 +3851,20 @@ mod tests {
                 .is_none()
         );
 
-        // An ARN-less (legacy/env) entry routes by source bucket: env route, then the env default.
+        // An ARN-less (legacy/env) entry routes by exact (bucket, rule): env route, then default.
         assert!(router.sink_for(None).is_some());
         assert_eq!(
-            router.sink_for_bucket("metrics").unwrap().dest_for("x"),
+            router
+                .sink_for_bucket("metrics", "rule-1")
+                .unwrap()
+                .dest_for("x"),
             "env-dest"
         );
         assert_eq!(
-            router.sink_for_bucket("other").unwrap().dest_for("x"),
+            router
+                .sink_for_bucket("other", "rule-1")
+                .unwrap()
+                .dest_for("x"),
             "default-dest"
         );
     }
@@ -3794,7 +4368,7 @@ mod tests {
             assert!(
                 tokio::time::timeout(
                     std::time::Duration::from_millis(20),
-                    super::super::scrub_version_paced(&blobs, &crypto, &row, 1)
+                    super::super::scrub_version_paced(&blobs, &crypto, None, &row, 1)
                 )
                 .await
                 .is_err()
@@ -3823,7 +4397,8 @@ mod tests {
                 let background = async {
                     if let Some(rate) = rate {
                         assert_eq!(
-                            super::super::scrub_version_paced(&blobs, &crypto, &row, rate).await,
+                            super::super::scrub_version_paced(&blobs, &crypto, None, &row, rate)
+                                .await,
                             ScrubOutcome::Verified
                         );
                     }
@@ -3904,6 +4479,93 @@ mod tests {
             );
         }
 
+        /// STO-10: a concurrent delete/overwrite that removed the row or replaced its storage path
+        /// before the scrub opened the old blob is normal lifecycle (superseded), not corruption.
+        #[tokio::test]
+        async fn stale_row_is_superseded_while_same_row_missing_blob_stays_corrupt() {
+            use cairn_types::Mutation;
+            use cairn_types::meta::{InitialObjectState, Precondition};
+            use cairn_types::testing::{FixtureMetadataStore, InMemoryMetadataStore};
+
+            let dir = tempfile::tempdir().unwrap();
+            let blobs =
+                LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+                    .await
+                    .unwrap();
+            let crypto = crypto_with_key_id(1, 0xa1);
+            let mut row = staged_row(&blobs, b"old body", None, None, None).await;
+            row.id = cairn_types::storage::StorageToken::generate()
+                .as_str()
+                .to_owned();
+            let meta = InMemoryMetadataStore::new();
+            let fixture = meta.begin_fixture().await.unwrap();
+            fixture
+                .submit(
+                    &meta,
+                    Mutation::CreateBucket(Box::new(cairn_types::Bucket {
+                        name: BucketName::parse("scrub-bucket").unwrap(),
+                        owner_id: cairn_types::UserId("owner".to_owned()),
+                        created_at: Timestamp(0),
+                        incarnation_id: cairn_types::BucketIncarnationId::generate(),
+                        versioning: cairn_types::bucket::VersioningState::Unversioned,
+                        ownership_mode: cairn_types::authz::OwnershipMode::BucketOwnerEnforced,
+                        region: "us-east-1".to_owned(),
+                        compression: None,
+                    })),
+                )
+                .await
+                .unwrap();
+            fixture
+                .submit(
+                    &meta,
+                    Mutation::PutObjectVersion {
+                        row: Box::new(row.clone()),
+                        precondition: Precondition::default(),
+                        initial_state: InitialObjectState::default(),
+                        replication: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            let path = dir.path().join(row.storage_path.as_ref().unwrap().as_str());
+            std::fs::remove_file(&path).expect("remove blob");
+
+            // The row still points at the vanished path: real corruption.
+            assert_eq!(
+                super::super::scrub_version_paced(&blobs, &crypto, Some(&meta), &row, 0).await,
+                ScrubOutcome::Corrupt("missing_blob")
+            );
+            // Concurrent delete: no row remains for this exact version.
+            let deleted = InMemoryMetadataStore::new();
+            assert_eq!(
+                super::super::scrub_version_paced(&blobs, &crypto, Some(&deleted), &row, 0).await,
+                ScrubOutcome::Skipped(SkipReason::Superseded)
+            );
+            // Concurrent unversioned overwrite: same version key now carries a different blob path.
+            let mut replacement = staged_row(&blobs, b"new body", None, None, None).await;
+            replacement.id = cairn_types::storage::StorageToken::generate()
+                .as_str()
+                .to_owned();
+            assert_ne!(replacement.storage_path, row.storage_path);
+            let replacement_fixture = meta.begin_fixture().await.unwrap();
+            replacement_fixture
+                .submit(
+                    &meta,
+                    Mutation::PutObjectVersion {
+                        row: Box::new(replacement),
+                        precondition: Precondition::default(),
+                        initial_state: InitialObjectState::default(),
+                        replication: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                super::super::scrub_version_paced(&blobs, &crypto, Some(&meta), &row, 0).await,
+                ScrubOutcome::Skipped(SkipReason::Superseded)
+            );
+        }
+
         /// THE ACCOUNTING INVARIANT: every walked version lands in exactly one bucket, and a pass
         /// that verified nothing is distinguishable from one that verified everything cleanly.
         #[test]
@@ -3919,6 +4581,7 @@ mod tests {
                 ScrubOutcome::Skipped(SkipReason::NoBlob),
                 ScrubOutcome::Skipped(SkipReason::MetadataUnavailable),
                 ScrubOutcome::Skipped(SkipReason::IoError),
+                ScrubOutcome::Skipped(SkipReason::Superseded),
             ];
             for o in outcomes {
                 t.record(o);
@@ -3926,7 +4589,7 @@ mod tests {
             assert_eq!(t.walked(), outcomes.len() as u64);
             assert_eq!(t.scanned, 3, "corrupt versions were still fully read");
             assert_eq!(t.corrupt, 1);
-            assert_eq!(t.skipped_total(), 6);
+            assert_eq!(t.skipped_total(), 7);
             for r in SkipReason::ALL {
                 assert_eq!(t.skipped_for(r), 1, "reason {} miscounted", r.label());
             }

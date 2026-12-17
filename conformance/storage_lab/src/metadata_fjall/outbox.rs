@@ -201,6 +201,7 @@ mod tests {
                 name: bucket.clone(),
                 owner_id: UserId("owner".into()),
                 created_at: Timestamp(0),
+                incarnation_id: BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),

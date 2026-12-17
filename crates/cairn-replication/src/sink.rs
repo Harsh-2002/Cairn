@@ -284,6 +284,11 @@ pub struct S3SinkConfig {
 /// destination bucket per request from the source bucket.
 pub struct HttpS3Sink {
     config: S3SinkConfig,
+    /// Optional strict per-rule destination map (`(source bucket, rule id) -> dest bucket`).
+    /// `Some` binds every legacy/env-routed entry to the exact destination named by its matching
+    /// rule at enqueue time and fails closed for an unknown/missing rule, instead of falling back
+    /// to a bucket-wide or default destination. `None` preserves fixed-target source-bucket routing.
+    rule_dest_buckets: Option<HashMap<(String, String), String>>,
     /// Process-wide buffer admission and the per-delivery deadline. Every sink in the process must
     /// receive a clone of the same value; making it constructor-required prevents a target path
     /// from silently creating an independent budget.
@@ -372,12 +377,74 @@ impl HttpS3Sink {
 
         Ok(Self {
             config,
+            rule_dest_buckets: None,
             runtime,
             scheme,
             authority,
             client,
             clock,
         })
+    }
+
+    /// Bind this sink to exact per-rule destinations. Once set, every routed entry resolves its
+    /// `(source bucket, rule id)` pair and fails closed when the rule is missing instead of using
+    /// the source-bucket or default destination.
+    #[must_use]
+    pub fn with_rule_destinations(
+        mut self,
+        destinations: HashMap<(String, String), String>,
+    ) -> Self {
+        self.rule_dest_buckets = Some(destinations);
+        self
+    }
+
+    /// Resolve the destination bucket for one outbox entry by its source bucket and stamped rule
+    /// id. Under strict rule routing a missing rule is `Unavailable` (config read/parse failure or
+    /// stale entry) so work stays owed/retries rather than shipping to the wrong destination.
+    fn dest_for_rule(
+        &self,
+        source_bucket: &str,
+        rule_id: &str,
+    ) -> Result<String, ReplicationError> {
+        match &self.rule_dest_buckets {
+            Some(destinations) => destinations
+                .get(&(source_bucket.to_owned(), rule_id.to_owned()))
+                .cloned()
+                .ok_or_else(|| {
+                    ReplicationError::Unavailable(format!(
+                        "no replication destination for rule {rule_id:?} of source bucket \
+                         {source_bucket:?}"
+                    ))
+                }),
+            None => Ok(self.dest_for(source_bucket).to_owned()),
+        }
+    }
+
+    /// Whether a saved remote multipart destination still matches this sink's endpoint and a
+    /// currently configured destination bucket, used by a router to pick the owning cleanup sink.
+    #[must_use]
+    pub fn matches_remote_cleanup_destination(
+        &self,
+        destination: &cairn_types::replication_upload::RemoteMultipartDestination,
+    ) -> bool {
+        self.destination_matches(destination)
+    }
+
+    /// Whether an existing remote multipart destination still matches this sink's configured
+    /// endpoint and a current route (fixed target or any strict per-rule destination for the bucket).
+    fn destination_matches(
+        &self,
+        destination: &cairn_types::replication_upload::RemoteMultipartDestination,
+    ) -> bool {
+        if destination.endpoint != self.config.endpoint {
+            return false;
+        }
+        match &self.rule_dest_buckets {
+            Some(destinations) => destinations.iter().any(|((bucket, _), dest)| {
+                bucket == destination.bucket.as_str() && dest == &destination.destination_bucket
+            }),
+            None => destination.destination_bucket == self.dest_for(destination.bucket.as_str()),
+        }
     }
 
     /// Resolve the destination bucket for a source bucket: the per-source override if one is
@@ -935,11 +1002,18 @@ fn classify_status(code: u16, detail: &str) -> ReplicationError {
     }
 }
 
+/// Whether an object uses the multipart delivery path: an explicit source part layout always
+/// replays multipart (regardless of size), while layout-less objects above the single-PUT cap do.
+fn uses_multipart(object: &ReplicatedObject<'_>) -> bool {
+    object.size != 0 && (object.size > SINGLE_PUT_MAX_BYTES || object.multipart_parts.is_some())
+}
+
 impl HttpS3Sink {
     /// PUT a replicated object into the destination bucket resolved for `source_bucket`.
     async fn put_object_routed(
         &self,
         source_bucket: &str,
+        rule_id: &str,
         object: ReplicatedObject<'_>,
     ) -> Result<(), ReplicationError> {
         if object.expire_at.is_some() && self.config.reject_ttl_objects {
@@ -972,19 +1046,21 @@ impl HttpS3Sink {
             )));
         }
 
-        let dest_bucket = self.dest_for(source_bucket).to_owned();
+        let dest_bucket = self.dest_for_rule(source_bucket, rule_id)?;
 
         // Account live buffers before opening either hash or upload pass. Admission never uses
-        // object size; a many-gigabyte source can transfer through a small bounded reader.
+        // object size; a many-gigabyte source can transfer through a small bounded reader. A
+        // layout-bearing multipart object takes the multipart path (and its 16 MiB completion XML
+        // allocation) even when its size is under SINGLE_PUT_MAX_BYTES, so it must reserve the
+        // same 32 MiB control allowance (RUN-09).
+        let multipart = uses_multipart(&object);
         let buffer_reservation = self
             .runtime
-            .reserve_buffer(object.source.buffer_bytes.saturating_add(
-                if object.size > SINGLE_PUT_MAX_BYTES {
-                    32 * 1024 * 1024
-                } else {
-                    0
-                },
-            ))
+            .reserve_buffer(object.source.buffer_bytes.saturating_add(if multipart {
+                32 * 1024 * 1024
+            } else {
+                0
+            }))
             .await?;
         let lease = ReadBufferLease::new(Arc::new(buffer_reservation));
 
@@ -1076,9 +1152,7 @@ impl HttpS3Sink {
             user_headers.push(("x-amz-tagging".to_owned(), tagging));
         }
 
-        if object.size == 0
-            || (object.size <= SINGLE_PUT_MAX_BYTES && object.multipart_parts.is_none())
-        {
+        if !multipart {
             let payload = signed_range(
                 &object.source,
                 cairn_types::blob::ByteRange {
@@ -1339,10 +1413,11 @@ impl HttpS3Sink {
     async fn delete_marker_routed(
         &self,
         source_bucket: &str,
+        rule_id: &str,
         key: &ObjectKey,
         version: &VersionId,
     ) -> Result<(), ReplicationError> {
-        let dest_bucket = self.dest_for(source_bucket).to_owned();
+        let dest_bucket = self.dest_for_rule(source_bucket, rule_id)?;
         // Stamp the loop-prevention marker so the destination (a) authorizes this as a
         // `ReplicateDelete` for a dedicated replication user and (b) records the propagated marker
         // as a replica rather than re-replicating it (ARCH 20.4), mirroring the PUT path. The
@@ -1376,9 +1451,7 @@ impl crate::route::BucketRoutedSink for HttpS3Sink {
         upload: &cairn_types::replication_upload::RemoteMultipartUpload,
     ) -> Result<(), ReplicationError> {
         let destination = &upload.destination;
-        if destination.endpoint != self.config.endpoint
-            || destination.destination_bucket != self.dest_for(destination.bucket.as_str())
-        {
+        if !self.destination_matches(destination) {
             return Err(ReplicationError::Unavailable(
                 "multipart cleanup destination changed; restore the original target route"
                     .to_owned(),
@@ -1407,11 +1480,12 @@ impl crate::route::BucketRoutedSink for HttpS3Sink {
     async fn put_object(
         &self,
         source_bucket: &BucketName,
+        rule_id: &str,
         object: ReplicatedObject<'_>,
     ) -> Result<(), ReplicationError> {
         tokio::time::timeout(
             self.runtime.delivery_timeout,
-            self.put_object_routed(source_bucket.as_str(), object),
+            self.put_object_routed(source_bucket.as_str(), rule_id, object),
         )
         .await
         .map_err(|_| {
@@ -1425,10 +1499,11 @@ impl crate::route::BucketRoutedSink for HttpS3Sink {
     async fn delete_marker(
         &self,
         source_bucket: &BucketName,
+        rule_id: &str,
         key: &ObjectKey,
         version: &VersionId,
     ) -> Result<(), ReplicationError> {
-        self.delete_marker_routed(source_bucket.as_str(), key, version)
+        self.delete_marker_routed(source_bucket.as_str(), rule_id, key, version)
             .await
     }
 }
@@ -2210,5 +2285,40 @@ hO1QwFPernIBHXfT8PObpNX2wryLTH1rMSJwHt50++2EPnR0Npi85smSQ4GglyTw\n\
         let sink =
             HttpS3Sink::new(cfg_for("http://s3.example.com:9000"), runtime()).expect("http builds");
         assert_eq!(sink.scheme, "http");
+    }
+
+    /// Audit RUN-04: under strict rule routing (the single-target env replication path), two
+    /// plain-destination rules for one source bucket each resolve their own stamped rule id to their
+    /// own destination bucket; a missing rule fails closed as retryable `Unavailable` instead of
+    /// falling back to the default destination.
+    #[test]
+    fn strict_rule_destinations_route_exact_rule_and_fail_closed_on_missing() {
+        let mut destinations = HashMap::new();
+        destinations.insert(
+            ("logs".to_owned(), "rule-a".to_owned()),
+            "dest-a".to_owned(),
+        );
+        destinations.insert(
+            ("logs".to_owned(), "rule-b".to_owned()),
+            "dest-b".to_owned(),
+        );
+        let sink = HttpS3Sink::new(cfg_for("https://s3.example.com"), runtime())
+            .expect("sink builds")
+            .with_rule_destinations(destinations);
+        assert_eq!(sink.dest_for_rule("logs", "rule-a").unwrap(), "dest-a");
+        assert_eq!(sink.dest_for_rule("logs", "rule-b").unwrap(), "dest-b");
+        let error = sink
+            .dest_for_rule("logs", "rule-missing")
+            .expect_err("unconfigured rule must fail closed");
+        assert!(
+            matches!(error, ReplicationError::Unavailable(_)),
+            "missing route must be retryable/owed, got {error:?}"
+        );
+        // A source with no configured rule never silently inherits the sink config's default bucket.
+        assert!(sink.dest_for_rule("other", "rule-a").is_err());
+
+        // Without strict rule routes the legacy fixed-target behaviour is unchanged.
+        let fixed = HttpS3Sink::new(cfg_for("https://s3.example.com"), runtime()).unwrap();
+        assert_eq!(fixed.dest_for_rule("logs", "rule-a").unwrap(), "dest");
     }
 }

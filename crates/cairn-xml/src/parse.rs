@@ -9,9 +9,10 @@
 //! drive the reader through [`Sax`], which tracks element depth and rejects a body that
 //! reaches EOF with any element still open.
 
+use cairn_types::authz::PublicAccessBlock;
 use cairn_types::{
     Acl, DefaultRetention, Error, Grant, Grantee, ObjectLockConfiguration, ObjectLockMode,
-    ObjectRetention, Permission, RetentionPeriod, UserId, VersioningState,
+    ObjectRetention, OwnershipMode, Permission, RetentionPeriod, UserId, VersioningState,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -47,22 +48,29 @@ where
     let mut reader = Reader::from_str(s);
 
     let mut depth: u32 = 0;
+    let mut root_seen = false;
     // Coalesce consecutive Text/CData into a single buffer, flushed as ONE `Sax::Text` on the next
     // structural event. quick-xml splits an element's character data into multiple events around
     // CDATA boundaries and the like, so emitting each chunk separately made handlers that store the
     // "current" text keep only the LAST chunk — corrupting keys/ETags and splitting CORS origins
-    // across chunks (audit #24). Buffering yields exactly one Text event per contiguous text run,
-    // preserving the prior "emit a Text whenever character data was seen" semantics.
+    // across chunks (audit #24). Character data is preserved verbatim: trimming is a per-element
+    // policy (scalar tokens trim themselves), never the driver's, because S3 keys and tag values
+    // may legitimately begin or end with whitespace. Leaf elements with no character data still
+    // emit an explicit empty `Sax::Text` before their close, so `<Value/>` and `<Value></Value>`
+    // are distinguishable from a missing `<Value>` element.
     let mut text_buf: Option<String> = None;
+    let mut content_stack: Vec<bool> = Vec::new();
     macro_rules! flush_text {
         () => {
             if let Some(text) = text_buf.take() {
-                // quick-xml 0.41 splits references out of surrounding text. Trim the complete
-                // logical run, not each fragment, so `a &amp; b` remains `a & b`.
-                let text = text.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
-                if !text.is_empty() {
-                    on_event(Sax::Text(std::borrow::Cow::Owned(text.to_owned())))?;
-                }
+                on_event(Sax::Text(std::borrow::Cow::Owned(text)))?;
+            }
+        };
+    }
+    macro_rules! mark_content {
+        () => {
+            if let Some(has_content) = content_stack.last_mut() {
+                *has_content = true;
             }
         };
     }
@@ -70,17 +78,35 @@ where
         match reader.read_event().map_err(|_| malformed())? {
             Event::Start(e) => {
                 flush_text!();
+                mark_content!();
+                if depth == 0 {
+                    if root_seen {
+                        return Err(malformed());
+                    }
+                    root_seen = true;
+                }
                 depth += 1;
                 on_event(Sax::Open(local(e.name())))?;
+                content_stack.push(false);
             }
             Event::Empty(e) => {
-                // A self-closing tag is an open immediately followed by a close.
+                // A self-closing tag is an open immediately followed by a close, with an explicit
+                // empty text run.
                 flush_text!();
+                mark_content!();
+                if depth == 0 {
+                    if root_seen {
+                        return Err(malformed());
+                    }
+                    root_seen = true;
+                }
                 let name = local(e.name());
                 on_event(Sax::Open(name.clone()))?;
+                on_event(Sax::Text(std::borrow::Cow::Borrowed("")))?;
                 on_event(Sax::Close(name))?;
             }
             Event::Text(t) => {
+                mark_content!();
                 let text = t.decode().map_err(|_| malformed())?;
                 text_buf.get_or_insert_with(String::new).push_str(&text);
             }
@@ -88,6 +114,7 @@ where
             // event. Resolve only XML's predefined entities and numeric references; an
             // undeclared/custom entity is malformed just as it was before the upgrade.
             Event::GeneralRef(r) => {
+                mark_content!();
                 let buf = text_buf.get_or_insert_with(String::new);
                 if let Some(ch) = r.resolve_char_ref().map_err(|_| malformed())? {
                     buf.push(ch);
@@ -99,6 +126,7 @@ where
                 }
             }
             Event::CData(t) => {
+                mark_content!();
                 let text = t.decode().map_err(|_| malformed())?;
                 text_buf.get_or_insert_with(String::new).push_str(&text);
             }
@@ -106,6 +134,9 @@ where
                 // quick-xml's check_end_names guarantees this matches the open, but guard
                 // against an underflow regardless.
                 flush_text!();
+                if !content_stack.pop().unwrap_or(true) {
+                    on_event(Sax::Text(std::borrow::Cow::Borrowed("")))?;
+                }
                 depth = depth.checked_sub(1).ok_or_else(malformed)?;
                 on_event(Sax::Close(local(e.name())))?;
             }
@@ -113,11 +144,18 @@ where
                 flush_text!();
                 break;
             }
-            _ => {}
+            // DOCTYPE and processing instructions are never part of an S3 request document; reject
+            // them (and any future event kind we do not understand) rather than silently skipping.
+            Event::DocType(_) | Event::PI(_) => return Err(malformed()),
+            // XML declaration and comments are structural noise, not content.
+            Event::Decl(_) | Event::Comment(_) => {}
         }
     }
     if depth != 0 {
         // The body ended with elements still open.
+        return Err(malformed());
+    }
+    if !root_seen {
         return Err(malformed());
     }
     Ok(())
@@ -230,7 +268,7 @@ pub fn parse_list_objects_v2(
                     } else if field == b"IsTruncated" {
                         is_truncated = text.trim().eq_ignore_ascii_case("true");
                     } else if field == b"NextContinuationToken" {
-                        next_token = Some(text.into_owned());
+                        next_token = Some(text.trim().to_owned());
                     }
                 }
             }
@@ -276,7 +314,7 @@ pub fn parse_list_all_my_buckets(body: &[u8]) -> Result<Vec<String>, Error> {
                     && let Some(f) = &cur_field
                     && f == b"Name"
                 {
-                    name = Some(text.into_owned());
+                    name = Some(text.trim().to_owned());
                 }
             }
             Sax::Close(n) => {
@@ -470,42 +508,243 @@ pub fn validate_tags(tags: &[(String, String)], max_tags: usize) -> Result<(), E
 // VersioningConfiguration
 // ===========================================================================================
 
-/// Parse a `VersioningConfiguration` body into a [`VersioningState`]. An absent or empty
-/// `<Status>` maps to [`VersioningState::Unversioned`]; `Enabled`/`Suspended` map directly.
+/// Parse a `PutBucketVersioning` `VersioningConfiguration` body.
+///
+/// The root must be exactly `VersioningConfiguration` and must contain exactly one `<Status>`
+/// element whose value is `Enabled` or `Suspended`. `Unversioned` is a GET-only representation
+/// (`versioning_configuration(Unversioned)` emits an empty document); it is never an accepted PUT
+/// transition (PR-07).
 ///
 /// # Errors
-/// Returns [`Error::MalformedXml`] if the body is not well-formed or `<Status>` carries an
-/// unrecognized value.
+/// Returns [`Error::MalformedXml`] for malformed XML, a missing/empty/duplicate/unknown status, or
+/// any other root/element shape.
 pub fn parse_versioning_configuration(body: &[u8]) -> Result<VersioningState, Error> {
-    let mut state = VersioningState::Unversioned;
+    let mut state: Option<VersioningState> = None;
+    let mut depth = 0u32;
+    let mut root_seen = false;
+    let mut status = String::new();
     let mut in_status = false;
 
     drive(body, |ev| {
         match ev {
             Sax::Open(name) => {
-                if name == b"Status" {
+                if depth == 0 {
+                    if root_seen || name != b"VersioningConfiguration" {
+                        return Err(malformed());
+                    }
+                    root_seen = true;
+                } else if depth == 1 {
+                    if name != b"Status" || in_status {
+                        return Err(malformed());
+                    }
                     in_status = true;
+                    status.clear();
+                } else {
+                    return Err(malformed());
                 }
+                depth += 1;
             }
             Sax::Text(text) => {
-                if in_status {
-                    state = match text.trim() {
-                        "Enabled" => VersioningState::Enabled,
-                        "Suspended" => VersioningState::Suspended,
-                        "" => VersioningState::Unversioned,
-                        _ => return Err(malformed()),
-                    };
+                if depth != 2 || !in_status {
+                    return Err(malformed());
                 }
+                status.push_str(&text);
             }
             Sax::Close(name) => {
-                if name == b"Status" {
+                depth = depth.checked_sub(1).ok_or_else(malformed)?;
+                if depth == 1 {
+                    if name != b"Status" || !in_status {
+                        return Err(malformed());
+                    }
+                    let parsed = match status.as_str() {
+                        "Enabled" => VersioningState::Enabled,
+                        "Suspended" => VersioningState::Suspended,
+                        _ => return Err(malformed()),
+                    };
+                    if state.replace(parsed).is_some() {
+                        return Err(malformed());
+                    }
                     in_status = false;
+                    status.clear();
                 }
             }
         }
         Ok(())
     })?;
-    Ok(state)
+    state.ok_or_else(malformed)
+}
+
+/// Parse a `PublicAccessBlockConfiguration` body into [`PublicAccessBlock`].
+///
+/// Exact root `PublicAccessBlockConfiguration`; only the four known boolean leaf elements are
+/// accepted, at most once each, with literal `true`/`false` values. Missing optional booleans
+/// default to `false` (S3 treats an omitted toggle as false), but malformed/truncated/unknown XML
+/// is [`Error::MalformedXml`] rather than silently defaulting the whole document (PR-05).
+///
+/// # Errors
+/// Returns [`Error::MalformedXml`] for malformed XML or an unexpected root/element/value.
+pub fn parse_public_access_block_configuration(body: &[u8]) -> Result<PublicAccessBlock, Error> {
+    const FIELDS: [&[u8]; 4] = [
+        b"BlockPublicAcls",
+        b"IgnorePublicAcls",
+        b"BlockPublicPolicy",
+        b"RestrictPublicBuckets",
+    ];
+    let mut values = [false; 4];
+    let mut seen = [false; 4];
+    let mut depth = 0u32;
+    let mut root_seen = false;
+    let mut current: Option<usize> = None;
+    let mut text = String::new();
+
+    drive(body, |ev| {
+        match ev {
+            Sax::Open(name) => {
+                if depth == 0 {
+                    if root_seen || name != b"PublicAccessBlockConfiguration" {
+                        return Err(malformed());
+                    }
+                    root_seen = true;
+                } else if depth == 1 {
+                    let field = FIELDS
+                        .iter()
+                        .position(|candidate| *candidate == name.as_slice())
+                        .ok_or_else(malformed)?;
+                    if seen[field] {
+                        return Err(malformed());
+                    }
+                    seen[field] = true;
+                    current = Some(field);
+                    text.clear();
+                } else {
+                    return Err(malformed());
+                }
+                depth += 1;
+            }
+            Sax::Text(chunk) => {
+                if depth != 2 || current.is_none() {
+                    if depth == 1 && chunk.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(malformed());
+                }
+                text.push_str(&chunk);
+            }
+            Sax::Close(name) => {
+                depth = depth.checked_sub(1).ok_or_else(malformed)?;
+                if depth == 1 {
+                    let field = current.take().ok_or_else(malformed)?;
+                    if FIELDS[field] != name.as_slice() {
+                        return Err(malformed());
+                    }
+                    values[field] = parse_xml_bool(&text)?;
+                    text.clear();
+                } else if depth == 0 && name != b"PublicAccessBlockConfiguration" {
+                    return Err(malformed());
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(PublicAccessBlock {
+        block_public_acls: values[0],
+        ignore_public_acls: values[1],
+        block_public_policy: values[2],
+        restrict_public_buckets: values[3],
+    })
+}
+
+/// Parse an `OwnershipControls` body into its [`OwnershipMode`].
+///
+/// Exact root `OwnershipControls` with one or more `Rule` children, each containing exactly one
+/// `ObjectOwnership` leaf carrying `BucketOwnerEnforced`, `BucketOwnerPreferred`, or
+/// `ObjectWriter`. Every rule must agree (PR-05).
+///
+/// # Errors
+/// Returns [`Error::MalformedXml`] for malformed XML, an unknown element/token, or conflicting rules.
+pub fn parse_ownership_controls(body: &[u8]) -> Result<OwnershipMode, Error> {
+    let mut mode: Option<OwnershipMode> = None;
+    let mut depth = 0u32;
+    let mut root_seen = false;
+    let mut in_rule = false;
+    let mut rule_has_mode = false;
+    let mut text = String::new();
+    let mut reading_mode = false;
+
+    drive(body, |ev| {
+        match ev {
+            Sax::Open(name) => {
+                if depth == 0 {
+                    if root_seen || name != b"OwnershipControls" {
+                        return Err(malformed());
+                    }
+                    root_seen = true;
+                } else if depth == 1 {
+                    if name != b"Rule" || in_rule {
+                        return Err(malformed());
+                    }
+                    in_rule = true;
+                    rule_has_mode = false;
+                } else if depth == 2 {
+                    if !in_rule || name != b"ObjectOwnership" || rule_has_mode {
+                        return Err(malformed());
+                    }
+                    reading_mode = true;
+                    text.clear();
+                } else {
+                    return Err(malformed());
+                }
+                depth += 1;
+            }
+            Sax::Text(chunk) => {
+                if depth != 3 || !reading_mode {
+                    return Err(malformed());
+                }
+                text.push_str(&chunk);
+            }
+            Sax::Close(name) => {
+                depth = depth.checked_sub(1).ok_or_else(malformed)?;
+                match depth {
+                    2 => {
+                        if !reading_mode || name != b"ObjectOwnership" {
+                            return Err(malformed());
+                        }
+                        let parsed = match text.as_str() {
+                            "BucketOwnerEnforced" => OwnershipMode::BucketOwnerEnforced,
+                            "BucketOwnerPreferred" => OwnershipMode::BucketOwnerPreferred,
+                            "ObjectWriter" => OwnershipMode::ObjectWriter,
+                            _ => return Err(malformed()),
+                        };
+                        if mode.is_some_and(|existing| existing != parsed) {
+                            return Err(malformed());
+                        }
+                        mode = Some(parsed);
+                        reading_mode = false;
+                        rule_has_mode = true;
+                        text.clear();
+                    }
+                    1 => {
+                        if name != b"Rule" || !in_rule || !rule_has_mode {
+                            return Err(malformed());
+                        }
+                        in_rule = false;
+                    }
+                    0 if name != b"OwnershipControls" => return Err(malformed()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    })?;
+    mode.ok_or_else(malformed)
+}
+
+fn parse_xml_bool(text: &str) -> Result<bool, Error> {
+    match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(malformed()),
+    }
 }
 
 // ===========================================================================================
@@ -728,10 +967,18 @@ pub fn parse_cors_configuration(body: &[u8]) -> Result<Vec<CorsRule>, Error> {
             Sax::Text(text) => {
                 if in_rule && let Some(field) = &cur_field {
                     match field.as_slice() {
-                        b"AllowedOrigin" => rule.allowed_origins.push(text.into_owned()),
-                        b"AllowedMethod" => rule.allowed_methods.push(text.into_owned()),
-                        b"AllowedHeader" => rule.allowed_headers.push(text.into_owned()),
-                        b"ExposeHeader" => rule.expose_headers.push(text.into_owned()),
+                        b"AllowedOrigin" | b"AllowedMethod" | b"AllowedHeader"
+                        | b"ExposeHeader" => {
+                            if !cairn_types::header::is_valid_header_value(&text) {
+                                return Err(malformed());
+                            }
+                            match field.as_slice() {
+                                b"AllowedOrigin" => rule.allowed_origins.push(text.into_owned()),
+                                b"AllowedMethod" => rule.allowed_methods.push(text.into_owned()),
+                                b"AllowedHeader" => rule.allowed_headers.push(text.into_owned()),
+                                _ => rule.expose_headers.push(text.into_owned()),
+                            }
+                        }
                         b"MaxAgeSeconds" => {
                             rule.max_age_seconds =
                                 Some(text.trim().parse::<u32>().map_err(|_| malformed())?);
@@ -813,6 +1060,9 @@ pub fn parse_server_side_encryption_configuration(
                 } else if name == b"KMSMasterKeyID" {
                     let id = buf.trim();
                     if !id.is_empty() {
+                        if !cairn_types::header::is_valid_header_value(id) {
+                            return Err(malformed());
+                        }
                         kms_key_id = Some(id.to_owned());
                     }
                 } else if name == b"BucketKeyEnabled" {
@@ -829,6 +1079,10 @@ pub fn parse_server_side_encryption_configuration(
         Some(a) if a.eq_ignore_ascii_case("aws:kms") => "aws:kms".to_owned(),
         _ => return Err(malformed()),
     };
+    if sse_algorithm == "AES256" && kms_key_id.is_some() {
+        // A KMS key id with AES256 is contradictory; reject instead of silently dropping it.
+        return Err(malformed());
+    }
     Ok(ServerSideEncryptionRule {
         sse_algorithm,
         kms_master_key_id: kms_key_id,

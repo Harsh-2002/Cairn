@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 type Ack = oneshot::Sender<Result<MutationOutcome, MetaError>>;
-type WriteRequest = (Mutation, Ack);
+type WriteRequest = (Arc<Mutation>, Ack);
 
 const MAX_BATCH: usize = 256;
 
@@ -43,6 +43,15 @@ impl Writer {
     /// Submit a mutation; the returned future resolves only after the batch containing it has
     /// been made durable.
     pub async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+        self.submit_shared(Arc::new(mutation)).await
+    }
+
+    /// Submit a shared mutation without copying it into the writer queue. The queue and batch
+    /// apply hold the same `Arc<Mutation>`; apply consumes it only by reference.
+    pub async fn submit_shared(
+        &self,
+        mutation: Arc<Mutation>,
+    ) -> Result<MutationOutcome, MetaError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.tx
             .send((mutation, ack_tx))
@@ -111,7 +120,7 @@ async fn commit_batch(driver: &dyn AsyncSqlDriver, batch: Vec<WriteRequest>) {
             acks.push((ack, Err(error.clone())));
             break Some(error);
         }
-        match apply(driver, mutation).await {
+        match apply(driver, mutation.as_ref()).await {
             Ok(outcome) => {
                 if let Err(error) = driver.release(&sp).await {
                     acks.push((ack, Err(error.clone())));
@@ -209,7 +218,7 @@ mod tests {
         let mut replies = Vec::new();
         for mutation in mutations {
             let (ack, reply) = oneshot::channel();
-            batch.push((mutation, ack));
+            batch.push((Arc::new(mutation), ack));
             replies.push(reply);
         }
         commit_batch(driver, batch).await;

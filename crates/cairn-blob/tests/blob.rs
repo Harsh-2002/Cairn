@@ -3629,6 +3629,7 @@ async fn plaintext_object_carries_its_record_in_an_inline_trailer() {
     assert_eq!(record.size_logical, staged.size_logical);
     assert_eq!(record.size_physical, staged.size_physical);
     assert_eq!(record.etag, staged.etag);
+    assert!(record.is_staged(), "initial staged metadata is uncommitted");
     assert_eq!(record.internal_blake3, Some(staged.internal_blake3.clone()));
     assert_eq!(record.internal_sha256, None);
     assert_eq!(record.cache_control.as_deref(), Some("max-age=60"));
@@ -3898,7 +3899,7 @@ async fn backfill_writes_a_missing_sidecar_and_is_idempotent() {
         .await
         .unwrap();
     let seed = metadata_seed(&bucket, &key, &VersionId::null(), &"f".repeat(32));
-    let record = cairn_types::storage::ObjectMetadataRecord::from_staged(&seed, &staged);
+    let mut record = cairn_types::storage::ObjectMetadataRecord::from_staged(&seed, &staged);
     let permit = || {
         use cairn_types::storage::{
             PlannedStorageWrite, StorageToken, StorageWriteTarget, io::StorageIoWatch,
@@ -3919,6 +3920,14 @@ async fn backfill_writes_a_missing_sidecar_and_is_idempotent() {
         planned.into_object_permit(lease).unwrap()
     };
 
+    assert!(
+        store
+            .backfill_metadata_sidecar(permit(), &staged.storage_path, &record)
+            .await
+            .is_err(),
+        "offline backfill must refuse a staged/uncommitted record"
+    );
+    record.staged = false;
     assert!(
         store
             .backfill_metadata_sidecar(permit(), &staged.storage_path, &record)
@@ -3997,6 +4006,7 @@ async fn replacing_a_v1_sidecar_writes_v2_without_touching_the_data_file() {
     // Construct the legacy generations explicitly: the two production rows that need this
     // offline upgrade were written before BLAKE3 and carry only SHA-256.
     for record in [&mut v1, &mut v2] {
+        record.staged = false;
         record.internal_blake3 = None;
         record.internal_sha256 = Some("00".repeat(32));
     }
@@ -4089,6 +4099,7 @@ async fn replacing_a_legacy_v1_sidecar_accepts_the_v3_generation() {
         .await
         .unwrap();
     let mut v3 = cairn_types::storage::ObjectMetadataRecord::from_staged(&seed, &staged);
+    v3.staged = false;
     assert_eq!(
         v3.format_version,
         cairn_types::storage::OBJECT_METADATA_V3_FORMAT_VERSION
@@ -4146,8 +4157,10 @@ async fn replacing_a_sidecar_refuses_a_mismatched_record_or_a_non_regular_destin
         .stage_fixture(&bucket, body(b"data".to_vec()), opts(None, "text/plain"))
         .await
         .unwrap();
-    let v1 = cairn_types::storage::ObjectMetadataRecord::from_staged(&seed, &staged);
-    let v2 = cairn_types::storage::ObjectMetadataRecord::from_staged(&v2_seed, &staged);
+    let mut v1 = cairn_types::storage::ObjectMetadataRecord::from_staged(&seed, &staged);
+    let mut v2 = cairn_types::storage::ObjectMetadataRecord::from_staged(&v2_seed, &staged);
+    v1.staged = false;
+    v2.staged = false;
     let sidecar = cairn_types::storage::object_metadata_path(&staged.storage_path).unwrap();
     let sidecar_abs = dir.path().join(sidecar.as_str());
     std::fs::write(&sidecar_abs, v1.encode().unwrap()).unwrap();

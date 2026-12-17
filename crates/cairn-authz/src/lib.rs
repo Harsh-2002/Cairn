@@ -281,18 +281,20 @@ fn principal_matches(
         // "not any named user", so the clause covers them — but only when public principals are
         // permitted, so Block Public Access still governs a `NotPrincipal` Allow exactly as it
         // governs a `"*"` Allow (see `policy_grants_public`, which flags both as public).
-        // Authenticated requesters match when public *or* user principals are permitted and they
-        // are not in the excluded set. Owner/admin is authorised on a separate path, but retains
-        // its identity here so a named `NotPrincipal` explicit Deny has the correct complement.
-        PrincipalSpec::NotUsers(ids) => match requester {
-            RequesterClass::OwnerOrAdmin(uid) => {
-                (allow_public_principal || allow_user_principal) && !ids.contains(uid)
-            }
-            RequesterClass::Anonymous => allow_public_principal,
-            RequesterClass::AuthenticatedMember(uid) => {
-                (allow_public_principal || allow_user_principal) && !ids.contains(uid)
-            }
-        },
+        // Because the form is a public-policy construct, an authenticated member is also matched
+        // ONLY while public policy principals are permitted; the `allow_user_principal` gate is for
+        // explicit `Principal: { AWS: [id] }` statements, not for `NotPrincipal`. Owner/admin is
+        // authorised on a separate path, but retains its identity here so a named `NotPrincipal`
+        // explicit Deny has the correct complement (Deny evaluation always permits public
+        // principals, so that path is unchanged).
+        PrincipalSpec::NotUsers(ids) => {
+            allow_public_principal
+                && match requester {
+                    RequesterClass::OwnerOrAdmin(uid)
+                    | RequesterClass::AuthenticatedMember(uid) => !ids.contains(uid),
+                    RequesterClass::Anonymous => true,
+                }
+        }
     }
 }
 
@@ -383,6 +385,18 @@ fn requester_is_authenticated(requester: &RequesterClass) -> bool {
         requester,
         RequesterClass::AuthenticatedMember(_) | RequesterClass::OwnerOrAdmin(_)
     )
+}
+
+/// Whether an ACL contains any grant to a public group (`AllUsers` or `AuthenticatedUsers`).
+/// Used by Block Public Access write-time enforcement (`BlockPublicAcls`) and its warnings.
+#[must_use]
+pub fn acl_grants_public(acl: &Acl) -> bool {
+    acl.grants.iter().any(|grant| {
+        matches!(
+            grant.grantee,
+            Grantee::AllUsers | Grantee::AuthenticatedUsers
+        )
+    })
 }
 
 /// Whether the given policy (already parsed) contains any statement that grants public access:

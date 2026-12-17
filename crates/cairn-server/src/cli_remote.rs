@@ -22,7 +22,9 @@ use std::process::ExitCode;
 
 use bytes::Bytes;
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -757,7 +759,35 @@ fn config_set_subpath(name: &str, aspect: &str) -> Option<String> {
 // HTTP transport
 // ---------------------------------------------------------------------------------------
 
-type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type ClientBody = UnsyncBoxBody<Bytes, std::io::Error>;
+type HttpClient = Client<HttpsConnector<HttpConnector>, ClientBody>;
+
+fn full_body(body: Bytes) -> ClientBody {
+    Full::new(body)
+        .map_err(|never: std::convert::Infallible| match never {})
+        .boxed_unsync()
+}
+
+/// Stream a local file through Hyper without buffering the whole upload in memory (CON-11).
+fn file_body(file: std::fs::File) -> ClientBody {
+    use std::io::Read;
+    let stream = futures_util::stream::unfold(Some(file), |state| async move {
+        let mut file = state?;
+        let mut chunk = vec![0u8; 64 * 1024];
+        match file.read(&mut chunk) {
+            Ok(0) => None,
+            Ok(n) => {
+                chunk.truncate(n);
+                Some((
+                    Ok::<_, std::io::Error>(Frame::data(Bytes::from(chunk))),
+                    Some(file),
+                ))
+            }
+            Err(error) => Some((Err(error), None)),
+        }
+    });
+    StreamBody::new(stream).boxed_unsync()
+}
 
 /// A completed HTTP response: status plus the fully-buffered body.
 struct HttpResponse {
@@ -780,6 +810,35 @@ fn build_client() -> HttpClient {
     Client::builder(TokioExecutor::new()).build(https)
 }
 
+/// Send one streaming request, returning the response head/body for the caller to consume.
+async fn send_raw(
+    client: &HttpClient,
+    cfg: &ClientConfig,
+    method: Method,
+    url: &str,
+    content_type: Option<&str>,
+    content_length: Option<u64>,
+    body: ClientBody,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    let mut builder = Request::builder().method(method).uri(url);
+    if let Some(token) = &cfg.token {
+        builder = builder.header(http::header::AUTHORIZATION, authorization_value(token));
+    }
+    if let Some(ct) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, ct);
+    }
+    if let Some(length) = content_length {
+        builder = builder.header(http::header::CONTENT_LENGTH, length.to_string());
+    }
+    let req = builder
+        .body(body)
+        .map_err(|e| format!("failed to build request: {e}"))?;
+    client
+        .request(req)
+        .await
+        .map_err(|e| format!("transport error talking to {url}: {e}"))
+}
+
 /// Send one request and buffer the full response body. The Bearer header is attached when a token
 /// is configured.
 async fn send(
@@ -790,20 +849,17 @@ async fn send(
     content_type: Option<&str>,
     body: Bytes,
 ) -> Result<HttpResponse, String> {
-    let mut builder = Request::builder().method(method).uri(url);
-    if let Some(token) = &cfg.token {
-        builder = builder.header(http::header::AUTHORIZATION, authorization_value(token));
-    }
-    if let Some(ct) = content_type {
-        builder = builder.header(http::header::CONTENT_TYPE, ct);
-    }
-    let req = builder
-        .body(Full::new(body))
-        .map_err(|e| format!("failed to build request: {e}"))?;
-    let resp = client
-        .request(req)
-        .await
-        .map_err(|e| format!("transport error talking to {url}: {e}"))?;
+    let length = body.len() as u64;
+    let resp = send_raw(
+        client,
+        cfg,
+        method,
+        url,
+        content_type,
+        Some(length),
+        full_body(body),
+    )
+    .await?;
     let status = resp.status().as_u16();
     let body = resp
         .into_body()
@@ -812,6 +868,27 @@ async fn send(
         .map(|b| b.to_bytes())
         .map_err(|e| format!("failed to read response body: {e}"))?;
     Ok(HttpResponse { status, body })
+}
+
+/// Collect a bounded prefix of an error response body (diagnostics only; CON-11 keeps streaming
+/// successes out of memory).
+async fn collect_error_body(mut body: hyper::body::Incoming) -> Result<Bytes, String> {
+    const MAX_ERROR_BODY: usize = 64 * 1024;
+    let mut out = Vec::new();
+    while out.len() < MAX_ERROR_BODY {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|error| format!("failed to read response body: {error}"))?;
+        if let Ok(data) = frame.into_data() {
+            let take = data.len().min(MAX_ERROR_BODY - out.len());
+            out.extend_from_slice(&data[..take]);
+            if take < data.len() {
+                break;
+            }
+        }
+    }
+    Ok(Bytes::from(out))
 }
 
 /// Render a non-2xx management-API response as a one-line error string, preferring the structured
@@ -1611,44 +1688,71 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
             key,
             output,
         } => {
+            use std::io::Write;
             let url = cfg.object_url(&bucket, &key);
-            let resp = send(client, cfg, Method::GET, &url, None, Bytes::new()).await?;
-            if !(200..300).contains(&resp.status) {
-                return Err(format_api_error(&resp));
+            let resp = send_raw(
+                client,
+                cfg,
+                Method::GET,
+                &url,
+                None,
+                None,
+                full_body(Bytes::new()),
+            )
+            .await?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                let body = collect_error_body(resp.into_body()).await?;
+                return Err(format_api_error(&HttpResponse { status, body }));
             }
-            match output {
-                Some(path) => {
-                    std::fs::write(&path, &resp.body)
-                        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-                    if !cfg.json {
-                        eprintln!("wrote {} bytes to {}", resp.body.len(), path.display());
-                    }
+            let mut body = resp.into_body();
+            let mut written = 0u64;
+            let mut sink: Box<dyn Write> = match output.as_ref() {
+                Some(path) => Box::new(
+                    std::fs::File::create(path)
+                        .map_err(|e| format!("failed to create {}: {e}", path.display()))?,
+                ),
+                None => Box::new(std::io::stdout()),
+            };
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| format!("failed to read response body: {e}"))?;
+                if let Ok(data) = frame.into_data() {
+                    sink.write_all(&data)
+                        .map_err(|e| format!("failed to write object: {e}"))?;
+                    written += data.len() as u64;
                 }
-                None => {
-                    use std::io::Write;
-                    std::io::stdout()
-                        .write_all(&resp.body)
-                        .map_err(|e| format!("failed to write to stdout: {e}"))?;
-                }
+            }
+            sink.flush()
+                .map_err(|e| format!("failed to flush object: {e}"))?;
+            if let Some(path) = output
+                && !cfg.json
+            {
+                eprintln!("wrote {written} bytes to {}", path.display());
             }
             Ok(())
         }
         ObjectCmd::Put { bucket, key, file } => {
-            let body = std::fs::read(&file)
+            let opened = std::fs::File::open(&file)
                 .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-            let len = body.len();
+            let len = opened
+                .metadata()
+                .map_err(|e| format!("failed to stat {}: {e}", file.display()))?
+                .len();
             let url = cfg.object_url(&bucket, &key);
-            let resp = send(
+            let resp = send_raw(
                 client,
                 cfg,
                 Method::PUT,
                 &url,
                 Some("application/octet-stream"),
-                Bytes::from(body),
+                Some(len),
+                file_body(opened),
             )
             .await?;
-            if !(200..300).contains(&resp.status) {
-                return Err(format_api_error(&resp));
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                let body = collect_error_body(resp.into_body()).await?;
+                return Err(format_api_error(&HttpResponse { status, body }));
             }
             if cfg.json {
                 println!("{{\"uploaded\":true,\"bytes\":{len}}}");
@@ -1822,7 +1926,10 @@ fn parse_duration(s: &str) -> Option<i64> {
         (s, 1)
     };
     let v: i64 = num.trim().parse().ok()?;
-    (v >= 0).then_some(v * mult)
+    if v < 0 {
+        return None;
+    }
+    v.checked_mul(mult)
 }
 
 /// Percent-encode a query value (the unreserved set passes through).
@@ -1974,6 +2081,25 @@ mod tests {
         assert_eq!(parse_duration("42"), Some(42)); // bare seconds
         assert_eq!(parse_duration("-1h"), None);
         assert_eq!(parse_duration("abc"), None);
+        // CON-11: checked arithmetic rejects overflow instead of wrapping negative.
+        assert_eq!(parse_duration("9223372036854775807d"), None);
+        assert_eq!(parse_duration(&format!("{}s", i64::MAX)), Some(i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn streaming_file_body_yields_exact_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "cairn-cli-body-{}-{}.bin",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let body = file_body(file);
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(collected.as_ref(), data.as_slice());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

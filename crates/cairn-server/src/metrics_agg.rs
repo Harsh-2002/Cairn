@@ -32,8 +32,9 @@ const OVERFLOW_BUCKET: &str = "__other__";
 
 /// The composite key one count accumulates under: the rollup window, the operation name, the
 /// targeted bucket (`""` for non-bucket ops), and the HTTP status class (a `&'static str`, one of
-/// `"2xx"`, `"3xx"`, `"4xx"`, `"5xx"`).
-type MetricKey = (i64, String, String, &'static str);
+/// `"2xx"`, `"3xx"`, `"4xx"`, `"5xx"`). The operation is static so the hot path avoids allocating
+/// two Strings just to probe the map (PERF-17).
+type MetricKey = (i64, &'static str, String, &'static str);
 
 /// Map an HTTP status code to its low-cardinality class label.
 fn status_class(status: u16) -> &'static str {
@@ -108,7 +109,7 @@ impl RequestMetricsAgg {
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
-        operation: &str,
+        operation: &'static str,
         bucket: &str,
         status: u16,
         latency_ms: u64,
@@ -117,24 +118,15 @@ impl RequestMetricsAgg {
         now_secs: i64,
     ) {
         let ts_bucket = (now_secs / self.bucket_secs) * self.bucket_secs;
-        let key: MetricKey = (
-            ts_bucket,
-            operation.to_owned(),
-            bucket.to_owned(),
-            status_class(status),
-        );
+        let class = status_class(status);
+        let key: MetricKey = (ts_bucket, operation, bucket.to_owned(), class);
         let shard = &self.shards[shard_of(&key)];
         let mut guard = shard.lock().unwrap();
         // Cardinality guard (audit #22): once the shard is full, a new (attacker-influenceable)
         // bucket label must not grow the map — fold it into the sentinel instead. An already-known
         // key keeps accumulating in place.
         let cell = if guard.len() >= MAX_KEYS_PER_SHARD && !guard.contains_key(&key) {
-            let overflow: MetricKey = (
-                ts_bucket,
-                operation.to_owned(),
-                OVERFLOW_BUCKET.to_owned(),
-                status_class(status),
-            );
+            let overflow: MetricKey = (ts_bucket, operation, OVERFLOW_BUCKET.to_owned(), class);
             guard.entry(overflow).or_default()
         } else {
             guard.entry(key).or_default()
@@ -185,7 +177,7 @@ impl RequestMetricsAgg {
             for ((ts_bucket, operation, bucket, status_class), cell) in taken {
                 rows.push(RequestMetricRow {
                     ts_bucket,
-                    operation,
+                    operation: operation.to_owned(),
                     bucket,
                     status_class: status_class.to_owned(),
                     count: cell.count,

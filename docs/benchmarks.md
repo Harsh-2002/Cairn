@@ -1814,3 +1814,162 @@ changing the sender.
   compared byte-for-byte with their version ids; the exact completed/bytes/target counters cover
   every object. The first two runs' 64 MiB samples were size-blind; run 3 is the size-filtered
   confirmation.
+
+---
+
+## 17. Post-remediation targeted hot-path measurements (2026-12-17)
+
+Targeted single-node measurements for the audit close-out decision Q7 on integrated remediation
+head `e8664bc`. These are not a broad A/B, throughput, or soak rerun. The measurements used a
+temporary, uncommitted integration harness against the real protocol service, real
+`LocalBlobStore`, and real `SqliteMetadataStore`; for the STO-01 control a temporary env-gated
+early return in `LocalBlobStore::finalize_object_metadata` was added and reverted before commit.
+Raw summary and exact commands: [`q7-closeout-2026-12-17.txt`](performance-evidence/2026-12/q7-closeout-2026-12-17.txt).
+
+**Environment and method.** Shared six-core Debian host (`Linux 7.2.11+deb13-amd64`, 31 GiB
+RAM), rustc/cargo 1.97.1, `/var/tmp` on XFS over the host NVMe (`/dev/nvme0n1p2`), release
+profile, `CARGO_BUILD_JOBS=4`, no CPU pinning or isolation (other close-out agents were active;
+1-minute load averaged roughly 0.5–3 during the session). Wall-time microseconds cover the
+complete `S3Service::handle` request plus response-body drain. Each arm reports the median and
+nearest-rank p95 over 60 measured requests after warmup (10 for PUT, 5 for LIST); temporary
+stores under `/var/tmp/cairn-close/bench-data` were deleted after measurement.
+
+### 17.1 STO-01 metadata finalization on ordinary PUT — material regression
+
+Ordinary overlay-fast PUTs against a real 64 MiB-cached SQLite store (`synchronous=FULL`,
+four read connections), real `LocalBlobStore` on `/var/tmp`, and `Overlay` (capacity 8192,
+drained after each timed PUT outside the timer). Each scenario used unique keys, 10 warmups,
+and 60 sampled PUTs. Plaintext objects use the inline `format_version=3` trailer; the sidecar
+arm sends `x-amz-server-side-encryption: AES256` on a 4 KiB object. The disabled control is the
+same release test binary with only `finalize_object_metadata` skipped; it is a diagnostic control
+that leaves staged metadata, not a valid durability mode. The enabled-pre run is the unmodified
+tree, and enabled-post re-runs the same binary used for the disabled arm.
+
+| Scenario | Finalize enabled median (p95) µs | Finalize disabled median (p95) µs | Median delta | Enabled pre-patch median (p95) µs |
+| --- | ---: | ---: | ---: | ---: |
+| Inline plaintext 4 KiB | 14,314 (16,032) | 8,384 (9,635) | **+5,931 µs** | 14,709 (17,068) |
+| Inline plaintext 1 MiB | 20,351 (30,898) | 14,037 (16,520) | **+6,314 µs** | 20,378 (22,638) |
+| Sidecar SSE-S3 4 KiB | 20,903 (38,869) | 9,398 (11,864) | **+11,505 µs** | 20,738 (33,286) |
+
+**This is a material latency regression on the ordinary PUT path, reported plainly.** STO-01
+finalization adds a second durable metadata write/fsync before acknowledgement: plaintext
+objects rewrite the inline trailer and `sync_all`; compressed/encrypted sidecars write a staging
+sidecar, rename it into place, and fsync the directory. Relative to the disabled control the
+median cost is +5.9 ms (+71% over disabled, 41% of enabled PUT time) for 4 KiB inline, +6.3 ms
+(+45%, 31% of enabled time) for 1 MiB inline, and +11.5 ms (+122%, 55% of enabled time) for the
+4 KiB sidecar. The two enabled runs agree within ~0.4 ms on medians; p95 tails were noisy on the
+shared host (outliers up to 135–148 ms in enabled-post). This is the correctness cost of the
+STO-03 finalization ordering, not a harness artifact, and should be owned as a known cost (or
+revisited only with an explicit durability-ordering decision). No production code remains
+altered.
+
+### 17.2 PERF-01 delimiter listing
+
+A temporary SQLite file on `/var/tmp` (`synchronous_full=false`, four read connections) was
+seeded directly through the test fixture with 100 and 1,000 distinct one-key prefixes
+(`pNNNN/leaf`) plus one `zzz-tail` key per bucket. The real `S3Service` handled ListObjectsV2
+requests (`max-keys=1000`, body drained) through a 64 MiB `CachedMetadataStore` and
+`LocalBlobStore`; this read-only harness had no overlay, storage runtime, or network. Five
+warmups then 60 samples per case:
+
+| Case | Rows | Median µs | p95 µs | Min–max µs |
+| --- | ---: | ---: | ---: | ---: |
+| `delimiter=/` | 100 prefixes + tail | 394.7 | 433.7 | 355.2–497.8 |
+| `delimiter=/` | 1,000 prefixes + tail | 2,744.0 | 3,085.4 | 2,629.6–3,871.5 |
+| Flat (no delimiter) | 1,000 keys + tail | 3,576.8 | 4,113.6 | 3,487.0–4,682.2 |
+
+Ten times the prefixes took ~6.95x the wall time, consistent with linear page work plus fixed
+handler overhead; the delimiter page returned exactly 1,000 `CommonPrefixes`, no items, and
+`truncated=true` (flat returned 1,000 items). The existing release unit test
+`thousand_prefix_delimiter_page_is_one_linear_batch` passed and asserts one `fetch_rows` batch
+call for 1,000 prefixes plus the lookahead tail, confirming the prior per-prefix re-query pattern
+is gone. Limits: warm page cache, single client, no concurrent writers, and the harness omits
+the production overlay drain barrier.
+
+### 17.3 PERF-02 quota-presence caching
+
+Metadata-only A/B of `CachedMetadataStore` around a real `SqliteMetadataStore` file
+(`synchronous=FULL`, four read connections): 2,000 sequential pairs of `get_bucket_quota` +
+`get_user_quota`, with cache budget 0 (disabled) versus 64 MiB (enabled):
+
+| Cache | Pairs | Total µs | µs per pair | Hits | Misses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Disabled (budget 0) | 2,000 | 47,823.8 | 23.91 | 0 | 4,000 |
+| Enabled (64 MiB) | 2,000 | 311.4 | 0.16 | 4,000 | 0 |
+
+The cache removes both blocking read-pool quota lookups per pair, cutting metadata-layer cost
+from ~24 µs to ~0.16 µs per pair (~150x). A full ordinary 4 KiB PUT A/B on fresh real
+SQLite + `LocalBlobStore` + overlay stores (10 warmup + 60 measured, overlay drained between
+PUTs) showed cache-off median 15,423 µs (p95 20,260) and cache-on median 15,510 µs (p95 19,302);
+the cached wrapper counted 900 hits / 0 misses over 60 PUTs (15 cached reads per PUT) versus
+900 misses / 0 hits with caching off. Full-PUT wall time is dominated by the durable blob
+stage/finalize fsync, so the ~24 µs quota-metadata saving is below host noise in that A/B; one
+cache-on sample reached 322 ms on the shared host (median/p95 unaffected). Limits: single-node
+file SQLite, no network, no concurrent writers.
+
+### 17.4 Unmeasured audit candidates
+
+- **M-1 (writer savepoint/PRAGMA/mutex overhead):** unmeasured; requires an isolated writer
+  concurrency/ablation harness. No defect claim.
+- **M-3 (DeleteObjects per-key amplification):** unmeasured; no bulk-delete workload was run.
+- **M-4 (replication 16 MiB XML allocation/budget):** unmeasured; requires a replication
+  sender/allocator workload and no network run was attempted.
+- **M-5 (CompleteMultipart duplicate work):** unmeasured; no multipart completion workload was
+  exercised.
+- **M-6 (linear compressed-index open):** unmeasured here; documented accepted linear open cost
+  remains an accepted limitation.
+
+No broad benchmark, throughput, or soak coverage is claimed; these measurements cover only the
+targeted changed paths above on one shared host.
+
+## 18. Current-head Warp comparison vs RustFS 1.0.7 (2026-12-17)
+
+A diagnostic pass after the audit-remediation close-out compared Cairn `0.1.0-dev+g31416a89`
+(release binary from `31416a8`, SHA-256 `481c69fa…bd415`) against the latest RustFS release 1.0.7
+(binary SHA-256 `8b131651…a102`, publisher zip `4cd2ee55…a201`) using Warp v1.8.2 RDMA
+(`118c359e…b488`) through `conformance/rustfs_compare.py`. Both engines ran the strict harness
+settings: Cairn `CAIRN_META_SYNCHRONOUS=full`, `CAIRN_META_SHARDS=1`,
+`CAIRN_META_GROUP_COMMIT_LINGER_MICROS=0`; RustFS `RUSTFS_DURABILITY_MODE=strict`,
+`RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict`, `RUSTFS_DRIVE_SYNC_ENABLE=true` (the bucket-durability
+readback was `strict` after every RustFS arm). Arms ran sequentially under
+`flock /tmp/cairn-deep-perf.lock` on the shared 6-core i5-9400T / XFS NVMe host, 12-second requested
+duration. Unrelated homelab services kept 1-minute load averages roughly 5–13 during the pass;
+absolute rates are far below the 2026-11-08 session for both engines, so do not pool these
+absolutes with §15.6. `put_4k` ran three interleaved pairs; the other nine rows are one interleaved
+pair each in this spot check and are directional, not a statistical capacity claim. This head also
+includes STO-01 post-publication metadata finalization (§17.1), adding one durable metadata step to
+PUT before ACK.
+
+| Workload | Cairn | RustFS 1.0.7 | Ratio (Cairn/RustFS) | Pairs |
+|---|---:|---:|---|---:|
+| PUT 4 KiB, c32 | 291.68 / 273.33 / 266.07 obj/s (median 273.33) | 234.77 / 243.31 / 192.30 obj/s (median 234.77) | 1.24 / 1.12 / 1.38 (mean **1.25×**) | 3 |
+| PUT 1 MiB, c16 | 84.79 obj/s (84.79 MiB/s) | 69.00 obj/s (69.00 MiB/s) | **1.23×** | 1 |
+| GET 4 KiB, c16 | 14,695.66 obj/s | 12,990.01 obj/s | **1.13×** | 1 |
+| GET 1 MiB, c16 | 3,923.74 obj/s (3,923.74 MiB/s) | 1,673.13 obj/s (1,673.13 MiB/s) | **2.35×** | 1 |
+| HEAD 4 KiB, c16 | 18,409.42 obj/s | 16,646.44 obj/s | **1.11×** | 1 |
+| LIST 1,000 keys, c16 | 159,045.82 obj/s | 92,953.50 obj/s | **1.71×** | 1 |
+| Mixed 1 MiB, c16 | 398.83 obj/s (238.91 MiB/s) | 186.56 obj/s (111.59 MiB/s) | **2.14×** | 1 |
+| Multipart part GET, 5 MiB, c16 | 979.57 obj/s (4,897.83 MiB/s) | 285.59 obj/s (1,427.97 MiB/s) | **3.43×** | 1 |
+| Multipart part upload (`PUTPART`), 5 MiB, 4×4 | 20.49 part-ops/s (102.47 MiB/s) | 18.31 part-ops/s (91.53 MiB/s) | **1.12×** | 1 |
+| Bulk unversioned DELETE, 4 KiB, batch 100, c16 | 2,463.97 obj/s | 55.72 obj/s | **44.22×** | 1 |
+
+Cairn was at or above RustFS on every row. The clear wins in this pass are GET 1 MiB, mixed,
+multipart part GET, LIST, bulk DELETE and the three-pair PUT 4 KiB result; the 1 MiB PUT, 4 KiB
+GET/HEAD and multipart upload rows are single-pair modest leads/noise-level differences and should
+not be over-interpreted on a shared host. The bulk DELETE prefill (100,000 objects, excluded from
+the scored window) took 410.9 s for Cairn and 599.7 s for RustFS; RustFS's strict batch requests
+averaged 28.7 s and completed at 55.72 obj/s. That DELETE row is as-configured under the pinned
+strict settings, not a new equal-durability proof; the specialized single-key and versioned DELETE
+scripts and `multipart_complete.py` were not rerun in this quick pass. All arms completed with
+`PASS`, zero operation errors, strict durability readback, and requested-size/limit checks.
+
+Evidence: [`rustfs-1.0.7-put-4k`](performance-evidence/2026-12/rustfs-1.0.7-put-4k-2026-12-17.json),
+[`put-1m`](performance-evidence/2026-12/rustfs-1.0.7-put-1m-2026-12-17.json),
+[`get-4k`](performance-evidence/2026-12/rustfs-1.0.7-get-4k-2026-12-17.json),
+[`get-1m`](performance-evidence/2026-12/rustfs-1.0.7-get-1m-2026-12-17.json),
+[`head-4k`](performance-evidence/2026-12/rustfs-1.0.7-head-4k-2026-12-17.json),
+[`list-4k`](performance-evidence/2026-12/rustfs-1.0.7-list-4k-2026-12-17.json),
+[`mixed-1m`](performance-evidence/2026-12/rustfs-1.0.7-mixed-1m-2026-12-17.json),
+[`multipart-5m`](performance-evidence/2026-12/rustfs-1.0.7-multipart-5m-2026-12-17.json),
+[`multipart-put-5m`](performance-evidence/2026-12/rustfs-1.0.7-multipart-put-5m-2026-12-17.json)
+and [`delete-4k`](performance-evidence/2026-12/rustfs-1.0.7-delete-4k-2026-12-17.json).

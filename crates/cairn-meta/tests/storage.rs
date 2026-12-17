@@ -167,6 +167,7 @@ async fn storage_admission_rejects_a_recreated_bucket_from_an_old_plan() {
             name: bucket.clone(),
             owner_id: owner.clone(),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Unversioned,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -177,6 +178,7 @@ async fn storage_admission_rejects_a_recreated_bucket_from_an_old_plan() {
         .submit(Mutation::CreateBucket(new_bucket(&owner_a)))
         .await
         .unwrap();
+    let snapshot = store.get_bucket(&bucket).await.unwrap().unwrap();
     let generation = StorageToken::generate();
     store
         .submit(Mutation::BeginStorageGeneration {
@@ -194,7 +196,7 @@ async fn storage_admission_rejects_a_recreated_bucket_from_an_old_plan() {
         },
     )
     .unwrap()
-    .with_bucket_snapshot(owner_a.clone(), Timestamp(1));
+    .with_bucket_snapshot(&snapshot);
     let plan = planned.plan().clone();
     store
         .submit(Mutation::DeleteBucket(bucket.clone()))

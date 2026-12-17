@@ -145,8 +145,12 @@ What the scrub does **not** verify is counted, not hidden. Alert on both series:
   Never generate a trusted baseline by scrubbing old bytes: they may already be corrupt.
 - `cairn_scrub_skipped_total{reason="io_error"}` — a transient filesystem failure (fd exhaustion, a
   full or flaky disk) prevented the re-read. Like `key_unavailable`, deliberately **not** reported as
-  corruption — the bytes are most likely fine and the condition clears — and retried next pass. A
-  missing blob file is a different thing and *is* reported corrupt (`cairn_scrub_corruption_total{kind="missing_blob"}`).
+  corruption — the bytes are most likely fine and the condition clears — and retried next pass.
+- `cairn_scrub_skipped_total{reason="superseded"}` — the blob was absent (`NotFound`) and a re-read of
+  the exact version showed the row was concurrently deleted or replaced with a different storage path
+  (an unversioned overwrite), which is normal lifecycle rather than damage. If the same version row
+  still points at the same vanished path after that recheck, it *is* reported corrupt
+  (`cairn_scrub_corruption_total{kind="missing_blob"}`).
 - `cairn_scrub_skipped_total{reason="no_blob"|"delete_marker"|"metadata_unavailable"}` — rows with
   nothing to read.
 - `cairn_scrub_enumeration_errors_total{stage="buckets"|"versions"}` — a metadata listing failed, so

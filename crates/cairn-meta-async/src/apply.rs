@@ -26,24 +26,32 @@ use serde::Deserialize;
 
 type R<T> = Result<T, MetaError>;
 
+fn validate_bucket_incarnation(bucket: &cairn_types::bucket::Bucket) -> R<()> {
+    if !bucket.incarnation_id.is_well_formed() {
+        return Err(MetaError::Engine(
+            "bucket creation requires a canonical incarnation id".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply a mutation, returning its typed outcome or a typed error.
-pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcome> {
+pub async fn apply(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOutcome> {
     match m {
         Mutation::AdmitStorageWrite {
             plan,
             operation,
             now,
         } => {
-            plan.validate_admission(&operation)?;
-            let admission =
-                crate::storage::reserve(driver, &plan.bucket, (*plan).clone(), now).await?;
+            plan.validate_admission(operation.as_ref())?;
+            let admission = crate::storage::reserve(driver, &plan.bucket, plan, *now).await?;
             if matches!(
                 admission,
                 cairn_types::storage::StorageAdmission::NotApplied
             ) {
                 return Ok(MutationOutcome::StorageAdmission(admission));
             }
-            match apply_inner(driver, *operation).await? {
+            match apply_inner(driver, operation.as_ref()).await? {
                 MutationOutcome::MultipartReserved => {
                     Ok(MutationOutcome::StorageAdmission(admission))
                 }
@@ -63,7 +71,7 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                         }
                         admission
                     } else {
-                        crate::storage::discard_unacknowledged(driver, &plan).await?;
+                        crate::storage::discard_unacknowledged(driver, plan).await?;
                         cairn_types::storage::StorageAdmission::NotApplied
                     };
                     Ok(MutationOutcome::StorageMultipartClaim { admission, claim })
@@ -78,13 +86,14 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
             operation,
             index_spool,
             activity,
+            webhooks,
             relaxed,
         } => {
-            plan.validate_object_publication(&operation)?;
-            if !crate::storage::object_publication_allowed(driver, &plan).await? {
+            plan.validate_object_publication(operation.as_ref())?;
+            if !crate::storage::object_publication_allowed(driver, plan).await? {
                 return Ok(MutationOutcome::StoragePublicationNotApplied);
             }
-            let outcome = match *operation {
+            let outcome = match operation.as_ref() {
                 Mutation::PutObjectVersion {
                     row,
                     precondition,
@@ -93,38 +102,42 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                 } => {
                     put_version(
                         driver,
-                        *row,
-                        &precondition,
+                        row,
+                        precondition,
                         initial_state,
                         replication,
-                        !relaxed,
+                        !*relaxed,
                     )
                     .await?
                 }
                 other => apply_inner(driver, other).await?,
             };
             if matches!(&outcome, MutationOutcome::Put { .. }) {
-                crate::storage::resolve_paths(driver, &plan, index_spool).await?;
+                crate::storage::resolve_paths(driver, plan, *index_spool).await?;
                 if let Some(entry) = activity {
-                    insert_activity_best_effort(driver, &entry).await?;
+                    insert_activity_best_effort(driver, entry).await?;
+                }
+                for entry in webhooks {
+                    enqueue_webhook(driver, entry).await?;
                 }
             }
             Ok(outcome)
         }
         Mutation::AbandonObjectWrite { plan, quiescence } => {
-            crate::storage::abandon_object(driver, &plan, &quiescence).await
+            crate::storage::abandon_object(driver, plan, quiescence).await
         }
         Mutation::PublishStorageWrite {
             plan,
             operation,
             index_spool,
             activity,
+            webhooks,
         } => {
-            plan.validate_publication(&operation)?;
-            if !crate::storage::owns_publication(driver, &plan).await? {
+            plan.validate_publication(operation.as_ref())?;
+            if !crate::storage::owns_publication(driver, plan).await? {
                 return Ok(MutationOutcome::StoragePublicationNotApplied);
             }
-            let outcome = apply_inner(driver, *operation).await?;
+            let outcome = apply_inner(driver, operation.as_ref()).await?;
             if matches!(
                 &outcome,
                 MutationOutcome::Put { .. }
@@ -133,14 +146,17 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                         MultipartTerminalOutcome::Completed { .. }
                     )
             ) {
-                crate::storage::consume_published(driver, &plan, index_spool).await?;
+                crate::storage::consume_published(driver, plan, *index_spool).await?;
                 // A retried or duplicate activity id is the only failure that leaves the
                 // publication intact: the row already exists, so the audit intent is satisfied.
                 // Any other error can have aborted the enclosing transaction or be a real capacity
                 // failure, so it must fail the publication instead of acknowledging an object from
                 // a broken commit. The Writer's outer savepoint/COMMIT check remains authoritative.
                 if let Some(entry) = activity {
-                    insert_activity_best_effort(driver, &entry).await?;
+                    insert_activity_best_effort(driver, entry).await?;
+                }
+                for entry in webhooks {
+                    enqueue_webhook(driver, entry).await?;
                 }
             }
             Ok(outcome)
@@ -148,6 +164,7 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
         Mutation::DeleteWithActivity {
             operation,
             activity,
+            webhooks,
         } => {
             // The inner operation is restricted by construction so the audit outcome set below
             // cannot silently accept a non-delete that happens to have a similar result.
@@ -159,7 +176,7 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                     "delete-with-activity requires DeleteVersion or CreateDeleteMarker".into(),
                 ));
             }
-            let outcome = apply_inner(driver, *operation).await?;
+            let outcome = apply_inner(driver, operation.as_ref()).await?;
             // A protected delete fails the request, so it must not record an audit row. Every
             // other applied outcome is exactly what the single-object handler answers 204 for.
             if matches!(
@@ -172,12 +189,15 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcom
                 // intact: the row already exists, so the audit intent is satisfied. Any other
                 // error must fail the delete rather than acknowledge a transaction whose state is
                 // no longer trustworthy. Mirror `PublishStorageWrite`'s activity handling.
-                insert_activity_best_effort(driver, &activity).await?;
+                insert_activity_best_effort(driver, activity).await?;
+                for entry in webhooks {
+                    enqueue_webhook(driver, entry).await?;
+                }
             }
             Ok(outcome)
         }
         other => {
-            cairn_types::storage::validate_unadmitted_mutation(&other)?;
+            cairn_types::storage::validate_unadmitted_mutation(other)?;
             apply_inner(driver, other).await
         }
     }
@@ -220,7 +240,7 @@ async fn insert_activity(
     Ok(())
 }
 
-async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutcome> {
+async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOutcome> {
     if matches!(
         &m,
         Mutation::ReleaseMultipartReservation { .. }
@@ -233,22 +253,22 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
     }
 
     match m {
-        Mutation::BeginStorageBaseline { token } => crate::baseline::begin(driver, &token).await,
+        Mutation::BeginStorageBaseline { token } => crate::baseline::begin(driver, token).await,
         Mutation::ClassifyStorageBaseline {
             bucket,
             token,
             paths,
-        } => crate::baseline::classify(driver, &bucket, &token, &paths).await,
+        } => crate::baseline::classify(driver, bucket, token, paths).await,
         Mutation::AuthorizeStorageBaselineRelease { proof } => {
             crate::baseline::authorize(driver, proof.token()).await
         }
         Mutation::FinalizeStorageBaselineLegacy { token, limit } => {
-            crate::baseline::finalize(driver, &token, limit).await
+            crate::baseline::finalize(driver, token, *limit).await
         }
         Mutation::CompleteStorageBaseline {
             token,
             completed_at,
-        } => crate::baseline::complete(driver, &token, completed_at).await,
+        } => crate::baseline::complete(driver, token, *completed_at).await,
 
         Mutation::AdmitStorageWrite { .. }
         | Mutation::PublishStorageWrite { .. }
@@ -260,47 +280,37 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             Err(MetaError::Engine("nested delete operation".into()))
         }
         Mutation::BeginStorageGeneration { generation } => {
-            crate::storage::begin(driver, &generation).await
+            crate::storage::begin(driver, generation).await
         }
         Mutation::PrepareStorageRestore { generation } => {
-            crate::storage::prepare_restore(driver, &generation).await
+            crate::storage::prepare_restore(driver, generation).await
         }
         Mutation::Storage { bucket, operation } => {
-            crate::storage::apply(driver, &bucket, operation).await
+            crate::storage::apply(driver, bucket, operation).await
         }
         Mutation::ListStorageIntents { generation, limit } => {
-            crate::storage::recover(driver, &generation, limit).await
+            crate::storage::recover(driver, generation, *limit).await
         }
         Mutation::ClaimStorageCleanup {
             generation,
             limit,
             now,
             lease_secs,
-        } => crate::storage::claim(driver, &generation, limit, now, lease_secs).await,
+        } => crate::storage::claim(driver, generation, *limit, *now, *lease_secs).await,
         Mutation::ReplicationUpload { bucket, operation } => {
-            crate::replication_upload::apply(driver, &bucket, operation).await
+            crate::replication_upload::apply(driver, bucket, operation).await
         }
         Mutation::ClaimReplicationUploadCleanup {
             limit,
             now,
             lease_secs,
-        } => crate::replication_upload::claim(driver, limit, now, lease_secs).await,
+        } => crate::replication_upload::claim(driver, *limit, *now, *lease_secs).await,
         Mutation::PutObjectVersion {
             row,
             precondition,
             initial_state,
             replication,
-        } => {
-            put_version(
-                driver,
-                *row,
-                &precondition,
-                initial_state,
-                replication,
-                true,
-            )
-            .await
-        }
+        } => put_version(driver, row, precondition, initial_state, replication, true).await,
         Mutation::ResolveObjectWrite {
             bucket,
             key,
@@ -317,7 +327,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     Value::Text(bucket.as_str().to_owned()),
                     Value::Text(key.as_str().to_owned()),
                     Value::Text(version_id.as_str().to_owned()),
-                    Value::Text(row_id),
+                    Value::Text(row_id.clone()),
                     Value::Text(storage_path.as_str().to_owned()),
                 ],
             )
@@ -375,7 +385,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 compression: cairn_types::object::CompressionDescriptor::Uncompressed,
                 storage_class: cairn_types::object::StorageClass::Standard,
                 cold_locator: None,
-                owner_id,
+                owner_id: owner_id.clone(),
                 user_metadata: Vec::new(),
                 acl: None,
                 checksums: Vec::new(),
@@ -384,29 +394,33 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 internal_blake3: None,
                 internal_sha256: None,
                 replicated_at: None,
-                created_at: now,
-                updated_at: now,
+                created_at: *now,
+                updated_at: *now,
                 multipart_parts: None,
             };
-            if replacement_is_protected(driver, &row.bucket, &row.key, &row.version_id, now, bypass)
-                .await?
+            if replacement_is_protected(
+                driver,
+                &row.bucket,
+                &row.key,
+                &row.version_id,
+                *now,
+                *bypass,
+            )
+            .await?
             {
                 return Ok(MutationOutcome::DeleteProtected);
             }
-            let freed = upsert_version(driver, row).await?;
-            replace_object_tags(driver, &bucket, &key, &version_id, &[]).await?;
-            write_object_lock_state(
-                driver,
-                &bucket,
-                &key,
-                &version_id,
-                ObjectLockState::default(),
-            )
-            .await?;
-            for e in &replication {
+            let freed = upsert_version(driver, &row).await?;
+            replace_object_tags(driver, bucket, key, version_id, &[]).await?;
+            write_object_lock_state(driver, bucket, key, version_id, ObjectLockState::default())
+                .await?;
+            for e in replication {
                 enqueue(driver, e).await?;
             }
-            Ok(MutationOutcome::DeleteMarker { version_id, freed })
+            Ok(MutationOutcome::DeleteMarker {
+                version_id: version_id.clone(),
+                freed,
+            })
         }
         Mutation::DeleteVersion {
             bucket,
@@ -420,16 +434,16 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
         } => {
             delete_version(
                 driver,
-                &bucket,
-                &key,
-                &version_id,
+                bucket,
+                key,
+                version_id,
                 DeleteVersionGuard {
-                    expected_row_id,
-                    expected_updated_at,
-                    require_sole_key_version,
+                    expected_row_id: expected_row_id.clone(),
+                    expected_updated_at: *expected_updated_at,
+                    require_sole_key_version: *require_sole_key_version,
                 },
-                now,
-                bypass,
+                *now,
+                *bypass,
             )
             .await
         }
@@ -501,7 +515,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 .await?;
             adjust_multipart_stats(driver, s.bucket.as_str(), s.initiated_by.0.as_str(), 1, 0)
                 .await?;
-            Ok(MutationOutcome::MultipartCreated(s.upload_id))
+            Ok(MutationOutcome::MultipartCreated(s.upload_id.clone()))
         }
         Mutation::ReserveMultipartPart {
             upload_id,
@@ -511,7 +525,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             max_parts_per_upload,
             now,
         } => {
-            let context = active_multipart_context(driver, &upload_id).await?;
+            let context = active_multipart_context(driver, upload_id).await?;
             if let Some(row) = query_one(
                 driver,
                 "SELECT upload_id, part_number, reserved_bytes
@@ -521,8 +535,8 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             .await?
             {
                 if row.get_text(0) == upload_id.as_str()
-                    && row.get_i64(1) == i64::from(part_number)
-                    && row.get_i64(2) == reserved_bytes as i64
+                    && row.get_i64(1) == i64::from(*part_number)
+                    && row.get_i64(2) == *reserved_bytes as i64
                 {
                     return Ok(MutationOutcome::MultipartReserved);
                 }
@@ -539,7 +553,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                  FROM multipart_parts WHERE upload_id=?1",
                 vec![
                     Value::Text(upload_id.as_str().to_owned()),
-                    Value::Int(i64::from(part_number)),
+                    Value::Int(i64::from(*part_number)),
                 ],
             )
             .await?;
@@ -553,7 +567,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                  WHERE r.upload_id=?1 AND p.upload_id IS NULL",
                 vec![
                     Value::Text(upload_id.as_str().to_owned()),
-                    Value::Int(i64::from(part_number)),
+                    Value::Int(i64::from(*part_number)),
                 ],
             )
             .await?;
@@ -561,20 +575,20 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 + reserved_only.as_ref().map_or(0, |row| row.get_i64(0));
             let number_exists = committed.is_some_and(|row| row.get_i64(1) != 0)
                 || reserved_only.is_some_and(|row| row.get_i64(1) != 0);
-            if !number_exists && distinct_parts >= i64::from(max_parts_per_upload) {
+            if !number_exists && distinct_parts >= i64::from(*max_parts_per_upload) {
                 return Err(MetaError::QuotaExceeded);
             }
-            enforce_multipart_reservation_quota(driver, &context, reserved_bytes).await?;
+            enforce_multipart_reservation_quota(driver, &context, *reserved_bytes).await?;
             driver
                 .execute(
                     "INSERT INTO multipart_part_reservations
                      (attempt_id, upload_id, part_number, reserved_bytes, created_at)
                      VALUES (?1,?2,?3,?4,?5)",
                     vec![
-                        Value::Text(attempt_id),
+                        Value::Text(attempt_id.clone()),
                         Value::Text(upload_id.as_str().to_owned()),
-                        Value::Int(i64::from(part_number)),
-                        Value::Int(reserved_bytes as i64),
+                        Value::Int(i64::from(*part_number)),
+                        Value::Int(*reserved_bytes as i64),
                         Value::Int(now.0),
                     ],
                 )
@@ -598,7 +612,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 &context.bucket,
                 &context.principal,
                 0,
-                reserved_bytes as i64,
+                *reserved_bytes as i64,
             )
             .await?;
             Ok(MutationOutcome::MultipartReserved)
@@ -607,14 +621,14 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             upload_id,
             attempt_id,
         } => {
-            release_multipart_reservation(driver, &upload_id, &attempt_id).await?;
+            release_multipart_reservation(driver, upload_id, attempt_id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::RecordPart {
             upload_id,
             attempt_id,
             part,
-        } => record_part(driver, &upload_id, &attempt_id, part).await,
+        } => record_part(driver, upload_id, attempt_id, part.clone()).await,
         Mutation::ResolveMultipartPartWrite {
             upload_id,
             part_number,
@@ -628,7 +642,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                  )",
                 vec![
                     Value::Text(upload_id.as_str().to_owned()),
-                    Value::Int(i64::from(part_number)),
+                    Value::Int(i64::from(*part_number)),
                     Value::Text(storage_path.as_str().to_owned()),
                 ],
             )
@@ -637,20 +651,20 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             Ok(MutationOutcome::MultipartPartWriteResolved { referenced })
         }
         Mutation::ReleaseMultipartCleanup { cleanup_id } => {
-            release_multipart_cleanup(driver, &cleanup_id).await?;
+            release_multipart_cleanup(driver, cleanup_id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::ReleaseMultipartUploadCleanups { upload_id } => {
-            release_multipart_upload_cleanups(driver, &upload_id).await?;
+            release_multipart_upload_cleanups(driver, upload_id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::RecoverMultipartStagingAccounting { limit } => {
-            recover_multipart_staging_accounting(driver, limit).await
+            recover_multipart_staging_accounting(driver, *limit).await
         }
         Mutation::ClaimMultipart {
             upload_id,
             claim_token,
-        } => claim_multipart(driver, &upload_id, &claim_token).await,
+        } => claim_multipart(driver, upload_id, claim_token).await,
         Mutation::ReleaseMultipartClaim {
             upload_id,
             claim_token,
@@ -693,7 +707,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             replication,
         } => {
             let Some(initial_state) =
-                multipart_initial_state(driver, &upload_id, &claim_token, &row.bucket, &row.key)
+                multipart_initial_state(driver, upload_id, claim_token, &row.bucket, &row.key)
                     .await?
             else {
                 return Ok(MutationOutcome::MultipartTerminal(
@@ -702,9 +716,9 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             };
             let bucket = row.bucket.clone();
             let key = row.key.clone();
-            check_precondition(driver, &bucket, &key, &precondition).await?;
-            enforce_bucket_quota(driver, &row).await?;
-            enforce_user_quota(driver, &row).await?;
+            check_precondition(driver, &bucket, &key, precondition).await?;
+            enforce_bucket_quota(driver, row).await?;
+            enforce_user_quota(driver, row).await?;
             if replacement_is_protected(
                 driver,
                 &bucket,
@@ -733,11 +747,11 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 return Err(MetaError::ObjectTtlConflict);
             }
             let version_id = row.version_id.clone();
-            let superseded = upsert_version(driver, *row).await?;
+            let superseded = upsert_version(driver, row).await?;
             replace_object_tags(driver, &bucket, &key, &version_id, &initial_tags).await?;
             write_object_lock_state(driver, &bucket, &key, &version_id, lock_state).await?;
-            retire_multipart_session(driver, &upload_id).await?;
-            for e in &replication {
+            retire_multipart_session(driver, upload_id).await?;
+            for e in replication {
                 enqueue(driver, e).await?;
             }
             Ok(MutationOutcome::MultipartTerminal(
@@ -758,7 +772,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             .await?
             .is_some_and(|row| row.get_i64(0) != 0);
             if active {
-                retire_multipart_session(driver, &upload_id).await?;
+                retire_multipart_session(driver, upload_id).await?;
             }
             Ok(MutationOutcome::MultipartTerminal(if active {
                 MultipartTerminalOutcome::Aborted
@@ -767,12 +781,13 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             }))
         }
         Mutation::CreateBucket(b) => {
+            validate_bucket_incarnation(b)?;
             // `compression_policy` is the spec column name (ARCH 34.1); `quota_bytes` defaults to
             // NULL (unlimited) since the frozen `Bucket` domain type carries no quota field.
             driver
                 .execute(
-                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy, incarnation_id)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     vec![
                         Value::Text(b.name.as_str().to_owned()),
                         Value::Text(b.owner_id.0.clone()),
@@ -781,19 +796,21 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         Value::Text(model::ownership_str(b.ownership_mode).to_owned()),
                         Value::Text(b.region.clone()),
                         opt_text(b.compression.as_ref().map(to_json)),
+                        Value::Text(b.incarnation_id.as_str().to_owned()),
                     ],
                 )
                 .await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateObjectLockBucket(b) => {
+            validate_bucket_incarnation(b)?;
             if b.versioning != VersioningState::Enabled {
                 return Err(MetaError::InvalidBucketState);
             }
             driver
                 .execute(
-                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy, incarnation_id)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     vec![
                         Value::Text(b.name.as_str().to_owned()),
                         Value::Text(b.owner_id.0.clone()),
@@ -802,6 +819,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         Value::Text(model::ownership_str(b.ownership_mode).to_owned()),
                         Value::Text(b.region.clone()),
                         opt_text(b.compression.as_ref().map(to_json)),
+                        Value::Text(b.incarnation_id.as_str().to_owned()),
                     ],
                 )
                 .await?;
@@ -838,7 +856,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             if non_empty {
                 return Err(MetaError::NotEmpty);
             }
-            crate::storage::cancel_bucket(driver, &name).await?;
+            crate::storage::cancel_bucket(driver, name).await?;
             driver
                 .execute(
                     "DELETE FROM bucket_config WHERE bucket_name=?1",
@@ -884,10 +902,10 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             aspect,
             doc,
         } => {
-            if aspect == ConfigAspect::ObjectLock {
+            if *aspect == ConfigAspect::ObjectLock {
                 return Err(MetaError::InvalidBucketState);
             }
-            let aspect_s = config_aspect_str(aspect);
+            let aspect_s = config_aspect_str(*aspect);
             match doc {
                 Some(d) => {
                     driver
@@ -896,7 +914,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                             vec![
                                 Value::Text(bucket.as_str().to_owned()),
                                 Value::Text(aspect_s.to_owned()),
-                                Value::Text(d.0),
+                                Value::Text(d.0.clone()),
                             ],
                         )
                         .await?;
@@ -914,6 +932,111 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 }
             }
             Ok(MutationOutcome::Ack)
+        }
+        Mutation::SetBucketConfigCas {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if *aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(*aspect);
+            let current = query_one(
+                driver,
+                "SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                vec![
+                    Value::Text(bucket.as_str().to_owned()),
+                    Value::Text(aspect_s.to_owned()),
+                ],
+            )
+            .await?
+            .and_then(|row| row.get_opt_text(0));
+            let matches = match (&expected, &current) {
+                (None, None) => true,
+                (Some(expected), Some(current)) => expected.0 == *current,
+                _ => false,
+            };
+            if !matches {
+                return Err(MetaError::PreconditionFailed);
+            }
+            match doc {
+                Some(d) => {
+                    driver
+                        .execute(
+                            "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                                Value::Text(d.0.clone()),
+                            ],
+                        )
+                        .await?;
+                }
+                None => {
+                    driver
+                        .execute(
+                            "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::CompareAndSetBucketConfig {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if *aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(*aspect);
+            let current = query_one(
+                driver,
+                "SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                vec![
+                    Value::Text(bucket.as_str().to_owned()),
+                    Value::Text(aspect_s.to_owned()),
+                ],
+            )
+            .await?
+            .map(|row| row.get_text(0));
+            if current != expected.as_ref().map(|d| d.0.clone()) {
+                return Ok(MutationOutcome::BucketConfigCompareAndSet { applied: false });
+            }
+            match doc {
+                Some(d) => {
+                    driver
+                        .execute(
+                            "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                                Value::Text(d.0.clone()),
+                            ],
+                        )
+                        .await?;
+                }
+                None => {
+                    driver
+                        .execute(
+                            "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                            vec![
+                                Value::Text(bucket.as_str().to_owned()),
+                                Value::Text(aspect_s.to_owned()),
+                            ],
+                        )
+                        .await?;
+                }
+            }
+            Ok(MutationOutcome::BucketConfigCompareAndSet { applied: true })
         }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
@@ -949,7 +1072,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             }
             let config = ObjectLockConfiguration {
                 enabled: true,
-                default_retention,
+                default_retention: *default_retention,
             };
             driver
                 .execute(
@@ -971,20 +1094,23 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             now,
             bypass,
         } => {
-            ensure_object_version_exists(driver, &bucket, &key, &version_id).await?;
-            require_object_lock_bucket(driver, &bucket).await?;
+            ensure_object_version_exists(driver, bucket, key, version_id).await?;
+            require_object_lock_bucket(driver, bucket).await?;
             if retention.is_some()
-                && object_version_has_ttl(driver, &bucket, &key, &version_id).await?
+                && object_version_has_ttl(driver, bucket, key, version_id).await?
             {
                 return Err(MetaError::ObjectTtlConflict);
             }
-            if retention.is_some_and(|candidate| candidate.retain_until <= now) {
+            if retention
+                .as_ref()
+                .is_some_and(|candidate| candidate.retain_until <= *now)
+            {
                 return Err(MetaError::InvalidObjectLockState);
             }
-            let mut state = read_object_lock_state(driver, &bucket, &key, &version_id).await?;
-            enforce_retention_transition(state.retention, retention, now, bypass)?;
-            state.retention = retention;
-            write_object_lock_state(driver, &bucket, &key, &version_id, state).await?;
+            let mut state = read_object_lock_state(driver, bucket, key, version_id).await?;
+            enforce_retention_transition(state.retention, *retention, *now, *bypass)?;
+            state.retention = *retention;
+            write_object_lock_state(driver, bucket, key, version_id, state).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetObjectLegalHold {
@@ -993,18 +1119,18 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             version_id,
             on,
         } => {
-            ensure_object_version_exists(driver, &bucket, &key, &version_id).await?;
-            require_object_lock_bucket(driver, &bucket).await?;
-            if on && object_version_has_ttl(driver, &bucket, &key, &version_id).await? {
+            ensure_object_version_exists(driver, bucket, key, version_id).await?;
+            require_object_lock_bucket(driver, bucket).await?;
+            if *on && object_version_has_ttl(driver, bucket, key, version_id).await? {
                 return Err(MetaError::ObjectTtlConflict);
             }
-            let mut state = read_object_lock_state(driver, &bucket, &key, &version_id).await?;
-            state.legal_hold = on;
-            write_object_lock_state(driver, &bucket, &key, &version_id, state).await?;
+            let mut state = read_object_lock_state(driver, bucket, key, version_id).await?;
+            state.legal_hold = *on;
+            write_object_lock_state(driver, bucket, key, version_id, state).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetVersioning { bucket, state } => {
-            if state != VersioningState::Enabled {
+            if *state != VersioningState::Enabled {
                 let has_object_lock = query_one(
                     driver,
                     "SELECT EXISTS(
@@ -1019,12 +1145,27 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     return Err(MetaError::InvalidBucketState);
                 }
             }
+            if *state == VersioningState::Unversioned {
+                // PR-07: versioning cannot be downgraded back to Unversioned once changed.
+                let current = query_one(
+                    driver,
+                    "SELECT versioning_state FROM buckets WHERE name=?1",
+                    vec![Value::Text(bucket.as_str().to_owned())],
+                )
+                .await?
+                .map(|row| row.get_text(0));
+                if current.as_deref().is_some_and(|current| {
+                    current != model::versioning_str(VersioningState::Unversioned)
+                }) {
+                    return Err(MetaError::InvalidBucketState);
+                }
+            }
             driver
                 .execute(
                     "UPDATE buckets SET versioning_state=?2 WHERE name=?1",
                     vec![
                         Value::Text(bucket.as_str().to_owned()),
-                        Value::Text(model::versioning_str(state).to_owned()),
+                        Value::Text(model::versioning_str(*state).to_owned()),
                     ],
                 )
                 .await?;
@@ -1036,7 +1177,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     "UPDATE buckets SET ownership_mode=?2 WHERE name=?1",
                     vec![
                         Value::Text(bucket.as_str().to_owned()),
-                        Value::Text(model::ownership_str(mode).to_owned()),
+                        Value::Text(model::ownership_str(*mode).to_owned()),
                     ],
                 )
                 .await?;
@@ -1051,7 +1192,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     "UPDATE buckets SET quota_bytes=?2 WHERE name=?1",
                     vec![
                         Value::Text(bucket.as_str().to_owned()),
-                        quota_bytes.map_or(Value::Null, |q| Value::Int(q as i64)),
+                        (*quota_bytes).map_or(Value::Null, |q| Value::Int(q as i64)),
                     ],
                 )
                 .await?;
@@ -1077,7 +1218,9 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     "UPDATE users SET policy=?2 WHERE id=?1",
                     vec![
                         Value::Text(user_id.0.as_str().to_owned()),
-                        policy.map_or(Value::Null, Value::Text),
+                        policy
+                            .as_ref()
+                            .map_or(Value::Null, |s| Value::Text(s.clone())),
                     ],
                 )
                 .await?;
@@ -1092,10 +1235,34 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     "UPDATE users SET quota_bytes=?2 WHERE id=?1",
                     vec![
                         Value::Text(user_id.0.as_str().to_owned()),
-                        quota_bytes.map_or(Value::Null, |q| Value::Int(q as i64)),
+                        (*quota_bytes).map_or(Value::Null, |q| Value::Int(q as i64)),
                     ],
                 )
                 .await?;
+            // Mirror the SQLite backend's quota projection so both engines enforce and observe
+            // exactly the same owner limit.
+            match quota_bytes {
+                Some(quota) => {
+                    driver
+                        .execute(
+                            "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)
+                             ON CONFLICT(user_id) DO UPDATE SET quota_bytes=excluded.quota_bytes",
+                            vec![
+                                Value::Text(user_id.0.as_str().to_owned()),
+                                Value::Int(*quota as i64),
+                            ],
+                        )
+                        .await?;
+                }
+                None => {
+                    driver
+                        .execute(
+                            "DELETE FROM user_quotas WHERE user_id=?1",
+                            vec![Value::Text(user_id.0.as_str().to_owned())],
+                        )
+                        .await?;
+                }
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::RetryFailedReplication { bucket, now } => {
@@ -1155,8 +1322,8 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     vec![
                         Value::Text(bucket.as_str().to_owned()),
                         cursor.clone(),
-                        Value::Int(i64::from(only_encrypted)),
-                        Value::Int(i64::from(limit)),
+                        Value::Int(i64::from(*only_encrypted)),
+                        Value::Int(i64::from(*limit)),
                     ],
                 )
                 .await?;
@@ -1181,7 +1348,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         Value::Int(now.0),
                         cursor.clone(),
                         Value::Text(page_end.clone()),
-                        Value::Int(i64::from(only_encrypted)),
+                        Value::Int(i64::from(*only_encrypted)),
                     ],
                 )
                 .await?;
@@ -1214,7 +1381,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                         ),
                         cursor,
                         Value::Text(page_end.clone()),
-                        Value::Int(i64::from(only_encrypted)),
+                        Value::Int(i64::from(*only_encrypted)),
                     ],
                 )
                 .await?;
@@ -1232,6 +1399,45 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 .await?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::GuardObjectVersion {
+            bucket,
+            key,
+            version_id,
+            expected_row_id,
+            expected_updated_at,
+            operation,
+        } => {
+            let stored = query_one(
+                driver,
+                "SELECT id, updated_at FROM object_versions
+                 WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
+                vec![
+                    Value::Text(bucket.as_str().to_owned()),
+                    Value::Text(key.as_str().to_owned()),
+                    Value::Text(version_id.as_str().to_owned()),
+                ],
+            )
+            .await?;
+            let matches = stored.is_some_and(|row| {
+                row.get_opt_text(0).as_deref() == Some(expected_row_id.as_str())
+                    && row.get_opt_i64(1) == Some(expected_updated_at.0)
+            });
+            if !matches {
+                return Err(MetaError::ObjectVersionNotFound);
+            }
+            match operation.as_ref() {
+                operation @ (Mutation::PutObjectTags { .. }
+                | Mutation::DeleteObjectTags { .. }
+                | Mutation::SetObjectAcl { .. }
+                | Mutation::SetObjectRetention { .. }
+                | Mutation::SetObjectLegalHold { .. }) => {
+                    Box::pin(apply_inner(driver, operation)).await
+                }
+                _ => Err(MetaError::Engine(
+                    "guarded object version mutation is not metadata-only".into(),
+                )),
+            }
+        }
         Mutation::PutObjectTags {
             bucket,
             key,
@@ -1248,7 +1454,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     ],
                 )
                 .await?;
-            for (k, v) in &tags {
+            for (k, v) in tags {
                 driver
                     .execute(
                         "INSERT INTO object_tags (bucket_name, key, version_id, tag_key, tag_value) VALUES (?1,?2,?3,?4,?5)",
@@ -1304,11 +1510,17 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
         Mutation::CreateUser(rec) => {
             driver
                 .execute(
+                    "DELETE FROM user_quotas WHERE user_id=?1",
+                    vec![Value::Text(rec.user.id.0.clone())],
+                )
+                .await?;
+            driver
+                .execute(
                     "INSERT INTO users
                      (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
                       sigv4_secret_ciphertext, sigv4_secret_nonce, role, is_active, created_at, updated_at)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                    model::user_record_values(&rec),
+                    model::user_record_values(rec),
                 )
                 .await?;
             Ok(MutationOutcome::UserCreated(rec.user.id.clone()))
@@ -1325,7 +1537,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                        sigv4_secret_ciphertext=?6, sigv4_secret_nonce=?7, role=?8, is_active=?9,
                        created_at=?10, updated_at=?11
                      WHERE id=?1",
-                    model::user_record_values(&rec),
+                    model::user_record_values(rec),
                 )
                 .await?;
             Ok(MutationOutcome::Ack)
@@ -1334,9 +1546,92 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             driver
                 .execute(
                     "UPDATE users SET is_active=0 WHERE id=?1",
-                    vec![Value::Text(id.0)],
+                    vec![Value::Text(id.0.clone())],
                 )
                 .await?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::PatchUser {
+            user_id,
+            role,
+            is_active,
+            updated_at,
+            expected_updated_at,
+        } => {
+            let rows = match (role, is_active) {
+                (Some(role), Some(active)) => {
+                    driver
+                        .execute(
+                            "UPDATE users SET role=?1, is_active=?2, updated_at=?3
+                             WHERE id=?4 AND updated_at=?5",
+                            vec![
+                                Value::Text(model::role_str(*role).to_owned()),
+                                Value::Int(i64::from(*active)),
+                                Value::Int(updated_at.0),
+                                Value::Text(user_id.0.clone()),
+                                Value::Int(expected_updated_at.0),
+                            ],
+                        )
+                        .await?
+                }
+                (Some(role), None) => {
+                    driver
+                        .execute(
+                            "UPDATE users SET role=?1, updated_at=?2
+                             WHERE id=?3 AND updated_at=?4",
+                            vec![
+                                Value::Text(model::role_str(*role).to_owned()),
+                                Value::Int(updated_at.0),
+                                Value::Text(user_id.0.clone()),
+                                Value::Int(expected_updated_at.0),
+                            ],
+                        )
+                        .await?
+                }
+                (None, Some(active)) => {
+                    driver
+                        .execute(
+                            "UPDATE users SET is_active=?1, updated_at=?2
+                             WHERE id=?3 AND updated_at=?4",
+                            vec![
+                                Value::Int(i64::from(*active)),
+                                Value::Int(updated_at.0),
+                                Value::Text(user_id.0.clone()),
+                                Value::Int(expected_updated_at.0),
+                            ],
+                        )
+                        .await?
+                }
+                (None, None) => return Err(MetaError::PreconditionFailed),
+            };
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RotateUserCredentials {
+            user_id,
+            secret_hash,
+            updated_at,
+            expected_updated_at,
+            expected_secret_hash,
+        } => {
+            let rows = driver
+                .execute(
+                    "UPDATE users SET secret_hash=?1, updated_at=?2
+                     WHERE id=?3 AND updated_at=?4 AND secret_hash=?5",
+                    vec![
+                        Value::Text(secret_hash.clone()),
+                        Value::Int(updated_at.0),
+                        Value::Text(user_id.0.clone()),
+                        Value::Int(expected_updated_at.0),
+                        Value::Text(expected_secret_hash.clone()),
+                    ],
+                )
+                .await?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeleteUser(id) => {
@@ -1352,7 +1647,16 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 )
                 .await?;
             driver
-                .execute("DELETE FROM users WHERE id=?1", vec![Value::Text(id.0)])
+                .execute(
+                    "DELETE FROM users WHERE id=?1",
+                    vec![Value::Text(id.0.clone())],
+                )
+                .await?;
+            driver
+                .execute(
+                    "DELETE FROM user_quotas WHERE user_id=?1",
+                    vec![Value::Text(id.0.clone())],
+                )
                 .await?;
             Ok(MutationOutcome::Ack)
         }
@@ -1430,6 +1734,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
         }
         Mutation::UpdateImportJobProgress {
             id,
+            run_token,
             buckets,
             objects_done,
             objects_total,
@@ -1439,25 +1744,29 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             lease_until,
             updated_at,
         } => {
-            driver
+            let rows = driver
                 .execute(
                     "UPDATE import_jobs SET
                        buckets_json=?2, objects_done=?3, objects_total=?4, bytes_done=?5, bytes_total=?6,
                        last_error=?7, lease_until=?8, updated_at=?9
-                     WHERE id=?1",
+                     WHERE id=?1 AND state='running' AND run_token=?10",
                     vec![
                         Value::Text(id.clone()),
                         Value::Text(model::to_json(&buckets)),
-                        Value::Int(objects_done as i64),
-                        Value::Int(objects_total as i64),
-                        Value::Int(bytes_done as i64),
-                        Value::Int(bytes_total as i64),
+                        Value::Int(*objects_done as i64),
+                        Value::Int(*objects_total as i64),
+                        Value::Int(*bytes_done as i64),
+                        Value::Int(*bytes_total as i64),
                         opt_text(last_error.clone()),
                         lease_until.map_or(Value::Null, |t| Value::Int(t.0)),
                         Value::Int(updated_at.0),
+                        Value::Text(run_token.clone()),
                     ],
                 )
                 .await?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetImportJobState {
@@ -1466,24 +1775,49 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             last_error,
             lease_until,
             updated_at,
+            allowed_from,
+            expected_run_token,
+            new_run_token,
         } => {
-            driver
-                .execute(
-                    "UPDATE import_jobs SET state=?2, last_error=?3, lease_until=?4, updated_at=?5
-                     WHERE id=?1",
-                    vec![
-                        Value::Text(id.clone()),
-                        Value::Text(model::import_state_str(state).to_owned()),
-                        opt_text(last_error.clone()),
-                        lease_until.map_or(Value::Null, |t| Value::Int(t.0)),
-                        Value::Int(updated_at.0),
-                    ],
-                )
-                .await?;
+            if allowed_from.is_empty() {
+                return Err(MetaError::PreconditionFailed);
+            }
+            let mut sql = String::from(
+                "UPDATE import_jobs SET state=?1, last_error=?2, lease_until=?3, updated_at=?4, \
+                 run_token=?5 WHERE id=?6 AND state IN (",
+            );
+            let mut values = vec![
+                Value::Text(model::import_state_str(*state).to_owned()),
+                opt_text(last_error.clone()),
+                lease_until.map_or(Value::Null, |t| Value::Int(t.0)),
+                Value::Int(updated_at.0),
+                new_run_token
+                    .as_ref()
+                    .map_or(Value::Null, |s| Value::Text(s.clone())),
+                Value::Text(id.clone()),
+            ];
+            let mut next = values.len() + 1;
+            for (i, from) in allowed_from.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("?{next}"));
+                values.push(Value::Text(model::import_state_str(*from).to_owned()));
+                next += 1;
+            }
+            sql.push(')');
+            if let Some(expected) = expected_run_token {
+                sql.push_str(&format!(" AND run_token=?{next}"));
+                values.push(Value::Text(expected.clone()));
+            }
+            let rows = driver.execute(&sql, values).await?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::PruneImportJobs { before_ms, limit } => {
-            let limit = i64::from(limit.clamp(1, MAX_IMPORT_JOB_PRUNE_BATCH));
+            let limit = i64::from((*limit).clamp(1, MAX_IMPORT_JOB_PRUNE_BATCH));
             let rows = driver
                 .execute(
                     "DELETE FROM import_jobs
@@ -1492,7 +1826,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                          WHERE state IN ('completed','failed','cancelled') AND updated_at < ?1
                          LIMIT ?2
                      )",
-                    vec![Value::Int(before_ms), Value::Int(limit)],
+                    vec![Value::Int(*before_ms), Value::Int(limit)],
                 )
                 .await?;
             Ok(MutationOutcome::ImportJobsPruned(rows))
@@ -1506,17 +1840,17 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             let until = lease_secs
                 .checked_mul(1000)
                 .and_then(|delta| now.0.checked_add(delta))
-                .filter(|_| lease_secs > 0)
+                .filter(|_| *lease_secs > 0)
                 .ok_or_else(|| {
                     MetaError::Engine("invalid replication renewal duration".to_owned())
                 })?;
-            if !owns_replication_claim(driver, &id, &claim_token, now).await? {
+            if !owns_replication_claim(driver, id, claim_token, *now).await? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
             driver
                 .execute(
                     "UPDATE replication_outbox SET lease_until=?2 WHERE id=?1",
-                    vec![Value::Text(id), Value::Int(until)],
+                    vec![Value::Text(id.clone()), Value::Int(until)],
                 )
                 .await?;
             Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
@@ -1525,13 +1859,13 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             limit,
             now,
             lease_secs,
-        } => claim_replication_batch(driver, limit, now, lease_secs).await,
+        } => claim_replication_batch(driver, *limit, *now, *lease_secs).await,
         Mutation::MarkReplicationDone {
             id,
             now,
             claim_token,
         } => {
-            if !owns_replication_claim(driver, &id, &claim_token, now).await? {
+            if !owns_replication_claim(driver, id, claim_token, *now).await? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
 
@@ -1565,7 +1899,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             driver
                 .execute(
                     "UPDATE replication_outbox SET claim_token=NULL, lease_until=NULL, status='completed' WHERE id=?1",
-                    vec![Value::Text(id)],
+                    vec![Value::Text(id.clone())],
                 )
                 .await?;
             Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
@@ -1577,7 +1911,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             error,
             next_attempt_at,
         } => {
-            if !owns_replication_claim(driver, &id, &claim_token, now).await? {
+            if !owns_replication_claim(driver, id, claim_token, *now).await? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
 
@@ -1586,7 +1920,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     driver
                         .execute(
                             "UPDATE replication_outbox SET claim_token=NULL, lease_until=NULL, attempts=attempts+1, last_error=?2, next_attempt_at=?3, status='pending' WHERE id=?1",
-                            vec![Value::Text(id), Value::Text(error), Value::Int(t.0)],
+                            vec![Value::Text(id.clone()), Value::Text(error.clone()), Value::Int(t.0)],
                         )
                         .await?;
                 }
@@ -1594,7 +1928,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     driver
                         .execute(
                             "UPDATE replication_outbox SET claim_token=NULL, lease_until=NULL, attempts=attempts+1, last_error=?2, status='failed' WHERE id=?1",
-                            vec![Value::Text(id.clone()), Value::Text(error)],
+                            vec![Value::Text(id.clone()), Value::Text(error.clone())],
                         )
                         .await?;
                     // Terminal: stamp the version failed via a SURGICAL update keyed to the outbox
@@ -1603,7 +1937,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     if let Some(r) = query_one(
                         driver,
                         "SELECT bucket_name, key, version_id FROM replication_outbox WHERE id=?1",
-                        vec![Value::Text(id)],
+                        vec![Value::Text(id.clone())],
                     )
                     .await?
                     {
@@ -1658,7 +1992,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             next_attempt_at,
             last_error,
         } => {
-            if !owns_replication_claim(driver, &id, &claim_token, now).await? {
+            if !owns_replication_claim(driver, id, claim_token, *now).await? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
 
@@ -1672,9 +2006,9 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                          last_error=COALESCE(?3, last_error) \
                      WHERE id=?1",
                     vec![
-                        Value::Text(id),
+                        Value::Text(id.clone()),
                         Value::Int(next_attempt_at.0),
-                        opt_text(last_error),
+                        opt_text(last_error.clone()),
                     ],
                 )
                 .await?;
@@ -1699,7 +2033,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 .execute(
                     "DELETE FROM replication_outbox \
                      WHERE status IN ('completed','failed') AND enqueued_at < ?1",
-                    vec![Value::Int(before_ms)],
+                    vec![Value::Int(*before_ms)],
                 )
                 .await?;
             Ok(MutationOutcome::Ack)
@@ -1710,13 +2044,13 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             driver
                 .execute(
                     "DELETE FROM events_outbox WHERE status='failed' AND next_attempt_at < ?1",
-                    vec![Value::Int(before_ms)],
+                    vec![Value::Int(*before_ms)],
                 )
                 .await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::EnqueueWebhooks(entries) => {
-            for e in &entries {
+            for e in entries {
                 enqueue_webhook(driver, e).await?;
             }
             Ok(MutationOutcome::Ack)
@@ -1725,14 +2059,14 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             limit,
             now,
             lease_secs,
-        } => claim_webhook_batch(driver, limit, now, lease_secs).await,
+        } => claim_webhook_batch(driver, *limit, *now, *lease_secs).await,
         Mutation::MarkWebhookDone(id) => {
             // Delete the delivered/dropped entry outright (see cairn-meta) so the success path keeps
             // the outbox bounded.
             driver
                 .execute(
                     "DELETE FROM events_outbox WHERE id=?1",
-                    vec![Value::Text(id)],
+                    vec![Value::Text(id.clone())],
                 )
                 .await?;
             Ok(MutationOutcome::Ack)
@@ -1747,7 +2081,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     driver
                         .execute(
                             "UPDATE events_outbox SET attempts=attempts+1, last_error=?2, next_attempt_at=?3, status='pending' WHERE id=?1",
-                            vec![Value::Text(id), Value::Text(error), Value::Int(t.0)],
+                            vec![Value::Text(id.clone()), Value::Text(error.clone()), Value::Int(t.0)],
                         )
                         .await?;
                 }
@@ -1755,7 +2089,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                     driver
                         .execute(
                             "UPDATE events_outbox SET attempts=attempts+1, last_error=?2, status='failed' WHERE id=?1",
-                            vec![Value::Text(id), Value::Text(error)],
+                            vec![Value::Text(id.clone()), Value::Text(error.clone())],
                         )
                         .await?;
                 }
@@ -1763,7 +2097,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
             Ok(MutationOutcome::Ack)
         }
         Mutation::RecordActivity(e) => {
-            insert_activity(driver, &e).await?;
+            insert_activity(driver, e).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateShare(s) => {
@@ -1801,7 +2135,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
         Mutation::RecordRequestMetrics { rows, prune_before } => {
             // Accumulate each window/op/bucket/status bucket; the composite PK upsert sums counts,
             // bytes, and latency histogram so repeated flushes never double-insert (ARCH 26.5).
-            for r in &rows {
+            for r in rows {
                 driver
                     .execute(
                         "INSERT INTO request_metrics
@@ -1844,7 +2178,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: Mutation) -> R<MutationOutc
                 driver
                     .execute(
                         "DELETE FROM request_metrics WHERE ts_bucket < ?1",
-                        vec![Value::Int(before)],
+                        vec![Value::Int(*before)],
                     )
                     .await?;
             }
@@ -2261,17 +2595,21 @@ async fn multipart_initial_state(
 
 async fn put_version(
     driver: &dyn AsyncSqlDriver,
-    row: ObjectVersionRow,
+    row: &ObjectVersionRow,
     precondition: &Precondition,
-    initial_state: InitialObjectState,
-    replication: Vec<OutboxEntry>,
+    initial_state: &InitialObjectState,
+    replication: &[OutboxEntry],
     strict: bool,
 ) -> R<MutationOutcome> {
     check_precondition(driver, &row.bucket, &row.key, precondition).await?;
     if strict {
-        enforce_bucket_quota(driver, &row).await?;
-        enforce_user_quota(driver, &row).await?;
-        if replacement_is_protected(
+        enforce_bucket_quota(driver, row).await?;
+        enforce_user_quota(driver, row).await?;
+    }
+    // Quota exemption for an already-acknowledged rebuild publication must never bypass Object
+    // Lock validation or protection (STO-02).
+    if !row.is_delete_marker
+        && replacement_is_protected(
             driver,
             &row.bucket,
             &row.key,
@@ -2280,14 +2618,12 @@ async fn put_version(
             GovernanceBypass::Denied,
         )
         .await?
-        {
-            return Err(MetaError::ObjectProtected);
-        }
+    {
+        return Err(MetaError::ObjectProtected);
     }
+    let empty_tags = Vec::new();
     let (initial_tags, lock_state) = if row.is_delete_marker {
-        (Vec::new(), ObjectLockState::default())
-    } else if !strict {
-        (initial_state.tags, ObjectLockState::default())
+        (&empty_tags[..], ObjectLockState::default())
     } else {
         let lock_state = resolve_initial_object_lock(
             driver,
@@ -2296,15 +2632,15 @@ async fn put_version(
             row.created_at,
         )
         .await?;
-        (initial_state.tags, lock_state)
+        (initial_state.tags.as_slice(), lock_state)
     };
     let bucket = row.bucket.clone();
     let key = row.key.clone();
     let version_id = row.version_id.clone();
     let superseded = upsert_version(driver, row).await?;
-    replace_object_tags(driver, &bucket, &key, &version_id, &initial_tags).await?;
+    replace_object_tags(driver, &bucket, &key, &version_id, initial_tags).await?;
     write_object_lock_state(driver, &bucket, &key, &version_id, lock_state).await?;
-    for e in &replication {
+    for e in replication {
         enqueue(driver, e).await?;
     }
     Ok(MutationOutcome::Put {
@@ -2372,7 +2708,7 @@ async fn enforce_bucket_quota(driver: &dyn AsyncSqlDriver, row: &ObjectVersionRo
 async fn enforce_user_quota(driver: &dyn AsyncSqlDriver, row: &ObjectVersionRow) -> R<()> {
     let quota: Option<i64> = query_one(
         driver,
-        "SELECT quota_bytes FROM users WHERE id=?1",
+        "SELECT quota_bytes FROM user_quotas WHERE user_id=?1",
         vec![Value::Text(row.owner_id.0.clone())],
     )
     .await?
@@ -2480,7 +2816,7 @@ async fn update_visibility(
 /// demote the key's other versions, and insert the new latest row.
 async fn upsert_version(
     driver: &dyn AsyncSqlDriver,
-    row: ObjectVersionRow,
+    row: &ObjectVersionRow,
 ) -> R<Option<StoragePath>> {
     let bucket = row.bucket.clone();
     let key = row.key.clone();
@@ -2495,7 +2831,7 @@ async fn upsert_version(
 
 async fn upsert_version_inner(
     driver: &dyn AsyncSqlDriver,
-    mut row: ObjectVersionRow,
+    row: &ObjectVersionRow,
 ) -> R<Option<StoragePath>> {
     // Read the row this upsert replaces (if any): its blob plus owner/byte sizes so the counters
     // can be decremented for it before the replacement is inserted.
@@ -2539,29 +2875,31 @@ async fn upsert_version_inner(
     // Mirrors cairn-meta: a replica carries the source's (uuidv7-ordered) version id and is latest
     // only if its id is the max for the key, so an older/re-delivered replica never demotes a newer
     // version. A normal write keeps last-write-is-latest. MAX runs AFTER the same-id delete above.
-    let becomes_latest =
-        if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
-            let m = query_one(
-                driver,
-                "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
-                vec![
-                    Value::Text(row.bucket.as_str().to_owned()),
-                    Value::Text(row.key.as_str().to_owned()),
-                ],
-            )
-            .await?;
-            match m.and_then(|r| r.get_opt_text(0)) {
-                Some(maxv) => row.version_id.as_str() >= maxv.as_str(),
-                None => true,
-            }
-        } else {
-            true
-        };
+    let becomes_latest = if !row.is_latest {
+        // Explicit historical insertion (sidecar rebuild of a missing older version) must not
+        // demote the existing current version. Live writers always pass `is_latest: true`.
+        false
+    } else if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
+        let m = query_one(
+            driver,
+            "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
+            vec![
+                Value::Text(row.bucket.as_str().to_owned()),
+                Value::Text(row.key.as_str().to_owned()),
+            ],
+        )
+        .await?;
+        match m.and_then(|r| r.get_opt_text(0)) {
+            Some(maxv) => row.version_id.as_str() >= maxv.as_str(),
+            None => true,
+        }
+    } else {
+        true
+    };
     if becomes_latest {
         demote_latest(driver, &row.bucket, &row.key).await?;
     }
-    row.is_latest = becomes_latest;
-    insert_version(driver, &row).await?;
+    insert_version(driver, row, becomes_latest).await?;
     Ok(superseded.map(StoragePath::from_string))
 }
 
@@ -2578,7 +2916,11 @@ async fn demote_latest(driver: &dyn AsyncSqlDriver, bucket: &BucketName, key: &O
     Ok(())
 }
 
-async fn insert_version(driver: &dyn AsyncSqlDriver, row: &ObjectVersionRow) -> R<()> {
+async fn insert_version(
+    driver: &dyn AsyncSqlDriver,
+    row: &ObjectVersionRow,
+    is_latest: bool,
+) -> R<()> {
     driver
         .execute(
             "INSERT INTO object_versions
@@ -2592,7 +2934,7 @@ async fn insert_version(driver: &dyn AsyncSqlDriver, row: &ObjectVersionRow) -> 
                 Value::Text(row.bucket.as_str().to_owned()),
                 Value::Text(row.key.as_str().to_owned()),
                 Value::Text(row.version_id.as_str().to_owned()),
-                Value::Int(i64::from(row.is_latest)),
+                Value::Int(i64::from(is_latest)),
                 Value::Int(i64::from(row.is_delete_marker)),
                 Value::Int(row.size_logical as i64),
                 Value::Int(row.size_physical as i64),
@@ -3407,16 +3749,7 @@ async fn claim_replication_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let id_rows = driver
-        .query(
-            "SELECT id FROM replication_outbox
-             WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-               AND next_attempt_at <= ?1
-             ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            vec![Value::Int(now.0), Value::Int(i64::from(limit))],
-        )
-        .await?;
-    let ids: Vec<String> = id_rows.iter().map(|r| r.get_text(0)).collect();
+    let ids = claim_due_outbox_ids(driver, "replication_outbox", now, limit).await?;
     let mut claimed = Vec::with_capacity(ids.len());
     for id in &ids {
         let token = cairn_types::id::ReplicationClaimToken::generate();
@@ -3439,6 +3772,48 @@ async fn claim_replication_batch(
         claimed.push(model::outbox_from_row(&row)?);
     }
     Ok(MutationOutcome::ReplicationBatch(claimed))
+}
+
+/// Select up to `limit` due ids from a replication/webhook outbox table in claim priority order
+/// by reading each active status in index order and merging the two sorted candidate lists.
+async fn claim_due_outbox_ids(
+    driver: &dyn AsyncSqlDriver,
+    table: &str,
+    now: Timestamp,
+    limit: u32,
+) -> R<Vec<String>> {
+    if !matches!(table, "replication_outbox" | "events_outbox") {
+        return Err(MetaError::Engine(
+            "claim_due_outbox_ids called for an unknown outbox table".to_owned(),
+        ));
+    }
+    let mut candidates: Vec<(String, i64, i64)> = Vec::new();
+    for sql in [
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='pending' AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='claimed' AND lease_until < ?1 AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+    ] {
+        let rows = driver
+            .query(&sql, vec![Value::Int(now.0), Value::Int(i64::from(limit))])
+            .await?;
+        for row in rows {
+            candidates.push((row.get_text(0), row.get_i64(1), row.get_i64(2)));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    candidates.truncate(limit as usize);
+    Ok(candidates.into_iter().map(|(id, _, _)| id).collect())
 }
 
 async fn enqueue_webhook(driver: &dyn AsyncSqlDriver, e: &cairn_types::WebhookEntry) -> R<()> {
@@ -3467,6 +3842,9 @@ async fn enqueue_webhook(driver: &dyn AsyncSqlDriver, e: &cairn_types::WebhookEn
     Ok(())
 }
 
+/// Claim due webhook entries without a claim token/fencing generation (NV-02). This mirrors the
+/// SQLite query and relies on the single-worker invariant (one sequential webhook delivery loop per
+/// metadata store); claim-token fencing is required before any second loop/process/claimer.
 async fn claim_webhook_batch(
     driver: &dyn AsyncSqlDriver,
     limit: u32,
@@ -3474,16 +3852,7 @@ async fn claim_webhook_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let id_rows = driver
-        .query(
-            "SELECT id FROM events_outbox
-             WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-               AND next_attempt_at <= ?1
-             ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            vec![Value::Int(now.0), Value::Int(i64::from(limit))],
-        )
-        .await?;
-    let ids: Vec<String> = id_rows.iter().map(|r| r.get_text(0)).collect();
+    let ids = claim_due_outbox_ids(driver, "events_outbox", now, limit).await?;
     let mut claimed = Vec::with_capacity(ids.len());
     for id in &ids {
         driver
@@ -3540,4 +3909,190 @@ async fn owns_replication_claim(
         "SELECT id FROM replication_outbox WHERE id=?1 AND status='claimed' AND claim_token=?2 AND lease_until>=?3",
         vec![Value::Text(id.to_owned()), Value::Text(token.as_str().to_owned()), Value::Int(now.0)]
     ).await?.is_some())
+}
+
+#[cfg(test)]
+mod publish_object_write_lock_tests {
+    use cairn_types::blob::IndexSpoolState;
+    use cairn_types::bucket::VersioningState;
+    use cairn_types::id::{BucketName, StoragePath, VersionId};
+    use cairn_types::meta::{InitialObjectState, Mutation, MutationOutcome, Precondition};
+    use cairn_types::object::{
+        CompressionDescriptor, ETag, ExplicitObjectLockIntent, ObjectLockMode, ObjectLockState,
+        ObjectRetention, ObjectVersionRow, StorageClass,
+    };
+    use cairn_types::storage::{
+        StorageIntentPath, StoragePathRole, StorageToken, StorageWritePlan, StorageWriteTarget,
+    };
+    use cairn_types::time::Timestamp;
+    use cairn_types::traits::MetadataStore;
+    use cairn_types::{Bucket, ObjectKey as Key, OwnershipMode, UserId as Owner};
+
+    #[tokio::test]
+    async fn relaxed_publish_restores_object_lock_on_libsql() {
+        let meta = crate::open_libsql_in_memory().await.unwrap();
+        let bucket = Bucket {
+            name: BucketName::parse("lock-rebuild").unwrap(),
+            owner_id: Owner("owner".to_owned()),
+            created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
+            versioning: VersioningState::Enabled,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        meta.submit(Mutation::CreateObjectLockBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+
+        let key = Key::parse("locked").unwrap();
+        let attempt = StorageToken::generate();
+        let id = attempt.as_str().to_owned();
+        let row_id = id.clone();
+        let storage_path =
+            StoragePath::from_string(format!("{}/{}", bucket.name.as_str(), id.as_str()));
+        let plan = StorageWritePlan {
+            attempt,
+            generation,
+            bucket: bucket.name.clone(),
+            bucket_owner: Some(bucket.owner_id.clone()),
+            bucket_created_at: Some(bucket.created_at),
+            bucket_incarnation_id: Some(bucket.incarnation_id.clone()),
+            target: StorageWriteTarget::Object {
+                key: key.clone(),
+                version_id: VersionId::null(),
+                row_id: id.clone(),
+            },
+            paths: vec![
+                StorageIntentPath {
+                    role: StoragePathRole::Temporary,
+                    path: StoragePath::from_string(format!(".staging/{id}.tmp")),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::Temporary,
+                    path: StoragePath::from_string(format!(".staging/{id}.meta.tmp")),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::Final,
+                    path: storage_path.clone(),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::ObjectMetadata,
+                    path: StoragePath::from_string(format!("{}.meta", storage_path.as_str())),
+                },
+                StorageIntentPath {
+                    role: StoragePathRole::IndexSpool,
+                    path: StoragePath::from_string(format!(".staging/{id}.index.tmp")),
+                },
+            ],
+        };
+        let row = ObjectVersionRow {
+            id,
+            bucket: bucket.name.clone(),
+            key: key.clone(),
+            version_id: VersionId::null(),
+            is_latest: true,
+            is_delete_marker: false,
+            size_logical: 11,
+            size_physical: 11,
+            etag: ETag::from_md5_hex("0".repeat(32)),
+            content_type: "application/octet-stream".to_owned(),
+            content_encoding: None,
+            cache_control: None,
+            content_disposition: None,
+            content_language: None,
+            expires: None,
+            expire_at: None,
+            storage_path: Some(storage_path),
+            compression: CompressionDescriptor::Uncompressed,
+            storage_class: StorageClass::Standard,
+            cold_locator: None,
+            owner_id: bucket.owner_id.clone(),
+            user_metadata: Vec::new(),
+            acl: None,
+            checksums: Vec::new(),
+            sse_descriptor: None,
+            replication_status: None,
+            internal_blake3: Some("0".repeat(64)),
+            internal_sha256: None,
+            replicated_at: None,
+            created_at: Timestamp(1),
+            updated_at: Timestamp(1),
+            multipart_parts: None,
+        };
+        let expected = ObjectLockState {
+            retention: Some(ObjectRetention {
+                mode: ObjectLockMode::Governance,
+                retain_until: Timestamp(100),
+            }),
+            legal_hold: true,
+        };
+        let outcome = meta
+            .submit(Mutation::PublishObjectWrite {
+                plan: Box::new(plan),
+                operation: Box::new(Mutation::PutObjectVersion {
+                    row: Box::new(row),
+                    precondition: Precondition::default(),
+                    initial_state: InitialObjectState {
+                        tags: Vec::new(),
+                        lock_intent: ExplicitObjectLockIntent {
+                            retention: expected.retention,
+                            legal_hold: Some(true),
+                        },
+                    },
+                    replication: Vec::new(),
+                }),
+                index_spool: IndexSpoolState::NeverCreated,
+                activity: None,
+                webhooks: Vec::new(),
+                relaxed: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, MutationOutcome::Put { .. }));
+        let actual = meta
+            .get_object_lock(&bucket.name, &key, &VersionId::null())
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let tags = vec![("k".to_owned(), "v".to_owned())];
+        let guarded = |expected_row_id: String| Mutation::GuardObjectVersion {
+            bucket: bucket.name.clone(),
+            key: key.clone(),
+            version_id: VersionId::null(),
+            expected_row_id,
+            expected_updated_at: Timestamp(1),
+            operation: Box::new(Mutation::PutObjectTags {
+                bucket: bucket.name.clone(),
+                key: key.clone(),
+                version_id: VersionId::null(),
+                tags: tags.clone(),
+            }),
+        };
+        let error = meta
+            .submit(guarded("stale-row-id".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            cairn_types::MetaError::ObjectVersionNotFound
+        ));
+        assert!(matches!(
+            meta.submit(guarded(row_id)).await.unwrap(),
+            MutationOutcome::Ack
+        ));
+        assert_eq!(
+            meta.get_object_tags(&bucket.name, &key, &VersionId::null())
+                .await
+                .unwrap(),
+            tags
+        );
+    }
 }

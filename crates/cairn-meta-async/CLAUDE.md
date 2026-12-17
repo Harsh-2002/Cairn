@@ -16,7 +16,7 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   quiescence resolution, bounded intent recovery and leased cleanup. Validate the normalized
   path/upload/reservation index against each persisted plan; mirror SQL and typed outcomes across
   both metadata crates and the in-memory double.
-- `schema.rs` — the migration table. Must mirror `cairn-meta/src/schema.rs` (latest is v42 — the
+- `schema.rs` — the migration table. Must mirror `cairn-meta/src/schema.rs` (latest is v45 — the
   multipart SSE columns `sse_requested` v15, `encrypt_parts`/`part_dek` v21, `sse_kms_*` v22;
   `object_versions.replicated_at` + `idx_outbox_bucket_key` v23; bounded import
   scheduling/history/retention indexes v24; hash-only object-share capabilities and retryable
@@ -25,10 +25,13 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   lifecycle row identity in the partial current-listing covering index v28; exact multipart
   completion claim ownership tokens v29; multipart download filename metadata v39; object TTL
   expiry and its indexes v40; multipart completed-object part layout for `GET`/`HEAD ?partNumber`
-  v41; BLAKE3 internal integrity baselines, sidecar v3 and storage protocol floor 3 v42). It
-  deliberately stops at v42: the SQLite-only v43–v45 index and `WITHOUT ROWID` layout changes do
-  not apply because libSQL rejects `WITHOUT ROWID`, and its v28 partial `latest_cover` already
-  gives O(1) current-version access.
+  v41; BLAKE3 internal integrity baselines, sidecar v3 and storage protocol floor 3 v42;
+  sharded quota projection, import run fencing and multipart bucket index v43; replication/webhook
+  outbox predecessor and claim-order indexes v44; immutable unique bucket `incarnation_id` with
+  unique backfill for existing rows v45). It deliberately stops short of the SQLite-only
+  `WITHOUT ROWID` clustered layout (v44–v45) and libSQL keeps its v28 partial `latest_cover` for
+  O(1) current-version access; the outbox indexes are shared because they are not
+  SQLite-layout-specific.
   Turso
   builders deliberately enable its experimental VACUUM support
   so a pending v25 sanitation marker can compact the local database before readers open.
@@ -45,6 +48,9 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   — same SQL, preconditions, savepoint semantics, JSON/enum encodings, list pagination, outcomes.
   Any divergence is a bug. `tests/contract.rs` (libSQL) and `tests/turso_contract.rs` (Turso) run
   both backends side-by-side against the rusqlite store and assert this; keep them green.
+- Shared submission parity (PERF-16): the async `Writer` queues `Arc<Mutation>`, `AsyncMetadataStore`
+  overrides `submit_shared`, and `apply` takes `&Mutation`. Keep those reference paths aligned with
+  `cairn-meta`; the contract tests also exercise shared submission and Arc reuse on both engines.
 - **The 4(+1)-site rule.** A new `Mutation`/shared read lands in `cairn-meta/src/apply.rs` **and**
   here in `apply.rs` (plus the `cairn-types` in-memory double). This is the "+1": forget it and the
   parity tests fail.
@@ -169,3 +175,8 @@ Both preserve HOLD. Full startup scans and flat protocol-2 writes remain mandato
 reads. Authority pages cover every historical object row and live part, including orphan-parent
 errors. Path-owner reads fan out across all shards and retain deleted bucket/upload attribution;
 only genuinely ownerless staging paths use the stable `cairn-storage-orphans` route.
+
+Schema v45 mirrors SQLite v48's immutable unique `buckets.incarnation_id` (32-hex UUID, uniquely
+backfilled for existing rows, fresh UUIDv7 per create). `BUCKET_COLS`/`bucket_from_row` carry the id
+and reject malformed rows; admission, publication and overlay fold checks compare the exact id for
+new plans and keep the conservative owner+creation-time fallback only for legacy serialized plans.

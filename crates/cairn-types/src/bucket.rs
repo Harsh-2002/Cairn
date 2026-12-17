@@ -1,10 +1,14 @@
 //! Bucket-level types: the bucket record, versioning state, the per-bucket configuration
 //! aspects (each one logical document), and the compression policy.
 
-use crate::id::{BucketName, UserId};
+use crate::id::{BucketIncarnationId, BucketName, UserId};
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+fn default_bucket_incarnation_id() -> BucketIncarnationId {
+    BucketIncarnationId::generate()
+}
 
 /// A bucket record (the row, without its associated configuration documents).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +19,10 @@ pub struct Bucket {
     pub owner_id: UserId,
     /// Creation time.
     pub created_at: Timestamp,
+    /// Immutable bucket-incarnation identity; fresh on every create and never updated.
+    /// A legacy JSON record without the field decodes to a fresh id that never equals a live row.
+    #[serde(default = "default_bucket_incarnation_id")]
+    pub incarnation_id: BucketIncarnationId,
     /// Versioning state.
     pub versioning: VersioningState,
     /// Object Ownership mode.
@@ -23,6 +31,31 @@ pub struct Bucket {
     pub region: String,
     /// The per-bucket compression policy (absent means off).
     pub compression: Option<CompressionPolicy>,
+}
+
+impl Bucket {
+    /// Construct a new bucket record with a fresh immutable incarnation id.
+    #[must_use]
+    pub fn new(
+        name: BucketName,
+        owner_id: UserId,
+        created_at: Timestamp,
+        versioning: VersioningState,
+        ownership_mode: crate::authz::OwnershipMode,
+        region: impl Into<String>,
+        compression: Option<CompressionPolicy>,
+    ) -> Self {
+        Self {
+            name,
+            owner_id,
+            created_at,
+            incarnation_id: BucketIncarnationId::generate(),
+            versioning,
+            ownership_mode,
+            region: region.into(),
+            compression,
+        }
+    }
 }
 
 /// A bucket's versioning state.

@@ -196,23 +196,42 @@ impl HttpS3Source {
         Ok(bytes)
     }
 
-    /// Collect a bounded response while resetting an idle deadline after every body chunk.
+    /// Collect a bounded response while enforcing both a reset-on-progress idle deadline and an
+    /// absolute whole-body deadline (shared with object copies) so a peer trickling just under the
+    /// idle timeout cannot hold a listing/job slot indefinitely.
     async fn read_bounded_body(
         &self,
         body: Incoming,
         limit: usize,
         context: &str,
     ) -> Result<Bytes, ImportError> {
+        let started = tokio::time::Instant::now();
+        let total = self.config.timeouts.whole_object;
         let mut stream = body.into_data_stream();
         let mut out = BytesMut::with_capacity(limit.min(8 * 1024));
         loop {
-            let next = tokio::time::timeout(self.config.timeouts.body_idle, stream.next())
+            let remaining = total.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(ImportError::Unavailable(format!(
+                    "source {context} deadline exceeded after {}s",
+                    total.as_secs()
+                )));
+            }
+            let wait = self.config.timeouts.body_idle.min(remaining);
+            let next = tokio::time::timeout(wait, stream.next())
                 .await
                 .map_err(|_| {
-                    ImportError::Unavailable(format!(
-                        "source {context} body idle timeout after {}s",
-                        self.config.timeouts.body_idle.as_secs()
-                    ))
+                    if started.elapsed() >= total {
+                        ImportError::Unavailable(format!(
+                            "source {context} deadline exceeded after {}s",
+                            total.as_secs()
+                        ))
+                    } else {
+                        ImportError::Unavailable(format!(
+                            "source {context} body idle timeout after {}s",
+                            self.config.timeouts.body_idle.as_secs()
+                        ))
+                    }
                 })?;
             let Some(chunk) = next else {
                 return Ok(out.freeze());
@@ -316,11 +335,14 @@ impl SourceReader for HttpS3Source {
         let cache_control = hdr(http::header::CACHE_CONTROL);
         let content_disposition = hdr(http::header::CONTENT_DISPOSITION);
         let content_language = hdr(http::header::CONTENT_LANGUAGE);
-        // User metadata: x-amz-meta-* headers, key stored WITHOUT the prefix.
+        // User metadata: x-amz-meta-* headers, key stored WITHOUT the prefix. Reserved replication
+        // control headers (cairn-replica*) are internal destination state, never user metadata:
+        // strip them case-insensitively before they can be replayed into the destination put path.
         let mut user_metadata = Vec::new();
         for (name, value) in headers.iter() {
             let n = name.as_str();
             if let Some(meta_key) = n.strip_prefix("x-amz-meta-")
+                && !crate::is_reserved_replica_metadata_key(meta_key)
                 && let Ok(v) = value.to_str()
             {
                 user_metadata.push((meta_key.to_owned(), v.to_owned()));

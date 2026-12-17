@@ -135,20 +135,28 @@ pub enum Mutation {
         /// Best-effort activity committed only when this publication applies. A failed insert
         /// never fails the object; a multi-shard router submits it separately to the global shard.
         activity: Option<Box<ActivityEntry>>,
+        /// Event-notification outbox entries committed in the same savepoint when this
+        /// publication applies, so notification-enabled PUT/Copy/Complete do not await a separate
+        /// outbox commit (PERF-08).
+        webhooks: Vec<WebhookEntry>,
     },
     /// Publish a planned ordinary object write that was never journaled through
     /// `Storage { Reserve }`. Inside one savepoint the Writer re-establishes the current
-    /// generation, the authorized bucket identity (owner and creation time) and exact path
-    /// availability, then applies the inner write. It consumes no intent and records cleanup debt
-    /// only for planned paths that remain unreferenced. Only `PutObjectVersion` is accepted.
+    /// generation, the authorized bucket incarnation (exact immutable id for new plans;
+    /// owner+creation time only as the legacy-plan fallback) and exact path availability, then
+    /// applies the inner write. It consumes no intent and records cleanup debt only for planned
+    /// paths that remain unreferenced. Only `PutObjectVersion` is accepted.
     PublishObjectWrite {
         plan: Box<crate::storage::StorageWritePlan>,
         operation: Box<Mutation>,
         index_spool: crate::blob::IndexSpoolState,
         activity: Option<Box<ActivityEntry>>,
-        /// The acknowledged write already proved no byte quota, no Object Lock configuration and
-        /// no precondition, so the fold may skip those checks (a quota or lock configured after
-        /// acknowledgement must never reject or mutate an acknowledged object).
+        /// Event-notification outbox entries committed with the acknowledged row fold.
+        webhooks: Vec<WebhookEntry>,
+        /// The write is an already-acknowledged object publication (normally a startup rebuild):
+        /// skip byte-quota and precondition rejection so a quota configured after acknowledgement
+        /// cannot reject it. Object Lock resolution, validation and replacement protection are
+        /// still enforced, and the durable record carries the resolved commit-time lock intent.
         relaxed: bool,
     },
     /// Abandon a planned ordinary object write after the recovery worker proved actual backend
@@ -268,6 +276,8 @@ pub enum Mutation {
         operation: Box<Mutation>,
         /// The activity row committed with the delete when it applies.
         activity: Box<ActivityEntry>,
+        /// Event-notification outbox entries committed with the delete when it applies.
+        webhooks: Vec<WebhookEntry>,
     },
     /// Create a multipart session, enforcing the active-session limits atomically with the insert.
     CreateMultipart {
@@ -397,6 +407,34 @@ pub enum Mutation {
         /// The document, or None to delete.
         doc: Option<ConfigDoc>,
     },
+    /// Compare-and-swap one bucket configuration aspect. Applies only when the stored document
+    /// exactly equals `expected` (`None` = absent); otherwise returns
+    /// [`crate::error::MetaError::PreconditionFailed`]. Used by control-plane read-modify-write
+    /// updates so a concurrent key rewrap or sibling edit is never clobbered (STO-17).
+    SetBucketConfigCas {
+        /// The bucket.
+        bucket: BucketName,
+        /// Which aspect.
+        aspect: ConfigAspect,
+        /// The document the caller read as its witness (`None` = expected absent).
+        expected: Option<ConfigDoc>,
+        /// The replacement document, or None to delete.
+        doc: Option<ConfigDoc>,
+    },
+    /// Compare-and-set a bucket configuration aspect: apply `doc` only when the stored document
+    /// currently equals `expected` (both `None` means the aspect is unset). Used by control-plane
+    /// replication-target read-modify-write editors so a concurrent change (such as the runtime
+    /// key-rewrap CAS) cannot be overwritten; callers retry on `BucketConfigCompareAndSet { applied: false }`.
+    CompareAndSetBucketConfig {
+        /// The bucket.
+        bucket: BucketName,
+        /// Which aspect.
+        aspect: ConfigAspect,
+        /// The stored document observed before the edit, or None for an unset aspect.
+        expected: Option<ConfigDoc>,
+        /// The replacement document, or None to clear the aspect.
+        doc: Option<ConfigDoc>,
+    },
     /// Update the default retention of an already Object-Lock-enabled bucket.
     ///
     /// This specialized mutation deliberately repairs malformed/disabled legacy configuration
@@ -483,6 +521,23 @@ pub enum Mutation {
     },
     /// Set the account-wide Block Public Access singleton.
     SetAccountPublicAccessBlock(PublicAccessBlock),
+    /// Apply one metadata-only object mutation only if the target version is still the exact row
+    /// snapshot that authorization resolved (immutable row id + update timestamp). Checked and
+    /// applied in the same Writer savepoint, closing the authorization/read-to-mutation TOCTOU.
+    GuardObjectVersion {
+        /// Target bucket.
+        bucket: BucketName,
+        /// Target key.
+        key: ObjectKey,
+        /// Target version.
+        version_id: VersionId,
+        /// Authorized row identity.
+        expected_row_id: String,
+        /// Authorized row update timestamp.
+        expected_updated_at: Timestamp,
+        /// Wrapped metadata mutation (tags/ACL/retention/legal-hold only).
+        operation: Box<Mutation>,
+    },
     /// Replace an object version's tags.
     PutObjectTags {
         /// The bucket.
@@ -521,6 +576,36 @@ pub enum Mutation {
     UpdateUser(Box<UserRecord>),
     /// Deactivate a user.
     DeactivateUser(UserId),
+    /// Column-scoped user patch (role and/or active flag) conditional on the expected
+    /// `updated_at`. Never rewrites credentials, policy, or quota; a stale/concurrent edit
+    /// returns [`crate::error::MetaError::PreconditionFailed`] so the caller re-reads (STO-18).
+    PatchUser {
+        /// The user id.
+        user_id: UserId,
+        /// New role, if changing.
+        role: Option<crate::auth::Role>,
+        /// New active flag, if changing.
+        is_active: Option<bool>,
+        /// The update time to store.
+        updated_at: Timestamp,
+        /// The `updated_at` the caller read as its witness.
+        expected_updated_at: Timestamp,
+    },
+    /// Column-scoped Bearer secret hash rotation conditional on the expected `updated_at` and
+    /// stored secret hash. Leaves every other user column untouched and fails with
+    /// [`crate::error::MetaError::PreconditionFailed`] on a concurrent change (STO-18).
+    RotateUserCredentials {
+        /// The user id.
+        user_id: UserId,
+        /// The new Bearer secret hash.
+        secret_hash: String,
+        /// The update time to store.
+        updated_at: Timestamp,
+        /// The `updated_at` the caller read as its witness.
+        expected_updated_at: Timestamp,
+        /// The stored secret hash the caller read as its witness.
+        expected_secret_hash: String,
+    },
     /// Permanently delete a user and everything that lets them act: their record (which carries the
     /// identity policy column) and their session credentials. Removing the record evicts the
     /// authenticator's cached principal, so access is denied immediately. The user's usage accounting
@@ -785,9 +870,16 @@ pub enum Mutation {
     /// commit succeeds; delivery is best-effort at-least-once (a crash in the gap drops the
     /// notification, never the object), matching S3's best-effort event-delivery contract.
     EnqueueWebhooks(Vec<WebhookEntry>),
-    /// Atomically claim a batch of due webhook-outbox entries (select-and-mark in one transaction,
-    /// so no two workers claim the same entry). Marks each `status='claimed'` with
-    /// `lease_until = now + lease_secs`; returns them as [`MutationOutcome::WebhookBatch`].
+    /// Atomically claim a batch of due webhook-outbox entries (select-and-mark in one writer
+    /// transaction). Marks each `status='claimed'` with `lease_until = now + lease_secs`; returns
+    /// them as [`MutationOutcome::WebhookBatch`].
+    ///
+    /// **Single-worker prerequisite (NV-02).** The claim carries no owner token or fencing
+    /// generation and `MarkWebhookDone`/`MarkWebhookFailed` are keyed only by entry id. The
+    /// supported deployment is the single node lock plus exactly one sequential webhook delivery
+    /// loop per metadata store (`webhook_loop` in `cairn-server`). Do not add a second loop, a
+    /// second process, or any other concurrent claimer until claim-token fencing exists in the
+    /// schema and these mutations.
     ClaimWebhookBatch {
         /// Maximum entries to claim.
         limit: u32,
@@ -798,9 +890,13 @@ pub enum Mutation {
     },
     /// Mark a webhook-outbox entry delivered (or dropped): the row is deleted outright, so the
     /// success path keeps `events_outbox` bounded — only pending and terminally-failed rows persist.
+    /// Single-worker prerequisite (NV-02): no claim token is checked, so only the one sequential
+    /// webhook delivery loop may settle entries; fencing is required before any concurrent claimer.
     MarkWebhookDone(String),
     /// Mark a webhook-outbox entry failed/retry: bump attempts, store the error, and either
     /// reschedule (`next_attempt_at = Some`) back to `pending` or give up (`None` = terminal `failed`).
+    /// Single-worker prerequisite (NV-02): keyed only by entry id with no claim-token fencing;
+    /// concurrent workers/processes are unsupported until fencing is implemented.
     MarkWebhookFailed {
         /// The entry id.
         id: String,
@@ -837,10 +933,14 @@ pub enum Mutation {
     CreateImportJob(Box<ImportJobRecord>),
     /// Persist an import job's progress: the per-bucket cursors/counters (`buckets`), the denormalized
     /// aggregate counters, and a renewed running lease. Emitted by the engine's throttled checkpoint
-    /// callback while a job runs. Column-scoped `UPDATE ... WHERE id = ?` (never touches `state`).
+    /// callback while a job runs. Column-scoped `UPDATE ... WHERE id = ? AND state='running' AND
+    /// run_token = ?` (never touches `state`), so a stale worker cannot renew a cancelled/resumed
+    /// job; a token/state mismatch returns [`crate::error::MetaError::PreconditionFailed`].
     UpdateImportJobProgress {
         /// The job id.
         id: String,
+        /// The active run claim token that must still match.
+        run_token: String,
         /// The per-bucket progress (serialized to the `buckets_json` column).
         buckets: Vec<ImportBucketProgress>,
         /// Denormalized total objects copied so far.
@@ -858,9 +958,13 @@ pub enum Mutation {
         /// The update time.
         updated_at: Timestamp,
     },
-    /// Transition an import job's lifecycle state: `Pending -> Running` (claim, stamps the lease),
-    /// `-> Completed`/`Failed` (terminal), or `-> Cancelled`/back to `Pending` (operator resume).
-    /// Column-scoped `UPDATE ... WHERE id = ?`.
+    /// Conditionally transition an import job's lifecycle state: `Pending -> Running` (claim,
+    /// stamps the lease and a fresh run token), `Running -> Completed`/`Failed` (fenced by the
+    /// claim's run token), `-> Cancelled` (from Pending/Running), or `Failed`/`Cancelled -> Pending`
+    /// (operator resume). The update applies only when the current state is in `allowed_from` and,
+    /// when `expected_run_token` is set, the stored run token matches; otherwise it returns
+    /// [`crate::error::MetaError::PreconditionFailed`]. `new_run_token` replaces (or clears) the
+    /// stored token.
     SetImportJobState {
         /// The job id.
         id: String,
@@ -872,6 +976,12 @@ pub enum Mutation {
         lease_until: Option<Timestamp>,
         /// The update time.
         updated_at: Timestamp,
+        /// Current states from which this transition is allowed (must be non-empty).
+        allowed_from: Vec<ImportState>,
+        /// Require the stored claim run token to equal this value.
+        expected_run_token: Option<String>,
+        /// Replacement run token (`Some` on claim, `None` clears it).
+        new_run_token: Option<String>,
     },
     /// Reclaim finished (`completed`/`failed`/`cancelled`) import jobs whose `updated_at` is before
     /// `before_ms`, keeping the table bounded. Running/pending jobs are never pruned. One mutation
@@ -1005,6 +1115,11 @@ pub enum MutationOutcome {
     },
     /// Rows deleted by one bounded [`Mutation::PruneImportJobs`] transaction.
     ImportJobsPruned(u64),
+    /// Whether a conditional bucket-config write applied; `false` means the stored document did
+    /// not match the caller's expected snapshot and nothing changed.
+    BucketConfigCompareAndSet {
+        applied: bool,
+    },
     /// A generic acknowledgement for mutations with no specific return value.
     Ack,
 }
@@ -1040,6 +1155,9 @@ pub struct ImportBucketProgress {
     pub dest_bucket: String,
     /// Objects copied so far in this bucket.
     pub objects_done: u64,
+    /// Objects that failed after the attempt budget or terminally (skipped/recorded).
+    #[serde(default)]
+    pub objects_failed: u64,
     /// Objects seen so far (grows as enumeration proceeds; a running best-effort total).
     pub objects_total: u64,
     /// Bytes copied so far in this bucket.

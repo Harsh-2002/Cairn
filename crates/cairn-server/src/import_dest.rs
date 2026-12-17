@@ -108,9 +108,7 @@ impl DestWriter for LocalDestWriter {
         push("cache-control", &obj.cache_control);
         push("content-disposition", &obj.content_disposition);
         push("content-language", &obj.content_language);
-        for (k, v) in &obj.user_metadata {
-            headers.push((format!("x-amz-meta-{k}"), v.clone()));
-        }
+        push_user_metadata_headers(&mut headers, &obj.user_metadata);
         // The inline `x-amz-tagging` header (form-urlencoded `k=v&k=v`) is what a normal PUT-with-
         // tags uses, so the real put path persists this as the object's initial tag set with no
         // further plumbing (`put_object`, cairn-protocol/service.rs). `uri_encode` percent-encodes
@@ -154,7 +152,42 @@ impl DestWriter for LocalDestWriter {
     }
 }
 
+/// Replay imported user metadata as `x-amz-meta-*` headers, refusing reserved replication control
+/// keys case-insensitively. Even a custom SourceReader that skipped the source/engine filter must
+/// never replay forged `cairn-replica*` headers on this root-admin put path.
+fn push_user_metadata_headers(headers: &mut Vec<(String, String)>, metadata: &[(String, String)]) {
+    for (k, v) in metadata {
+        if cairn_import::is_reserved_replica_metadata_key(k) {
+            continue;
+        }
+        headers.push((format!("x-amz-meta-{k}"), v.clone()));
+    }
+}
+
 /// An empty request body for a no-body op (bucket create).
 fn empty_body() -> cairn_types::BodyStream {
     Box::pin(futures_util::stream::empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_user_metadata_headers;
+
+    #[test]
+    fn reserved_replica_metadata_is_not_replayed_as_control_headers() {
+        let mut headers = Vec::new();
+        push_user_metadata_headers(
+            &mut headers,
+            &[
+                ("normal".to_owned(), "ok".to_owned()),
+                ("cairn-replica".to_owned(), "true".to_owned()),
+                ("CAIRN-REPLICA-acl".to_owned(), "forged".to_owned()),
+                ("cairn-replica-version-id".to_owned(), "v".to_owned()),
+            ],
+        );
+        assert_eq!(
+            headers,
+            vec![("x-amz-meta-normal".to_owned(), "ok".to_owned())]
+        );
+    }
 }

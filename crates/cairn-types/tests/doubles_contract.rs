@@ -12,6 +12,7 @@ async fn create_bucket_fixture(meta: &InMemoryMetadataStore, bucket: &BucketName
         name: bucket.clone(),
         owner_id: UserId::generate(),
         created_at: Timestamp::EPOCH,
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Unversioned,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".into(),
@@ -1685,6 +1686,7 @@ async fn delete_with_activity_double_commits_once_and_dedupes() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1717,6 +1719,7 @@ async fn delete_with_activity_double_commits_once_and_dedupes() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1739,6 +1742,7 @@ async fn delete_with_activity_double_commits_once_and_dedupes() {
                 actor: None,
                 at: Timestamp(9),
             }),
+            webhooks: Vec::new(),
         })
         .await;
     assert!(

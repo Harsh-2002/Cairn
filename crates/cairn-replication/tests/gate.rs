@@ -97,6 +97,7 @@ async fn begin_replication_fixture(meta: &InMemoryMetadataStore) -> PublicationF
         name: bucket(),
         owner_id: UserId("owner".to_owned()),
         created_at: Timestamp(0),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: cairn_types::VersioningState::Enabled,
         ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -1880,6 +1881,7 @@ impl BucketRoutedSink for HeldSink {
     async fn put_object(
         &self,
         _bucket: &BucketName,
+        _rule_id: &str,
         _object: cairn_types::replication::ReplicatedObject<'_>,
     ) -> Result<(), cairn_types::ReplicationError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1890,6 +1892,7 @@ impl BucketRoutedSink for HeldSink {
     async fn delete_marker(
         &self,
         _bucket: &BucketName,
+        _rule_id: &str,
         _key: &ObjectKey,
         _version: &VersionId,
     ) -> Result<(), cairn_types::ReplicationError> {
@@ -1990,6 +1993,7 @@ impl BucketRoutedSink for ClockJumpSink<'_> {
     async fn put_object(
         &self,
         _bucket: &BucketName,
+        _rule_id: &str,
         _object: cairn_types::replication::ReplicatedObject<'_>,
     ) -> Result<(), cairn_types::ReplicationError> {
         self.clock.advance_secs(301);
@@ -2007,6 +2011,7 @@ impl BucketRoutedSink for ClockJumpSink<'_> {
     async fn delete_marker(
         &self,
         _bucket: &BucketName,
+        _rule_id: &str,
         _key: &ObjectKey,
         _version: &VersionId,
     ) -> Result<(), cairn_types::ReplicationError> {

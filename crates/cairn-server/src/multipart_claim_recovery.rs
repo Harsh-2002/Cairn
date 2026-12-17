@@ -436,6 +436,7 @@ mod tests {
             name: bucket.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: cairn_types::VersioningState::Unversioned,
             ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -625,6 +626,7 @@ mod tests {
             }),
             index_spool: cairn_types::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -721,6 +723,7 @@ mod tests {
                     operation: Box::new(put(row)),
                     index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                     activity: None,
+                    webhooks: Vec::new(),
                 })
                 .await;
             assert_eq!(outcome.is_err(), lose_ack);
@@ -1011,6 +1014,7 @@ mod tests {
                 }),
                 index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                 activity: None,
+                webhooks: Vec::new(),
             })
             .await
             .is_err()

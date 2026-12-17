@@ -51,6 +51,11 @@ fn classify_existing_sidecar(
     if !existing.matches_row_identity(row) {
         return ExistingSidecar::Conflict;
     }
+    // A transient staged/uncommitted record is never silently upgraded to a committed sidecar;
+    // the live write path or an operator owns that state (STO-03).
+    if existing.is_staged() {
+        return ExistingSidecar::Conflict;
+    }
     match existing.format_version {
         OBJECT_METADATA_V1_FORMAT_VERSION => {
             if row.multipart_parts.is_some() || row.internal_blake3.is_some() {
@@ -584,6 +589,19 @@ mod tests {
         stale.internal_blake3 = Some("cd".repeat(32));
         assert_eq!(
             classify_existing_sidecar(&stale, &blake3_row),
+            ExistingSidecar::Conflict
+        );
+        // STO-03: a staged/uncommitted record is never silently upgraded or blessed by backfill.
+        let mut staged_v3 = v3.clone();
+        staged_v3.staged = true;
+        assert_eq!(
+            classify_existing_sidecar(&staged_v3, &blake3_row),
+            ExistingSidecar::Conflict
+        );
+        let mut staged_v1 = v1.clone();
+        staged_v1.staged = true;
+        assert_eq!(
+            classify_existing_sidecar(&staged_v1, &row),
             ExistingSidecar::Conflict
         );
     }

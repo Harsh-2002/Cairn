@@ -17,6 +17,7 @@ import {
   actionSummary,
   advancedToPolicy,
   grantsAccess,
+  initialPolicyDoc,
   policyToPreset,
   presetToPolicy,
   pretty,
@@ -107,18 +108,13 @@ export function PermissionBuilder({
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [bucketFilter, setBucketFilter] = useState("");
 
-  // Emit the initial doc once on mount (or null if the seed grants nothing).
+  // Emit the initial doc once on mount (or null if the seed grants nothing). A custom seed —
+  // including Condition/Sid — is returned verbatim rather than rendered from the builder model.
   const emittedOnce = useRef(false);
   useEffect(() => {
     if (emittedOnce.current) return;
     emittedOnce.current = true;
-    if (custom) {
-      const v = validate(rawText);
-      onChange(v.ok && grantsAccess(v.doc) ? v.doc : null);
-    } else {
-      const doc = docFor(model);
-      onChange(!grantsNothing(model) && grantsAccess(doc) ? doc : null);
-    }
+    onChange(initialPolicyDoc(seed));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

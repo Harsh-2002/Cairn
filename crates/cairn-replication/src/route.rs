@@ -41,17 +41,20 @@ pub trait BucketRoutedSink: Send + Sync {
         ))
     }
 
-    /// Put an object that originated in `source_bucket`, choosing the destination from it.
+    /// Put an object that originated in `source_bucket` under the outbox entry's `rule_id`,
+    /// choosing the destination from that exact rule rather than a bucket-wide default.
     async fn put_object(
         &self,
         source_bucket: &BucketName,
+        rule_id: &str,
         object: ReplicatedObject<'_>,
     ) -> Result<(), ReplicationError>;
 
-    /// Propagate a deletion/delete marker for a key in `source_bucket`.
+    /// Propagate a deletion/delete marker for a key in `source_bucket` under `rule_id`.
     async fn delete_marker(
         &self,
         source_bucket: &BucketName,
+        rule_id: &str,
         key: &ObjectKey,
         version: &VersionId,
     ) -> Result<(), ReplicationError>;
@@ -100,6 +103,7 @@ where
     async fn put_object(
         &self,
         _source_bucket: &BucketName,
+        _rule_id: &str,
         object: ReplicatedObject<'_>,
     ) -> Result<(), ReplicationError> {
         ReplicationSink::put_object(self, object).await
@@ -108,6 +112,7 @@ where
     async fn delete_marker(
         &self,
         _source_bucket: &BucketName,
+        _rule_id: &str,
         key: &ObjectKey,
         version: &VersionId,
     ) -> Result<(), ReplicationError> {

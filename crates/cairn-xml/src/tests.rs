@@ -5,7 +5,8 @@
 use super::*;
 use crate::parse::{
     CorsRule, parse_access_control_policy, parse_complete_multipart, parse_cors_configuration,
-    parse_delete, parse_tagging, parse_versioning_configuration,
+    parse_delete, parse_ownership_controls, parse_public_access_block_configuration, parse_tagging,
+    parse_versioning_configuration,
 };
 use cairn_types::{
     Bucket, BucketName, ChecksumAlgorithm, ChecksumValue, ETag, Grantee, ListPage,
@@ -324,6 +325,7 @@ fn list_buckets_shape() {
         name: BucketName::parse("my-bucket").unwrap(),
         owner_id: UserId("o".to_owned()),
         created_at: Timestamp(1_700_000_000_000),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Enabled,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -763,6 +765,23 @@ fn round_trip_tagging() {
 }
 
 #[test]
+fn tagging_preserves_significant_whitespace_and_empty_values() {
+    let body = "<Tagging><TagSet>\
+        <Tag><Key> lead </Key><Value> trail </Value></Tag>\
+        <Tag><Key>empty</Key><Value></Value></Tag>\
+        <Tag><Key>self-closing</Key><Value/></Tag>\
+        </TagSet></Tagging>";
+    assert_eq!(
+        parse_tagging(body.as_bytes()).unwrap(),
+        vec![
+            (" lead ".to_owned(), " trail ".to_owned()),
+            ("empty".to_owned(), String::new()),
+            ("self-closing".to_owned(), String::new()),
+        ]
+    );
+}
+
+#[test]
 fn text_split_across_cdata_is_coalesced() {
     // Audit #24: character data split across text/CDATA chunks must coalesce into the full value,
     // not collapse to only the last chunk.
@@ -900,17 +919,17 @@ fn validate_tags_enforces_s3_limits() {
 
 #[test]
 fn round_trip_versioning_configuration() {
-    for state in [
-        VersioningState::Enabled,
-        VersioningState::Suspended,
-        VersioningState::Unversioned,
-    ] {
+    for state in [VersioningState::Enabled, VersioningState::Suspended] {
         let xml = versioning_configuration(state);
         assert_eq!(
             parse_versioning_configuration(xml.as_bytes()).unwrap(),
             state
         );
     }
+    // GET still represents `Unversioned` as an empty document; PUT must reject it (PR-07).
+    let unversioned = versioning_configuration(VersioningState::Unversioned);
+    assert!(!unversioned.contains("<Status>"));
+    assert_malformed(parse_versioning_configuration(unversioned.as_bytes()));
 }
 
 #[test]
@@ -928,6 +947,14 @@ fn round_trip_delete() {
             ("b".to_owned(), Some("v1".to_owned()))
         ]
     );
+}
+
+#[test]
+fn audit_delete_key_preserves_significant_whitespace() {
+    let body = "<Delete><Object><Key> x </Key></Object></Delete>";
+    let (quiet, objects) = parse_delete(body.as_bytes()).unwrap();
+    assert!(!quiet);
+    assert_eq!(objects, vec![(" x ".to_owned(), None)]);
 }
 
 #[test]
@@ -1115,6 +1142,123 @@ fn malformed_versioning() {
         b"<VersioningConfiguration><Status>",
     ));
     assert_malformed(parse_versioning_configuration(&[0xff]));
+    // PR-07: missing/empty/non-XML/duplicate/wrong-root status all fail closed, never Unversioned.
+    for bad in [
+        &b""[..],
+        b"not xml",
+        b"<VersioningConfiguration/>",
+        b"<VersioningConfiguration><Status></Status></VersioningConfiguration>",
+        b"<VersioningConfiguration><Status>Unversioned</Status></VersioningConfiguration>",
+        b"<Other><Status>Enabled</Status></Other>",
+        b"<VersioningConfiguration><Status>Enabled</Status><Status>Suspended</Status></VersioningConfiguration>",
+        b"<VersioningConfiguration><Status>Enabled</Status><Extra/></VersioningConfiguration>",
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration><VersioningConfiguration/>",
+    ] {
+        assert_malformed(parse_versioning_configuration(bad));
+    }
+    // A namespace-prefixed valid document is accepted via local-name parsing.
+    assert_eq!(
+        parse_versioning_configuration(
+            b"<s3:VersioningConfiguration xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s3:Status>Enabled</s3:Status></s3:VersioningConfiguration>"
+        )
+        .unwrap(),
+        VersioningState::Enabled
+    );
+}
+
+#[test]
+fn public_access_block_parser_is_exact_and_namespace_aware() {
+    let parsed = parse_public_access_block_configuration(
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
+    )
+    .unwrap();
+    assert!(parsed.block_public_acls);
+    assert!(!parsed.ignore_public_acls);
+    assert!(parsed.block_public_policy);
+    assert!(!parsed.restrict_public_buckets);
+    // Namespace-prefixed documents parse by local name.
+    let prefixed = parse_public_access_block_configuration(
+        b"<s3:PublicAccessBlockConfiguration xmlns:s3=\"x\"><s3:BlockPublicAcls>true</s3:BlockPublicAcls></s3:PublicAccessBlockConfiguration>",
+    )
+    .unwrap();
+    assert!(prefixed.block_public_acls);
+    // Comment-injected markup must not be parsed as a field.
+    let commented = parse_public_access_block_configuration(
+        b"<PublicAccessBlockConfiguration><!-- <BlockPublicAcls>true</BlockPublicAcls> --></PublicAccessBlockConfiguration>",
+    )
+    .unwrap();
+    assert!(!commented.block_public_acls);
+    for bad in [
+        &b""[..],
+        b"not xml",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>yes</BlockPublicAcls></PublicAccessBlockConfiguration>",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls/><IgnorePublicAcls>true</IgnorePublicAcls></PublicAccessBlockConfiguration>",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><BlockPublicAcls>false</BlockPublicAcls></PublicAccessBlockConfiguration>",
+        b"<PublicAccessBlockConfiguration><Unknown>true</Unknown></PublicAccessBlockConfiguration>",
+        b"<Wrong><BlockPublicAcls>true</BlockPublicAcls></Wrong>",
+        // Text inside a comment must not be treated as a parsed field.
+        b"<PublicAccessBlockConfiguration><!-- <BlockPublicAcls>true</BlockPublicAcls> --></PublicAccessBlockConfiguration><Extra/>",
+    ] {
+        assert_malformed(parse_public_access_block_configuration(bad));
+    }
+}
+
+#[test]
+fn ownership_controls_parser_is_exact() {
+    assert_eq!(
+        parse_ownership_controls(
+            b"<OwnershipControls><Rule><ObjectOwnership>ObjectWriter</ObjectOwnership></Rule></OwnershipControls>"
+        )
+        .unwrap(),
+        OwnershipMode::ObjectWriter
+    );
+    for bad in [
+        &b""[..],
+        b"<OwnershipControls><Rule>",
+        b"<OwnershipControls><Rule><ObjectOwnership>Bogus</ObjectOwnership></Rule></OwnershipControls>",
+        // Comment-injected substring must not select a mode.
+        b"<OwnershipControls><!-- <Rule><ObjectOwnership>ObjectWriter</ObjectOwnership></Rule> --></OwnershipControls>",
+        b"<OwnershipControls><!-- ObjectWriter --><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls><Extra/>",
+        b"<OwnershipControls><Rule><ObjectOwnership>ObjectWriter</ObjectOwnership></Rule><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>",
+        b"<OwnershipControls><Rule></Rule></OwnershipControls>",
+    ] {
+        assert_malformed(parse_ownership_controls(bad));
+    }
+}
+
+#[test]
+fn doctype_and_multiple_roots_are_rejected() {
+    assert_malformed(parse_delete(
+        b"<!DOCTYPE Delete><Delete><Object><Key>x</Key></Object></Delete>",
+    ));
+    assert_malformed(parse_delete(
+        b"<Delete><Object><Key>x</Key></Object></Delete><Delete/>",
+    ));
+}
+
+#[test]
+fn acl_generator_escapes_owner_and_grantee_ids() {
+    let acl = cairn_types::Acl {
+        owner: UserId("o<&\"".to_owned()),
+        grants: vec![cairn_types::Grant {
+            grantee: Grantee::User(UserId("u<&".to_owned())),
+            permission: Permission::Read,
+        }],
+    };
+    let xml = access_control_policy(&acl);
+    assert!(!xml.contains("<ID>o<&"));
+    assert!(xml.contains("&lt;") && xml.contains("&amp;"));
+    let parsed = parse_access_control_policy(xml.as_bytes()).unwrap();
+    assert_eq!(parsed.owner, acl.owner);
+    assert_eq!(parsed.grants[0].grantee, acl.grants[0].grantee);
+}
+
+#[test]
+fn bucket_location_escapes_region() {
+    let xml = bucket_location("us<&east");
+    assert!(xml.contains("us&lt;&amp;east"));
+    assert!(!xml.contains("us<&east"));
 }
 
 #[test]
@@ -1125,6 +1269,14 @@ fn malformed_cors() {
         b"<CORSConfiguration><CORSRule><MaxAgeSeconds>soon</MaxAgeSeconds></CORSRule></CORSConfiguration>",
     ));
     assert_malformed(parse_cors_configuration(&[0xff, 0xff]));
+    // Character references that decode to CR/LF controls must be rejected at parse/store time so
+    // config text can never reach response headers as a header injection.
+    assert_malformed(parse_cors_configuration(
+        b"<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET&#10;X-Evil: 1</AllowedMethod></CORSRule></CORSConfiguration>",
+    ));
+    assert_malformed(parse_cors_configuration(
+        b"<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><ExposeHeader>ETag&#13;&#10;X-Evil</ExposeHeader></CORSRule></CORSConfiguration>",
+    ));
 }
 
 #[test]
@@ -1202,6 +1354,23 @@ fn iso8601_parse_round_trips_format() {
     // Garbage is rejected (None, never a panic).
     assert_eq!(parse_iso8601("not-a-date"), None);
     assert_eq!(parse_iso8601(""), None);
+    // PR-08: strict grammar + calendar validation (no Feb 31, suffix garbage, or bad fields).
+    for bad in [
+        "2026-02-31T00:00:00Z",
+        "2026-02-29T00:00:00Z",
+        "2026-11-14T22:13:20Zgarbage",
+        "2026-11-14T22:13:20+00:00",
+        "2026-11-14T22:13:20.Z",
+        "2026-11-14T22:13:20.5xZ",
+        "2026-11-14T24:00:00Z",
+        "2026-11-14T22:60:00Z",
+        "2026-11-14T22:13:60Z",
+        "-026-11-14T22:13:20Z",
+        " 2026-11-14T22:13:20Z trailing",
+    ] {
+        assert!(parse_iso8601(bad).is_none(), "{bad:?} must be rejected");
+    }
+    assert!(parse_iso8601("2024-02-29T22:13:20Z").is_some());
 }
 
 #[test]
@@ -1527,4 +1696,18 @@ fn parse_sse_config_rejects_malformed() {
     assert_malformed(crate::parse::parse_server_side_encryption_configuration(&[
         0xff, 0xff,
     ]));
+    // A KMS key id with an XML character-reference newline must not reach response headers.
+    assert_malformed(crate::parse::parse_server_side_encryption_configuration(
+        b"<ServerSideEncryptionConfiguration><Rule>\
+          <ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm>\
+          <KMSMasterKeyID>alias/key&#10;X-Injected: 1</KMSMasterKeyID>\
+          </ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+    ));
+    // AES256 carrying a KMS key id is contradictory and rejected rather than silently dropping it.
+    assert_malformed(crate::parse::parse_server_side_encryption_configuration(
+        b"<ServerSideEncryptionConfiguration><Rule>\
+          <ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm>\
+          <KMSMasterKeyID>alias/key</KMSMasterKeyID>\
+          </ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+    ));
 }

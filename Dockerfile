@@ -33,7 +33,7 @@ RUN case "$TARGETARCH" in \
 WORKDIR /src
 COPY . .
 COPY --from=web /web/dist ./web/dist
-RUN cargo zigbuild --release --bin cairn --target "$(cat /tmp/triple)" \
+RUN cargo zigbuild --locked --release --bin cairn --target "$(cat /tmp/triple)" \
     && cp "target/$(cat /tmp/triple)/release/cairn" /cairn \
     && mkdir -p /seed-data
 

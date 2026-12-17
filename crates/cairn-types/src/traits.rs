@@ -31,6 +31,7 @@ use crate::replication::ReplicatedObject;
 use crate::secret::SecretKey32;
 use crate::time::Timestamp;
 use async_trait::async_trait;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// The blob store owns object bytes on some medium and knows nothing of S3, identity, or
@@ -182,6 +183,20 @@ pub trait BlobStore: Send + Sync {
         opts: StageOptions,
     ) -> Result<StagedBlob, BlobError>;
 
+    /// Rewrite the already-staged object's durable metadata record (inline trailer for plaintext
+    /// objects, `.meta` sidecar otherwise) with the final commit-time record after staging and
+    /// hash validation, before acknowledgement/publication. The plan must name an existing
+    /// ordinary object write and `record` must identity-match the staged file. Backends without a
+    /// durable metadata record may accept this as a no-op.
+    async fn finalize_object_metadata(
+        &self,
+        _plan: &crate::storage::StorageWritePlan,
+        _record: &crate::storage::ObjectMetadataRecord,
+        _lease: crate::storage::io::StorageIoLease,
+    ) -> Result<(), BlobError> {
+        Ok(())
+    }
+
     /// Reconcile under exclusive maintenance ownership, retaining `lease` through actual I/O.
     /// Streams the filesystem in bounded pages. The oracle protects authoritative references,
     /// unfinished intents and exact cleanup debt; scans never bypass journal retirement.
@@ -285,6 +300,16 @@ pub trait MetadataStore: Send + Sync {
     /// after the batch containing this mutation has been made durable.
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError>;
 
+    /// Submit a shared mutation to the group-committing writer without deep-cloning it.
+    ///
+    /// The default keeps compatibility for implementations that only provide [`submit`](Self::submit)
+    /// by cloning the mutation once and delegating. Production stores override this to apply the
+    /// borrowed mutation directly; the protocol overlay keeps one `Arc<Mutation>` per acknowledged
+    /// write so success and retry paths clone only the reference (PERF-16).
+    async fn submit_shared(&self, mutation: Arc<Mutation>) -> Result<MutationOutcome, MetaError> {
+        self.submit((*mutation).clone()).await
+    }
+
     /// Probe the snapshot-read path with a constant-cost query.
     ///
     /// This is the readiness seam: concrete stores must check out a real read-pool connection and
@@ -304,6 +329,46 @@ pub trait MetadataStore: Send + Sync {
         name: &BucketName,
         aspect: ConfigAspect,
     ) -> Result<Option<ConfigDoc>, MetaError>;
+    /// Get the bucket's policy as a typed [`Policy`](crate::Policy). The default parses the raw
+    /// config document; the read-through metadata cache overrides this with a typed cached form
+    /// invalidated in lockstep with the config aspect.
+    async fn get_bucket_policy(
+        &self,
+        name: &BucketName,
+    ) -> Result<Option<crate::Policy>, MetaError> {
+        let Some(doc) = self.get_bucket_config(name, ConfigAspect::Policy).await? else {
+            return Ok(None);
+        };
+        crate::policy::parse_policy(&doc.0)
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket policy: {error}")))
+    }
+    /// Get the bucket's ACL as a typed [`Acl`](crate::Acl), or `None` when unset.
+    async fn get_bucket_acl(&self, name: &BucketName) -> Result<Option<crate::Acl>, MetaError> {
+        let Some(doc) = self.get_bucket_config(name, ConfigAspect::Acl).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&doc.0)
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket ACL: {error}")))
+    }
+    /// Get the bucket-level Block Public Access configuration, or `None` when unset.
+    async fn get_bucket_public_access_block(
+        &self,
+        name: &BucketName,
+    ) -> Result<Option<PublicAccessBlock>, MetaError> {
+        let Some(doc) = self
+            .get_bucket_config(name, ConfigAspect::PublicAccessBlock)
+            .await?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(&doc.0).map(Some).map_err(|error| {
+            MetaError::Engine(format!(
+                "invalid stored public access block config: {error}"
+            ))
+        })
+    }
     /// Get the account-wide Block Public Access singleton.
     async fn get_account_public_access_block(&self) -> Result<PublicAccessBlock, MetaError>;
     /// Whether the bucket has no current objects (for delete).
@@ -450,7 +515,11 @@ pub trait MetadataStore: Send + Sync {
 
     // --- webhook event-notification outbox (mirrors the replication outbox) ---
     /// Atomically claim a batch of due webhook-notification entries (a write routed through the
-    /// writer; the select-and-mark is one transaction so two workers never claim the same entry).
+    /// writer; the select-and-mark is one transaction so one worker's claim is exclusive).
+    ///
+    /// Single-worker prerequisite (NV-02): the claim lease has no owner token or fencing
+    /// generation. Only one sequential webhook delivery loop per metadata store is supported until
+    /// claim-token fencing is implemented; see `Mutation::ClaimWebhookBatch`.
     async fn claim_webhook_batch(
         &self,
         limit: u32,
@@ -524,6 +593,12 @@ pub trait MetadataStore: Send + Sync {
     /// This constant-row, indexed read is the scheduler/recovery primitive: it deliberately does
     /// not select or decode `buckets_json`, so terminal history cannot amplify worker memory.
     async fn next_import_job_id(&self, state: ImportState) -> Result<Option<String>, MetaError>;
+    /// Return ids of `Running` import jobs whose lease is set and strictly older than `now`, in
+    /// `(created_at ASC, id ASC)` order. Used by the periodic stale-lease reaper (NV-05).
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError>;
     /// Fetch a single import job by id (secret-free), or `None` if no such job exists.
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError>;
     /// Fetch a single import job's **full record**, including the sealed source secret and per-bucket

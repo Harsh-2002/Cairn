@@ -114,6 +114,7 @@ async fn bench(shards: usize, buckets: usize, conc: usize, secs: f64) -> f64 {
                 name: BucketName::parse(&format!("bucket-{b}")).unwrap(),
                 owner_id: UserId("owner".to_owned()),
                 created_at: Timestamp(1),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".to_owned(),
@@ -165,6 +166,7 @@ async fn bench(shards: usize, buckets: usize, conc: usize, secs: f64) -> f64 {
                         }),
                         index_spool: cairn_types::blob::IndexSpoolState::Materialized,
                         activity: None,
+                        webhooks: Vec::new(),
                     })
                     .await
                     .expect("protocol-2 metadata publication failed");

@@ -472,6 +472,62 @@ async fn admin_bucket_lifecycle() {
 }
 
 #[tokio::test]
+async fn control_create_delete_recreate_mints_a_new_bucket_incarnation_id() {
+    let h = harness().await;
+    let a = admin();
+    let name = BucketName::parse("reincarnate").unwrap();
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets",
+            &[],
+            Some(&a),
+            Bytes::from_static(br#"{"name":"reincarnate"}"#),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let first = h
+        .meta
+        .get_bucket(&name)
+        .await
+        .unwrap()
+        .expect("first bucket");
+    assert!(first.incarnation_id.is_well_formed());
+    assert_eq!(first.created_at, h.clock.now());
+    let resp = h
+        .svc
+        .handle(
+            &Method::DELETE,
+            "/buckets/reincarnate",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets",
+            &[],
+            Some(&a),
+            Bytes::from_static(br#"{"name":"reincarnate"}"#),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let second = h
+        .meta
+        .get_bucket(&name)
+        .await
+        .unwrap()
+        .expect("recreated bucket");
+    assert_eq!(second.created_at, first.created_at);
+    assert_ne!(second.incarnation_id, first.incarnation_id);
+}
+
+#[tokio::test]
 async fn force_delete_removes_unprotected_bucket_and_blobs() {
     let h = harness().await;
     let a = admin();
@@ -1855,6 +1911,61 @@ async fn policy_put_validates_and_get_round_trips() {
         )
         .await;
     assert_eq!(resp.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn control_policy_write_rejects_public_policy_when_block_public_policy_is_enabled() {
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "polbpa").await;
+    h.meta
+        .submit(Mutation::SetBucketConfig {
+            bucket: BucketName::parse("polbpa").unwrap(),
+            aspect: cairn_types::bucket::ConfigAspect::PublicAccessBlock,
+            doc: Some(cairn_types::bucket::ConfigDoc(
+                r#"{"block_public_acls":false,"ignore_public_acls":false,"block_public_policy":true,"restrict_public_buckets":false}"#.to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    let public = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::polbpa/*"}]}"#;
+    let resp = h
+        .svc
+        .handle(
+            &Method::PUT,
+            "/buckets/polbpa/policy",
+            &[],
+            Some(&a),
+            Bytes::from_static(public),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    // The rejected public policy was not stored.
+    let resp = h
+        .svc
+        .handle(
+            &Method::GET,
+            "/buckets/polbpa/config",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert!(json(&resp)["policy"].is_null());
+
+    // A non-public policy remains allowed under BlockPublicPolicy.
+    let scoped = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"bob"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::polbpa/*"}]}"#;
+    let resp = h
+        .svc
+        .handle(
+            &Method::PUT,
+            "/buckets/polbpa/policy",
+            &[],
+            Some(&a),
+            Bytes::from_static(scoped),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
 }
 
 /// Create a user via the API and return (id, access_key_id).
@@ -3850,5 +3961,572 @@ async fn resync_reports_the_existing_object_replication_trap() {
         json(&resp)["existing_object_replication"],
         false,
         "the caller must be told the backfill half will enqueue nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_change_waits_for_inflight_object_publication_fence() {
+    let h = harness().await;
+    let fence = Arc::new(cairn_types::WriteFence::new());
+    let svc = h.svc.clone().with_write_fence(fence.clone());
+    let admin = admin();
+    let body = serde_json::json!({ "name": "quota-fence" });
+    let created = svc
+        .handle(
+            &Method::POST,
+            "/buckets",
+            &[],
+            Some(&admin),
+            Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", json(&created));
+
+    let shared = fence.read_bucket("quota-fence").await;
+    let svc_for_task = svc.clone();
+    let admin_for_task = admin.clone();
+    let set = tokio::spawn(async move {
+        svc_for_task
+            .handle(
+                &Method::PUT,
+                "/buckets/quota-fence/quota",
+                &[],
+                Some(&admin_for_task),
+                Bytes::from_static(br#"{"quota_bytes":1}"#),
+            )
+            .await
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(
+        !set.is_finished(),
+        "quota configuration must wait for the shared publication fence"
+    );
+    drop(shared);
+    let response = set.await.unwrap();
+    assert_eq!(
+        response.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        json(&response)
+    );
+    assert_eq!(
+        h.meta
+            .get_bucket_quota(&BucketName::parse("quota-fence").unwrap())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}
+
+/// RUN-02 regression: cancel vs claim is a CAS, not an unconditional overwrite. Cancel reads
+/// Pending, a concurrent claim moves the job to Running and installs a run token, cancel's stale
+/// CAS misses and retries against Running, and the final state is Cancelled with no stale token;
+/// resuming a Running job is refused and a stale progress write is fenced out.
+#[tokio::test]
+async fn import_cancel_claim_resume_races_are_conditional_and_fenced() {
+    use cairn_types::meta::ImportBucketProgress;
+    let h = harness().await;
+    let a = admin();
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/imports",
+            &[],
+            Some(&a),
+            Bytes::from_static(
+                br#"{"source_endpoint":"https://minio.example:9000","source_region":"us-east-1","access_key":"AK","secret":"s","buckets":[{"source":"src","dest":"dst"}]}"#,
+            ),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let id = json(&resp)["id"].as_str().unwrap().to_owned();
+
+    // Pause the first cancel transition after control read the Pending state.
+    h.meta.hang_next_import_cancel();
+    let svc_cancel = h.svc.clone();
+    let cancel_id = id.clone();
+    let cancel_principal = a.clone();
+    let cancel_task = tokio::spawn(async move {
+        svc_cancel
+            .handle(
+                &Method::DELETE,
+                &format!("/imports/{cancel_id}"),
+                &[],
+                Some(&cancel_principal),
+                Bytes::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.import_cancel_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("cancel transition should reach the barrier");
+
+    // The worker claims Pending -> Running with a fresh token while cancel is parked.
+    h.meta
+        .submit(Mutation::SetImportJobState {
+            id: id.clone(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(cairn_types::time::Timestamp(60_000)),
+            updated_at: cairn_types::time::Timestamp(1),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some("run-1".to_owned()),
+        })
+        .await
+        .unwrap();
+
+    // Resuming a Running job must be refused, not spawn a second active run.
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            &format!("/imports/{id}/resume"),
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CONFLICT);
+    assert_eq!(
+        h.meta.get_import_job(&id).await.unwrap().unwrap().state,
+        ImportState::Running
+    );
+
+    h.meta.release_import_cancel();
+    let resp = cancel_task.await.unwrap();
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    let job = h.meta.get_import_job(&id).await.unwrap().unwrap();
+    assert_eq!(job.state, ImportState::Cancelled);
+
+    // The stale worker token is fenced: progress and terminal completion cannot overwrite cancel.
+    assert!(matches!(
+        h.meta
+            .submit(Mutation::UpdateImportJobProgress {
+                id: id.clone(),
+                run_token: "run-1".to_owned(),
+                buckets: vec![ImportBucketProgress {
+                    source_bucket: "src".to_owned(),
+                    dest_bucket: "dst".to_owned(),
+                    objects_done: 1,
+                    objects_failed: 0,
+                    objects_total: 1,
+                    bytes_done: 1,
+                    bytes_total: 1,
+                    cursor: None,
+                    state: ImportState::Running,
+                    last_error: None,
+                }],
+                objects_done: 1,
+                objects_total: 1,
+                bytes_done: 1,
+                bytes_total: 1,
+                last_error: None,
+                lease_until: Some(cairn_types::time::Timestamp(60_000)),
+                updated_at: cairn_types::time::Timestamp(2),
+            })
+            .await,
+        Err(cairn_types::MetaError::PreconditionFailed)
+    ));
+    assert!(
+        h.meta
+            .submit(Mutation::SetImportJobState {
+                id: id.clone(),
+                state: ImportState::Completed,
+                last_error: None,
+                lease_until: None,
+                updated_at: cairn_types::time::Timestamp(3),
+                allowed_from: vec![ImportState::Running],
+                expected_run_token: Some("run-1".to_owned()),
+                new_run_token: None,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        h.meta.get_import_job(&id).await.unwrap().unwrap().state,
+        ImportState::Cancelled
+    );
+
+    // Explicit resume moves Cancelled -> Pending; a second resume is idempotent while Pending.
+    let resp = h
+        .svc
+        .handle(
+            &Method::POST,
+            &format!("/imports/{id}/resume"),
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        h.meta.get_import_job(&id).await.unwrap().unwrap().state,
+        ImportState::Pending
+    );
+    // A new claim installs a new token; the old token remains rejected.
+    h.meta
+        .submit(Mutation::SetImportJobState {
+            id: id.clone(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(cairn_types::time::Timestamp(90_000)),
+            updated_at: cairn_types::time::Timestamp(4),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some("run-2".to_owned()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        h.meta
+            .submit(Mutation::SetImportJobState {
+                id: id.clone(),
+                state: ImportState::Completed,
+                last_error: None,
+                lease_until: None,
+                updated_at: cairn_types::time::Timestamp(5),
+                allowed_from: vec![ImportState::Running],
+                expected_run_token: Some("run-1".to_owned()),
+                new_run_token: None,
+            })
+            .await
+            .is_err(),
+        "stale run-1 token must not complete a run-2 job"
+    );
+    h.meta
+        .submit(Mutation::SetImportJobState {
+            id,
+            state: ImportState::Completed,
+            last_error: None,
+            lease_until: None,
+            updated_at: cairn_types::time::Timestamp(6),
+            allowed_from: vec![ImportState::Running],
+            expected_run_token: Some("run-2".to_owned()),
+            new_run_token: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// STO-17 regression: two concurrent target additions are read-modify-write CAS loops. The
+/// first CAS is paused while the second completes; releasing the first misses its stale witness,
+/// re-reads the new document, and preserves both targets.
+#[tokio::test]
+async fn concurrent_replication_target_adds_do_not_lose_an_update() {
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "repl-cas-adds").await;
+    let add = |dest: &'static str| {
+        let h_svc = h.svc.clone();
+        let principal = a.clone();
+        async move {
+            h_svc
+                .handle(
+                    &Method::POST,
+                    "/buckets/repl-cas-adds/replication/targets",
+                    &[],
+                    Some(&principal),
+                    Bytes::from(format!(
+                        r#"{{"endpoint":"https://peer.example.com:9000","region":"us-east-1","dest_bucket":"{dest}","access_key":"AK","secret":"peer-secret"}}"#
+                    )),
+                )
+                .await
+        }
+    };
+    h.meta.hang_next_bucket_config_cas();
+    let first = tokio::spawn(add("mirror-a"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.bucket_config_cas_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("first target CAS should reach the barrier");
+    let second = add("mirror-b").await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    h.meta.release_bucket_config_cas();
+    let first = first.await.unwrap();
+    assert_eq!(first.status, StatusCode::CREATED);
+    let listed = h
+        .svc
+        .handle(
+            &Method::GET,
+            "/buckets/repl-cas-adds/replication/targets",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    let targets = json(&listed)["targets"].as_array().unwrap().clone();
+    assert_eq!(targets.len(), 2, "both concurrent target adds must survive");
+    let dests: std::collections::HashSet<_> = targets
+        .iter()
+        .map(|t| t["dest_bucket"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(dests.contains("mirror-a") && dests.contains("mirror-b"));
+}
+
+/// STO-17 regression: a key rewrap advances the stored target document while a control add is
+/// between its read and CAS. The control CAS must miss, re-read, and preserve the rewrap change.
+#[tokio::test]
+async fn control_target_edit_cas_preserves_concurrent_rewrap_document() {
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "repl-cas-rewrap").await;
+    let seeded = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets/repl-cas-rewrap/replication/targets",
+            &[],
+            Some(&a),
+            Bytes::from_static(
+                br#"{"endpoint":"https://old.example.com:9000","region":"us-east-1","dest_bucket":"old","access_key":"AK","secret":"old-secret"}"#,
+            ),
+        )
+        .await;
+    assert_eq!(seeded.status, StatusCode::CREATED);
+
+    h.meta.hang_next_bucket_config_cas();
+    let principal = a.clone();
+    let svc = h.svc.clone();
+    let add_task = tokio::spawn(async move {
+        svc.handle(
+            &Method::POST,
+            "/buckets/repl-cas-rewrap/replication/targets",
+            &[],
+            Some(&principal),
+            Bytes::from_static(
+                br#"{"endpoint":"https://new.example.com:9000","region":"us-east-1","dest_bucket":"new","access_key":"AK","secret":"new-secret"}"#,
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.bucket_config_cas_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("control target CAS should reach the barrier");
+
+    // Simulate the raw rewrap CAS winning while control's CAS is paused: it replaces the stored
+    // document and marks the first target's region as re-sealed.
+    let bucket = BucketName::parse("repl-cas-rewrap").unwrap();
+    let original = h
+        .meta
+        .get_bucket_config(
+            &bucket,
+            cairn_types::bucket::ConfigAspect::ReplicationTargets,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&original.0).unwrap();
+    value[0]["region"] = serde_json::Value::String("rewrapped-by-active-key".to_owned());
+    let rewrapped = serde_json::to_string_pretty(&value).unwrap();
+    h.meta
+        .submit(Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: cairn_types::bucket::ConfigAspect::ReplicationTargets,
+            doc: Some(cairn_types::bucket::ConfigDoc(rewrapped)),
+        })
+        .await
+        .unwrap();
+
+    h.meta.release_bucket_config_cas();
+    let added = add_task.await.unwrap();
+    assert_eq!(added.status, StatusCode::CREATED);
+    let final_doc = h
+        .meta
+        .get_bucket_config(
+            &bucket,
+            cairn_types::bucket::ConfigAspect::ReplicationTargets,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let final_value: serde_json::Value = serde_json::from_str(&final_doc.0).unwrap();
+    let targets = final_value.as_array().unwrap();
+    assert_eq!(
+        targets.len(),
+        2,
+        "the concurrent add must not clobber the rewrap"
+    );
+    assert_eq!(
+        targets[0]["region"], "rewrapped-by-active-key",
+        "the rewrap's document change must survive the control CAS retry"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|t| t["dest_bucket"].as_str() == Some("new"))
+    );
+}
+
+async fn seed_member(h: &Harness, id: &str) -> UserId {
+    let user_id = UserId(id.to_owned());
+    let ts = h.clock.now();
+    h.meta
+        .submit(Mutation::CreateUser(Box::new(UserRecord {
+            user: User {
+                id: user_id.clone(),
+                display_name: id.to_owned(),
+                access_key_id: format!("{id}-key"),
+                sigv4_access_key_id: None,
+                role: Role::Member,
+                is_active: true,
+                quota_bytes: None,
+                created_at: ts,
+                updated_at: ts,
+            },
+            bearer_secret_hash: "initial-hash".to_owned(),
+            sigv4_secret_ciphertext: None,
+            sigv4_secret_nonce: None,
+        })))
+        .await
+        .unwrap();
+    user_id
+}
+
+/// STO-18 regression: two concurrent credential rotations cannot both return a secret while one
+/// hash is silently lost. The first rotation is paused after load; the second wins; releasing the
+/// first misses the hash/updated_at CAS and returns 409, leaving the second secret authoritative.
+#[tokio::test]
+async fn concurrent_credential_rotations_keep_the_winning_hash_and_reject_the_loser() {
+    let h = harness().await;
+    let a = admin();
+    let id = "rot-race";
+    seed_member(&h, id).await;
+    h.meta.hang_next_user_rotate();
+    let svc = h.svc.clone();
+    let principal = a.clone();
+    let id_owned = id.to_owned();
+    let first = tokio::spawn(async move {
+        svc.handle(
+            &Method::POST,
+            &format!("/users/{id_owned}/rotate-credentials"),
+            &[],
+            Some(&principal),
+            Bytes::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.user_rotate_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("first rotation should reach the barrier");
+
+    let second = h
+        .svc
+        .handle(
+            &Method::POST,
+            &format!("/users/{id}/rotate-credentials"),
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::OK);
+    let second_secret = json(&second)["bearer_secret"].as_str().unwrap().to_owned();
+
+    h.meta.release_user_rotate();
+    let first = first.await.unwrap();
+    assert_eq!(
+        first.status,
+        StatusCode::CONFLICT,
+        "stale rotation must not return a secret that lost the hash race"
+    );
+    let creds = h
+        .meta
+        .user_by_bearer_key(&format!("{id}-key"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        creds.secret_hash,
+        cairn_auth::hash_bearer_secret(&second_secret),
+        "the winning rotation's returned secret must remain the stored credential"
+    );
+}
+
+/// STO-18 regression: deactivation during a paused rotation is preserved; the stale full-row
+/// update cannot resurrect the user or overwrite credentials.
+#[tokio::test]
+async fn deactivation_during_paused_rotation_stays_inactive_and_keeps_hash() {
+    let h = harness().await;
+    let a = admin();
+    let id = "rot-deactivate";
+    let user_id = seed_member(&h, id).await;
+    h.meta.hang_next_user_rotate();
+    let svc = h.svc.clone();
+    let principal = a.clone();
+    let id_owned = id.to_owned();
+    let rotate = tokio::spawn(async move {
+        svc.handle(
+            &Method::POST,
+            &format!("/users/{id_owned}/rotate-credentials"),
+            &[],
+            Some(&principal),
+            Bytes::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.meta.user_rotate_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("rotation should reach the barrier");
+
+    let deactivate = h
+        .svc
+        .handle(
+            &Method::PATCH,
+            &format!("/users/{id}"),
+            &[],
+            Some(&a),
+            Bytes::from_static(br#"{"is_active":false}"#),
+        )
+        .await;
+    assert_eq!(deactivate.status, StatusCode::OK);
+    assert_eq!(json(&deactivate)["is_active"], false);
+
+    h.meta.release_user_rotate();
+    let rotate = rotate.await.unwrap();
+    assert_eq!(
+        rotate.status,
+        StatusCode::CONFLICT,
+        "the stale rotation must lose to the concurrent deactivation"
+    );
+    let user = h
+        .meta
+        .list_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| u.id == user_id)
+        .expect("user remains present");
+    assert!(!user.is_active, "deactivation must not be resurrected");
+    let creds = h
+        .meta
+        .user_by_bearer_key(&format!("{id}-key"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        creds.secret_hash, "initial-hash",
+        "the losing rotation must not overwrite the stored credential hash"
     );
 }

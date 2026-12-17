@@ -929,6 +929,55 @@ ALTER TABLE object_versions ADD COLUMN internal_blake3 TEXT;
 UPDATE storage_protocol SET minimum_reader=3, minimum_writer=3;
 "#,
     },
+    Migration {
+        version: 43,
+        name: "sharded quota projection, import run fencing, multipart listing index",
+        sql: r#"
+-- Sharded per-user quota projection: every shard gets a replica of each user's byte quota so a
+-- bucket write on a nonzero shard can enforce its owner's quota inside its own commit savepoint
+-- (shard 0's authoritative users row is copied to all shards by SetUserQuota fan-out; this
+-- backfills existing quotas on the global shard).
+CREATE TABLE user_quotas (
+    user_id     TEXT PRIMARY KEY,
+    quota_bytes INTEGER NOT NULL
+);
+INSERT INTO user_quotas (user_id, quota_bytes)
+SELECT id, quota_bytes FROM users WHERE quota_bytes IS NOT NULL;
+
+-- Import completion claims carry an opaque per-run token so cancel/resume/complete/reclaim
+-- transitions and progress renewals are fenced and conditional.
+ALTER TABLE import_jobs ADD COLUMN run_token TEXT;
+
+-- Multipart listings and emptiness probes are bucket-scoped and ordered by (key, id); without
+-- this index they scan the whole global upload table and sort active sessions across buckets.
+CREATE INDEX idx_multipart_bucket_status_key_id
+    ON multipart_uploads (bucket_name, status, key, id);
+"#,
+    },
+    Migration {
+        version: 44,
+        name: "replication and webhook outbox claim/predecessor indexes",
+        sql: r#"
+CREATE INDEX idx_outbox_predecessor
+    ON replication_outbox (bucket_name, key, target_arn, version_id, status);
+CREATE INDEX idx_outbox_claim_due
+    ON replication_outbox (status, priority DESC, next_attempt_at, lease_until);
+CREATE INDEX idx_events_outbox_claim_due
+    ON events_outbox (status, priority DESC, next_attempt_at, lease_until);
+"#,
+    },
+    Migration {
+        version: 45,
+        name: "immutable bucket incarnation identity",
+        sql: r#"
+-- STO-19: every live bucket row gets a durable non-empty 32-hex incarnation id. Existing rows
+-- are backfilled uniquely here; new creates always pin a fresh UUIDv7 in the inserted row and
+-- nothing ever updates this column. The unique index rejects duplicate ids across buckets.
+ALTER TABLE buckets ADD COLUMN incarnation_id TEXT NOT NULL DEFAULT '';
+UPDATE buckets SET incarnation_id = lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX idx_buckets_incarnation_id ON buckets (incarnation_id);
+"#,
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.
@@ -1178,7 +1227,10 @@ mod tests {
             let driver = db.driver();
             run_migrations(driver.as_ref()).await.unwrap();
             run_migrations(driver.as_ref()).await.unwrap();
-            assert_eq!(validate_compatibility(driver.as_ref()).await.unwrap(), 42);
+            assert_eq!(
+                validate_compatibility(driver.as_ref()).await.unwrap(),
+                MIGRATIONS.last().map_or(0, |migration| migration.version)
+            );
             driver.execute_batch(change).await.unwrap();
             driver
                 .execute_batch("INSERT INTO share_capability_sanitation VALUES (1)")
@@ -1266,7 +1318,37 @@ mod tests {
                  CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
                      versions INTEGER NOT NULL DEFAULT 0, logical_bytes INTEGER NOT NULL DEFAULT 0,
                      physical_bytes INTEGER NOT NULL DEFAULT 0);
-                 CREATE TABLE replication_outbox (id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_until INTEGER);
+                 CREATE TABLE replication_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     operation TEXT NOT NULL,
+                     rule_id TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER,
+                     target_arn TEXT,
+                     enqueued_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE events_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     event_type TEXT NOT NULL,
+                     endpoint_id TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER
+                 );
                  CREATE TABLE buckets (name TEXT PRIMARY KEY);
                  INSERT INTO buckets VALUES ('photos');
                  CREATE TABLE object_shares (
@@ -1289,6 +1371,8 @@ mod tests {
                  -- Minimal v24-era tables needed by later append-only migrations. This fixture is
                  -- intentionally sparse because the test targets share sanitation, but every
                  -- migration after v25 must still be able to advance it to the current schema.
+                 CREATE TABLE users (id TEXT PRIMARY KEY, quota_bytes INTEGER);
+                 CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
                  CREATE TABLE multipart_uploads (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,
@@ -1494,6 +1578,70 @@ mod tests {
         assert_eq!(rows[1].get_text(0), "orphaned-completer");
         assert_eq!(rows[1].get_text(1), "active");
         assert!(rows[1].get_opt_text(2).is_none());
+    }
+
+    async fn assert_v45_backfills_unique_bucket_incarnations(driver: &dyn AsyncSqlDriver) {
+        migrate_fixture_through(driver, 44).await;
+        driver
+            .execute_batch(
+                "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region)
+                 VALUES ('zeta','owner',0,'unversioned','BucketOwnerEnforced','us-east-1'),
+                        ('alpha','owner',0,'unversioned','BucketOwnerEnforced','us-east-1');",
+            )
+            .await
+            .unwrap();
+        run_migrations(driver).await.unwrap();
+        let rows = driver
+            .query(
+                "SELECT name, incarnation_id FROM buckets ORDER BY name",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = rows[0].get_text(1);
+        let second = rows[1].get_text(1);
+        for id in [&first, &second] {
+            assert_eq!(id.len(), 32, "incarnation id must be 32 hex characters");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "incarnation id must be lowercase hex: {id}"
+            );
+        }
+        assert_ne!(first, second, "existing rows need distinct ids");
+        let duplicate = driver
+            .execute(
+                "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, incarnation_id)
+                 VALUES ('dup','owner',0,'unversioned','BucketOwnerEnforced','us-east-1',?1)",
+                vec![Value::Text(first)],
+            )
+            .await;
+        assert!(
+            duplicate.is_err(),
+            "the unique index must reject a duplicate incarnation id"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_v45_backfills_bucket_incarnations_in_libsql() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let driver = LibsqlDriver::new(db.connect().unwrap());
+        assert_v45_backfills_unique_bucket_incarnations(&driver).await;
+    }
+
+    #[tokio::test]
+    async fn migration_v45_backfills_bucket_incarnations_in_turso() {
+        let db = turso::Builder::new_local(":memory:")
+            .experimental_vacuum(true)
+            .build()
+            .await
+            .unwrap();
+        let driver = TursoDriver::new(db.connect().unwrap());
+        assert_v45_backfills_unique_bucket_incarnations(&driver).await;
     }
 
     #[tokio::test]

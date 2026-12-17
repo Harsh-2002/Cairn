@@ -213,6 +213,7 @@ async fn put_is_visible_only_after_commit() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -245,6 +246,7 @@ async fn multipart_part_layout_round_trips() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -291,6 +293,7 @@ async fn conditional_write_atomic() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -361,6 +364,7 @@ async fn group_commit_isolates_failed_mutations() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -449,6 +453,7 @@ async fn versioning_history_and_promotion() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -535,6 +540,7 @@ async fn object_write_resolution_is_exact_and_unversioned_aba_safe() {
             name: bucket.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -699,6 +705,7 @@ async fn listing_prefix_delimiter_and_pagination() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -788,6 +795,7 @@ async fn listing_empty_delimiter_lists_all_objects() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1342,6 +1350,7 @@ async fn reconcile_oracle_reports_membership() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1375,6 +1384,7 @@ async fn checkpoint_truncates_wal_and_reports_frames() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1495,6 +1505,7 @@ async fn create_bucket_conflict() {
         name: BucketName::parse("dup").unwrap(),
         owner_id: UserId::generate(),
         created_at: Timestamp(1),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Unversioned,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -1517,6 +1528,7 @@ fn bucket(name: &str) -> Bucket {
         name: BucketName::parse(name).unwrap(),
         owner_id: UserId::generate(),
         created_at: Timestamp(1),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning: VersioningState::Enabled,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -2907,6 +2919,7 @@ async fn start_after_is_exclusive_and_a_prefix_marker_skips_its_whole_group() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -3009,6 +3022,7 @@ async fn version_listing_page_ending_on_a_group_resumes_past_it() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -3090,6 +3104,7 @@ async fn version_listing_paginates_a_many_version_key_without_re_listing() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -5190,6 +5205,168 @@ async fn object_lock_blocks_null_replacement_and_rolls_back_atomic_put_failure()
 }
 
 #[tokio::test]
+async fn compare_and_set_bucket_config_rejects_stale_writes_and_applies_current_ones() {
+    let store = cairn_meta::open_in_memory().unwrap();
+    let bucket = BucketName::parse("cas-config").unwrap();
+    let aspect = ConfigAspect::ReplicationTargets;
+    // Create from unset only when the caller saw it unset.
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("not-unset".to_owned())),
+                doc: Some(ConfigDoc("clobber".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: None,
+                doc: Some(ConfigDoc("v1".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    // A stale expected snapshot must not overwrite a concurrent editor's value.
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("stale".to_owned())),
+                doc: Some(ConfigDoc("v2".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("v1".to_owned()))
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("v1".to_owned())),
+                doc: Some(ConfigDoc("v2".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("v2".to_owned()))
+    );
+    // Clearing has the same compare-and-set contract.
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("v1".to_owned())),
+                doc: None,
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("v2".to_owned())),
+                doc: None,
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn claim_replication_batch_merges_priority_order_across_pending_and_expired_claims() {
+    let store = cairn_meta::open_in_memory().unwrap();
+    let claim_bucket = BucketName::parse("claim-order").unwrap();
+    store
+        .submit(Mutation::CreateBucket(Box::new(bucket("claim-order"))))
+        .await
+        .unwrap();
+    let entry = |id: &str, priority: i64, next_attempt_at: i64| OutboxEntry {
+        claim_token: None,
+        id: id.to_owned(),
+        bucket: claim_bucket.clone(),
+        key: ObjectKey::parse(id).unwrap(),
+        version_id: VersionId::from_string(format!("v-{id}")),
+        operation: ReplicationOp::ObjectCreate,
+        rule_id: "rule".to_owned(),
+        target_arn: None,
+        attempts: 0,
+        next_attempt_at: Timestamp(next_attempt_at),
+        status: ReplicationStatus::Pending,
+        last_error: None,
+        priority,
+        lease_until: None,
+        enqueued_at: Timestamp(0),
+    };
+    // High-priority entry claimed at now=0 gets a 300s lease; the others stay pending.
+    store
+        .submit(Mutation::EnqueueReplication(Box::new(entry(
+            "high", 100, 0,
+        ))))
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_replication_batch(1, Timestamp(0))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "high");
+    store
+        .submit(Mutation::EnqueueReplication(Box::new(entry("mid", 5, 10))))
+        .await
+        .unwrap();
+    store
+        .submit(Mutation::EnqueueReplication(Box::new(entry("low", 1, 5))))
+        .await
+        .unwrap();
+
+    // At now=400s the previously claimed entry's lease is expired and due again; the two status
+    // branches are merged in priority DESC / next_attempt_at ASC order and limited to 2.
+    let claimed = store
+        .claim_replication_batch(2, Timestamp(400_000))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = claimed.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["high", "mid"]);
+    // `low` remains pending/unclaimed.
+    let remaining = store
+        .claim_replication_batch(10, Timestamp(400_000))
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "low");
+}
+
+#[tokio::test]
 async fn multipart_completion_resolves_current_default_and_commits_tags_and_lock() {
     let store = cairn_meta::open_in_memory().unwrap();
     let fixture = store.begin_fixture().await.unwrap();
@@ -5729,6 +5906,7 @@ async fn internal_integrity_digests_round_trip_through_writer() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -5983,6 +6161,7 @@ async fn delete_with_activity_commits_the_audit_row_with_the_delete() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6025,6 +6204,7 @@ async fn delete_with_activity_audits_an_idempotent_not_applied_delete() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6077,6 +6257,7 @@ async fn delete_with_activity_ignores_a_duplicate_activity_id() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6139,6 +6320,7 @@ async fn delete_with_activity_records_nothing_for_a_protected_delete() {
                 bypass: GovernanceBypass::Denied,
             }),
             activity: Box::new(entry),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -6169,12 +6351,73 @@ async fn delete_with_activity_rejects_a_non_delete_inner_operation() {
                 "audit-shape",
                 "k",
             )),
+            webhooks: Vec::new(),
         })
         .await;
     assert!(
         matches!(result, Err(MetaError::Engine(ref message)) if message.contains("DeleteVersion")),
         "only delete-family operations may carry a co-committed activity row, got {result:?}"
     );
+}
+
+#[tokio::test]
+async fn versioning_cannot_downgrade_to_unversioned() {
+    let store = cairn_meta::open_in_memory().unwrap();
+    let b = bucket("ver-no-downgrade");
+    store
+        .submit(Mutation::CreateBucket(Box::new(b.clone())))
+        .await
+        .unwrap();
+    // Enabled -> Unversioned is rejected (PR-07).
+    assert!(matches!(
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: b.name.clone(),
+                state: VersioningState::Unversioned,
+            })
+            .await,
+        Err(MetaError::InvalidBucketState)
+    ));
+    assert_eq!(
+        store.get_bucket(&b.name).await.unwrap().unwrap().versioning,
+        VersioningState::Enabled
+    );
+    store
+        .submit(Mutation::SetVersioning {
+            bucket: b.name.clone(),
+            state: VersioningState::Suspended,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: b.name.clone(),
+                state: VersioningState::Unversioned,
+            })
+            .await,
+        Err(MetaError::InvalidBucketState)
+    ));
+    assert_eq!(
+        store.get_bucket(&b.name).await.unwrap().unwrap().versioning,
+        VersioningState::Suspended
+    );
+    // A bucket that is already Unversioned may keep that state.
+    let fresh = Bucket {
+        versioning: VersioningState::Unversioned,
+        ..bucket("ver-fresh")
+    };
+    store
+        .submit(Mutation::CreateBucket(Box::new(fresh.clone())))
+        .await
+        .unwrap();
+    store
+        .submit(Mutation::SetVersioning {
+            bucket: fresh.name,
+            state: VersioningState::Unversioned,
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -6220,6 +6463,7 @@ async fn delete_with_activity_commits_a_delete_marker_and_its_audit_row() {
                 replication: Vec::new(),
             }),
             activity: Box::new(entry.clone()),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();

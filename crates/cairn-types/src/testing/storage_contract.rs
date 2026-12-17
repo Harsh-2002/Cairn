@@ -68,6 +68,7 @@ pub(super) async fn create_bucket(meta: &dyn MetadataStore, bucket: &BucketName)
         name: bucket.clone(),
         owner_id: UserId::generate(),
         created_at: Timestamp(0),
+        incarnation_id: crate::BucketIncarnationId::generate(),
         versioning: VersioningState::Unversioned,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -667,6 +668,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
         operation: Box::new(put(row.clone())),
         index_spool: crate::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     };
     assert_eq!(
         meta.submit(publication.clone()).await.unwrap(),
@@ -685,6 +687,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(put(wrong)),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .is_err()
@@ -695,6 +698,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(publication.clone()),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .is_err()
@@ -742,6 +746,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(conditional),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .is_err()
@@ -753,6 +758,7 @@ async fn assert_storage_publication(meta: &dyn MetadataStore) {
             operation: Box::new(put(row)),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap(),
@@ -927,6 +933,7 @@ pub(super) fn publish_part(plan: &crate::storage::StorageWritePlan) -> Mutation 
         }),
         index_spool: crate::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     }
 }
 
@@ -956,6 +963,7 @@ pub async fn assert_prepare_storage_restore(meta: &dyn MetadataStore) {
             operation: Box::new(put(row.clone())),
             index_spool: crate::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap(),
@@ -1337,6 +1345,7 @@ fn publish_completion(plan: &crate::storage::StorageWritePlan, owner: UserId) ->
         }),
         index_spool: crate::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     }
 }
 
@@ -1483,15 +1492,14 @@ pub async fn assert_admission_rejects_recreated_bucket(meta: &dyn MetadataStore)
     let bucket = BucketName::parse("storage-recreate-contract").unwrap();
     create_bucket(meta, &bucket).await;
     let snapshot = meta.get_bucket(&bucket).await.unwrap().unwrap();
-    let owner_a = snapshot.owner_id;
+    assert!(snapshot.incarnation_id.is_well_formed());
     let generation = StorageToken::generate();
     meta.submit(Mutation::BeginStorageGeneration {
         generation: generation.clone(),
     })
     .await
     .unwrap();
-    let planned =
-        plan(&bucket, &generation).with_bucket_snapshot(owner_a.clone(), snapshot.created_at);
+    let planned = plan(&bucket, &generation).with_bucket_snapshot(&snapshot);
     let write_plan = planned.plan().clone();
     meta.submit(Mutation::DeleteBucket(bucket.clone()))
         .await
@@ -1500,7 +1508,8 @@ pub async fn assert_admission_rejects_recreated_bucket(meta: &dyn MetadataStore)
     meta.submit(Mutation::CreateBucket(Box::new(crate::bucket::Bucket {
         name: bucket.clone(),
         owner_id: owner_b,
-        created_at: Timestamp(0),
+        created_at: snapshot.created_at,
+        incarnation_id: crate::BucketIncarnationId::generate(),
         versioning: crate::bucket::VersioningState::Unversioned,
         ownership_mode: crate::authz::OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -1508,6 +1517,9 @@ pub async fn assert_admission_rejects_recreated_bucket(meta: &dyn MetadataStore)
     })))
     .await
     .unwrap();
+    let recreated = meta.get_bucket(&bucket).await.unwrap().unwrap();
+    assert!(recreated.incarnation_id.is_well_formed());
+    assert_ne!(recreated.incarnation_id, snapshot.incarnation_id);
     let outcome = meta
         .submit(Mutation::Storage {
             bucket: bucket.clone(),
@@ -1541,8 +1553,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
     .await
     .unwrap();
 
-    let planned = plan(&bucket, &generation)
-        .with_bucket_snapshot(snapshot.owner_id.clone(), snapshot.created_at);
+    let planned = plan(&bucket, &generation).with_bucket_snapshot(&snapshot);
     let write_plan = planned.plan().clone();
     let row = object_row(&write_plan, snapshot.owner_id.clone());
     let outcome = meta
@@ -1552,6 +1563,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             index_spool: IndexSpoolState::Materialized,
             activity: None,
             relaxed: false,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1592,8 +1604,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
     }
 
     // Abandon before publication is enqueued: the cleanup debt fences the same plan forever.
-    let abandoned = plan(&bucket, &generation)
-        .with_bucket_snapshot(snapshot.owner_id.clone(), snapshot.created_at);
+    let abandoned = plan(&bucket, &generation).with_bucket_snapshot(&snapshot);
     let abandoned_plan = abandoned.plan().clone();
     let (mut watch, lease) = StorageIoWatch::new(
         abandoned_plan.attempt.clone(),
@@ -1621,6 +1632,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             index_spool: IndexSpoolState::Materialized,
             activity: None,
             relaxed: false,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1630,14 +1642,15 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
         "an abandoned plan's names are owned by cleanup debt"
     );
 
-    // Bucket incarnation fence: same owner with a new created_at is a different bucket.
+    // Bucket incarnation fence: even the same owner and same creation millisecond is a different
+    // bucket after delete/recreate because the immutable incarnation id changes.
     let recreated = BucketName::parse("storage-unadmitted-recreate-contract").unwrap();
     let owner_a = UserId::generate();
     let mut first = new_bucket(&recreated, &owner_a, Timestamp(0));
     meta.submit(Mutation::CreateBucket(Box::new(first.clone())))
         .await
         .unwrap();
-    let stale = plan(&recreated, &generation).with_bucket_snapshot(owner_a.clone(), Timestamp(0));
+    let stale = plan(&recreated, &generation).with_bucket_snapshot(&first);
     meta.submit(Mutation::DeleteBucket(recreated.clone()))
         .await
         .unwrap();
@@ -1648,6 +1661,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             index_spool: IndexSpoolState::Materialized,
             activity: None,
             relaxed: false,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1656,8 +1670,9 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
         MutationOutcome::StoragePublicationNotApplied,
         "a publication into a deleted bucket must be refused"
     );
-    first.created_at = Timestamp(5);
-    meta.submit(Mutation::CreateBucket(Box::new(first)))
+    // Recreate with the same owner and creation millisecond; only the fresh incarnation id differs.
+    first.incarnation_id = crate::BucketIncarnationId::generate();
+    meta.submit(Mutation::CreateBucket(Box::new(first.clone())))
         .await
         .unwrap();
     for owner in [owner_a.clone(), UserId::generate()] {
@@ -1670,6 +1685,7 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
                 index_spool: IndexSpoolState::Materialized,
                 activity: None,
                 relaxed: false,
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -1679,6 +1695,35 @@ pub async fn assert_object_publication_without_admission(meta: &dyn MetadataStor
             "a publication bound to another bucket incarnation must be refused"
         );
     }
+
+    // Legacy serialized plans without the new optional incarnation field still recover through
+    // the conservative owner+created_at fallback, while new plans never use that fallback.
+    let legacy_bucket = BucketName::parse("storage-unadmitted-legacy-contract").unwrap();
+    create_bucket(meta, &legacy_bucket).await;
+    let legacy_snapshot = meta.get_bucket(&legacy_bucket).await.unwrap().unwrap();
+    let legacy_planned = plan(&legacy_bucket, &generation);
+    let mut legacy_plan = legacy_planned.plan().clone();
+    assert!(legacy_plan.bucket_incarnation_id.is_none());
+    legacy_plan.bucket_owner = Some(legacy_snapshot.owner_id.clone());
+    legacy_plan.bucket_created_at = Some(legacy_snapshot.created_at);
+    let legacy_outcome = meta
+        .submit(Mutation::PublishObjectWrite {
+            plan: Box::new(legacy_plan.clone()),
+            operation: Box::new(put(object_row(
+                &legacy_plan,
+                legacy_snapshot.owner_id.clone(),
+            ))),
+            index_spool: IndexSpoolState::Materialized,
+            activity: None,
+            relaxed: false,
+            webhooks: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(legacy_outcome, MutationOutcome::Put { .. }),
+        "a legacy plan without an incarnation id must recover via owner+created_at: {legacy_outcome:?}"
+    );
 }
 
 /// Build one bucket with an explicit identity and incarnation.
@@ -1687,6 +1732,7 @@ pub(super) fn new_bucket(name: &BucketName, owner: &UserId, created_at: Timestam
         name: name.clone(),
         owner_id: owner.clone(),
         created_at,
+        incarnation_id: crate::BucketIncarnationId::generate(),
         versioning: VersioningState::Unversioned,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -1727,6 +1773,7 @@ pub async fn assert_publication_co_commits_activity(meta: &dyn MetadataStore) {
             operation: Box::new(put(row.clone())),
             index_spool: IndexSpoolState::Materialized,
             activity: Some(Box::new(activity.clone())),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1765,6 +1812,7 @@ pub async fn assert_publication_co_commits_activity(meta: &dyn MetadataStore) {
             operation: Box::new(conditional),
             index_spool: IndexSpoolState::Materialized,
             activity: Some(Box::new(rejected.clone())),
+            webhooks: Vec::new(),
         })
         .await
         .is_err(),
@@ -1800,6 +1848,7 @@ pub async fn assert_publication_co_commits_activity(meta: &dyn MetadataStore) {
             operation: Box::new(put(row_duplicate.clone())),
             index_spool: IndexSpoolState::Materialized,
             activity: Some(Box::new(activity.clone())),
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1838,6 +1887,7 @@ pub async fn assert_unused_index_spool_is_not_retired(meta: &dyn MetadataStore) 
             operation: Box::new(put(row)),
             index_spool: IndexSpoolState::NeverCreated,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();

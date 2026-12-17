@@ -179,6 +179,7 @@ async fn meta_operation(
             }),
             index_spool: cairn_types::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await?;
     if !matches!(outcome, MutationOutcome::Put { .. }) {
@@ -266,6 +267,7 @@ async fn run(config: Config) -> Result<(), Error> {
                     name: name.clone(),
                     owner_id: UserId("lab-owner".into()),
                     created_at: Timestamp(1),
+                    incarnation_id: BucketIncarnationId::generate(),
                     versioning: VersioningState::Unversioned,
                     ownership_mode: OwnershipMode::BucketOwnerEnforced,
                     region: "us-east-1".into(),

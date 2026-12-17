@@ -607,11 +607,11 @@ check("cross-origin GET after DeleteBucketCors carries no Allow-Origin header",
       st == 200 and "access-control-allow-origin" not in hdrs)
 alive("bkt-cfg", "after DELETE ?cors")
 
-# Preflight must not become a pre-auth bucket oracle beyond what S3 already leaks: a preflight for a
-# bucket that does not exist answers NoSuchBucket (fetch_bucket runs before the CORS match).
+# PR-11: preflight hides bucket-name existence. A missing bucket and an existing bucket without a
+# matching CORS rule both answer AccessDenied (403).
 st, _, body = preflight("bkt-no-such-bucket")
-check("preflight against a MISSING bucket -> 404 NoSuchBucket",
-      st == 404 and err_code(body) == "NoSuchBucket")
+check("preflight against a MISSING bucket -> 403 AccessDenied",
+      st == 403 and err_code(body) == "AccessDenied")
 
 
 # ==================================================================================================

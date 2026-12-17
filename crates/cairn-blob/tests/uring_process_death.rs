@@ -302,6 +302,7 @@ fn plan_from_ready(path: &Path) -> StorageWritePlan {
         bucket: BucketName::parse("bucket").unwrap(),
         bucket_owner: None,
         bucket_created_at: None,
+        bucket_incarnation_id: None,
         target: StorageWriteTarget::Object {
             key: ObjectKey::parse("key").unwrap(),
             version_id: VersionId::null(),

@@ -654,7 +654,7 @@ fn record_request_metrics(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         stack.request_metrics.record(
-            &op,
+            op,
             &bucket,
             status_code,
             elapsed.as_millis() as u64,
@@ -705,7 +705,7 @@ mod tests {
                 "/photos/cat.jpg",
                 "",
             ),
-            Some(("GetObject".to_owned(), "photos".to_owned()))
+            Some(("GetObject", "photos".to_owned()))
         );
     }
 

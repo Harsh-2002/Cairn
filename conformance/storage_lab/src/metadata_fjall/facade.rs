@@ -337,6 +337,14 @@ impl MetadataStore for Store {
             "next_import_job_id is outside the isolated Fjall workload contract",
         ))
     }
+    async fn expired_running_import_job_ids(
+        &self,
+        _now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        Err(kv::error(
+            "expired_running_import_job_ids is outside the isolated Fjall workload contract",
+        ))
+    }
     async fn get_import_job(&self, _id: &str) -> Result<Option<ImportJob>, MetaError> {
         Err(kv::error(
             "get_import_job is outside the isolated Fjall workload contract",

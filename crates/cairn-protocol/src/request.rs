@@ -140,10 +140,19 @@ impl S3Response {
         }
     }
 
-    /// Add a header.
+    /// Add a header, dropping any name/value that is not a legal HTTP header field. All
+    /// configuration that can reach response headers is also validated at write time; this guard
+    /// keeps corrupt legacy rows from breaking response rendering.
     #[must_use]
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers.push((name.to_owned(), value.into()));
+        let value = value.into();
+        if cairn_types::header::is_valid_header_name(name)
+            && cairn_types::header::is_valid_header_value(&value)
+        {
+            self.headers.push((name.to_owned(), value));
+        } else {
+            tracing::warn!(header = name, "dropping invalid response header value");
+        }
         self
     }
 }

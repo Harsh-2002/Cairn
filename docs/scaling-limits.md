@@ -10,20 +10,28 @@ where it scales easily and where it has a ceiling. This guide states the limits 
 
 ## 1. The headline ceiling: metadata write rate (single writer)
 
-Every mutation (object create, delete, tag, multipart step) commits through **one** serialized,
-group-committing writer thread. That is the binding throughput limit for **small-object, write-heavy**
-workloads:
+Every control-plane mutation and every object write that still publishes synchronously — conditional
+or quota-governed writes, Object Lock, TTL and replica writes, deletes/tags/multipart metadata — commits
+through **one** serialized, group-committing writer thread. Ordinary protocol-3 object publications
+acknowledge after the durable data file and fold their index row after the ACK, so the single writer
+is not the bulk-PUT ceiling: those writes are bound by the data-file fsync and directory barrier.
+The overlay fold keeps one shared `Arc<Mutation>` per acknowledged row and retries without a deep
+mutation clone, so fold work adds no per-attempt full-mutation copy to that path (PERF-16).
+For the writer-authoritative paths the measured **metadata commit** rate on a 2-vCPU host with the
+database on a real disk is:
 
-- Measured small-object metadata commit rate on a 2-vCPU host with the database on a real disk:
-  **~13k commits/s** with `CAIRN_META_SYNCHRONOUS=full` (per-commit fsync, the default and safest),
+- **~13k commits/s** with `CAIRN_META_SYNCHRONOUS=full` (per-commit fsync, the default and safest),
   rising to **~37k commits/s** with `=normal` (no per-commit fsync under WAL) at 64 concurrent
-  writers — ~2.8×. Reads do not go through the writer and scale with the read pool + page cache.
+  writers — ~2.8×. These figures predate the protocol-3 acknowledgement split and describe writer
+  commits, not ordinary object PUT throughput. Reads do not go through the writer and scale with the
+  read pool + page cache.
 - Concurrency past ~4 writers raises latency far more than throughput (e.g. ~165→275 ops/s from
   concurrency 1→16, while p999 grows roughly 18→198 ms): the writer's fsync rate, not CPU, saturates.
 
 **The signal to watch:** `cairn_writer_queue_depth` (Prometheus). A persistently rising queue depth
-under load means you are at the write ceiling. Throughput-of-bytes (large objects) is a different
-regime — bounded by disk/network, not the writer.
+under load means the synchronous paths above (or a growing post-ACK fold backlog) are at the write
+ceiling. Throughput-of-bytes (large objects) is a different regime — bounded by disk/network and the
+data-file commit, not the writer.
 
 ### Levers, in order of preference
 
@@ -52,9 +60,9 @@ regime — bounded by disk/network, not the writer.
   `CAIRN_MULTIPART_MAX_ACTIVE_UPLOADS_PER_PRINCIPAL`, and
   `CAIRN_MULTIPART_MAX_PARTS_PER_UPLOAD`. Declared part bytes, replacement cleanup debt, and
   terminal-session cleanup remain charged against normal bucket/principal byte quota until their
-  files are removed. Per-bucket admission remains exact on its owning shard; like ordinary user
-  byte quota, a principal spanning buckets on multiple metadata shards has only per-shard
-  enforcement.
+  files are removed. Per-bucket admission remains exact on its owning shard; user byte quotas are projected to every
+  shard on update and at startup, so a principal spanning buckets on multiple metadata shards is
+  enforced per shard (each shard counts its own bucket bytes) rather than globally atomically.
 - **Per-bucket object count:** there is no hard cap, but list/copy/tag operations are index-backed
   SQLite queries — latency grows with the number of versions under a bucket/prefix. For very large
   buckets, paginate listings (the API is always paged) and prefer prefix-scoped queries. If a single
@@ -76,8 +84,9 @@ when:
 Trade-offs to accept:
 
 - **Per-user quota becomes eventually-consistent.** A user's byte quota can span buckets on different
-  shards, so it is checked per-shard rather than atomically — fine for rate-limiting, not for strict
-  accounting. Single-shard (the default) keeps quotas exact.
+  shards, so each shard enforces its projected copy against that shard's own bucket bytes rather
+  than atomically across shards — fine for rate-limiting, not for strict global accounting.
+  Single-shard (the default) keeps quotas exact.
 - **Cross-shard reads fan out and merge** (list-buckets, account aggregates, tag browsing) — a small
   constant cost.
 - **No re-sharding.** Pick N for your 12–24-month ceiling; to change it, migrate to a new node.
@@ -115,10 +124,14 @@ policy for broad rules).
 
 ## 6. WAL growth under long-lived readers
 
-The metadata WAL is checkpointed by a background loop. A reader that holds a snapshot open for a long
-time (e.g. a very long-running list against a high-write bucket) pins the checkpoint, so the WAL grows
-until the reader releases. This is bounded and self-corrects, but if you see the WAL file growing
-without bound, look for a stuck long-lived read connection.
+On the default sqlite backend a background loop checkpoints each shard's WAL and pauses admission
+per shard when that shard's own WAL reaches `CAIRN_WAL_BACKPRESSURE_BYTES` (an unrelated shard's
+growth does not pause healthy shards). libSQL has no external loop and relies on SQLite's built-in
+autocheckpoint plus the configured size/interval guardrail; Turso self-manages its WAL. On any
+backend a reader that holds a snapshot open for a long time (e.g. a very long-running list against a
+high-write bucket) pins checkpoint progress, so that WAL grows until the reader releases and can
+eventually pause writes to its shard. If a WAL file grows without bound, look for a stuck long-lived
+read connection; `journal_size_limit` and a truncating checkpoint reclaim it once the reader releases.
 
 ## 7. A sizing cheat-sheet
 

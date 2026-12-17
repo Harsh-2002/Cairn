@@ -143,9 +143,14 @@ const TAG_COLUMNS: Column[] = [
 const LISTING_SKELETON_WIDTHS = ["w-64", "w-16", "w-36", "w-8"];
 
 export function BucketBrowser() {
-  const { apiIssue } = useEndpoints();
-  // :name comes from the parent /buckets/:name layout route.
+  // :name comes from the parent /buckets/:name layout route. Keying the page by the bucket
+  // resets every listing, upload and dialog state when navigation changes the bucket.
   const { name = "" } = useParams<{ name: string }>();
+  return <BucketBrowserPage key={name} name={name} />;
+}
+
+function BucketBrowserPage({ name }: { name: string }) {
+  const { apiIssue } = useEndpoints();
 
   const filterId = useId();
 
@@ -181,6 +186,16 @@ export function BucketBrowser() {
   // Stale-response guard: any new load (or a bucket/path change) bumps the
   // ticket so an older in-flight response can't clobber newer state.
   const seqRef = useRef(0);
+  // A keyed bucket page unmounts on navigation; old upload/load closures must not
+  // issue a late refresh for the previous bucket.
+  const mountedRef = useRef(true);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+    },
+    [],
+  );
 
   // Switching buckets resets the whole browser.
   useEffect(() => {
@@ -341,7 +356,7 @@ export function BucketBrowser() {
 
   const uploadAll = useCallback(
     async (items: PendingUpload[]) => {
-      if (items.length === 0 || uploading) return;
+      if (!mountedRef.current || items.length === 0 || uploading) return;
       if (apiIssue) { toast.error(apiIssue.message); return; }
       setUploading(true);
       setUploads(
@@ -391,6 +406,7 @@ export function BucketBrowser() {
           );
         }
       }
+      if (!mountedRef.current) return;
       setUploading(false);
       if (okCount > 0) {
         toast.success(`${okCount} file${okCount === 1 ? "" : "s"} uploaded`);
@@ -472,7 +488,10 @@ export function BucketBrowser() {
       live = false;
     };
   }, [name]);
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{
+    bucket: string;
+    key: string;
+  } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   // Inline object preview (image / video / audio / pdf / text / …), opened from an object name or the
@@ -501,17 +520,19 @@ export function BucketBrowser() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [bulkDownloading, setBulkDownloading] = useState(false);
-  const [confirmBulk, setConfirmBulk] = useState(false);
+  const [confirmBulk, setConfirmBulk] = useState<{ bucket: string } | null>(null);
 
   // Recursive folder (prefix) delete: removes every object + version under a prefix.
-  const [pendingFolderDelete, setPendingFolderDelete] = useState<string | null>(
-    null,
-  );
+  const [pendingFolderDelete, setPendingFolderDelete] = useState<{
+    bucket: string;
+    prefix: string;
+  } | null>(null);
   const [deletingFolder, setDeletingFolder] = useState(false);
 
   async function confirmFolderDelete() {
-    const prefix = pendingFolderDelete;
-    if (!prefix || deletingFolder) return;
+    const target = pendingFolderDelete;
+    if (!target || deletingFolder) return;
+    const { bucket, prefix } = target;
     setDeletingFolder(true);
     try {
       let total = 0;
@@ -522,7 +543,7 @@ export function BucketBrowser() {
       // The endpoint deletes in batches; loop while `more` is true, capped to
       // avoid an unbounded loop if the server keeps reporting more.
       for (let i = 0; i < 50; i++) {
-        const r = await api.deletePrefix(name, prefix);
+        const r = await api.deletePrefix(bucket, prefix);
         total += r.deleted;
         for (const error of r.errors) {
           failedVersions.add(`${error.key}\u0000${error.version_id}`);
@@ -539,8 +560,9 @@ export function BucketBrowser() {
       } else {
         toast.success(`Deleted ${total} object${total === 1 ? "" : "s"}`);
       }
+      if (!mountedRef.current) return;
       setPendingFolderDelete(null);
-      void load();
+      if (bucket === name) void load();
     } catch (e) {
       toast.error(errorMessage(e, "Failed to delete folder."));
     } finally {
@@ -558,10 +580,11 @@ export function BucketBrowser() {
   }
 
   async function confirmBulkDelete() {
-    if (selected.size === 0) return;
+    const target = confirmBulk;
+    if (!target || selected.size === 0) return;
     setBulkDeleting(true);
     try {
-      const r = await bulkDelete(name, [...selected]);
+      const r = await bulkDelete(target.bucket, [...selected]);
       if (r.errors.length > 0) {
         toast.error(`Deleted ${r.deleted}, ${r.errors.length} failed.`);
       } else {
@@ -569,9 +592,10 @@ export function BucketBrowser() {
           `Deleted ${r.deleted} object${r.deleted === 1 ? "" : "s"}.`,
         );
       }
+      if (!mountedRef.current) return;
       setSelected(new Set());
-      setConfirmBulk(false);
-      void load();
+      setConfirmBulk(null);
+      if (target.bucket === name) void load();
     } catch (e) {
       toast.error(errorMessage(e, "Bulk delete failed."));
     } finally {
@@ -580,7 +604,10 @@ export function BucketBrowser() {
   }
 
   // Copy / move (rename) one object via server-side CopyObject.
-  const [copySource, setCopySource] = useState<string | null>(null);
+  const [copySource, setCopySource] = useState<{
+    bucket: string;
+    key: string;
+  } | null>(null);
   const [copyDest, setCopyDest] = useState("");
   const [copyAsMove, setCopyAsMove] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -588,24 +615,25 @@ export function BucketBrowser() {
 
   async function submitCopy(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const src = copySource;
+    const source = copySource;
     const dest = copyDest.trim();
-    if (!src || !dest) {
+    if (!source || !dest) {
       setCopyError("Enter a destination key.");
       return;
     }
-    if (dest === src) {
+    if (dest === source.key) {
       setCopyError("Choose a different destination key.");
       return;
     }
     setCopyError(null);
     setCopying(true);
     try {
-      await copyObject(name, src, dest);
-      if (copyAsMove) await deleteObject(name, src);
+      await copyObject(source.bucket, source.key, dest);
+      if (copyAsMove) await deleteObject(source.bucket, source.key);
       toast.success(copyAsMove ? "Object moved." : "Object copied.");
+      if (!mountedRef.current) return;
       setCopySource(null);
-      void load();
+      if (source.bucket === name) void load();
     } catch (e) {
       toast.error(errorMessage(e, "Copy failed."));
     } finally {
@@ -614,13 +642,18 @@ export function BucketBrowser() {
   }
 
   // Create-folder dialog (a zero-byte "prefix/" marker in the current folder).
-  const [createFolderOpen, setCreateFolderOpen] = useState(false);
+  const [folderTarget, setFolderTarget] = useState<{
+    bucket: string;
+    prefix: string;
+  } | null>(null);
   const [folderName, setFolderName] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [folderError, setFolderError] = useState<string | null>(null);
 
   async function submitCreateFolder(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    const target = folderTarget;
+    if (!target) return;
     const seg = folderName.trim().replace(/\/+$/, "");
     if (!seg) {
       setFolderError("Enter a folder name.");
@@ -633,11 +666,12 @@ export function BucketBrowser() {
     setFolderError(null);
     setCreatingFolder(true);
     try {
-      await createFolder(name, path + seg);
+      await createFolder(target.bucket, target.prefix + seg);
       toast.success(`Folder “${seg}” created`);
-      setCreateFolderOpen(false);
+      if (!mountedRef.current) return;
+      setFolderTarget(null);
       setFolderName("");
-      void load();
+      if (target.bucket === name) void load();
     } catch (e) {
       toast.error(errorMessage(e, "Failed to create the folder."));
     } finally {
@@ -683,19 +717,23 @@ export function BucketBrowser() {
   }
 
   // Permanently deleting a specific version (versioned buckets only).
-  const [pendingVersionDelete, setPendingVersionDelete] =
-    useState<ObjectVersion | null>(null);
+  const [pendingVersionDelete, setPendingVersionDelete] = useState<{
+    bucket: string;
+    version: ObjectVersion;
+  } | null>(null);
   const [deletingVersion, setDeletingVersion] = useState(false);
 
   async function confirmVersionDelete() {
-    const v = pendingVersionDelete;
-    if (!v || deletingVersion) return;
+    const target = pendingVersionDelete;
+    if (!target || deletingVersion) return;
+    const { bucket, version: v } = target;
     setDeletingVersion(true);
     try {
-      await deleteObject(name, v.key, v.versionId);
+      await deleteObject(bucket, v.key, v.versionId);
       toast.success("Version permanently deleted.");
+      if (!mountedRef.current) return;
       setPendingVersionDelete(null);
-      void load();
+      if (bucket === name) void load();
     } catch (e) {
       toast.error(errorMessage(e, "Delete failed."));
     } finally {
@@ -704,14 +742,15 @@ export function BucketBrowser() {
   }
 
   async function confirmDelete() {
-    const key = pendingDelete;
-    if (!key || deleting) return;
+    const target = pendingDelete;
+    if (!target || deleting) return;
     setDeleting(true);
     try {
-      await deleteObject(name, key);
+      await deleteObject(target.bucket, target.key);
       toast.success("Object deleted.");
+      if (!mountedRef.current) return;
       setPendingDelete(null);
-      void load();
+      if (target.bucket === name) void load();
     } catch (e) {
       toast.error(errorMessage(e, "Delete failed."));
     } finally {
@@ -920,7 +959,7 @@ export function BucketBrowser() {
                 onSelect={() => {
                   setFolderName("");
                   setFolderError(null);
-                  setCreateFolderOpen(true);
+                  setFolderTarget({ bucket: name, prefix: path });
                 }}
               >
                 <FolderPlus aria-hidden="true" />
@@ -1160,7 +1199,9 @@ export function BucketBrowser() {
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
                           variant="destructive"
-                          onSelect={() => setPendingDelete(o.key)}
+                          onSelect={() =>
+                            setPendingDelete({ bucket: name, key: o.key })
+                          }
                         >
                           Delete
                         </DropdownMenuItem>
@@ -1228,7 +1269,7 @@ export function BucketBrowser() {
                   variant="destructive-outline"
                   size="sm"
                   disabled={bulkDeleting || bulkDownloading}
-                  onClick={() => setConfirmBulk(true)}
+                  onClick={() => setConfirmBulk({ bucket: name })}
                 >
                   Delete selected
                 </Button>
@@ -1272,7 +1313,9 @@ export function BucketBrowser() {
                         <DropdownMenuContent align="end">
                           <DropdownMenuItem
                             variant="destructive"
-                            onSelect={() => setPendingFolderDelete(f)}
+                            onSelect={() =>
+                              setPendingFolderDelete({ bucket: name, prefix: f })
+                            }
                           >
                             <Trash2 aria-hidden="true" />
                             Delete folder
@@ -1346,7 +1389,7 @@ export function BucketBrowser() {
                             ) : null}
                             <DropdownMenuItem
                               onSelect={() => {
-                                setCopySource(o.key);
+                                setCopySource({ bucket: name, key: o.key });
                                 setCopyDest(o.key);
                                 setCopyAsMove(false);
                                 setCopyError(null);
@@ -1365,7 +1408,9 @@ export function BucketBrowser() {
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant="destructive"
-                              onSelect={() => setPendingDelete(o.key)}
+                              onSelect={() =>
+                            setPendingDelete({ bucket: name, key: o.key })
+                          }
                             >
                               Delete
                             </DropdownMenuItem>
@@ -1428,7 +1473,9 @@ export function BucketBrowser() {
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant="destructive"
-                              onSelect={() => setPendingVersionDelete(v)}
+                              onSelect={() =>
+                                setPendingVersionDelete({ bucket: name, version: v })
+                              }
                             >
                               Delete this version
                             </DropdownMenuItem>
@@ -1500,7 +1547,7 @@ export function BucketBrowser() {
           <>
             This permanently deletes{" "}
             <span className="break-all font-mono text-[13px] text-foreground">
-              {pendingDelete}
+              {pendingDelete?.bucket}/{pendingDelete?.key}
             </span>
             . This cannot be undone.
           </>
@@ -1522,11 +1569,11 @@ export function BucketBrowser() {
           <>
             This permanently removes version{" "}
             <span className="break-all font-mono text-[13px] text-foreground">
-              {pendingVersionDelete?.versionId}
+              {pendingVersionDelete?.version.versionId}
             </span>{" "}
             of{" "}
             <span className="break-all font-mono text-[13px] text-foreground">
-              {pendingVersionDelete?.key}
+              {pendingVersionDelete?.version.key}
             </span>
             . This cannot be undone.
           </>
@@ -1539,12 +1586,12 @@ export function BucketBrowser() {
       />
 
       <ConfirmDialog
-        open={confirmBulk}
+        open={confirmBulk !== null}
         onOpenChange={(open) => {
-          if (!open) setConfirmBulk(false);
+          if (!open) setConfirmBulk(null);
         }}
         title="Delete selected objects"
-        description={`This permanently deletes ${selected.size} object${selected.size === 1 ? "" : "s"}. This cannot be undone.`}
+        description={`This permanently deletes ${selected.size} object${selected.size === 1 ? "" : "s"} from ${confirmBulk?.bucket ?? name}. This cannot be undone.`}
         confirmLabel={bulkDeleting ? "Deleting…" : "Delete selected"}
         cancelLabel="Keep objects"
         destructive
@@ -1562,7 +1609,7 @@ export function BucketBrowser() {
           <>
             This permanently deletes every object (and all versions) under{" "}
             <span className="break-all font-mono text-[13px] text-foreground">
-              {pendingFolderDelete}
+              {pendingFolderDelete?.bucket}/{pendingFolderDelete?.prefix}
             </span>
             . This cannot be undone.
           </>
@@ -1606,7 +1653,9 @@ export function BucketBrowser() {
               <DialogTitle>{copyAsMove ? "Move object" : "Copy object"}</DialogTitle>
               <DialogDescription className="max-h-20 overflow-y-auto break-all">
                 {copyAsMove ? "Moving" : "Copying"} from{" "}
-                <span className="font-mono">{copySource}</span>
+                <span className="font-mono">
+                  {copySource?.bucket}/{copySource?.key}
+                </span>
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-3 py-4">
@@ -1658,8 +1707,14 @@ export function BucketBrowser() {
       </Dialog>
 
       <Dialog
-        open={createFolderOpen}
-        onOpenChange={creatingFolder ? undefined : setCreateFolderOpen}
+        open={folderTarget !== null}
+        onOpenChange={
+          creatingFolder
+            ? undefined
+            : (open) => {
+                if (!open) setFolderTarget(null);
+              }
+        }
       >
         <DialogContent className="sm:max-w-md">
           <form onSubmit={(e) => void submitCreateFolder(e)} noValidate>
@@ -1667,8 +1722,13 @@ export function BucketBrowser() {
               <DialogTitle>New folder</DialogTitle>
               <DialogDescription>
                 Creates an empty folder marker in{" "}
-                <span className="font-mono">{path || `${name}/`}</span>. Folders are
-                just key prefixes; uploading a file into one works without this.
+                <span className="font-mono">
+                  {folderTarget
+                    ? folderTarget.prefix || `${folderTarget.bucket}/`
+                    : `${name}/`}
+                </span>
+                {"."} Folders are just key prefixes; uploading a file into one works
+                without this.
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-1.5 py-4">
@@ -1692,7 +1752,7 @@ export function BucketBrowser() {
               <Button
                 type="button"
                 variant="outline"
-                onClick={() => setCreateFolderOpen(false)}
+                onClick={() => setFolderTarget(null)}
                 disabled={creatingFolder}
               >
                 Cancel

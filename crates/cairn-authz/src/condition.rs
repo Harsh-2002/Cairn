@@ -130,9 +130,14 @@ fn principal_type(requester: &RequesterClass) -> &'static str {
 }
 
 /// Evaluate the `Null` existence operator: `key Null true` passes when the key is absent;
-/// `key Null false` passes when the key is present. An unknown key is treated as absent.
+/// `key Null false` passes when the key is present. An unknown key makes the condition fail
+/// (consistent with every other operator — an unrecognised key must never broaden access).
 fn eval_null(c: &Condition, ctx: &RequestContext, requester: &RequesterClass) -> bool {
-    let present = matches!(resolve_key(&c.key, ctx, requester), KeyValue::Single(_));
+    let present = match resolve_key(&c.key, ctx, requester) {
+        KeyValue::Unknown => return false,
+        KeyValue::Single(_) => true,
+        KeyValue::Absent => false,
+    };
     // Any of the expected values: "true" means "must be absent", "false" means "must exist".
     c.values.iter().any(|want| match want.as_str() {
         "true" => !present,
@@ -162,10 +167,60 @@ fn apply_operator(op: ConditionOperator, actual: &[String], wanted: &[String]) -
             // Passes when the source matches NONE of the listed ranges.
             !actual.iter().any(|a| wanted.iter().any(|w| ip_match(a, w)))
         }
-        ConditionOperator::Numeric(cmp) => any_pair(actual, wanted, |a, w| numeric_cmp(a, w, cmp)),
-        ConditionOperator::Date(cmp) => any_pair(actual, wanted, |a, w| date_cmp(a, w, cmp)),
+        ConditionOperator::Numeric(cmp) => numeric_op(actual, wanted, cmp),
+        ConditionOperator::Date(cmp) => date_op(actual, wanted, cmp),
         ConditionOperator::Null => false, // handled earlier
     }
+}
+
+/// Numeric comparison over multi-valued actual/wanted sets. `NotEquals` is the complement of
+/// equality across *all* values (no actual equals any expected value), not any-pair inequality
+/// (which would let `["10","20"]` match an actual `10`). Malformed numeric literals fail closed
+/// before any inversion.
+fn numeric_op(actual: &[String], wanted: &[String], cmp: NumericOp) -> bool {
+    let Some(wanted) = parse_all_numeric(wanted) else {
+        return false;
+    };
+    let Some(actual) = parse_all_numeric(actual) else {
+        return false;
+    };
+    match cmp {
+        NumericOp::NotEquals => !actual
+            .iter()
+            .any(|a| wanted.iter().any(|w| compare(*a, *w, NumericOp::Equals))),
+        _ => actual
+            .iter()
+            .any(|a| wanted.iter().any(|w| compare(*a, *w, cmp))),
+    }
+}
+
+fn parse_all_numeric(values: &[String]) -> Option<Vec<f64>> {
+    values.iter().map(|v| v.parse::<f64>().ok()).collect()
+}
+
+/// Date comparison over multi-valued actual/wanted sets. `NotEquals` is the complement of
+/// equality across all values; malformed date literals fail closed.
+fn date_op(actual: &[String], wanted: &[String], cmp: NumericOp) -> bool {
+    let Some(wanted) = parse_all_epochs(wanted) else {
+        return false;
+    };
+    let Some(actual) = parse_all_epochs(actual) else {
+        return false;
+    };
+    match cmp {
+        NumericOp::NotEquals => !actual.iter().any(|a| {
+            wanted
+                .iter()
+                .any(|w| compare(*a as f64, *w as f64, NumericOp::Equals))
+        }),
+        _ => actual
+            .iter()
+            .any(|a| wanted.iter().any(|w| compare(*a as f64, *w as f64, cmp))),
+    }
+}
+
+fn parse_all_epochs(values: &[String]) -> Option<Vec<i64>> {
+    values.iter().map(|v| parse_epoch_secs(v)).collect()
 }
 
 /// True when some actual value paired with some wanted value satisfies `f`.
@@ -223,25 +278,6 @@ fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
             };
             (u128::from(net) & mask) == (u128::from(ip) & mask)
         }
-        _ => false,
-    }
-}
-
-fn numeric_cmp(a: &str, w: &str, cmp: NumericOp) -> bool {
-    let (Ok(a), Ok(w)) = (a.parse::<f64>(), w.parse::<f64>()) else {
-        return false;
-    };
-    compare(a, w, cmp)
-}
-
-/// Compare two date values. Accepts an RFC-3339-ish epoch already normalised to seconds in
-/// the context (`aws:CurrentTime` resolves to epoch seconds), or a numeric epoch in the
-/// policy. Falls back to lexical numeric parse, which is sufficient for the supported key.
-fn date_cmp(a: &str, w: &str, cmp: NumericOp) -> bool {
-    let a = parse_epoch_secs(a);
-    let w = parse_epoch_secs(w);
-    match (a, w) {
-        (Some(a), Some(w)) => compare(a as f64, w as f64, cmp),
         _ => false,
     }
 }
@@ -586,6 +622,91 @@ mod tests {
         let mut c = cond(ConditionOperator::StringEquals, "aws:Bogus", &["x"]);
         c.if_exists = true;
         assert!(!condition_matches(&c, &ctx(), &anon()));
+    }
+
+    #[test]
+    fn null_on_unknown_key_fails_closed() {
+        assert!(!condition_matches(
+            &cond(ConditionOperator::Null, "aws:Bogus", &["true"]),
+            &ctx(),
+            &anon()
+        ));
+        assert!(!condition_matches(
+            &cond(ConditionOperator::Null, "aws:Bogus", &["false"]),
+            &ctx(),
+            &anon()
+        ));
+        // A recognised but absent key still evaluates normally.
+        let mut c = ctx();
+        c.referer = None;
+        assert!(condition_matches(
+            &cond(ConditionOperator::Null, "aws:Referer", &["true"]),
+            &c,
+            &anon()
+        ));
+    }
+
+    #[test]
+    fn negated_numeric_and_date_are_complement_of_equality() {
+        // max_keys = 100. `["10","100"]` must NOT match NotEquals because actual equals 100.
+        assert!(!condition_matches(
+            &cond(
+                ConditionOperator::Numeric(NumericOp::NotEquals),
+                "s3:max-keys",
+                &["10", "100"]
+            ),
+            &ctx(),
+            &anon()
+        ));
+        assert!(condition_matches(
+            &cond(
+                ConditionOperator::Numeric(NumericOp::NotEquals),
+                "s3:max-keys",
+                &["10", "20"]
+            ),
+            &ctx(),
+            &anon()
+        ));
+        // Malformed numeric literal fails closed (no inversion into a match).
+        assert!(!condition_matches(
+            &cond(
+                ConditionOperator::Numeric(NumericOp::NotEquals),
+                "s3:max-keys",
+                &["not-a-number"]
+            ),
+            &ctx(),
+            &anon()
+        ));
+
+        // Date: aws:CurrentTime = 1700000000; match one forbidden listed timestamp and one other.
+        let forbidden = ["2000-01-01T00:00:00Z", "2023-11-14T22:13:20Z"];
+        assert!(!condition_matches(
+            &cond(
+                ConditionOperator::Date(NumericOp::NotEquals),
+                "aws:CurrentTime",
+                &forbidden
+            ),
+            &ctx(),
+            &anon()
+        ));
+        assert!(condition_matches(
+            &cond(
+                ConditionOperator::Date(NumericOp::NotEquals),
+                "aws:CurrentTime",
+                &["2000-01-01T00:00:00Z"]
+            ),
+            &ctx(),
+            &anon()
+        ));
+        assert!(!condition_matches(
+            &cond(
+                ConditionOperator::Date(NumericOp::NotEquals),
+                "aws:CurrentTime",
+                &["not-a-date"]
+            ),
+            &ctx(),
+            &anon()
+        ));
     }
 
     #[test]

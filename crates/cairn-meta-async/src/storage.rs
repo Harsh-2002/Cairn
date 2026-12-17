@@ -4,7 +4,7 @@
 use crate::driver::{AsyncSqlDriver, Value as Cell};
 use cairn_types::MetaError;
 use cairn_types::blob::IndexSpoolState;
-use cairn_types::id::{BucketName, StoragePath};
+use cairn_types::id::{BucketIncarnationId, BucketName, StoragePath, UserId};
 use cairn_types::meta::MutationOutcome;
 use cairn_types::storage::{
     StorageAdmission, StorageCleanup, StorageMutation, StoragePathRole, StorageToken,
@@ -106,7 +106,7 @@ pub async fn prepare_restore(db: &DB<'_>, generation: &StorageToken) -> R<Mutati
 pub async fn apply(
     db: &DB<'_>,
     bucket: &BucketName,
-    operation: StorageMutation,
+    operation: &StorageMutation,
 ) -> R<MutationOutcome> {
     let applied = match operation {
         StorageMutation::Reserve { plan, now } => {
@@ -116,14 +116,14 @@ pub async fn apply(
                 ));
             }
             return Ok(MutationOutcome::StorageAdmission(reserve(
-                db, bucket, *plan, now,
+                db, bucket, plan, *now,
             ).await?));
         }
         StorageMutation::Cancel {
             attempt,
             generation,
         } => {
-            current(db, &generation).await?
+            current(db, generation).await?
                 && x(
                     db,
                     "UPDATE storage_write_intents SET cancelled=1 WHERE attempt_id=?1 AND generation=?2 AND bucket_name=?3",
@@ -147,7 +147,7 @@ pub async fn apply(
             }
         }
         StorageMutation::ResolveRecovered { current_generation, quiescence } => {
-            if current_generation == *quiescence.generation() || !current(db, &current_generation).await? { false }
+            if current_generation == quiescence.generation() || !current(db, current_generation).await? { false }
             else if let Some(plan) = load(db, bucket, quiescence.attempt(), quiescence.generation()).await? {
                 resolve(db, &plan, IndexSpoolState::Materialized).await?;
                 true
@@ -157,11 +157,11 @@ pub async fn apply(
             if &cleanup.bucket != bucket || !current(db, &cleanup.generation).await? {
                 false
             } else {
-                retire_cleanup(db, bucket, &cleanup, now).await?
+                retire_cleanup(db, bucket, cleanup, *now).await?
             }
         }
         StorageMutation::FinishCleanupBatch { cleanups, now } => {
-            let retired = retire_cleanup_batch(db, bucket, cleanups, now).await?;
+            let retired = retire_cleanup_batch(db, bucket, cleanups, *now).await?;
             return Ok(MutationOutcome::StorageCleanupRetired { retired });
         }
     };
@@ -206,7 +206,7 @@ async fn retire_cleanup(
 async fn retire_cleanup_batch(
     db: &DB<'_>,
     bucket: &BucketName,
-    cleanups: Vec<StorageCleanup>,
+    cleanups: &[StorageCleanup],
     now: Timestamp,
 ) -> R<usize> {
     let Some(first) = cleanups.first() else {
@@ -225,7 +225,7 @@ async fn retire_cleanup_batch(
         return Ok(0);
     }
     let mut retired = 0;
-    for cleanup in &cleanups {
+    for cleanup in cleanups {
         retired += usize::from(retire_cleanup(db, bucket, cleanup, now).await?);
     }
     Ok(retired)
@@ -337,7 +337,7 @@ pub async fn consume_published(
 pub async fn reserve(
     db: &DB<'_>,
     bucket: &BucketName,
-    plan: StorageWritePlan,
+    plan: &StorageWritePlan,
     now: Timestamp,
 ) -> R<StorageAdmission> {
     crate::baseline::ensure_unheld(db).await?;
@@ -357,17 +357,30 @@ pub async fn reserve(
     {
         return Ok(StorageAdmission::NotApplied);
     }
-    let bucket_owner = q(
+    let bucket_row = q(
         db,
-        "SELECT owner_id FROM buckets WHERE name=?1",
+        "SELECT owner_id,created_at,incarnation_id FROM buckets WHERE name=?1",
         vec![text(bucket.as_str())],
     )
     .await?;
-    let Some(bucket_owner) = bucket_owner.first() else {
+    let Some(bucket_row) = bucket_row.first() else {
         return Ok(StorageAdmission::NotApplied);
     };
     if let Some(expected) = &plan.bucket_owner
-        && string(bucket_owner, 0)? != expected.0
+        && string(bucket_row, 0)? != expected.0
+    {
+        return Ok(StorageAdmission::NotApplied);
+    }
+    if let Some(expected) = &plan.bucket_incarnation_id {
+        let current = BucketIncarnationId::from_string(string(bucket_row, 2)?.to_owned());
+        if !current.is_well_formed() {
+            return Err(invalid("bucket row has an invalid incarnation_id"));
+        }
+        if expected != &current {
+            return Ok(StorageAdmission::NotApplied);
+        }
+    } else if let Some(expected) = plan.bucket_created_at
+        && integer(bucket_row, 1)? != expected.0
     {
         return Ok(StorageAdmission::NotApplied);
     }
@@ -393,8 +406,8 @@ pub async fn reserve(
         }
     }
     let encoded =
-        serde_json::to_string(&plan).map_err(|error| MetaError::Engine(error.to_string()))?;
-    let (upload, reservation) = multipart_identity(&plan);
+        serde_json::to_string(plan).map_err(|error| MetaError::Engine(error.to_string()))?;
+    let (upload, reservation) = multipart_identity(plan);
     x(db, "INSERT INTO storage_write_intents(attempt_id,generation,bucket_name,plan,created_at,upload_id,reservation_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",
         vec![text(plan.attempt.as_str()), text(plan.generation.as_str()), text(bucket.as_str()),
             Cell::Text(encoded), Cell::Int(now.0), upload.map_or(Cell::Null, text),
@@ -415,7 +428,7 @@ pub async fn reserve(
         )
         .await?;
     }
-    Ok(StorageAdmission::Granted(Box::new(plan)))
+    Ok(StorageAdmission::Granted(Box::new(plan.clone())))
 }
 
 async fn load(
@@ -456,8 +469,9 @@ async fn referenced(db: &DB<'_>, path: &StoragePath) -> R<bool> {
 
 /// Whether an ordinary object plan may publish in this savepoint. It replaces the admission fence
 /// the request used to carry: the generation is current, the bucket is the exact authorized
-/// incarnation (owner and creation time), no intent exists for the attempt, and every planned
-/// alias is free of authoritative references, intent ownership and cleanup debt.
+/// incarnation (immutable id, or owner+creation time only for a legacy plan without one), no
+/// intent exists for the attempt, and every planned alias is free of authoritative references,
+/// intent ownership and cleanup debt.
 pub async fn object_publication_allowed(db: &DB<'_>, plan: &StorageWritePlan) -> R<bool> {
     crate::baseline::ensure_unheld(db).await?;
     if !current(db, &plan.generation).await? {
@@ -465,21 +479,20 @@ pub async fn object_publication_allowed(db: &DB<'_>, plan: &StorageWritePlan) ->
     }
     let bucket_row = q(
         db,
-        "SELECT owner_id,created_at FROM buckets WHERE name=?1",
+        "SELECT incarnation_id,owner_id,created_at FROM buckets WHERE name=?1",
         vec![text(plan.bucket.as_str())],
     )
     .await?;
     let Some(bucket_row) = bucket_row.first() else {
         return Ok(false);
     };
-    let owner = plan
-        .bucket_owner
-        .as_ref()
-        .ok_or_else(|| invalid("object publication requires a bucket owner"))?;
-    let created_at = plan
-        .bucket_created_at
-        .ok_or_else(|| invalid("object publication requires a bucket incarnation"))?;
-    if string(bucket_row, 0)? != owner.0 || integer(bucket_row, 1)? != created_at.0 {
+    let current_incarnation = BucketIncarnationId::from_string(string(bucket_row, 0)?.to_owned());
+    if !current_incarnation.is_well_formed() {
+        return Err(invalid("bucket row has an invalid incarnation_id"));
+    }
+    let current_owner = UserId(string(bucket_row, 1)?.to_owned());
+    let current_created_at = Timestamp(integer(bucket_row, 2)?);
+    if !plan.bucket_incarnation_matches(&current_incarnation, &current_owner, current_created_at)? {
         return Ok(false);
     }
     if !q(
@@ -1058,7 +1071,7 @@ mod tests {
                 apply(
                     db,
                     &bucket,
-                    StorageMutation::FinishCleanup {
+                    &StorageMutation::FinishCleanup {
                         cleanup,
                         now: Timestamp(2)
                     }
@@ -1096,10 +1109,11 @@ mod tests {
         let bucket = BucketName::parse("storage-index-contract").unwrap();
         crate::apply::apply(
             db,
-            cairn_types::Mutation::CreateBucket(Box::new(cairn_types::Bucket {
+            &cairn_types::Mutation::CreateBucket(Box::new(cairn_types::Bucket {
                 name: bucket.clone(),
                 owner_id: cairn_types::UserId::generate(),
                 created_at: Timestamp(0),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: cairn_types::VersioningState::Unversioned,
                 ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),
@@ -1127,9 +1141,7 @@ mod tests {
             )
             .unwrap();
             let plan = planned.plan();
-            reserve(db, &bucket, plan.clone(), Timestamp(0))
-                .await
-                .unwrap();
+            reserve(db, &bucket, plan, Timestamp(0)).await.unwrap();
             assert!(owns_publication(db, plan).await.unwrap());
             x(db, change, vec![text(plan.attempt.as_str())])
                 .await
@@ -1145,7 +1157,7 @@ mod tests {
                 apply(
                     db,
                     &bucket,
-                    StorageMutation::Resolve {
+                    &StorageMutation::Resolve {
                         quiescence: watch.quiescent().await
                     }
                 )

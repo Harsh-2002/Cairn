@@ -210,20 +210,21 @@ fn ring_for_state(cfg: &Config) -> Result<Vec<(u16, String, bool)>, String> {
 /// ever recorded, the current env ring ids, the active id, and the lowest `done_active_id` across
 /// the re-wrap streams, return the removed ids whose data is NOT proven re-wrapped off them.
 ///
-/// In the forward-rotation model (ids increase, `active` is the newest), a removed key K is unsafe
-/// iff `K < active` (it is an older key the active one supersedes) AND the re-wrap has not swept past
-/// it (`min_done <= K`). A removed key newer than `active`, or one fully swept (`min_done > K`), is
-/// safe. An empty result means it is safe to start.
+/// A removed key K is unsafe unless a failure-free re-wrap pass completed under a strictly higher
+/// active id (`min_done > K`), which proves all data sealed under K moved onto that id. Merely
+/// being older than the new active id (`K < active`) is not enough: a removed key id that is
+/// greater than the new active id (e.g. ring `[1,2,3]` -> `[1,2]` after a pass under 3) still has
+/// data sealed under it and must be restored. An empty result means it is safe to start.
 pub(crate) fn retire_gate_unsafe_ids(
     recorded_ids: &[u16],
     env_ids: &std::collections::HashSet<u16>,
-    active: u16,
+    _active: u16,
     min_done: u16,
 ) -> Vec<u16> {
     let mut bad: Vec<u16> = recorded_ids
         .iter()
         .copied()
-        .filter(|id| !env_ids.contains(id) && *id < active && min_done <= *id)
+        .filter(|id| !env_ids.contains(id) && min_done <= *id)
         .collect();
     bad.sort_unstable();
     bad.dedup();
@@ -442,8 +443,12 @@ async fn open_meta(cfg: &Config) -> Result<OpenedMeta, String> {
                 oracles.push(oracle);
                 handles.push(store);
             }
-            let meta: Arc<dyn MetadataStore> =
-                Arc::new(cairn_meta::ShardedMetadataStore::new(metas));
+            let router = cairn_meta::ShardedMetadataStore::new(metas);
+            router
+                .sync_user_quotas()
+                .await
+                .map_err(|e| format!("sync sharded user quotas: {e}"))?;
+            let meta: Arc<dyn MetadataStore> = Arc::new(router);
             let oracle: Box<dyn ReconcileOracle + Send + Sync> =
                 Box::new(cairn_meta::ShardedReconcileOracle::new(oracles));
             Ok((meta, oracle, handles))
@@ -571,7 +576,10 @@ pub async fn build(
         &cfg.data_dir,
         &storage_generation,
     )
-    .await;
+    .await
+    .map_err(|error| format!("object index rebuild failed: {error}"))?;
+    let protected_paths = rebuilt.protected_paths;
+    metrics::gauge!("cairn_index_rebuild_protected_paths").set(protected_paths.len() as f64);
     if rebuilt.scanned > 0 || rebuilt.failed > 0 {
         metrics::counter!("cairn_index_rebuild_rows_total", "result" => "scanned")
             .increment(rebuilt.scanned);
@@ -589,9 +597,27 @@ pub async fn build(
             already_indexed = rebuilt.already_indexed,
             skipped = rebuilt.skipped,
             failed = rebuilt.failed,
+            protected = protected_paths.len(),
             "object index rebuilt from metadata files"
         );
     }
+    if !protected_paths.is_empty() {
+        tracing::warn!(
+            protected = protected_paths.len(),
+            "object index rebuild found unreadable or inconsistent metadata; startup reconciliation \
+             will preserve those exact files for operator recovery"
+        );
+    }
+    // Preserve every failed metadata path (data file and `.meta` pair) through startup and later
+    // reconciliations; unrelated orphans and cleanup debt remain reclaimable (STO-20/NV-01).
+    let oracle: Box<dyn ReconcileOracle + Send + Sync> = if protected_paths.is_empty() {
+        oracle
+    } else {
+        Box::new(crate::sidecar_rebuild::ProtectedReconcileOracle::new(
+            oracle,
+            protected_paths,
+        ))
+    };
 
     let blob_impl = LocalBlobStore::open(
         cfg.data_dir.clone(),
@@ -651,6 +677,7 @@ pub async fn build(
     // mutation drain this bounded overlay first. The control plane shares it so console operations
     // that page or delete object rows see the same view.
     let overlay = cairn_protocol::Overlay::start(meta.clone(), 8192usize);
+    let write_fence = Arc::new(cairn_types::WriteFence::new());
     let s3 = S3Service::new(
         meta.clone(),
         blob.clone(),
@@ -678,7 +705,8 @@ pub async fn build(
     ))
     // Ordinary object acknowledgements fold their index row asynchronously; reads and every key
     // mutation drain this bounded overlay first.
-    .with_overlay(Arc::clone(&overlay));
+    .with_overlay(Arc::clone(&overlay))
+    .with_write_fence(Arc::clone(&write_fence));
     let update_status = Arc::new(std::sync::RwLock::new(
         cairn_control::UpdateStatus::default(),
     ));
@@ -711,7 +739,9 @@ pub async fn build(
     .with_import_wake({
         let n = import_notify.clone();
         Arc::new(move || n.notify_one())
-    });
+    })
+    .with_write_fence(write_fence)
+    .with_pending_write_drain(overlay.clone());
 
     // Ensure the root administrator exists so the deployment is usable immediately: the same access
     // key + secret log into the web console, authenticate the management API, and sign S3 requests.
@@ -1316,8 +1346,18 @@ mod retire_gate_tests {
             retire_gate_unsafe_ids(&[1, 2, 3], &ids(&[1, 3]), 3, 2),
             vec![2]
         );
-        // A removed id newer than the active id (unusual/pinned active) is not flagged.
-        assert!(retire_gate_unsafe_ids(&[1, 2, 3], &ids(&[1, 2]), 2, 2).is_empty());
+        // A previously-highest id removed while the new active id is lower is unsafe: data sealed
+        // under id 3 was never re-wrapped off it, so startup must fail closed until it is restored.
+        assert_eq!(
+            retire_gate_unsafe_ids(&[1, 2, 3], &ids(&[1, 2]), 2, 0),
+            vec![3]
+        );
+        assert_eq!(
+            retire_gate_unsafe_ids(&[1, 2, 3], &ids(&[1, 2]), 2, 3),
+            vec![3]
+        );
+        // Id 3 is only safe when a completed pass under a strictly higher id moved data off it.
+        assert!(retire_gate_unsafe_ids(&[1, 2, 3], &ids(&[1, 2]), 2, 4).is_empty());
         // No keys removed (every recorded id still in the ring) -> always safe.
         assert!(retire_gate_unsafe_ids(&[1, 2], &ids(&[1, 2]), 2, 0).is_empty());
     }
@@ -1386,6 +1426,43 @@ mod retire_gate_tests {
         )
         .expect_err("re-wrap progress read failure must refuse startup");
         assert!(progress_err.contains("read rewrap_progress"));
+    }
+
+    #[test]
+    fn removed_previously_highest_key_id_blocks_preflight() {
+        let full_hash = "11".repeat(32);
+        let ring = [(1, full_hash.clone(), false), (2, full_hash.clone(), true)];
+        // Ring was [1,2,3] before restart; id 3 (previously highest/active) is now removed.
+        let states = || {
+            Ok(vec![
+                state(1, &full_hash),
+                state(2, &full_hash),
+                state(3, &full_hash),
+            ])
+        };
+        let progress = |done: u16| {
+            Ok(cairn_server_streams()
+                .iter()
+                .map(|stream| ((*stream).to_owned(), done))
+                .collect::<Vec<_>>())
+        };
+        for done in [0, 3] {
+            let err = validate_key_gate_reads(0, &ring, &ids(&[1, 2]), 2, states(), progress(done))
+                .expect_err(
+                    "removed id 3 has no strictly higher completed rewrap (min_done <= id)",
+                );
+            assert!(err.contains("id(s) [3]"), "{err}");
+        }
+        // Only a completed pass under a strictly higher active id proves data moved off id 3.
+        validate_key_gate_reads(0, &ring, &ids(&[1, 2]), 2, states(), progress(4))
+            .expect("min_done > 3 makes the removed id retire-safe");
+    }
+
+    fn cairn_server_streams() -> Vec<&'static str> {
+        crate::key_rewrap::SEALED_SECRET_STREAMS
+            .iter()
+            .map(|stream| stream.name())
+            .collect()
     }
 
     #[test]
@@ -1576,6 +1653,7 @@ mod sharding_tests {
             name: BucketName::parse(name).unwrap(),
             owner_id: UserId("o".to_owned()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),

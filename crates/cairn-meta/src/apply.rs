@@ -19,6 +19,7 @@ use cairn_types::object::{
     ObjectRetention, ObjectVersionRow,
 };
 use cairn_types::time::Timestamp;
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
@@ -26,22 +27,22 @@ type R<T> = Result<T, MetaError>;
 type MultipartInitialColumns = (String, Option<String>, Option<i64>, Option<i64>, i64);
 
 /// Apply a mutation, returning its typed outcome or a typed error.
-pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
+pub fn apply(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
     match m {
         Mutation::AdmitStorageWrite {
             plan,
             operation,
             now,
         } => {
-            plan.validate_admission(&operation)?;
-            let admission = crate::storage::reserve(conn, &plan.bucket, (*plan).clone(), now)?;
+            plan.validate_admission(operation.as_ref())?;
+            let admission = crate::storage::reserve(conn, &plan.bucket, plan, *now)?;
             if matches!(
                 admission,
                 cairn_types::storage::StorageAdmission::NotApplied
             ) {
                 return Ok(MutationOutcome::StorageAdmission(admission));
             }
-            match apply_inner(conn, *operation)? {
+            match apply_inner(conn, operation.as_ref())? {
                 MutationOutcome::MultipartReserved => {
                     Ok(MutationOutcome::StorageAdmission(admission))
                 }
@@ -61,7 +62,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                         }
                         admission
                     } else {
-                        crate::storage::discard_unacknowledged(conn, &plan)?;
+                        crate::storage::discard_unacknowledged(conn, plan)?;
                         cairn_types::storage::StorageAdmission::NotApplied
                     };
                     Ok(MutationOutcome::StorageMultipartClaim { admission, claim })
@@ -76,13 +77,14 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             operation,
             index_spool,
             activity,
+            webhooks,
             relaxed,
         } => {
-            plan.validate_object_publication(&operation)?;
-            if !crate::storage::object_publication_allowed(conn, &plan)? {
+            plan.validate_object_publication(operation)?;
+            if !crate::storage::object_publication_allowed(conn, plan)? {
                 return Ok(MutationOutcome::StoragePublicationNotApplied);
             }
-            let outcome = match *operation {
+            let outcome = match operation.as_ref() {
                 Mutation::PutObjectVersion {
                     row,
                     precondition,
@@ -90,36 +92,40 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                     replication,
                 } => put_version(
                     conn,
-                    *row,
-                    &precondition,
+                    row,
+                    precondition,
                     initial_state,
                     replication,
-                    !relaxed,
+                    !*relaxed,
                 )?,
                 other => apply_inner(conn, other)?,
             };
             if matches!(&outcome, MutationOutcome::Put { .. }) {
-                crate::storage::resolve_paths(conn, &plan, index_spool)?;
+                crate::storage::resolve_paths(conn, plan, *index_spool)?;
                 if let Some(entry) = activity {
-                    insert_activity_best_effort(conn, &entry)?;
+                    insert_activity_best_effort(conn, entry)?;
+                }
+                for entry in webhooks {
+                    enqueue_webhook(conn, entry)?;
                 }
             }
             Ok(outcome)
         }
         Mutation::AbandonObjectWrite { plan, quiescence } => {
-            crate::storage::abandon_object(conn, &plan, &quiescence)
+            crate::storage::abandon_object(conn, plan, quiescence)
         }
         Mutation::PublishStorageWrite {
             plan,
             operation,
             index_spool,
             activity,
+            webhooks,
         } => {
-            plan.validate_publication(&operation)?;
-            if !crate::storage::owns_publication(conn, &plan)? {
+            plan.validate_publication(operation.as_ref())?;
+            if !crate::storage::owns_publication(conn, plan)? {
                 return Ok(MutationOutcome::StoragePublicationNotApplied);
             }
-            let outcome = apply_inner(conn, *operation)?;
+            let outcome = apply_inner(conn, operation.as_ref())?;
             if matches!(
                 &outcome,
                 MutationOutcome::Put { .. }
@@ -128,14 +134,17 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                         MultipartTerminalOutcome::Completed { .. }
                     )
             ) {
-                crate::storage::consume_published(conn, &plan, index_spool)?;
+                crate::storage::consume_published(conn, plan, *index_spool)?;
                 // A retried or duplicate activity id is the only failure that leaves the
                 // publication intact: the row already exists, so the audit intent is satisfied.
                 // Any other error can have aborted the enclosing transaction or be a real capacity
                 // failure, so it must fail the publication instead of acknowledging an object from
                 // a broken commit. The Writer's outer savepoint/COMMIT check remains authoritative.
                 if let Some(entry) = activity {
-                    insert_activity_best_effort(conn, &entry)?;
+                    insert_activity_best_effort(conn, entry)?;
+                }
+                for entry in webhooks {
+                    enqueue_webhook(conn, entry)?;
                 }
             }
             Ok(outcome)
@@ -143,6 +152,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         Mutation::DeleteWithActivity {
             operation,
             activity,
+            webhooks,
         } => {
             // The inner operation is restricted by construction so the audit outcome set below
             // cannot silently accept a non-delete that happens to have a similar result.
@@ -154,7 +164,7 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                     "delete-with-activity requires DeleteVersion or CreateDeleteMarker".into(),
                 ));
             }
-            let outcome = apply_inner(conn, *operation)?;
+            let outcome = apply_inner(conn, operation.as_ref())?;
             // A protected delete fails the request, so it must not record an audit row. Every
             // other applied outcome is exactly what the single-object handler answers 204 for.
             if matches!(
@@ -168,18 +178,21 @@ pub fn apply(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 // error can have aborted the enclosing transaction or be a real capacity failure,
                 // so it must fail the delete instead of acknowledging a transaction whose state is
                 // no longer trustworthy. Mirror `PublishStorageWrite`'s activity handling.
-                insert_activity_best_effort(conn, &activity)?;
+                insert_activity_best_effort(conn, activity)?;
+                for entry in webhooks {
+                    enqueue_webhook(conn, entry)?;
+                }
             }
             Ok(outcome)
         }
         other => {
-            cairn_types::storage::validate_unadmitted_mutation(&other)?;
+            cairn_types::storage::validate_unadmitted_mutation(other)?;
             apply_inner(conn, other)
         }
     }
 }
 
-fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
+fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
     if matches!(
         &m,
         Mutation::ReleaseMultipartReservation { .. }
@@ -192,22 +205,22 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
     }
 
     match m {
-        Mutation::BeginStorageBaseline { token } => crate::baseline::begin(conn, &token),
+        Mutation::BeginStorageBaseline { token } => crate::baseline::begin(conn, token),
         Mutation::ClassifyStorageBaseline {
             bucket,
             token,
             paths,
-        } => crate::baseline::classify(conn, &bucket, &token, &paths),
+        } => crate::baseline::classify(conn, bucket, token, paths),
         Mutation::AuthorizeStorageBaselineRelease { proof } => {
             crate::baseline::authorize(conn, proof.token())
         }
         Mutation::FinalizeStorageBaselineLegacy { token, limit } => {
-            crate::baseline::finalize(conn, &token, limit)
+            crate::baseline::finalize(conn, token, *limit)
         }
         Mutation::CompleteStorageBaseline {
             token,
             completed_at,
-        } => crate::baseline::complete(conn, &token, completed_at),
+        } => crate::baseline::complete(conn, token, *completed_at),
 
         Mutation::AdmitStorageWrite { .. }
         | Mutation::PublishStorageWrite { .. }
@@ -218,34 +231,34 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         Mutation::DeleteWithActivity { .. } => {
             Err(MetaError::Engine("nested delete operation".into()))
         }
-        Mutation::BeginStorageGeneration { generation } => crate::storage::begin(conn, &generation),
+        Mutation::BeginStorageGeneration { generation } => crate::storage::begin(conn, generation),
         Mutation::PrepareStorageRestore { generation } => {
-            crate::storage::prepare_restore(conn, &generation)
+            crate::storage::prepare_restore(conn, generation)
         }
-        Mutation::Storage { bucket, operation } => crate::storage::apply(conn, &bucket, operation),
+        Mutation::Storage { bucket, operation } => crate::storage::apply(conn, bucket, operation),
         Mutation::ListStorageIntents { generation, limit } => {
-            crate::storage::recover(conn, &generation, limit)
+            crate::storage::recover(conn, generation, *limit)
         }
         Mutation::ClaimStorageCleanup {
             generation,
             limit,
             now,
             lease_secs,
-        } => crate::storage::claim(conn, &generation, limit, now, lease_secs),
+        } => crate::storage::claim(conn, generation, *limit, *now, *lease_secs),
         Mutation::ReplicationUpload { bucket, operation } => {
-            crate::replication_upload::apply(conn, &bucket, operation)
+            crate::replication_upload::apply(conn, bucket, operation)
         }
         Mutation::ClaimReplicationUploadCleanup {
             limit,
             now,
             lease_secs,
-        } => crate::replication_upload::claim(conn, limit, now, lease_secs),
+        } => crate::replication_upload::claim(conn, *limit, *now, *lease_secs),
         Mutation::PutObjectVersion {
             row,
             precondition,
             initial_state,
             replication,
-        } => put_version(conn, *row, &precondition, initial_state, replication, true),
+        } => put_version(conn, row, precondition, initial_state, replication, true),
         Mutation::ResolveObjectWrite {
             bucket,
             key,
@@ -324,7 +337,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 compression: cairn_types::object::CompressionDescriptor::Uncompressed,
                 storage_class: cairn_types::object::StorageClass::Standard,
                 cold_locator: None,
-                owner_id,
+                owner_id: owner_id.clone(),
                 user_metadata: Vec::new(),
                 acl: None,
                 checksums: Vec::new(),
@@ -333,21 +346,30 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 internal_blake3: None,
                 internal_sha256: None,
                 replicated_at: None,
-                created_at: now,
-                updated_at: now,
+                created_at: *now,
+                updated_at: *now,
                 multipart_parts: None,
             };
-            if replacement_is_protected(conn, &row.bucket, &row.key, &row.version_id, now, bypass)?
-            {
+            if replacement_is_protected(
+                conn,
+                &row.bucket,
+                &row.key,
+                &row.version_id,
+                *now,
+                *bypass,
+            )? {
                 return Ok(MutationOutcome::DeleteProtected);
             }
-            let freed = upsert_version(conn, row)?;
-            replace_object_tags(conn, &bucket, &key, &version_id, &[])?;
-            write_object_lock_state(conn, &bucket, &key, &version_id, ObjectLockState::default())?;
-            for e in &replication {
+            let freed = upsert_version(conn, &row)?;
+            replace_object_tags(conn, bucket, key, version_id, &[])?;
+            write_object_lock_state(conn, bucket, key, version_id, ObjectLockState::default())?;
+            for e in replication {
                 enqueue(conn, e)?;
             }
-            Ok(MutationOutcome::DeleteMarker { version_id, freed })
+            Ok(MutationOutcome::DeleteMarker {
+                version_id: version_id.clone(),
+                freed,
+            })
         }
         Mutation::DeleteVersion {
             bucket,
@@ -360,16 +382,16 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             bypass,
         } => delete_version(
             conn,
-            &bucket,
-            &key,
-            &version_id,
+            bucket,
+            key,
+            version_id,
             DeleteVersionGuard {
-                expected_row_id,
-                expected_updated_at,
-                require_sole_key_version,
+                expected_row_id: expected_row_id.clone(),
+                expected_updated_at: *expected_updated_at,
+                require_sole_key_version: *require_sole_key_version,
             },
-            now,
-            bypass,
+            *now,
+            *bypass,
         ),
         Mutation::CreateMultipart { session: s, limits } => {
             validate_multipart_lock_intent(conn, &s.bucket, s.lock_intent, s.created_at)?;
@@ -432,7 +454,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             ])
             .map_err(engine_err)?;
             adjust_multipart_stats(conn, s.bucket.as_str(), s.initiated_by.0.as_str(), 1, 0)?;
-            Ok(MutationOutcome::MultipartCreated(s.upload_id))
+            Ok(MutationOutcome::MultipartCreated(s.upload_id.clone()))
         }
         Mutation::ReserveMultipartPart {
             upload_id,
@@ -442,7 +464,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             max_parts_per_upload,
             now,
         } => {
-            let context = active_multipart_context(conn, &upload_id)?;
+            let context = active_multipart_context(conn, upload_id)?;
             let existing_attempt: Option<(String, i64, i64)> = conn
                 .query_row(
                     "SELECT upload_id, part_number, reserved_bytes
@@ -454,8 +476,8 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 .map_err(engine_err)?;
             if let Some((existing_upload, existing_part, existing_bytes)) = existing_attempt {
                 if existing_upload == upload_id.as_str()
-                    && existing_part == i64::from(part_number)
-                    && existing_bytes == reserved_bytes as i64
+                    && existing_part == i64::from(*part_number)
+                    && existing_bytes == *reserved_bytes as i64
                 {
                     return Ok(MutationOutcome::MultipartReserved);
                 }
@@ -485,10 +507,10 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 )
                 .map(|value| value != 0)
                 .map_err(engine_err)?;
-            if !number_exists && distinct_parts >= i64::from(max_parts_per_upload) {
+            if !number_exists && distinct_parts >= i64::from(*max_parts_per_upload) {
                 return Err(MetaError::QuotaExceeded);
             }
-            enforce_multipart_reservation_quota(conn, &context, reserved_bytes)?;
+            enforce_multipart_reservation_quota(conn, &context, *reserved_bytes)?;
             conn.prepare_cached(
                 "INSERT INTO multipart_part_reservations
                  (attempt_id, upload_id, part_number, reserved_bytes, created_at)
@@ -498,8 +520,8 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .execute(params![
                 attempt_id,
                 upload_id.as_str(),
-                part_number,
-                reserved_bytes as i64,
+                *part_number,
+                *reserved_bytes as i64,
                 now.0,
             ])
             .map_err(|error| match engine_err(error) {
@@ -518,7 +540,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 &context.bucket,
                 &context.principal,
                 0,
-                reserved_bytes as i64,
+                *reserved_bytes as i64,
             )?;
             Ok(MutationOutcome::MultipartReserved)
         }
@@ -526,14 +548,14 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             upload_id,
             attempt_id,
         } => {
-            release_multipart_reservation(conn, &upload_id, &attempt_id)?;
+            release_multipart_reservation(conn, upload_id, attempt_id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::RecordPart {
             upload_id,
             attempt_id,
             part,
-        } => record_part(conn, &upload_id, &attempt_id, part),
+        } => record_part(conn, upload_id, attempt_id, part.clone()),
         Mutation::ResolveMultipartPartWrite {
             upload_id,
             part_number,
@@ -553,20 +575,20 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::MultipartPartWriteResolved { referenced })
         }
         Mutation::ReleaseMultipartCleanup { cleanup_id } => {
-            release_multipart_cleanup(conn, &cleanup_id)?;
+            release_multipart_cleanup(conn, cleanup_id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::ReleaseMultipartUploadCleanups { upload_id } => {
-            release_multipart_upload_cleanups(conn, &upload_id)?;
+            release_multipart_upload_cleanups(conn, upload_id)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::RecoverMultipartStagingAccounting { limit } => {
-            recover_multipart_staging_accounting(conn, limit)
+            recover_multipart_staging_accounting(conn, *limit)
         }
         Mutation::ClaimMultipart {
             upload_id,
             claim_token,
-        } => claim_multipart(conn, &upload_id, &claim_token),
+        } => claim_multipart(conn, upload_id, claim_token),
         Mutation::ReleaseMultipartClaim {
             upload_id,
             claim_token,
@@ -606,7 +628,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             replication,
         } => {
             let Some(initial_state) =
-                multipart_initial_state(conn, &upload_id, &claim_token, &row.bucket, &row.key)?
+                multipart_initial_state(conn, upload_id, claim_token, &row.bucket, &row.key)?
             else {
                 return Ok(MutationOutcome::MultipartTerminal(
                     MultipartTerminalOutcome::NotOwner,
@@ -614,9 +636,9 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             };
             let bucket = row.bucket.clone();
             let key = row.key.clone();
-            check_precondition(conn, &bucket, &key, &precondition)?;
-            enforce_bucket_quota(conn, &row)?;
-            enforce_user_quota(conn, &row)?;
+            check_precondition(conn, &bucket, &key, precondition)?;
+            enforce_bucket_quota(conn, row)?;
+            enforce_user_quota(conn, row)?;
             if replacement_is_protected(
                 conn,
                 &bucket,
@@ -641,11 +663,11 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 )
             };
             let version_id = row.version_id.clone();
-            let superseded = upsert_version(conn, *row)?;
+            let superseded = upsert_version(conn, row)?;
             replace_object_tags(conn, &bucket, &key, &version_id, &tags)?;
             write_object_lock_state(conn, &bucket, &key, &version_id, lock_state)?;
-            retire_multipart_session(conn, &upload_id)?;
-            for e in &replication {
+            retire_multipart_session(conn, upload_id)?;
+            for e in replication {
                 enqueue(conn, e)?;
             }
             Ok(MutationOutcome::MultipartTerminal(
@@ -667,7 +689,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 .map(|value| value != 0)
                 .map_err(engine_err)?;
             if active {
-                retire_multipart_session(conn, &upload_id)?;
+                retire_multipart_session(conn, upload_id)?;
             }
             Ok(MutationOutcome::MultipartTerminal(if active {
                 MultipartTerminalOutcome::Aborted
@@ -676,14 +698,14 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             }))
         }
         Mutation::CreateBucket(b) => {
-            insert_bucket(conn, &b)?;
+            insert_bucket(conn, b)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateObjectLockBucket(b) => {
             if b.versioning != VersioningState::Enabled {
                 return Err(MetaError::InvalidBucketState);
             }
-            insert_bucket(conn, &b)?;
+            insert_bucket(conn, b)?;
             let doc = to_json(&ObjectLockConfiguration {
                 enabled: true,
                 default_retention: None,
@@ -714,7 +736,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             if non_empty {
                 return Err(MetaError::NotEmpty);
             }
-            crate::storage::cancel_bucket(conn, &name)?;
+            crate::storage::cancel_bucket(conn, name)?;
             conn.execute(
                 "DELETE FROM bucket_config WHERE bucket_name=?1",
                 params![name.as_str()],
@@ -754,13 +776,13 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             aspect,
             doc,
         } => {
-            if aspect == ConfigAspect::ObjectLock {
+            if *aspect == ConfigAspect::ObjectLock {
                 // Object Lock has specialized writer mutations because enablement is immutable and
                 // coupled atomically to bucket versioning. The generic document seam must never be
                 // able to delete, disable, or install a malformed WORM configuration.
                 return Err(MetaError::InvalidBucketState);
             }
-            let aspect_s = config_aspect_str(aspect);
+            let aspect_s = config_aspect_str(*aspect);
             match doc {
                 Some(d) => conn.execute(
                     "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
@@ -773,6 +795,75 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             }
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
+        }
+        Mutation::SetBucketConfigCas {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if *aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(*aspect);
+            let current: Option<String> = conn
+                .prepare_cached("SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2")
+                .map_err(engine_err)?
+                .query_row(params![bucket.as_str(), aspect_s], |r| r.get(0))
+                .optional()
+                .map_err(engine_err)?;
+            let matches = match (&expected, &current) {
+                (None, None) => true,
+                (Some(expected), Some(current)) => expected.0 == *current,
+                _ => false,
+            };
+            if !matches {
+                return Err(MetaError::PreconditionFailed);
+            }
+            match doc {
+                Some(d) => conn.execute(
+                    "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                    params![bucket.as_str(), aspect_s, d.0],
+                ),
+                None => conn.execute(
+                    "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                    params![bucket.as_str(), aspect_s],
+                ),
+            }
+            .map_err(engine_err)?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::CompareAndSetBucketConfig {
+            bucket,
+            aspect,
+            expected,
+            doc,
+        } => {
+            if *aspect == ConfigAspect::ObjectLock {
+                return Err(MetaError::InvalidBucketState);
+            }
+            let aspect_s = config_aspect_str(*aspect);
+            let current: Option<String> = conn
+                .prepare_cached("SELECT doc FROM bucket_config WHERE bucket_name=?1 AND aspect=?2")
+                .map_err(engine_err)?
+                .query_row(params![bucket.as_str(), aspect_s], |r| r.get(0))
+                .optional()
+                .map_err(engine_err)?;
+            if current != expected.as_ref().map(|d| d.0.clone()) {
+                return Ok(MutationOutcome::BucketConfigCompareAndSet { applied: false });
+            }
+            match doc {
+                Some(d) => conn.execute(
+                    "INSERT OR REPLACE INTO bucket_config (bucket_name, aspect, doc) VALUES (?1,?2,?3)",
+                    params![bucket.as_str(), aspect_s, d.0],
+                ),
+                None => conn.execute(
+                    "DELETE FROM bucket_config WHERE bucket_name=?1 AND aspect=?2",
+                    params![bucket.as_str(), aspect_s],
+                ),
+            }
+            .map_err(engine_err)?;
+            Ok(MutationOutcome::BucketConfigCompareAndSet { applied: true })
         }
         Mutation::UpdateObjectLockConfiguration {
             bucket,
@@ -810,7 +901,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             }
             let doc = to_json(&ObjectLockConfiguration {
                 enabled: true,
-                default_retention,
+                default_retention: *default_retention,
             });
             conn.execute(
                 "UPDATE bucket_config SET doc=?2
@@ -828,18 +919,21 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             now,
             bypass,
         } => {
-            require_object_version(conn, &bucket, &key, &version_id)?;
-            require_object_lock_enabled(conn, &bucket)?;
-            if retention.is_some() && object_version_has_ttl(conn, &bucket, &key, &version_id)? {
+            require_object_version(conn, bucket, key, version_id)?;
+            require_object_lock_enabled(conn, bucket)?;
+            if retention.is_some() && object_version_has_ttl(conn, bucket, key, version_id)? {
                 return Err(MetaError::ObjectTtlConflict);
             }
-            if retention.is_some_and(|value| value.retain_until <= now) {
+            if retention
+                .as_ref()
+                .is_some_and(|value| value.retain_until <= *now)
+            {
                 return Err(MetaError::InvalidObjectLockState);
             }
-            let mut state = read_object_lock_state(conn, &bucket, &key, &version_id)?;
-            enforce_retention_transition(state.retention, retention, now, bypass)?;
-            state.retention = retention;
-            write_object_lock_state(conn, &bucket, &key, &version_id, state)?;
+            let mut state = read_object_lock_state(conn, bucket, key, version_id)?;
+            enforce_retention_transition(state.retention, *retention, *now, *bypass)?;
+            state.retention = *retention;
+            write_object_lock_state(conn, bucket, key, version_id, state)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetObjectLegalHold {
@@ -848,18 +942,18 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             version_id,
             on,
         } => {
-            require_object_version(conn, &bucket, &key, &version_id)?;
-            require_object_lock_enabled(conn, &bucket)?;
-            if on && object_version_has_ttl(conn, &bucket, &key, &version_id)? {
+            require_object_version(conn, bucket, key, version_id)?;
+            require_object_lock_enabled(conn, bucket)?;
+            if *on && object_version_has_ttl(conn, bucket, key, version_id)? {
                 return Err(MetaError::ObjectTtlConflict);
             }
-            let mut state = read_object_lock_state(conn, &bucket, &key, &version_id)?;
-            state.legal_hold = on;
-            write_object_lock_state(conn, &bucket, &key, &version_id, state)?;
+            let mut state = read_object_lock_state(conn, bucket, key, version_id)?;
+            state.legal_hold = *on;
+            write_object_lock_state(conn, bucket, key, version_id, state)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetVersioning { bucket, state } => {
-            if state != VersioningState::Enabled {
+            if *state != VersioningState::Enabled {
                 let has_object_lock_row: bool = conn
                     .query_row(
                         "SELECT EXISTS(
@@ -875,9 +969,27 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                     return Err(MetaError::InvalidBucketState);
                 }
             }
+            if *state == VersioningState::Unversioned {
+                // PR-07: Unversioned is the initial state only. Enabling or suspending versioning
+                // can never be downgraded back to Unversioned (which would silently change DELETE
+                // semantics from markers/permanent versions to in-place removal).
+                let current: Option<String> = conn
+                    .query_row(
+                        "SELECT versioning_state FROM buckets WHERE name=?1",
+                        params![bucket.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(engine_err)?;
+                if current.as_deref().is_some_and(|current| {
+                    current != model::versioning_str(VersioningState::Unversioned)
+                }) {
+                    return Err(MetaError::InvalidBucketState);
+                }
+            }
             conn.execute(
                 "UPDATE buckets SET versioning_state=?2 WHERE name=?1",
-                params![bucket.as_str(), model::versioning_str(state)],
+                params![bucket.as_str(), model::versioning_str(*state)],
             )
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
@@ -885,7 +997,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         Mutation::SetOwnership { bucket, mode } => {
             conn.execute(
                 "UPDATE buckets SET ownership_mode=?2 WHERE name=?1",
-                params![bucket.as_str(), model::ownership_str(mode)],
+                params![bucket.as_str(), model::ownership_str(*mode)],
             )
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
@@ -926,6 +1038,23 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 params![user_id.0.as_str(), quota_bytes.map(|q| q as i64)],
             )
             .map_err(engine_err)?;
+            // Every shard keeps a quota projection so a nonzero bucket shard can enforce the
+            // owner's limit inside its own commit savepoint (STO-15).
+            match quota_bytes {
+                Some(quota) => conn
+                    .execute(
+                        "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)
+                         ON CONFLICT(user_id) DO UPDATE SET quota_bytes=excluded.quota_bytes",
+                        params![user_id.0.as_str(), *quota as i64],
+                    )
+                    .map_err(engine_err)?,
+                None => conn
+                    .execute(
+                        "DELETE FROM user_quotas WHERE user_id=?1",
+                        params![user_id.0.as_str()],
+                    )
+                    .map_err(engine_err)?,
+            };
             Ok(MutationOutcome::Ack)
         }
         Mutation::RetryFailedReplication { bucket, now } => {
@@ -998,8 +1127,8 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                         params![
                             bucket.as_str(),
                             after_key.as_deref(),
-                            i64::from(only_encrypted),
-                            limit
+                            i64::from(*only_encrypted),
+                            *limit
                         ],
                         |r| r.get::<_, String>(0),
                     )
@@ -1039,7 +1168,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                     now.0,
                     after_key.as_deref(),
                     page_end,
-                    i64::from(only_encrypted)
+                    i64::from(*only_encrypted)
                 ],
             )
             .map_err(engine_err)?;
@@ -1094,7 +1223,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                         repl_status_str(cairn_types::meta::ReplicationStatus::Pending),
                         after_key.as_deref(),
                         page_end,
-                        i64::from(only_encrypted)
+                        i64::from(*only_encrypted)
                     ],
                 )
                 .map_err(engine_err)?;
@@ -1111,13 +1240,46 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::GuardObjectVersion {
+            bucket,
+            key,
+            version_id,
+            expected_row_id,
+            expected_updated_at,
+            operation,
+        } => {
+            let stored: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT id, updated_at FROM object_versions
+                     WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
+                    params![bucket.as_str(), key.as_str(), version_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(engine_err)?;
+            if !stored.is_some_and(|(row_id, updated_at)| {
+                row_id == *expected_row_id && updated_at == expected_updated_at.0
+            }) {
+                return Err(MetaError::ObjectVersionNotFound);
+            }
+            match operation.as_ref() {
+                operation @ (Mutation::PutObjectTags { .. }
+                | Mutation::DeleteObjectTags { .. }
+                | Mutation::SetObjectAcl { .. }
+                | Mutation::SetObjectRetention { .. }
+                | Mutation::SetObjectLegalHold { .. }) => apply_inner(conn, operation),
+                _ => Err(MetaError::Engine(
+                    "guarded object version mutation is not metadata-only".into(),
+                )),
+            }
+        }
         Mutation::PutObjectTags {
             bucket,
             key,
             version_id,
             tags,
         } => {
-            replace_object_tags(conn, &bucket, &key, &version_id, &tags)?;
+            replace_object_tags(conn, bucket, key, version_id, tags)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeleteObjectTags {
@@ -1152,7 +1314,12 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateUser(rec) => {
-            let c = model::user_record_columns(&rec);
+            conn.execute(
+                "DELETE FROM user_quotas WHERE user_id=?1",
+                params![rec.user.id.0.as_str()],
+            )
+            .map_err(engine_err)?;
+            let c = model::user_record_columns(rec);
             conn.execute(
                 "INSERT INTO users
                  (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
@@ -1172,7 +1339,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             // row, nulling the `policy` and `quota_bytes` columns it does not list — silently wiping
             // a user's identity policy and quota on every role/credential change (audit #10). This
             // UPDATE touches only the mutable identity columns and leaves policy/quota untouched.
-            let c = model::user_record_columns(&rec);
+            let c = model::user_record_columns(rec);
             conn.execute(
                 "UPDATE users SET
                    display_name=?2, access_key_id=?3, secret_hash=?4, sigv4_access_key_id=?5,
@@ -1201,6 +1368,83 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
                 .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
+        Mutation::PatchUser {
+            user_id,
+            role,
+            is_active,
+            updated_at,
+            expected_updated_at,
+        } => {
+            let rows = match (role, is_active) {
+                (Some(role), Some(active)) => conn
+                    .execute(
+                        "UPDATE users SET role=?1, is_active=?2, updated_at=?3
+                         WHERE id=?4 AND updated_at=?5",
+                        params![
+                            model::role_str(*role),
+                            i64::from(*active),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (Some(role), None) => conn
+                    .execute(
+                        "UPDATE users SET role=?1, updated_at=?2
+                         WHERE id=?3 AND updated_at=?4",
+                        params![
+                            model::role_str(*role),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (None, Some(active)) => conn
+                    .execute(
+                        "UPDATE users SET is_active=?1, updated_at=?2
+                         WHERE id=?3 AND updated_at=?4",
+                        params![
+                            i64::from(*active),
+                            updated_at.0,
+                            user_id.0,
+                            expected_updated_at.0
+                        ],
+                    )
+                    .map_err(engine_err)?,
+                (None, None) => return Err(MetaError::PreconditionFailed),
+            };
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RotateUserCredentials {
+            user_id,
+            secret_hash,
+            updated_at,
+            expected_updated_at,
+            expected_secret_hash,
+        } => {
+            let rows = conn
+                .execute(
+                    "UPDATE users SET secret_hash=?1, updated_at=?2
+                     WHERE id=?3 AND updated_at=?4 AND secret_hash=?5",
+                    params![
+                        secret_hash,
+                        updated_at.0,
+                        user_id.0,
+                        expected_updated_at.0,
+                        expected_secret_hash
+                    ],
+                )
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
         Mutation::DeleteUser(id) => {
             // Remove everything that lets the user act, in one commit: their session credentials and
             // the user row itself (which carries the identity policy column). The authenticator's
@@ -1218,6 +1462,8 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             )
             .map_err(engine_err)?;
             conn.execute("DELETE FROM users WHERE id=?1", params![id.0])
+                .map_err(engine_err)?;
+            conn.execute("DELETE FROM user_quotas WHERE user_id=?1", params![id.0])
                 .map_err(engine_err)?;
             Ok(MutationOutcome::Ack)
         }
@@ -1291,6 +1537,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         }
         Mutation::UpdateImportJobProgress {
             id,
+            run_token,
             buckets,
             objects_done,
             objects_total,
@@ -1300,25 +1547,31 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             lease_until,
             updated_at,
         } => {
-            // Column-scoped UPDATE (never touches `state`), mirroring the `UpdateUser` posture.
-            conn.execute(
-                "UPDATE import_jobs SET
-                   buckets_json=?2, objects_done=?3, objects_total=?4, bytes_done=?5, bytes_total=?6,
-                   last_error=?7, lease_until=?8, updated_at=?9
-                 WHERE id=?1",
-                params![
-                    id,
-                    model::to_json(&buckets),
-                    objects_done as i64,
-                    objects_total as i64,
-                    bytes_done as i64,
-                    bytes_total as i64,
-                    last_error,
-                    lease_until.map(|t| t.0),
-                    updated_at.0,
-                ],
-            )
-            .map_err(engine_err)?;
+            // Column-scoped UPDATE fenced by the active run token; a stale worker cannot renew
+            // or overwrite a cancelled/resumed job.
+            let rows = conn
+                .execute(
+                    "UPDATE import_jobs SET
+                       buckets_json=?2, objects_done=?3, objects_total=?4, bytes_done=?5, bytes_total=?6,
+                       last_error=?7, lease_until=?8, updated_at=?9
+                     WHERE id=?1 AND state='running' AND run_token=?10",
+                    params![
+                        id,
+                        model::to_json(&buckets),
+                        *objects_done as i64,
+                        *objects_total as i64,
+                        *bytes_done as i64,
+                        *bytes_total as i64,
+                        last_error,
+                        lease_until.map(|t| t.0),
+                        updated_at.0,
+                        run_token,
+                    ],
+                )
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetImportJobState {
@@ -1327,23 +1580,53 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             last_error,
             lease_until,
             updated_at,
+            allowed_from,
+            expected_run_token,
+            new_run_token,
         } => {
-            conn.execute(
-                "UPDATE import_jobs SET state=?2, last_error=?3, lease_until=?4, updated_at=?5
-                 WHERE id=?1",
-                params![
-                    id,
-                    model::import_state_str(state),
-                    last_error,
-                    lease_until.map(|t| t.0),
-                    updated_at.0,
-                ],
-            )
-            .map_err(engine_err)?;
+            if allowed_from.is_empty() {
+                return Err(MetaError::PreconditionFailed);
+            }
+            let mut sql = String::from(
+                "UPDATE import_jobs SET state=?1, last_error=?2, lease_until=?3, updated_at=?4, \
+                 run_token=?5 WHERE id=?6 AND state IN (",
+            );
+            let mut values = vec![
+                Value::Text(model::import_state_str(*state).to_owned()),
+                last_error
+                    .as_ref()
+                    .map_or(Value::Null, |s| Value::Text(s.clone())),
+                lease_until.map_or(Value::Null, |t| Value::Integer(t.0)),
+                Value::Integer(updated_at.0),
+                new_run_token
+                    .as_ref()
+                    .map_or(Value::Null, |s| Value::Text(s.clone())),
+                Value::Text(id.clone()),
+            ];
+            let mut next = values.len() + 1;
+            for (i, from) in allowed_from.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("?{next}"));
+                values.push(Value::Text(model::import_state_str(*from).to_owned()));
+                next += 1;
+            }
+            sql.push(')');
+            if let Some(expected) = expected_run_token {
+                sql.push_str(&format!(" AND run_token=?{next}"));
+                values.push(Value::Text(expected.clone()));
+            }
+            let rows = conn
+                .execute(&sql, rusqlite::params_from_iter(values))
+                .map_err(engine_err)?;
+            if rows != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::PruneImportJobs { before_ms, limit } => {
-            let limit = i64::from(limit.clamp(1, MAX_IMPORT_JOB_PRUNE_BATCH));
+            let limit = i64::from((*limit).clamp(1, MAX_IMPORT_JOB_PRUNE_BATCH));
             let rows = conn
                 .execute(
                     "DELETE FROM import_jobs
@@ -1366,11 +1649,11 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             let until = lease_secs
                 .checked_mul(1000)
                 .and_then(|delta| now.0.checked_add(delta))
-                .filter(|_| lease_secs > 0)
+                .filter(|_| *lease_secs > 0)
                 .ok_or_else(|| {
                     MetaError::Engine("invalid replication renewal duration".to_owned())
                 })?;
-            if !owns_replication_claim(conn, &id, &claim_token, now)? {
+            if !owns_replication_claim(conn, id, claim_token, *now)? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
             conn.execute(
@@ -1384,13 +1667,13 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             limit,
             now,
             lease_secs,
-        } => claim_replication_batch(conn, limit, now, lease_secs),
+        } => claim_replication_batch(conn, *limit, *now, *lease_secs),
         Mutation::MarkReplicationDone {
             id,
             now,
             claim_token,
         } => {
-            if !owns_replication_claim(conn, &id, &claim_token, now)? {
+            if !owns_replication_claim(conn, id, claim_token, *now)? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
 
@@ -1440,7 +1723,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             error,
             next_attempt_at,
         } => {
-            if !owns_replication_claim(conn, &id, &claim_token, now)? {
+            if !owns_replication_claim(conn, id, claim_token, *now)? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
 
@@ -1521,7 +1804,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             next_attempt_at,
             last_error,
         } => {
-            if !owns_replication_claim(conn, &id, &claim_token, now)? {
+            if !owns_replication_claim(conn, id, claim_token, *now)? {
                 return Ok(MutationOutcome::ReplicationClaimUpdated { applied: false });
             }
 
@@ -1577,7 +1860,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::Ack)
         }
         Mutation::EnqueueWebhooks(entries) => {
-            for e in &entries {
+            for e in entries {
                 enqueue_webhook(conn, e)?;
             }
             Ok(MutationOutcome::Ack)
@@ -1586,7 +1869,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             limit,
             now,
             lease_secs,
-        } => claim_webhook_batch(conn, limit, now, lease_secs),
+        } => claim_webhook_batch(conn, *limit, *now, *lease_secs),
         Mutation::MarkWebhookDone(id) => {
             // A delivered (or dropped) entry has no further use — delete it outright rather than
             // leaving a `completed` row, so the common success path keeps `events_outbox` bounded
@@ -1614,7 +1897,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::Ack)
         }
         Mutation::RecordActivity(e) => {
-            insert_activity(conn, &e)?;
+            insert_activity(conn, e)?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateShare(s) => {
@@ -1651,7 +1934,7 @@ fn apply_inner(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         Mutation::RecordRequestMetrics { rows, prune_before } => {
             // Accumulate each window/op/bucket/status bucket; the composite PK upsert sums counts,
             // bytes, and latency histogram so repeated flushes never double-insert (ARCH 26.5).
-            for r in &rows {
+            for r in rows {
                 conn.prepare_cached(
                     "INSERT INTO request_metrics
                      (ts_bucket, operation, bucket_name, status_class, count,
@@ -2095,12 +2378,17 @@ fn multipart_initial_state(
 }
 
 fn insert_bucket(conn: &Connection, bucket: &cairn_types::bucket::Bucket) -> R<()> {
+    if !bucket.incarnation_id.is_well_formed() {
+        return Err(MetaError::Engine(
+            "bucket creation requires a canonical incarnation id".into(),
+        ));
+    }
     // `compression_policy` is the spec column name (ARCH 34.1); `quota_bytes` defaults to NULL
     // (unlimited) because the domain row deliberately carries no quota field.
     conn.execute(
         "INSERT INTO buckets
-         (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         (name, owner_id, created_at, versioning_state, ownership_mode, region, compression_policy, incarnation_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             bucket.name.as_str(),
             bucket.owner_id.0,
@@ -2109,6 +2397,7 @@ fn insert_bucket(conn: &Connection, bucket: &cairn_types::bucket::Bucket) -> R<(
             model::ownership_str(bucket.ownership_mode),
             bucket.region,
             bucket.compression.as_ref().map(to_json),
+            bucket.incarnation_id.as_str(),
         ],
     )
     .map_err(engine_err)?;
@@ -2117,32 +2406,38 @@ fn insert_bucket(conn: &Connection, bucket: &cairn_types::bucket::Bucket) -> R<(
 
 fn put_version(
     conn: &Connection,
-    row: ObjectVersionRow,
+    row: &ObjectVersionRow,
     precondition: &Precondition,
-    initial_state: InitialObjectState,
-    replication: Vec<OutboxEntry>,
+    initial_state: &InitialObjectState,
+    replication: &[OutboxEntry],
     strict: bool,
 ) -> R<MutationOutcome> {
     check_precondition(conn, &row.bucket, &row.key, precondition)?;
     if strict {
-        enforce_bucket_quota(conn, &row)?;
-        enforce_user_quota(conn, &row)?;
-        if replacement_is_protected(
+        enforce_bucket_quota(conn, row)?;
+        enforce_user_quota(conn, row)?;
+    }
+    // Quota exemption for an already-acknowledged rebuild publication must never bypass Object
+    // Lock validation or protection: resolve/validate the lock state and enforce replacement
+    // protection on every object publication (STO-02).
+    if !row.is_delete_marker
+        && replacement_is_protected(
             conn,
             &row.bucket,
             &row.key,
             &row.version_id,
             row.created_at,
             GovernanceBypass::Denied,
-        )? {
-            return Err(MetaError::ObjectProtected);
-        }
+        )?
+    {
+        return Err(MetaError::ObjectProtected);
     }
+    let empty_tags = Vec::new();
     let (tags, lock_state) = if row.is_delete_marker {
-        (Vec::new(), ObjectLockState::default())
-    } else if strict {
+        (&empty_tags[..], ObjectLockState::default())
+    } else {
         (
-            initial_state.tags,
+            initial_state.tags.as_slice(),
             resolve_initial_object_lock(
                 conn,
                 &row.bucket,
@@ -2150,8 +2445,6 @@ fn put_version(
                 row.created_at,
             )?,
         )
-    } else {
-        (initial_state.tags, ObjectLockState::default())
     };
     if row.expire_at.is_some() && lock_state.is_protected(row.created_at) {
         return Err(MetaError::ObjectTtlConflict);
@@ -2160,9 +2453,9 @@ fn put_version(
     let key = row.key.clone();
     let version_id = row.version_id.clone();
     let superseded = upsert_version(conn, row)?;
-    replace_object_tags(conn, &bucket, &key, &version_id, &tags)?;
+    replace_object_tags(conn, &bucket, &key, &version_id, tags)?;
     write_object_lock_state(conn, &bucket, &key, &version_id, lock_state)?;
-    for e in &replication {
+    for e in replication {
         enqueue(conn, e)?;
     }
     Ok(MutationOutcome::Put {
@@ -2234,12 +2527,11 @@ fn enforce_bucket_quota(conn: &Connection, row: &ObjectVersionRow) -> R<()> {
 /// markers carry no logical bytes, so they never trip the quota.
 fn enforce_user_quota(conn: &Connection, row: &ObjectVersionRow) -> R<()> {
     let quota: Option<i64> = conn
-        .prepare_cached("SELECT quota_bytes FROM users WHERE id=?1")
+        .prepare_cached("SELECT quota_bytes FROM user_quotas WHERE user_id=?1")
         .map_err(engine_err)?
         .query_row(params![row.owner_id.0.as_str()], |r| r.get(0))
         .optional()
-        .map_err(engine_err)?
-        .flatten();
+        .map_err(engine_err)?;
     let Some(quota) = quota else {
         return Ok(());
     };
@@ -2309,7 +2601,7 @@ fn update_visibility(
 
 /// Replace any existing row at (bucket,key,version_id) — capturing its blob for reclamation —
 /// demote the key's other versions, and insert the new latest row.
-fn upsert_version(conn: &Connection, row: ObjectVersionRow) -> R<Option<StoragePath>> {
+fn upsert_version(conn: &Connection, row: &ObjectVersionRow) -> R<Option<StoragePath>> {
     let bucket = row.bucket.clone();
     let key = row.key.clone();
     let before = current_visibility(conn, &bucket, &key)?;
@@ -2321,7 +2613,7 @@ fn upsert_version(conn: &Connection, row: ObjectVersionRow) -> R<Option<StorageP
     Ok(result)
 }
 
-fn upsert_version_inner(conn: &Connection, mut row: ObjectVersionRow) -> R<Option<StoragePath>> {
+fn upsert_version_inner(conn: &Connection, row: &ObjectVersionRow) -> R<Option<StoragePath>> {
     // Read the row this upsert replaces (if any): its blob to reclaim, plus its owner and byte
     // sizes so the roll-up counters can be decremented for it before the replacement is inserted.
     let existing: Option<(Option<String>, String, i64, i64)> = conn
@@ -2366,26 +2658,28 @@ fn upsert_version_inner(conn: &Connection, mut row: ObjectVersionRow) -> R<Optio
     // Replicas only occur in versioned buckets, so every id compared here is a uuidv7 hex (the
     // unversioned `null` sentinel is never a replica), and `MAX(version_id)` runs AFTER the same-id
     // delete above, so it reflects the other versions a re-delivery must not jump ahead of.
-    let becomes_latest =
-        if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
-            let max_other: Option<String> = conn
-                .prepare_cached(
-                    "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
-                )
-                .map_err(engine_err)?
-                .query_row(params![row.bucket.as_str(), row.key.as_str()], |r| r.get(0))
-                .optional()
-                .map_err(engine_err)?
-                .flatten();
-            max_other.is_none_or(|m| row.version_id.as_str() >= m.as_str())
-        } else {
-            true
-        };
+    let becomes_latest = if !row.is_latest {
+        // An explicit historical insertion (sidecar rebuild of a missing older version) must not
+        // demote the existing current version. Live writers always pass `is_latest: true`.
+        false
+    } else if row.replication_status == Some(cairn_types::meta::ReplicationStatus::Replica) {
+        let max_other: Option<String> = conn
+            .prepare_cached(
+                "SELECT MAX(version_id) FROM object_versions WHERE bucket_name=?1 AND key=?2",
+            )
+            .map_err(engine_err)?
+            .query_row(params![row.bucket.as_str(), row.key.as_str()], |r| r.get(0))
+            .optional()
+            .map_err(engine_err)?
+            .flatten();
+        max_other.is_none_or(|m| row.version_id.as_str() >= m.as_str())
+    } else {
+        true
+    };
     if becomes_latest {
         demote_latest(conn, &row.bucket, &row.key)?;
     }
-    row.is_latest = becomes_latest;
-    insert_version(conn, &row)?;
+    insert_version(conn, row, becomes_latest)?;
     Ok(superseded.map(StoragePath::from_string))
 }
 
@@ -2434,7 +2728,7 @@ fn adjust_stats(
     Ok(())
 }
 
-fn insert_version(conn: &Connection, row: &ObjectVersionRow) -> R<()> {
+fn insert_version(conn: &Connection, row: &ObjectVersionRow, is_latest: bool) -> R<()> {
     conn.prepare_cached(
         "INSERT INTO object_versions
          (id, bucket_name, key, version_id, is_latest, is_delete_marker, size_logical, size_physical,
@@ -2449,7 +2743,7 @@ fn insert_version(conn: &Connection, row: &ObjectVersionRow) -> R<()> {
             row.bucket.as_str(),
             row.key.as_str(),
             row.version_id.as_str(),
-            i64::from(row.is_latest),
+            i64::from(is_latest),
             i64::from(row.is_delete_marker),
             row.size_logical as i64,
             row.size_physical as i64,
@@ -3194,38 +3488,80 @@ fn claim_replication_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let ids: Vec<String> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id FROM replication_outbox
-                 WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-                   AND next_attempt_at <= ?1
-                 ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            )
-            .map_err(engine_err)?;
-        stmt.query_map(params![now.0, i64::from(limit)], |r| r.get::<_, String>(0))
-            .map_err(engine_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(engine_err)?
-    };
+    let ids = claim_due_outbox_ids(conn, "replication_outbox", now, limit)?;
     let mut claimed = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let token = cairn_types::id::ReplicationClaimToken::generate();
-        conn.execute(
+    let mut update = conn
+        .prepare_cached(
             "UPDATE replication_outbox SET claim_token=?3, status='claimed', lease_until=?2 WHERE id=?1",
-            params![id, lease_until, token.as_str()],
         )
         .map_err(engine_err)?;
-        let entry = conn
-            .query_row(
-                "SELECT * FROM replication_outbox WHERE id=?1",
-                params![id],
-                model::outbox_from_row,
-            )
+    let mut select = conn
+        .prepare_cached("SELECT * FROM replication_outbox WHERE id=?1")
+        .map_err(engine_err)?;
+    for id in &ids {
+        let token = cairn_types::id::ReplicationClaimToken::generate();
+        update
+            .execute(params![id, lease_until, token.as_str()])
+            .map_err(engine_err)?;
+        let entry = select
+            .query_row(params![id], model::outbox_from_row)
             .map_err(engine_err)?;
         claimed.push(entry);
     }
     Ok(MutationOutcome::ReplicationBatch(claimed))
+}
+
+/// Select up to `limit` due ids from a replication/webhook outbox table in claim priority order.
+///
+/// Each active status is read in its own ordered query so SQLite walks the supporting
+/// `(status, priority DESC, next_attempt_at, lease_until)` index instead of collecting every due
+/// row through an OR and sorting all of them in a temp B-tree; the two already-sorted candidate
+/// lists are merged and truncated in memory.
+fn claim_due_outbox_ids(
+    conn: &Connection,
+    table: &str,
+    now: Timestamp,
+    limit: u32,
+) -> R<Vec<String>> {
+    if !matches!(table, "replication_outbox" | "events_outbox") {
+        return Err(MetaError::Engine(
+            "claim_due_outbox_ids called for an unknown outbox table".to_owned(),
+        ));
+    }
+    let mut candidates: Vec<(String, i64, i64)> = Vec::new();
+    for sql in [
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='pending' AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+        format!(
+            "SELECT id, priority, next_attempt_at FROM {table} \
+             WHERE status='claimed' AND lease_until < ?1 AND next_attempt_at <= ?1 \
+             ORDER BY priority DESC, next_attempt_at LIMIT ?2"
+        ),
+    ] {
+        let mut stmt = conn.prepare_cached(&sql).map_err(engine_err)?;
+        let rows = stmt
+            .query_map(params![now.0, i64::from(limit)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(engine_err)?;
+        for row in rows {
+            candidates.push(row.map_err(engine_err)?);
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    candidates.truncate(limit as usize);
+    Ok(candidates.into_iter().map(|(id, _, _)| id).collect())
 }
 
 /// Idempotently insert one webhook-outbox entry (INSERT OR IGNORE on the deterministic id).
@@ -3256,7 +3592,11 @@ fn enqueue_webhook(conn: &Connection, e: &cairn_types::WebhookEntry) -> R<()> {
     Ok(())
 }
 
-/// Atomically claim due webhook-outbox entries — the select-and-mark mirrors `claim_replication_batch`.
+/// Atomically claim due webhook-outbox entries — the select-and-mark mirrors
+/// `claim_replication_batch`, but unlike replication it records no claim token/fencing generation
+/// (NV-02). Safe only under the single-worker invariant: one sequential webhook delivery loop per
+/// metadata store on the single-node lock; claim-token fencing is required before adding another
+/// loop/process/concurrent claimer.
 fn claim_webhook_batch(
     conn: &Connection,
     limit: u32,
@@ -3264,33 +3604,20 @@ fn claim_webhook_batch(
     lease_secs: i64,
 ) -> R<MutationOutcome> {
     let lease_until = now.0 + lease_secs * 1000;
-    let ids: Vec<String> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id FROM events_outbox
-                 WHERE (status='pending' OR (status='claimed' AND lease_until < ?1))
-                   AND next_attempt_at <= ?1
-                 ORDER BY priority DESC, next_attempt_at LIMIT ?2",
-            )
-            .map_err(engine_err)?;
-        stmt.query_map(params![now.0, i64::from(limit)], |r| r.get::<_, String>(0))
-            .map_err(engine_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(engine_err)?
-    };
+    let ids = claim_due_outbox_ids(conn, "events_outbox", now, limit)?;
     let mut claimed = Vec::with_capacity(ids.len());
-    for id in &ids {
-        conn.execute(
-            "UPDATE events_outbox SET status='claimed', lease_until=?2 WHERE id=?1",
-            params![id, lease_until],
-        )
+    let mut update = conn
+        .prepare_cached("UPDATE events_outbox SET status='claimed', lease_until=?2 WHERE id=?1")
         .map_err(engine_err)?;
-        let entry = conn
-            .query_row(
-                "SELECT * FROM events_outbox WHERE id=?1",
-                params![id],
-                model::webhook_from_row,
-            )
+    let mut select = conn
+        .prepare_cached("SELECT * FROM events_outbox WHERE id=?1")
+        .map_err(engine_err)?;
+    for id in &ids {
+        update
+            .execute(params![id, lease_until])
+            .map_err(engine_err)?;
+        let entry = select
+            .query_row(params![id], model::webhook_from_row)
             .map_err(engine_err)?;
         claimed.push(entry);
     }
@@ -3380,7 +3707,7 @@ mod tests {
         crate::schema::run_migrations(&conn).unwrap();
         apply(
             &conn,
-            Mutation::BeginStorageGeneration {
+            &Mutation::BeginStorageGeneration {
                 generation: StorageToken::generate(),
             },
         )
@@ -3390,8 +3717,8 @@ mod tests {
 
     fn seed_bucket(conn: &Connection, name: &str, quota: Option<i64>) {
         conn.execute(
-            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, quota_bytes)
-             VALUES (?1, 'owner', 0, 'enabled', 'BucketOwnerEnforced', 'us-east-1', ?2)",
+            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, quota_bytes, incarnation_id)
+             VALUES (?1, 'owner', 0, 'enabled', 'BucketOwnerEnforced', 'us-east-1', ?2, lower(hex(randomblob(16))))",
             params![name, quota],
         )
         .unwrap();
@@ -3405,6 +3732,13 @@ mod tests {
             params![id, quota],
         )
         .unwrap();
+        if let Some(quota) = quota {
+            conn.execute(
+                "INSERT INTO user_quotas (user_id, quota_bytes) VALUES (?1, ?2)",
+                params![id, quota],
+            )
+            .unwrap();
+        }
     }
 
     fn obj_row_owned(
@@ -3522,7 +3856,7 @@ mod tests {
     /// on error so a rejected op commits nothing while the surrounding transaction survives.
     fn apply_in_savepoint(conn: &Connection, m: Mutation) -> R<MutationOutcome> {
         conn.execute_batch("SAVEPOINT sp").unwrap();
-        match apply(conn, m) {
+        match apply(conn, &m) {
             Ok(o) => {
                 conn.execute_batch("RELEASE sp").unwrap();
                 Ok(o)
@@ -3623,17 +3957,17 @@ mod tests {
         // Inserts across two buckets and two owners.
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k1", "v1", 10, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k1", "v1", 10, "alice")),
         )
         .unwrap();
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k2", "v1", 20, "bob")),
+            &put(&conn, obj_row_owned("bkt", "k2", "v1", 20, "bob")),
         )
         .unwrap();
         apply(
             &conn,
-            put(&conn, obj_row_owned("cct", "k1", "v1", 5, "alice")),
+            &put(&conn, obj_row_owned("cct", "k1", "v1", 5, "alice")),
         )
         .unwrap();
         assert_counters_match_scan(&conn);
@@ -3641,7 +3975,7 @@ mod tests {
         // A new version of k1 (history grows; both versions are counted).
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k1", "v2", 15, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k1", "v2", 15, "alice")),
         )
         .unwrap();
         assert_counters_match_scan(&conn);
@@ -3649,7 +3983,7 @@ mod tests {
         // Replace the same (key, version) — the upsert delete+insert path must net the size change.
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k2", "v1", 25, "bob")),
+            &put(&conn, obj_row_owned("bkt", "k2", "v1", 25, "bob")),
         )
         .unwrap();
         assert_counters_match_scan(&conn);
@@ -3657,7 +3991,7 @@ mod tests {
         // A delete marker (a zero-byte version row).
         apply(
             &conn,
-            Mutation::CreateDeleteMarker {
+            &Mutation::CreateDeleteMarker {
                 bucket: BucketName::parse("bkt").unwrap(),
                 key: ObjectKey::parse("k1").unwrap(),
                 version_id: VersionId::from_string("v3".to_owned()),
@@ -3674,7 +4008,7 @@ mod tests {
         // Delete a specific historical version.
         apply(
             &conn,
-            Mutation::DeleteVersion {
+            &Mutation::DeleteVersion {
                 bucket: BucketName::parse("bkt").unwrap(),
                 key: ObjectKey::parse("k1").unwrap(),
                 version_id: VersionId::from_string("v1".to_owned()),
@@ -3691,7 +4025,7 @@ mod tests {
         // Delete the current version (triggers a promotion of the predecessor).
         apply(
             &conn,
-            Mutation::DeleteVersion {
+            &Mutation::DeleteVersion {
                 bucket: BucketName::parse("bkt").unwrap(),
                 key: ObjectKey::parse("k1").unwrap(),
                 version_id: VersionId::from_string("v3".to_owned()),
@@ -3710,13 +4044,13 @@ mod tests {
     fn visible_counter_handles_old_replicas_and_savepoint_rollback() {
         let conn = conn_with_schema();
         seed_bucket(&conn, "bkt", None);
-        apply(&conn, put(&conn, obj_row("bkt", "key", "v3", 10))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "key", "v3", 10))).unwrap();
         let mut older = obj_row("bkt", "key", "v1", 20);
         older.replication_status = Some(cairn_types::meta::ReplicationStatus::Replica);
-        apply(&conn, put(&conn, older)).unwrap();
+        apply(&conn, &put(&conn, older)).unwrap();
         assert_counters_match_scan(&conn);
         conn.execute_batch("SAVEPOINT late_failure").unwrap();
-        apply(&conn, put(&conn, obj_row("bkt", "new-key", "v1", 30))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "new-key", "v1", 30))).unwrap();
         assert_counters_match_scan(&conn);
         // A later tag/outbox/MPU failure rolls back the enclosing writer savepoint.
         conn.execute_batch("ROLLBACK TO late_failure; RELEASE late_failure")
@@ -3743,25 +4077,25 @@ mod tests {
         seed_bucket(&conn, "bkt", None);
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k1", "v1", 10, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k1", "v1", 10, "alice")),
         )
         .unwrap();
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k2", "v1", 20, "bob")),
+            &put(&conn, obj_row_owned("bkt", "k2", "v1", 20, "bob")),
         )
         .unwrap();
         assert_counters_match_scan(&conn);
 
         // Delete alice while she still owns "k1": her objects — and so her stats — must survive.
-        apply(&conn, Mutation::DeleteUser(UserId("alice".to_owned()))).unwrap();
+        apply(&conn, &Mutation::DeleteUser(UserId("alice".to_owned()))).unwrap();
         assert_counters_match_scan(&conn);
 
         // Removing alice's object now decrements her surviving stats row toward zero, rather than
         // resurrecting a negative one.
         apply(
             &conn,
-            Mutation::DeleteVersion {
+            &Mutation::DeleteVersion {
                 bucket: BucketName::parse("bkt").unwrap(),
                 key: ObjectKey::parse("k1").unwrap(),
                 version_id: VersionId::from_string("v1".to_owned()),
@@ -3802,7 +4136,7 @@ mod tests {
     fn put_under_quota_succeeds() {
         let conn = conn_with_schema();
         seed_bucket(&conn, "bkt", Some(100));
-        apply(&conn, put(&conn, obj_row("bkt", "k", "v1", 60))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k", "v1", 60))).unwrap();
         assert_eq!(bucket_logical_bytes(&conn, "bkt"), 60);
     }
 
@@ -3832,14 +4166,14 @@ mod tests {
     fn raising_quota_lets_the_put_through() {
         let conn = conn_with_schema();
         seed_bucket(&conn, "bkt", Some(100));
-        apply(&conn, put(&conn, obj_row("bkt", "k1", "v1", 60))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k1", "v1", 60))).unwrap();
         let err =
             apply_in_savepoint(&conn, put(&conn, obj_row("bkt", "k2", "v1", 50))).unwrap_err();
         assert!(matches!(err, MetaError::QuotaExceeded));
         // Operator raises the quota; the previously-rejected size now fits.
         conn.execute("UPDATE buckets SET quota_bytes=200 WHERE name='bkt'", [])
             .unwrap();
-        apply(&conn, put(&conn, obj_row("bkt", "k2", "v1", 50))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k2", "v1", 50))).unwrap();
         assert_eq!(bucket_logical_bytes(&conn, "bkt"), 110);
     }
 
@@ -3847,7 +4181,7 @@ mod tests {
     fn null_quota_is_unlimited() {
         let conn = conn_with_schema();
         seed_bucket(&conn, "bkt", None);
-        apply(&conn, put(&conn, obj_row("bkt", "k", "v1", 1_000_000))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k", "v1", 1_000_000))).unwrap();
         assert_eq!(bucket_logical_bytes(&conn, "bkt"), 1_000_000);
     }
 
@@ -3855,10 +4189,10 @@ mod tests {
     fn overwriting_same_version_counts_only_the_new_size() {
         let conn = conn_with_schema();
         seed_bucket(&conn, "bkt", Some(100));
-        apply(&conn, put(&conn, obj_row("bkt", "k", "v1", 90))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k", "v1", 90))).unwrap();
         // Overwriting the same (key, version) with a 95-byte body replaces the old 90 bytes,
         // so the bucket total is 95 (not 185) and the quota of 100 is not exceeded.
-        apply(&conn, put(&conn, obj_row("bkt", "k", "v1", 95))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k", "v1", 95))).unwrap();
         assert_eq!(bucket_logical_bytes(&conn, "bkt"), 95);
     }
 
@@ -3867,10 +4201,10 @@ mod tests {
         let conn = conn_with_schema();
         seed_bucket(&conn, "bkt", Some(10));
         // Fill to the quota, then a delete marker (no logical bytes) must still be allowed.
-        apply(&conn, put(&conn, obj_row("bkt", "k", "v1", 10))).unwrap();
+        apply(&conn, &put(&conn, obj_row("bkt", "k", "v1", 10))).unwrap();
         apply(
             &conn,
-            Mutation::CreateDeleteMarker {
+            &Mutation::CreateDeleteMarker {
                 bucket: BucketName::parse("bkt").unwrap(),
                 key: ObjectKey::parse("k").unwrap(),
                 version_id: VersionId::from_string("v2".to_owned()),
@@ -3891,7 +4225,7 @@ mod tests {
         seed_user(&conn, "alice", Some(100));
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k", "v1", 60, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k", "v1", 60, "alice")),
         )
         .unwrap();
         assert_eq!(user_logical_bytes(&conn, "alice"), 60);
@@ -3935,7 +4269,7 @@ mod tests {
         seed_user(&conn, "alice", None);
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k", "v1", 1_000_000, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k", "v1", 1_000_000, "alice")),
         )
         .unwrap();
         assert_eq!(user_logical_bytes(&conn, "alice"), 1_000_000);
@@ -3948,7 +4282,7 @@ mod tests {
         // No users row for the owner at all -> no enforcement.
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k", "v1", 1_000_000, "nobody")),
+            &put(&conn, obj_row_owned("bkt", "k", "v1", 1_000_000, "nobody")),
         )
         .unwrap();
         assert_eq!(user_logical_bytes(&conn, "nobody"), 1_000_000);
@@ -3961,14 +4295,14 @@ mod tests {
         seed_user(&conn, "alice", Some(100));
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k", "v1", 90, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k", "v1", 90, "alice")),
         )
         .unwrap();
         // Replacing the same (bucket,key,version) with 95 bytes supersedes the old 90, so the
         // user's total is 95 (not 185) and the 100-byte quota is not exceeded.
         apply(
             &conn,
-            put(&conn, obj_row_owned("bkt", "k", "v1", 95, "alice")),
+            &put(&conn, obj_row_owned("bkt", "k", "v1", 95, "alice")),
         )
         .unwrap();
         assert_eq!(user_logical_bytes(&conn, "alice"), 95);
@@ -3979,6 +4313,7 @@ mod tests {
             name: BucketName::parse(name).unwrap(),
             owner_id: UserId("owner".to_owned()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning,
             ownership_mode: cairn_types::OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".to_owned(),
@@ -4281,5 +4616,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(versions, 0);
+    }
+
+    #[test]
+    fn guarded_metadata_mutation_requires_the_exact_authorized_row() {
+        let conn = conn_with_schema();
+        seed_bucket(&conn, "guarded", None);
+        let mut row = obj_row("guarded", "key", "null", 3);
+        row.storage_path = None;
+        let row_id = row.id.clone();
+        let updated_at = row.updated_at;
+        apply(
+            &conn,
+            &Mutation::PutObjectVersion {
+                row: Box::new(row),
+                precondition: Precondition::default(),
+                initial_state: InitialObjectState::default(),
+                replication: Vec::new(),
+            },
+        )
+        .unwrap();
+        let tags = vec![("k".to_owned(), "v".to_owned())];
+        let operation = || Mutation::PutObjectTags {
+            bucket: BucketName::parse("guarded").unwrap(),
+            key: ObjectKey::parse("key").unwrap(),
+            version_id: VersionId::from_string("null".to_owned()),
+            tags: tags.clone(),
+        };
+        let error = apply(
+            &conn,
+            &Mutation::GuardObjectVersion {
+                bucket: BucketName::parse("guarded").unwrap(),
+                key: ObjectKey::parse("key").unwrap(),
+                version_id: VersionId::from_string("null".to_owned()),
+                expected_row_id: "different".to_owned(),
+                expected_updated_at: updated_at,
+                operation: Box::new(operation()),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, MetaError::ObjectVersionNotFound));
+        assert!(
+            apply(
+                &conn,
+                &Mutation::GuardObjectVersion {
+                    bucket: BucketName::parse("guarded").unwrap(),
+                    key: ObjectKey::parse("key").unwrap(),
+                    version_id: VersionId::from_string("null".to_owned()),
+                    expected_row_id: row_id,
+                    expected_updated_at: updated_at,
+                    operation: Box::new(operation()),
+                },
+            )
+            .is_ok()
+        );
+        let stored: String = conn
+            .query_row(
+                "SELECT tag_value FROM object_tags WHERE bucket_name='guarded' AND key='key' AND version_id='null' AND tag_key='k'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "v");
     }
 }

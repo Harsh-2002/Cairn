@@ -622,6 +622,7 @@ fn bucket(name: &str, versioning: VersioningState) -> Bucket {
         name: BucketName::parse(name).unwrap(),
         owner_id: UserId("owner".to_owned()),
         created_at: Timestamp(1),
+        incarnation_id: cairn_types::BucketIncarnationId::generate(),
         versioning,
         ownership_mode: OwnershipMode::BucketOwnerEnforced,
         region: "us-east-1".to_owned(),
@@ -663,6 +664,134 @@ async fn both() -> (
 // Scenarios. Each runs the identical sequence on both stores via a generic closure and asserts
 // equal observable output.
 // ----------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn versioning_cannot_downgrade_to_unversioned_parity() {
+    let (a, b) = both().await;
+    for store in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {
+        let enabled = bucket("ver-parity", VersioningState::Enabled);
+        let name = enabled.name.clone();
+        store
+            .submit(Mutation::CreateBucket(Box::new(enabled)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .submit(Mutation::SetVersioning {
+                    bucket: name.clone(),
+                    state: VersioningState::Unversioned,
+                })
+                .await,
+            Err(MetaError::InvalidBucketState)
+        ));
+        assert_eq!(
+            store.get_bucket(&name).await.unwrap().unwrap().versioning,
+            VersioningState::Enabled
+        );
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: name.clone(),
+                state: VersioningState::Suspended,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .submit(Mutation::SetVersioning {
+                    bucket: name.clone(),
+                    state: VersioningState::Unversioned,
+                })
+                .await,
+            Err(MetaError::InvalidBucketState)
+        ));
+        assert_eq!(
+            store.get_bucket(&name).await.unwrap().unwrap().versioning,
+            VersioningState::Suspended
+        );
+        let fresh = bucket("ver-parity-new", VersioningState::Unversioned);
+        let fresh_name = fresh.name.clone();
+        store
+            .submit(Mutation::CreateBucket(Box::new(fresh)))
+            .await
+            .unwrap();
+        store
+            .submit(Mutation::SetVersioning {
+                bucket: fresh_name,
+                state: VersioningState::Unversioned,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_running_import_job_ids_parity() {
+    use cairn_types::meta::{ImportJobRecord, ImportState};
+    let (a, b) = both().await;
+    for s in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {
+        let make = |id: &str,
+                    state: ImportState,
+                    lease: Option<cairn_types::Timestamp>,
+                    created: i64| ImportJobRecord {
+            id: id.to_owned(),
+            source_endpoint: "https://peer.example.com:9000".to_owned(),
+            source_region: "us-east-1".to_owned(),
+            access_key_id: "AKSRC".to_owned(),
+            secret_ciphertext: vec![1, 2],
+            secret_nonce: None,
+            ca_cert_pem: None,
+            insecure_skip_verify: false,
+            workers: 1,
+            state,
+            buckets: Vec::new(),
+            objects_done: 0,
+            objects_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            last_error: None,
+            lease_until: lease,
+            created_at: cairn_types::Timestamp(created),
+            updated_at: cairn_types::Timestamp(created),
+        };
+        for record in [
+            make(
+                "stale-b",
+                ImportState::Running,
+                Some(cairn_types::Timestamp(50)),
+                2,
+            ),
+            make(
+                "stale-a",
+                ImportState::Running,
+                Some(cairn_types::Timestamp(50)),
+                1,
+            ),
+            make(
+                "live",
+                ImportState::Running,
+                Some(cairn_types::Timestamp(150)),
+                3,
+            ),
+            make("no-lease", ImportState::Running, None, 4),
+            make(
+                "pending-stale",
+                ImportState::Pending,
+                Some(cairn_types::Timestamp(1)),
+                5,
+            ),
+        ] {
+            s.submit(Mutation::CreateImportJob(Box::new(record)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            s.expired_running_import_job_ids(cairn_types::Timestamp(100))
+                .await
+                .unwrap(),
+            vec!["stale-a".to_owned(), "stale-b".to_owned()]
+        );
+    }
+}
 
 #[tokio::test]
 async fn object_share_capability_parity() {
@@ -830,6 +959,7 @@ async fn put_and_get_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -873,6 +1003,7 @@ async fn versioning_history_and_promotion_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1023,6 +1154,7 @@ async fn delete_not_applied_parity() {
             name: bucket.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1414,6 +1546,7 @@ async fn delete_marker_hides_current_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1491,6 +1624,7 @@ async fn listing_prefix_delimiter_and_pagination_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1600,6 +1734,7 @@ async fn deep_single_key_version_listing_makes_monotonic_progress_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1699,6 +1834,7 @@ async fn conditional_writes_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1848,6 +1984,7 @@ async fn multipart_lifecycle_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -2359,6 +2496,7 @@ async fn multipart_part_encryption_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -2541,6 +2679,7 @@ async fn tags_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -2612,6 +2751,7 @@ async fn object_acl_parity() {
             name: bk.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -2847,6 +2987,7 @@ async fn import_jobs_parity() {
             source_bucket: "src".to_owned(),
             dest_bucket: "dst".to_owned(),
             objects_done: done,
+            objects_failed: 0,
             objects_total: 10,
             bytes_done: done * 10,
             bytes_total: 100,
@@ -2917,9 +3058,22 @@ async fn import_jobs_parity() {
         assert_eq!(got.objects_total, 10);
         assert_eq!(got.buckets.len(), 1);
 
-        // Progress checkpoint (per-bucket cursor + counters + lease).
+        // Claim (Pending -> Running, installs the run token), then progress checkpoint.
+        s.submit(Mutation::SetImportJobState {
+            id: "job1".to_owned(),
+            state: ImportState::Running,
+            last_error: None,
+            lease_until: Some(Timestamp(1500)),
+            updated_at: Timestamp(1200),
+            allowed_from: vec![ImportState::Pending],
+            expected_run_token: None,
+            new_run_token: Some("run-token".to_owned()),
+        })
+        .await
+        .unwrap();
         s.submit(Mutation::UpdateImportJobProgress {
             id: "job1".to_owned(),
+            run_token: "run-token".to_owned(),
             buckets: vec![bucket(5, Some("tok"), ImportState::Running)],
             objects_done: 5,
             objects_total: 10,
@@ -2935,13 +3089,16 @@ async fn import_jobs_parity() {
         assert_eq!(got.objects_done, 5);
         assert_eq!(got.buckets[0].cursor.as_deref(), Some("tok"));
 
-        // Terminal state, then prune finished jobs past the horizon in bounded transactions.
+        // Terminal state (fenced by the run token), then prune finished jobs.
         s.submit(Mutation::SetImportJobState {
             id: "job1".to_owned(),
             state: ImportState::Completed,
             last_error: None,
             lease_until: None,
             updated_at: Timestamp(3000),
+            allowed_from: vec![ImportState::Running],
+            expected_run_token: Some("run-token".to_owned()),
+            new_run_token: None,
         })
         .await
         .unwrap();
@@ -3175,6 +3332,7 @@ async fn group_commit_isolates_failed_mutations_parity() {
             name: b.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Enabled,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -4048,6 +4206,7 @@ async fn internal_integrity_digest_round_trips_without_entering_s3_checksums() {
                 name: bk.clone(),
                 owner_id: UserId("owner".into()),
                 created_at: Timestamp(1),
+                incarnation_id: cairn_types::BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".into(),
@@ -4146,6 +4305,7 @@ async fn delete_with_activity_parity() {
                     bypass: GovernanceBypass::Denied,
                 }),
                 activity: Box::new(entry.clone()),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4181,6 +4341,7 @@ async fn delete_with_activity_parity() {
                     bypass: GovernanceBypass::Denied,
                 }),
                 activity: Box::new(entry.clone()),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4199,6 +4360,7 @@ async fn delete_with_activity_parity() {
                     "delete-activity",
                     "object",
                 )),
+                webhooks: Vec::new(),
             })
             .await;
         assert!(
@@ -4257,6 +4419,7 @@ async fn delete_with_activity_protected_parity() {
                     "delete-activity-worm",
                     "locked",
                 )),
+                webhooks: Vec::new(),
             })
             .await
             .unwrap();
@@ -4268,5 +4431,169 @@ async fn delete_with_activity_protected_parity() {
                 .unwrap()
                 .is_some()
         );
+    }
+}
+
+/// Audit NV-06: conditional bucket-config writes share the same compare-and-set semantics on
+/// libSQL as SQLite, so replication-target RMW editors cannot overwrite concurrent changes.
+#[tokio::test]
+async fn libsql_compare_and_set_bucket_config_matches_sqlite_semantics() {
+    let store = cairn_meta_async::open_libsql_in_memory().await.unwrap();
+    let bucket = BucketName::parse("cas-libsql").unwrap();
+    let aspect = ConfigAspect::ReplicationTargets;
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: None,
+                doc: Some(ConfigDoc("old".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("stale".to_owned())),
+                doc: Some(ConfigDoc("clobber".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: false }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("old".to_owned()))
+    );
+    assert_eq!(
+        store
+            .submit(Mutation::CompareAndSetBucketConfig {
+                bucket: bucket.clone(),
+                aspect,
+                expected: Some(ConfigDoc("old".to_owned())),
+                doc: Some(ConfigDoc("new".to_owned())),
+            })
+            .await
+            .unwrap(),
+        MutationOutcome::BucketConfigCompareAndSet { applied: true }
+    );
+    assert_eq!(
+        store.get_bucket_config(&bucket, aspect).await.unwrap(),
+        Some(ConfigDoc("new".to_owned()))
+    );
+}
+
+/// Audit STO-16: the libSQL backend sets no `wal_autocheckpoint=0`, so SQLite's built-in
+/// autocheckpoint bounds the WAL without the (sqlite-only) server checkpointer loop.
+#[tokio::test]
+async fn libsql_file_store_autocheckpoints_wal_without_external_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("libsql-autocheckpoint.db");
+    let store = cairn_meta_async::open_libsql(
+        &db_path,
+        &cairn_meta_async::OpenOptions {
+            read_pool_size: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bucket = BucketName::parse("autockpt").unwrap();
+    store
+        .submit(Mutation::CreateBucket(Box::new(Bucket {
+            name: bucket.clone(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        })))
+        .await
+        .unwrap();
+    // Each commit rewrites a ~32 KiB config document, producing multiple WAL frames. With inline
+    // autocheckpoint left at libSQL's default the WAL is checkpointed/reset repeatedly; with
+    // `wal_autocheckpoint=0` (the pre-fix setting) it grows monotonically past the bound below.
+    let pad = "x".repeat(32 * 1024);
+    for seq in 0..600 {
+        store
+            .submit(Mutation::SetBucketConfig {
+                bucket: bucket.clone(),
+                aspect: ConfigAspect::Tagging,
+                doc: Some(ConfigDoc(format!("{seq}:{pad}"))),
+            })
+            .await
+            .unwrap();
+    }
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_bytes < 16 * 1024 * 1024,
+        "libSQL WAL grew to {wal_bytes} bytes without checkpointing (inline autocheckpoint disabled?)"
+    );
+}
+
+#[tokio::test]
+async fn submit_shared_applies_and_reuses_the_arc_across_backends() {
+    use std::sync::Arc;
+    let (a, b) = both().await;
+    for store in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {
+        let bucket_name = BucketName::parse("shared-parity").unwrap();
+        let bucket_value = Bucket {
+            name: bucket_name.clone(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
+            versioning: VersioningState::Unversioned,
+            ownership_mode: OwnershipMode::BucketOwnerEnforced,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        let create = Arc::new(Mutation::CreateBucket(Box::new(bucket_value.clone())));
+        store.submit_shared(Arc::clone(&create)).await.unwrap();
+        assert!(store.get_bucket(&bucket_name).await.unwrap().is_some());
+        assert_eq!(Arc::strong_count(&create), 1);
+
+        let config = Arc::new(Mutation::SetBucketConfig {
+            bucket: bucket_name.clone(),
+            aspect: ConfigAspect::Tagging,
+            doc: Some(ConfigDoc("shared-tagging".into())),
+        });
+        store.submit_shared(Arc::clone(&config)).await.unwrap();
+        // Reuse the same Arc: the writer must not consume or retain it.
+        store.submit_shared(Arc::clone(&config)).await.unwrap();
+        assert_eq!(Arc::strong_count(&config), 1);
+        assert_eq!(
+            store
+                .get_bucket_config(&bucket_name, ConfigAspect::Tagging)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("shared-tagging".into()))
+        );
+
+        let quota = Arc::new(Mutation::SetBucketQuota {
+            bucket: bucket_name.clone(),
+            quota_bytes: Some(10),
+        });
+        store.submit_shared(Arc::clone(&quota)).await.unwrap();
+        assert_eq!(
+            store.get_bucket_quota(&bucket_name).await.unwrap(),
+            Some(10)
+        );
+        assert_eq!(Arc::strong_count(&quota), 1);
+
+        // A rejected shared mutation keeps savepoint isolation (the bucket stays present).
+        assert!(matches!(
+            store
+                .submit_shared(Arc::new(Mutation::CreateBucket(Box::new(bucket_value))))
+                .await,
+            Err(MetaError::Conflict)
+        ));
+        assert!(store.get_bucket(&bucket_name).await.unwrap().is_some());
     }
 }

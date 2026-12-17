@@ -197,7 +197,8 @@ cairn bucket ttl set my-bucket --max-days 7
 cairn bucket ttl set my-bucket --disable
 ```
 
-Expired objects disappear from GET/HEAD and listings at the deadline; the background sweep
+Expired objects disappear from GET/HEAD, listings, metadata paths, `GetObjectAttributes`, and
+as copy/part-copy sources at the deadline; the background sweep
 (`CAIRN_OBJECT_TTL_INTERVAL_SECS`, default 60s) reclaims bytes and inserts versioned-bucket delete
 markers. If the sweep log shows errors, check metadata reachability and Object Lock state: TTL and
 Object Lock are mutually exclusive per object. When a bucket is replicated to a generic S3
@@ -208,8 +209,9 @@ target to fail closed.
 On **shutdown** (SIGTERM or SIGINT), Cairn first changes `/readyz` to not-ready, then stops accepting
 connections and tells every worker to stop before its next scan, pass, or claim batch. Existing HTTP
 connections and already-started background work drain concurrently for at most 30 seconds. Every
-worker, signal waiter, and optional TLS-reload task is retained and joined; an overrun is aborted and
-then joined, never detached. Cancelling an in-flight ship/import/webhook delivery is safe rather than
+worker, signal waiter, control-plane forced-resync task, and optional TLS-reload task is retained and
+joined (control-plane background tasks are tracked by the service and joined with the rest); an
+overrun is aborted and then joined, never detached. Cancelling an in-flight ship/import/webhook delivery is safe rather than
 lossy: its lease or cursor is durable. Before the next listener bind, Cairn releases orphaned
 replication claims on every metadata shard and resumes import state. It also restores an orphaned
 multipart `completing` claim to `active` and clears its attempt token, preserving the session and
@@ -261,10 +263,7 @@ snapshot into a fresh directory, not an older binary pointed at protocol-2 state
 
 ### Startup index rebuild
 
-Startup walks every bucket directory, reads each inline trailer or `<uuid>.meta` sidecar — including the sidecar written for completed multipart objects (v2 carries the part layout) — verifies it against its data file, and inserts missing index rows before readiness. Corrupt or mismatched
-metadata is logged and skipped: the rebuild never invents and never deletes a row. It runs in
-addition to the mandatory full reconciliation scan, and it creates no buckets, users or policies —
-a lost database still loses the namespace.
+Startup walks every bucket directory, reads each inline trailer or `<uuid>.meta` sidecar — including the sidecar written for completed multipart objects (v2 carries the part layout) — verifies it against its data file, and inserts missing index rows before readiness. Staged/uncommitted records (`"staged":true`, left by an interrupted or rejected pre-commit write) are expected skips: they are counted as skipped, never inserted, and never treated as failures or protected; a live row that references a staged sidecar keeps both row and file intact. Corrupt or mismatched metadata is logged as failed, counted in `cairn_index_rebuild_rows_total{result="failed"}`, and its exact data ownership path (the `.meta` alias normalized to its data file) is protected from startup reconciliation: startup continues to serve, logs a warning, exposes `cairn_index_rebuild_protected_paths`, and preserves the data/sidecar bytes exactly rather than reclaiming them. Unrelated orphans and cleanup debt remain reclaimable. Metadata backend read/write errors abort startup rather than silently skipping. Subsequent startups re-derive the protected set from the files still present, so repairing or removing a bad file allows normal rebuild/reclaim. `cairn integrity` and `cairn restore` derive and apply the same protection before their reconciliation; other offline namespace operations such as `storage-baseline` do not run rebuild and classify the namespace independently. The rebuild never invents or deletes a row. It runs in addition to the mandatory full reconciliation scan, and it creates no buckets, users or policies — a lost database still loses the namespace.
 
 The built-in backup/restore path is **offline and single-SQLite only**: it refuses a live node and
 any configured topology/backend mismatch rather than produce an incomplete snapshot. Its
@@ -297,7 +296,8 @@ v1 otherwise, so `?partNumber` stays fail-closed exactly as before. Only flat `b
 supported; nested laboratory paths are counted as `nested` and skipped. `--limit` bounds candidates
 per run; rerun until `candidates=0`.
 The command never invents, changes, or deletes an index row, and it does not backfill ordinary
-pre-protocol-3 objects.
+pre-protocol-3 objects. It refuses to write or upgrade a staged/uncommitted record: such a sidecar
+is reported as a conflict and left untouched.
 
 **Upgrading a v1 sidecar (`--upgrade-v1`).** An object assembled between the v1 sidecar stage and
 the part-layout stage can have a v1 `<uuid>.meta` even though its `object_versions` row records
@@ -307,9 +307,10 @@ v1 record with the row's current record (v3 for a BLAKE3 row, v2 for a legacy ro
 that `row_id`, bucket, key, version id, storage path, ETag and both sizes agree with the row. The
 replacement is written to the admitted `.meta.tmp`, fsynced, atomically renamed over the existing
 destination and followed by the bucket directory barrier; the data file is never touched. A v2 or v3
-record is never rewritten, a v1 record whose row has no layout and no BLAKE3 baseline is reported as
-`skipped_v1`, and any identity disagreement (or a destination that is not a regular file) is
-reported as `conflicts` and left untouched while the pass continues.
+record is never rewritten, a staged/uncommitted record is never silently upgraded, a v1 record whose
+row has no layout and no BLAKE3 baseline is reported as `skipped_v1`, and any identity disagreement
+(or a destination that is not a regular file) is reported as `conflicts` and left untouched while
+the pass continues.
 
 The summary line reports `scanned`, `candidates` (versions this run would create or upgrade),
 `written`, `existing`, `upgraded`, `skipped_v1`, `conflicts`, `missing_data`, `nested` and `failed`.

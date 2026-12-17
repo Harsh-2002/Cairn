@@ -1108,6 +1108,60 @@ CREATE INDEX idx_object_versions_current ON object_versions (bucket_name, key)
     WHERE is_latest = 1;
 "#,
     },
+    Migration {
+        version: 46,
+        name: "sharded quota projection, import run fencing, multipart listing index",
+        sql: r#"
+-- Sharded per-user quota projection: every shard gets a replica of each user's byte quota so a
+-- bucket write on a nonzero shard can enforce its owner's quota inside its own commit savepoint
+-- (shard 0's authoritative users row is copied to all shards by SetUserQuota fan-out; this
+-- backfills existing quotas on the global shard).
+CREATE TABLE user_quotas (
+    user_id     TEXT PRIMARY KEY,
+    quota_bytes INTEGER NOT NULL
+);
+INSERT INTO user_quotas (user_id, quota_bytes)
+SELECT id, quota_bytes FROM users WHERE quota_bytes IS NOT NULL;
+
+-- Import completion claims carry an opaque per-run token so cancel/resume/complete/reclaim
+-- transitions and progress renewals are fenced and conditional.
+ALTER TABLE import_jobs ADD COLUMN run_token TEXT;
+
+-- Multipart listings and emptiness probes are bucket-scoped and ordered by (key, id); without
+-- this index they scan the whole global upload table and sort active sessions across buckets.
+CREATE INDEX idx_multipart_bucket_status_key_id
+    ON multipart_uploads (bucket_name, status, key, id);
+"#,
+    },
+    Migration {
+        version: 47,
+        name: "replication and webhook outbox claim/predecessor indexes",
+        sql: r#"
+-- Ordering check for a key's per-target predecessor: equality on (bucket, key, target_arn),
+-- range on the uuidv7 version_id, and status is carried in the index to stay covering.
+CREATE INDEX idx_outbox_predecessor
+    ON replication_outbox (bucket_name, key, target_arn, version_id, status);
+-- Claim order: equality on status then priority DESC, next_attempt_at ASC (lease_until covers
+-- the claimed-expiry branch). Split claim queries consume each status in index order instead of
+-- sorting every due row in a temp B-tree.
+CREATE INDEX idx_outbox_claim_due
+    ON replication_outbox (status, priority DESC, next_attempt_at, lease_until);
+CREATE INDEX idx_events_outbox_claim_due
+    ON events_outbox (status, priority DESC, next_attempt_at, lease_until);
+"#,
+    },
+    Migration {
+        version: 48,
+        name: "immutable bucket incarnation identity",
+        sql: r#"
+-- STO-19: every live bucket row gets a durable non-empty 32-hex incarnation id. Existing rows
+-- are backfilled uniquely here; new creates always pin a fresh UUIDv7 in the inserted row and
+-- nothing ever updates this column. The unique index rejects duplicate ids across buckets.
+ALTER TABLE buckets ADD COLUMN incarnation_id TEXT NOT NULL DEFAULT '';
+UPDATE buckets SET incarnation_id = lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX idx_buckets_incarnation_id ON buckets (incarnation_id);
+"#,
+    },
 ];
 
 /// Highest schema version understood by this build.
@@ -2223,6 +2277,8 @@ mod tests {
                  -- Minimal v24-era tables needed by later append-only migrations. This fixture is
                  -- intentionally sparse because the test targets share sanitation, but every
                  -- migration after v25 must still be able to advance it to the current schema.
+                 CREATE TABLE users (id TEXT PRIMARY KEY, quota_bytes INTEGER);
+                 CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
                  CREATE TABLE multipart_uploads (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,
@@ -2314,10 +2370,43 @@ mod tests {
                  PRAGMA foreign_keys=ON;",
             )
             .unwrap();
-            conn.execute_batch("CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
+            conn.execute_batch(
+                "CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
                      versions INTEGER NOT NULL DEFAULT 0, logical_bytes INTEGER NOT NULL DEFAULT 0,
                      physical_bytes INTEGER NOT NULL DEFAULT 0);
-                 CREATE TABLE replication_outbox (id TEXT PRIMARY KEY, status TEXT NOT NULL, lease_until INTEGER);").unwrap();
+                 CREATE TABLE replication_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     operation TEXT NOT NULL,
+                     rule_id TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER,
+                     target_arn TEXT,
+                     enqueued_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE events_outbox (
+                     id TEXT PRIMARY KEY,
+                     bucket_name TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     version_id TEXT NOT NULL,
+                     event_type TEXT NOT NULL,
+                     endpoint_id TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     last_error TEXT,
+                     priority INTEGER NOT NULL DEFAULT 0,
+                     lease_until INTEGER
+                 );",
+            )
+            .unwrap();
             run_migrations(&conn).unwrap();
 
             assert!(!column_exists(&conn, "object_shares", "token"));
@@ -2731,5 +2820,84 @@ mod tests {
             )
             .unwrap();
         assert_eq!(digest, None);
+    }
+
+    #[test]
+    fn migration_v48_backfills_unique_canonical_bucket_incarnations() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_fixture_through(&conn, 47);
+        conn.execute_batch(
+            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region)
+             VALUES ('zeta','owner',0,'unversioned','BucketOwnerEnforced','us-east-1'),
+                    ('alpha','owner',0,'unversioned','BucketOwnerEnforced','us-east-1');",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        let ids: Vec<(String, String)> = conn
+            .prepare("SELECT name, incarnation_id FROM buckets ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        for (_, id) in &ids {
+            assert_eq!(id.len(), 32, "incarnation id must be 32 hex characters");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "incarnation id must be lowercase hex: {id}"
+            );
+        }
+        assert_ne!(ids[0].1, ids[1].1, "existing rows need distinct ids");
+        assert!(index_exists(&conn, "idx_buckets_incarnation_id"));
+        let duplicate = conn.execute(
+            "INSERT INTO buckets (name, owner_id, created_at, versioning_state, ownership_mode, region, incarnation_id)
+             VALUES ('dup','owner',0,'unversioned','BucketOwnerEnforced','us-east-1',?1)",
+            rusqlite::params![ids[0].1],
+        );
+        assert!(
+            duplicate.is_err(),
+            "the unique index must reject a duplicate incarnation id"
+        );
+    }
+
+    #[test]
+    fn v46_multipart_listing_uses_bucket_status_key_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM multipart_uploads
+                 WHERE bucket_name='b' AND status='active' AND key>=''
+                 ORDER BY key, id LIMIT 10",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("idx_multipart_bucket_status_key_id"),
+            "bucket multipart listing must use the bucket index: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "the (key,id) index order must avoid a bucket-wide sort: {plan}"
+        );
+        let run_token: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('import_jobs') WHERE name='run_token'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(run_token, 1);
+        let quota_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='user_quotas'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quota_table, 1);
     }
 }

@@ -13,12 +13,15 @@ pub mod auth;
 pub mod authz;
 pub mod blob;
 pub mod bucket;
+pub mod coordinator;
 pub mod crypto;
 pub mod error;
+pub mod header;
 pub mod id;
 pub mod meta;
 pub mod notification;
 pub mod object;
+pub mod policy;
 pub mod replication;
 pub mod replication_upload;
 pub mod secret;
@@ -57,14 +60,15 @@ pub use bucket::{
     Bucket, CompressionAlgorithm, CompressionPolicy, ConfigAspect, ConfigDoc, DefaultRetention,
     DefaultRetentionError, ObjectLockConfiguration, RetentionPeriod, VersioningState,
 };
+pub use coordinator::{PendingWriteDrain, WriteFence, WriteFenceGuard};
 pub use crypto::{Nonce, Sealed, Signature};
 pub use error::{
     AuthError, BlobError, BodyError, ConfigError, CryptoError, Error, MetaError, ReplicationError,
     Result,
 };
 pub use id::{
-    BucketName, InvalidName, MultipartClaimToken, ObjectKey, StoragePath, UploadId, UserId,
-    VersionId,
+    BucketIncarnationId, BucketName, InvalidName, MultipartClaimToken, ObjectKey, StoragePath,
+    UploadId, UserId, VersionId,
 };
 pub use meta::{
     ActivityEntry, BucketCounts, BucketRequestCount, ClaimOutcome, ClaimReleaseOutcome,

@@ -70,6 +70,13 @@ spec:
   template:
     metadata: { labels: { app: cairn } }
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532              # distroless nonroot UID
+        runAsGroup: 65532
+        fsGroup: 65532                # lets the kubelet chown a fresh PVC for UID 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: cairn
           image: ghcr.io/you/cairn:TAG
@@ -77,6 +84,13 @@ spec:
           ports:
             - { name: s3, containerPort: 7373 }
             - { name: console, containerPort: 7374 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: "250m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "2Gi" }
           envFrom:
             - configMapRef: { name: cairn-config }
             - secretRef: { name: cairn-secrets }
@@ -96,7 +110,28 @@ spec:
       spec:
         accessModes: ["ReadWriteOnce"]    # one writer; RWO is correct
         resources: { requests: { storage: 100Gi } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: cairn }
+spec:
+  podSelector: { matchLabels: { app: cairn } }
+  policyTypes: ["Ingress"]
+  ingress:
+    # Replace with the ingress controller's namespace/labels (or restrict to your client pods).
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports:
+        - { protocol: TCP, port: 7373 }
+        - { protocol: TCP, port: 7374 }
 ```
+
+If your storage class does not honour `fsGroup`, add an initContainer that chowns `/data` to
+`65532:65532` (or provision the volume with that ownership) before the container starts; the
+distroless image runs as nonroot UID `65532` and cannot fix root-owned PVC contents itself.
+`readOnlyRootFilesystem` is safe because all durable state lives under `CAIRN_DATA_DIR`; mount an
+`emptyDir` at `/tmp` only if you configure an auxiliary path that writes there.
 
 ### Probes
 - **`/readyz`** is the traffic gate: it returns `ready` only after startup migrations + reconciliation
@@ -113,7 +148,9 @@ spec:
 ### TLS
 Terminate TLS at Cairn (set `CAIRN_TLS_CERT_PATH`/`CAIRN_TLS_KEY_PATH`; SIGHUP reloads) or at an
 ingress/load balancer in front. If terminating upstream, the S3 endpoint clients use must match what
-SigV4 signed (host + scheme) — set `CAIRN_PUBLIC_URL` accordingly.
+SigV4 signed (host + scheme) and the console/API origins must be browser-origin-distinct: set
+`CAIRN_API_PUBLIC_URL` for the S3/API origin and `CAIRN_CONSOLE_PUBLIC_URL` for the console origin
+(`CAIRN_PUBLIC_URL` is not a Cairn variable and strict config rejects it at startup).
 
 ## 3. Backups in K8s
 Snapshot per [`backup-restore.md`](./backup-restore.md). Built-in backup is offline: first stop/scale

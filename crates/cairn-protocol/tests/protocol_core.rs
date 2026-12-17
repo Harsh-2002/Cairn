@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use cairn_protocol::{
-    PutStage, S3Body, S3Request, S3Response, S3Service, StorageRecoveryPermit,
+    Overlay, PutStage, S3Body, S3Request, S3Response, S3Service, StorageRecoveryPermit,
     StorageWriteRecovery, StorageWriteRuntime,
 };
 use cairn_types::auth::{AuthMethod, ClientSource, Principal, Role};
@@ -284,6 +284,7 @@ async fn seed_plaintext_part(
         }),
         index_spool: cairn_types::blob::IndexSpoolState::Materialized,
         activity: None,
+        webhooks: Vec::new(),
     })
     .await
     .unwrap();
@@ -381,6 +382,446 @@ async fn harness_with_authz(authz: Arc<dyn cairn_types::traits::AuthorizationEng
         blob,
         _dir: dir,
     }
+}
+
+/// Harness wired with the acknowledged-write overlay over the in-memory metadata double.
+async fn overlay_harness_with_authz(
+    authz: Arc<dyn cairn_types::traits::AuthorizationEngine>,
+) -> (Harness, Arc<cairn_types::testing::InMemoryMetadataStore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let dyn_meta: Arc<dyn MetadataStore> = meta.clone();
+    let blob: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let (runtime, recovery_slots) =
+        storage_runtime_with_slots(dyn_meta.clone(), blob.clone()).await;
+    let overlay = Overlay::start(dyn_meta.clone(), 64);
+    let svc = S3Service::new(
+        dyn_meta.clone(),
+        blob.clone(),
+        authz,
+        Arc::new(cairn_types::testing::TestClock::default()),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone())
+    .with_overlay(overlay);
+    (
+        Harness {
+            svc,
+            runtime,
+            recovery_slots,
+            meta: dyn_meta,
+            blob,
+            _dir: dir,
+        },
+        meta,
+    )
+}
+
+/// Harness with the in-memory metadata double and a known storage generation, for driving exact
+/// cleanup claims alongside protocol operations.
+async fn claim_race_harness() -> (
+    Harness,
+    Arc<cairn_types::testing::InMemoryMetadataStore>,
+    StorageToken,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let dyn_meta: Arc<dyn MetadataStore> = meta.clone();
+    let blob: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let generation = StorageToken::generate();
+    dyn_meta
+        .submit(cairn_types::Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+    let recovery_slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let runtime = runtime_with_slots(
+        dyn_meta.clone(),
+        blob.clone(),
+        generation.clone(),
+        None,
+        recovery_slots.clone(),
+    );
+    let svc = S3Service::new(
+        dyn_meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        Arc::new(cairn_types::testing::TestClock::default()),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    (
+        Harness {
+            svc,
+            runtime,
+            recovery_slots,
+            meta: dyn_meta,
+            blob,
+            _dir: dir,
+        },
+        meta,
+        generation,
+    )
+}
+
+async fn wait_multipart_claim_admit_hanging(meta: &cairn_types::testing::InMemoryMetadataStore) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !meta.multipart_claim_admit_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the completion claim must reach the admission gate");
+}
+
+async fn wait_publish_object_write_hanging(meta: &cairn_types::testing::InMemoryMetadataStore) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !meta.publish_object_write_is_hanging() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the acknowledged write's index fold must reach the publication gate");
+}
+
+#[tokio::test]
+async fn overlay_aware_copy_tagging_acl_and_tag_conditioned_authorization() {
+    let (h, meta) = overlay_harness_with_authz(Arc::new(cairn_authz::PolicyEngine)).await;
+    acl_enabled_bucket(&h, "ovb").await;
+    let policy = br#"{"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::ovb","arn:aws:s3:::ovb/*"]},
+        {"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::ovb/protected","Condition":{"StringEquals":{"s3:ExistingObjectTag/protected":"true"}}}]}"#.to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                None,
+                &[("policy", "")],
+                &[],
+                policy,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Acknowledge a tagged, ACL-bearing PUT while its index fold is held at the Writer gate.
+    meta.hang_next_publish_object_write();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("fresh"),
+                &[],
+                &[("x-amz-tagging", "env=staging"), ("x-amz-acl", "private")],
+                b"v1".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_publish_object_write_hanging(&meta).await;
+
+    // The acknowledged row, its tags, and its bytes are visible through the overlay.
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("ovb"), Some("fresh"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"v1");
+
+    let (st, _, tagging) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("fresh"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tagging = String::from_utf8(tagging).unwrap();
+    assert!(
+        tagging.contains("<Key>env</Key><Value>staging</Value>"),
+        "{tagging}"
+    );
+
+    // Server-side copy and UploadPartCopy resolve the overlay source row and carried tags.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("copied"),
+                &[],
+                &[("x-amz-copy-source", "/ovb/fresh")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("ovb"), Some("copied"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"v1");
+
+    let upload_id = init_mpu(&h, "ovb", "multi").await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("multi"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[("x-amz-copy-source", "/ovb/fresh")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "UploadPartCopy must resolve the overlay source"
+    );
+
+    // Tag and ACL mutations serialize behind the pending fold, then target the exact new row.
+    let svc_tag = h.svc.clone();
+    let tag_task = tokio::spawn(async move {
+        send(
+            &svc_tag,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("fresh"),
+                &[("tagging", "")],
+                &[],
+                b"<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>"
+                    .to_vec(),
+            ),
+        )
+        .await
+        .status
+    });
+    let svc_acl = h.svc.clone();
+    let acl_task = tokio::spawn(async move {
+        send(
+            &svc_acl,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("fresh"),
+                &[("acl", "")],
+                &[("x-amz-acl", "public-read")],
+                vec![],
+            ),
+        )
+        .await
+        .status
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !tag_task.is_finished(),
+        "tagging must wait for the pending fold"
+    );
+    assert!(
+        !acl_task.is_finished(),
+        "ACL mutation must wait for the pending fold"
+    );
+    meta.release_publish_object_write();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), tag_task)
+            .await
+            .expect("tagging finishes after release")
+            .unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), acl_task)
+            .await
+            .expect("ACL finishes after release")
+            .unwrap(),
+        StatusCode::OK
+    );
+    let row = meta
+        .current_version(
+            &BucketName::parse("ovb").unwrap(),
+            &ObjectKey::parse("fresh").unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("the PUT row is now folded");
+    assert_eq!(
+        row.acl,
+        Some(cairn_authz::expand_canned_acl("public-read", &UserId("admin".to_owned())).unwrap()),
+        "PutObjectAcl must update the exact acknowledged row"
+    );
+    let (_, _, tagging) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("fresh"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    let tagging = String::from_utf8(tagging).unwrap();
+    assert!(
+        tagging.contains("<Key>env</Key><Value>prod</Value>"),
+        "{tagging}"
+    );
+
+    // Deleting tags also serializes behind a pending overwrite.
+    meta.hang_next_publish_object_write();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("deltag"),
+                &[],
+                &[("x-amz-tagging", "drop=yes")],
+                b"d".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_publish_object_write_hanging(&meta).await;
+    let svc_del = h.svc.clone();
+    let del_task = tokio::spawn(async move {
+        send(
+            &svc_del,
+            req(
+                Method::DELETE,
+                Some("ovb"),
+                Some("deltag"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await
+        .status
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !del_task.is_finished(),
+        "tag deletion must wait for the pending fold"
+    );
+    meta.release_publish_object_write();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), del_task)
+            .await
+            .expect("tag deletion finishes after release")
+            .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, tagging) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("deltag"),
+                &[("tagging", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(!String::from_utf8(tagging).unwrap().contains("<Tag>"));
+
+    // A tag-conditioned Deny observes the tag carried by a still-pending overlay row.
+    meta.hang_next_publish_object_write();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ovb"),
+                Some("protected"),
+                &[],
+                &[("x-amz-tagging", "protected=true")],
+                b"locked".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_publish_object_write_hanging(&meta).await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ovb"),
+                Some("protected"),
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "authorization must see the pending row's carried tag"
+    );
+    meta.release_publish_object_write();
 }
 
 async fn in_memory_harness() -> (Harness, Arc<cairn_types::testing::InMemoryMetadataStore>) {
@@ -867,6 +1308,252 @@ impl BlobStore for AssembleGateBlob {
         lease: cairn_types::storage::io::StorageIoLease,
     ) -> Result<cairn_types::blob::ReconcileReport, cairn_types::error::BlobError> {
         self.inner.reconcile(oracle, opts, lease).await
+    }
+}
+
+/// Blob-store wrapper that can pause or fail `finalize_object_metadata`, for STO-03 ordering and
+/// post-publication failure tests. Every other operation forwards to the real local blob store.
+struct FinalizeFaultBlob {
+    inner: Arc<dyn BlobStore>,
+    pause_next: AtomicBool,
+    fail_next: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl FinalizeFaultBlob {
+    fn new(inner: Arc<dyn BlobStore>) -> Self {
+        Self {
+            inner,
+            pause_next: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn pause_next(&self) {
+        self.pause_next.store(true, Ordering::Release);
+    }
+
+    fn fail_next(&self) {
+        self.fail_next.store(true, Ordering::Release);
+    }
+
+    async fn wait_until_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for FinalizeFaultBlob {
+    fn read_memory_bound(
+        &self,
+        compression: &cairn_types::CompressionDescriptor,
+        encrypted: bool,
+        logical_len: u64,
+    ) -> Result<cairn_types::blob::ReadMemoryBound, cairn_types::BlobError> {
+        self.inner
+            .read_memory_bound(compression, encrypted, logical_len)
+    }
+
+    async fn stage(
+        &self,
+        permit: cairn_types::storage::ObjectCreationPermit,
+        body: cairn_types::BodyStream,
+        opts: cairn_types::blob::StageOptions,
+    ) -> Result<cairn_types::blob::StagedBlob, cairn_types::BlobError> {
+        self.inner.stage(permit, body, opts).await
+    }
+
+    async fn open_raw(
+        &self,
+        path: &StoragePath,
+        range: Option<cairn_types::blob::ByteRange>,
+        cipher: cairn_types::blob::BlobCipher,
+        compression: &cairn_types::CompressionDescriptor,
+        expected_logical_len: u64,
+    ) -> Result<cairn_types::blob::BlobReadHandle, cairn_types::BlobError> {
+        self.inner
+            .open_raw(path, range, cipher, compression, expected_logical_len)
+            .await
+    }
+
+    async fn open_raw_guarded(
+        &self,
+        path: &StoragePath,
+        range: Option<cairn_types::blob::ByteRange>,
+        cipher: cairn_types::blob::BlobCipher,
+        compression: &cairn_types::CompressionDescriptor,
+        expected_logical_len: u64,
+        lease: cairn_types::blob::ReadBufferLease,
+    ) -> Result<cairn_types::blob::BlobReadHandle, cairn_types::BlobError> {
+        self.inner
+            .open_raw_guarded(
+                path,
+                range,
+                cipher,
+                compression,
+                expected_logical_len,
+                lease,
+            )
+            .await
+    }
+
+    async fn probe(
+        &self,
+        path: &StoragePath,
+    ) -> Result<cairn_types::blob::BlobProbe, cairn_types::BlobError> {
+        self.inner.probe(path).await
+    }
+
+    async fn confirm_storage_quiescence(
+        &self,
+        plan: &cairn_types::storage::StorageWritePlan,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), cairn_types::BlobError> {
+        self.inner.confirm_storage_quiescence(plan, lease).await
+    }
+
+    async fn cleanup_storage(
+        &self,
+        cleanup: &cairn_types::storage::StorageCleanup,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), cairn_types::BlobError> {
+        self.inner.cleanup_storage(cleanup, lease).await
+    }
+
+    async fn stage_part(
+        &self,
+        permit: StorageCreationPermit,
+        body: cairn_types::BodyStream,
+        checksums: cairn_types::object::ChecksumSet,
+        size_ceiling: u64,
+        encryption: Option<cairn_types::SecretKey32>,
+    ) -> Result<cairn_types::blob::StagedPart, cairn_types::BlobError> {
+        self.inner
+            .stage_part(permit, body, checksums, size_ceiling, encryption)
+            .await
+    }
+
+    async fn assemble(
+        &self,
+        permit: StorageCreationPermit,
+        parts: &[cairn_types::blob::PartRef],
+        opts: cairn_types::blob::StageOptions,
+    ) -> Result<cairn_types::blob::StagedBlob, cairn_types::BlobError> {
+        self.inner.assemble(permit, parts, opts).await
+    }
+
+    async fn finalize_object_metadata(
+        &self,
+        plan: &cairn_types::storage::StorageWritePlan,
+        record: &cairn_types::storage::ObjectMetadataRecord,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<(), cairn_types::BlobError> {
+        if self.pause_next.swap(false, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if self.fail_next.swap(false, Ordering::AcqRel) {
+            return Err(cairn_types::BlobError::Io(
+                "injected metadata finalization failure".into(),
+            ));
+        }
+        self.inner
+            .finalize_object_metadata(plan, record, lease)
+            .await
+    }
+
+    async fn reconcile(
+        &self,
+        oracle: &dyn cairn_types::traits::ReconcileOracle,
+        opts: cairn_types::blob::ReconcileOpts,
+        lease: cairn_types::storage::io::StorageIoLease,
+    ) -> Result<cairn_types::blob::ReconcileReport, cairn_types::BlobError> {
+        self.inner.reconcile(oracle, opts, lease).await
+    }
+}
+
+struct FinalizeHarness {
+    harness: Harness,
+    fault: Arc<FinalizeFaultBlob>,
+    meta: Arc<cairn_types::testing::InMemoryMetadataStore>,
+    overlay: Option<Arc<Overlay>>,
+    recovery_rx: Option<tokio::sync::mpsc::UnboundedReceiver<StorageWriteRecovery>>,
+}
+
+impl FinalizeHarness {
+    fn record(
+        &self,
+        row: &cairn_types::ObjectVersionRow,
+    ) -> cairn_types::storage::ObjectMetadataRecord {
+        published_record(&self.harness, row)
+    }
+}
+
+async fn harness_with_finalize_fault(with_overlay: bool, pause_recovery: bool) -> FinalizeHarness {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let dyn_meta: Arc<dyn MetadataStore> = meta.clone();
+    let inner: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let fault = Arc::new(FinalizeFaultBlob::new(inner));
+    let blob: Arc<dyn BlobStore> = fault.clone();
+    let generation = StorageToken::generate();
+    dyn_meta
+        .submit(cairn_types::Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+    let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let (recovery_tx, recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover = pause_recovery.then(|| {
+        Arc::new(move |record: StorageWriteRecovery| recovery_tx.send(record).is_ok())
+            as Arc<dyn Fn(StorageWriteRecovery) -> bool + Send + Sync>
+    });
+    let runtime = runtime_with_slots(
+        dyn_meta.clone(),
+        blob.clone(),
+        generation,
+        recover,
+        slots.clone(),
+    );
+    let overlay = with_overlay.then(|| Overlay::start(dyn_meta.clone(), 64));
+    let mut svc = S3Service::new(
+        dyn_meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        Arc::new(cairn_types::testing::TestClock::default()),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    if let Some(overlay) = &overlay {
+        svc = svc.with_overlay(Arc::clone(overlay));
+    }
+    FinalizeHarness {
+        harness: Harness {
+            svc,
+            runtime,
+            recovery_slots: slots,
+            meta: dyn_meta,
+            blob,
+            _dir: dir,
+        },
+        fault,
+        meta,
+        overlay,
+        recovery_rx: pause_recovery.then_some(recovery_rx),
     }
 }
 
@@ -1735,7 +2422,7 @@ fn signed_streaming(
         body.extend_from_slice(b"\r\n");
         prev = sig;
     }
-    body.extend_from_slice(b"\r\n"); // trailer terminator
+    // The empty final chunk already emitted the blank trailer terminator.
 
     if tamper {
         // Corrupt the first payload byte: signed, but the chunk hash no longer matches.
@@ -10409,6 +11096,7 @@ async fn sse_kms_tampered_descriptor_fails_closed() {
             }),
             index_spool: cairn_types::blob::IndexSpoolState::Materialized,
             activity: None,
+            webhooks: Vec::new(),
         })
         .await
         .unwrap();
@@ -10437,6 +11125,126 @@ async fn sse_kms_tampered_descriptor_fails_closed() {
 /// GetBucketEncryption returns it → a header-less PUT into that bucket is encrypted + advertised as
 /// `aws:kms` with the default key id → DeleteBucketEncryption → GetBucketEncryption is 404 and the
 /// bucket SURVIVES (the routing fall-through guard keeps `DELETE ?encryption` off the bucket-delete).
+/// SEC-01: overlapping bucket subresources authorize the action the dispatcher actually executes.
+/// A principal holding only a sibling bucket-config grant must not read, replace or clear default
+/// encryption by appending `?encryption` to `?acl` or `?policy`.
+#[tokio::test]
+async fn overlapping_bucket_selectors_cannot_bypass_encryption_authorization() {
+    let h = harness_with_authz(Arc::new(cairn_authz::PolicyEngine)).await;
+    let create = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("sec-enc"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(create.0, StatusCode::OK);
+
+    let acl_only = member_with_policy(
+        "acl-only",
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:PutBucketAcl","s3:GetBucketAcl"],"Resource":"arn:aws:s3:::sec-enc"}
+        ]}"#,
+    );
+    let encryption_xml =
+        cairn_xml::server_side_encryption_configuration("AES256", None, false).into_bytes();
+
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::PUT,
+                Some("sec-enc"),
+                None,
+                &[("acl", ""), ("encryption", "")],
+                &[],
+                encryption_xml.clone(),
+                acl_only.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::GET,
+                Some("sec-enc"),
+                None,
+                &[("acl", ""), ("encryption", "")],
+                &[],
+                vec![],
+                acl_only,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Establish a real default as admin, then prove a policy-only member cannot clear it via
+    // DELETE ?policy&encryption.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("sec-enc"),
+                None,
+                &[("encryption", "")],
+                &[],
+                encryption_xml,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let policy_only = member_with_policy(
+        "policy-only",
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:PutBucketPolicy","s3:DeleteBucketPolicy"],"Resource":"arn:aws:s3:::sec-enc"}
+        ]}"#,
+    );
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::DELETE,
+                Some("sec-enc"),
+                None,
+                &[("policy", ""), ("encryption", "")],
+                &[],
+                vec![],
+                policy_only,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("sec-enc"),
+                None,
+                &[("encryption", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("<SSEAlgorithm>AES256</SSEAlgorithm>"));
+}
+
 #[tokio::test]
 async fn bucket_encryption_subresource_round_trip_and_bucket_survives_delete() {
     let h = harness().await;
@@ -20180,5 +20988,4257 @@ async fn put_writes_a_sidecar_that_matches_the_published_row() {
     assert_eq!(record.sse_descriptor, row.sse_descriptor);
     if record.storage_path == data && data_bytes.len() == row.size_physical as usize {
         assert_eq!(data_bytes, b"sidecar identity");
+    }
+}
+
+/// STO-07 regression: CompleteMultipartUpload must act on the part rows authoritative under its
+/// completion claim. A replacement committed between the pre-claim snapshot and the claim records
+/// cleanup debt for the superseded part; draining that cleanup must not make completion open a
+/// deleted old path or publish superseded bytes.
+#[tokio::test]
+async fn complete_multipart_rereads_authoritative_parts_under_claim_after_replacement_cleanup() {
+    use cairn_types::{Mutation, MutationOutcome};
+    let (h, meta, generation) = claim_race_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("race"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("race"),
+                Some("obj"),
+                &[("uploads", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upload_id = between(
+        &String::from_utf8(body).unwrap(),
+        "<UploadId>",
+        "</UploadId>",
+    );
+    let (st, headers, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("race"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"old-part".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let old_etag = header(&headers, "etag").unwrap().to_owned();
+    let upload = UploadId::from_string(upload_id.clone());
+    let old_path = meta.list_parts(&upload, 0, 10).await.unwrap().items[0]
+        .storage_path
+        .clone();
+
+    meta.hang_next_multipart_claim_admit();
+    let complete_body = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{old_etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let svc_complete = h.svc.clone();
+    let upload_for_task = upload_id.clone();
+    let complete_task = tokio::spawn(async move {
+        drain(
+            send(
+                &svc_complete,
+                req(
+                    Method::POST,
+                    Some("race"),
+                    Some("obj"),
+                    &[("uploadId", upload_for_task.as_str())],
+                    &[],
+                    complete_body.into_bytes(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    wait_multipart_claim_admit_hanging(&meta).await;
+
+    // Replace the part while completion is paused before its claim.
+    let (st, headers, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("race"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"replacement-part".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let replacement_etag = header(&headers, "etag").unwrap().to_owned();
+
+    // Drain the superseded part's cleanup debt (its old path is no longer referenced).
+    let MutationOutcome::StorageCleanupBatch(batch) = h
+        .meta
+        .submit(Mutation::ClaimStorageCleanup {
+            generation: generation.clone(),
+            limit: 64,
+            now: cairn_types::Timestamp(1000),
+            lease_secs: 60,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("cleanup batch expected");
+    };
+    assert!(
+        batch.iter().any(|cleanup| cleanup.path == old_path),
+        "replacing the part must enqueue cleanup debt for the superseded path"
+    );
+    for cleanup in batch {
+        let (_, lease) =
+            StorageIoWatch::new(cleanup.id.clone(), cleanup.generation.clone(), Arc::new(()));
+        h.blob.cleanup_storage(&cleanup, lease).await.unwrap();
+        let _ = h
+            .meta
+            .submit(Mutation::Storage {
+                bucket: cleanup.bucket.clone(),
+                operation: StorageMutation::FinishCleanup {
+                    cleanup,
+                    now: cairn_types::Timestamp(1000),
+                },
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        !h._dir.path().join(old_path.as_str()).exists(),
+        "cleanup drain must unlink the superseded part file"
+    );
+
+    meta.release_multipart_claim_admit();
+    let (st, _, resp) = tokio::time::timeout(std::time::Duration::from_secs(5), complete_task)
+        .await
+        .expect("complete finishes after release")
+        .unwrap();
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "the old ETag must be invalid against the replacement under the claim: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    assert!(String::from_utf8_lossy(&resp).contains("InvalidPart"));
+    h.settle_recovery().await;
+    assert!(
+        h.meta
+            .current_version(
+                &BucketName::parse("race").unwrap(),
+                &ObjectKey::parse("obj").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Retrying with the authoritative replacement ETag succeeds and publishes its bytes.
+    let retry = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{replacement_etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let (st, _, resp) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("race"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str())],
+                &[],
+                retry.into_bytes(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    let (st, _, got) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("race"), Some("obj"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got, b"replacement-part");
+}
+
+/// PERF-10 regression: a multipart request reuses the one session read performed for
+/// pre-authorization replica classification instead of querying `get_multipart` twice.
+#[tokio::test]
+async fn multipart_request_reads_session_once() {
+    let (h, meta) = in_memory_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("one-read"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("one-read"),
+                Some("obj"),
+                &[("uploads", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upload_id = between(
+        &String::from_utf8(body).unwrap(),
+        "<UploadId>",
+        "</UploadId>",
+    );
+    let before = meta.multipart_session_reads();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("one-read"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str())],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        meta.multipart_session_reads(),
+        before + 1,
+        "ListParts must reuse the pre-authorization session read"
+    );
+    let before = meta.multipart_session_reads();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("one-read"),
+                Some("obj"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"part".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        meta.multipart_session_reads(),
+        before + 1,
+        "UploadPart must reuse the pre-authorization session read"
+    );
+}
+
+/// PERF-08 regression: activity and webhook outbox entries co-commit with PUT/Copy/Delete/
+/// CompleteMultipart publication (no separate FULL audit or EnqueueWebhooks commits), and a
+/// 1,000-key DeleteObjects-style batch submits one accumulated EnqueueWebhooks batch.
+#[tokio::test]
+async fn notification_and_activity_co_commit_and_bulk_webhooks_batch_once() {
+    let (h, meta) = in_memory_harness().await;
+    let now = cairn_types::Timestamp::from_secs(2_000_000_000);
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("perf8"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    set_notifications(
+        &h.meta,
+        "perf8",
+        vec![endpoint(
+            "all",
+            &["s3:ObjectCreated:*", "s3:ObjectRemoved:*"],
+            None,
+        )],
+    )
+    .await;
+
+    let webhook_submits = meta.webhook_batch_submits();
+    let activity_submits = meta.activity_submits();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf8"),
+                Some("obj"),
+                &[],
+                &[],
+                b"payload".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf8"),
+                Some("copy"),
+                &[],
+                &[("x-amz-copy-source", "/perf8/obj")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::DELETE, Some("perf8"), Some("obj"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // CompleteMultipartUpload notification + activity also co-commit.
+    let (upload_id, etag) = start_upload_with_part(&h, "perf8", "mp").await;
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("perf8"),
+                Some("mp"),
+                &[("uploadId", upload_id.as_str())],
+                &[],
+                complete.into_bytes(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    assert_eq!(
+        meta.webhook_batch_submits(),
+        webhook_submits,
+        "PUT/Copy/Delete/Complete webhooks must co-commit, not submit EnqueueWebhooks"
+    );
+    assert_eq!(
+        meta.activity_submits(),
+        activity_submits,
+        "PUT/Copy/Delete/Complete activity must co-commit, not submit RecordActivity"
+    );
+    let due = h.meta.list_due_webhooks(100, now).await.unwrap();
+    let events: Vec<_> = due
+        .iter()
+        .map(|e| format!("{:?}:{}", e.event, e.key.as_str()))
+        .collect();
+    assert!(
+        events.iter().any(|e| e.contains("ObjectCreatedPut:obj")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.contains("ObjectCreatedCopy:copy")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.contains("ObjectRemovedDelete:obj")),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("CompleteMultipartUpload:mp")),
+        "{events:?}"
+    );
+    let activity = h.meta.list_activity(100).await.unwrap();
+    for action in [
+        "PutObject",
+        "CopyObject",
+        "DeleteObject",
+        "CompleteMultipartUpload",
+    ] {
+        assert!(
+            activity.iter().any(|a| a.action == action),
+            "co-committed activity missing {action}: {activity:?}"
+        );
+    }
+
+    for key in ["d1", "d2", "d3"] {
+        drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("perf8"),
+                    Some(key),
+                    &[],
+                    &[],
+                    b"x".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+    }
+    let webhook_submits = meta.webhook_batch_submits();
+    let activity_submits = meta.activity_submits();
+    let delete_body = b"<Delete><Object><Key>d1</Key></Object><Object><Key>d2</Key></Object><Object><Key>d3</Key></Object></Delete>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("perf8"),
+                None,
+                &[("delete", "")],
+                &[],
+                delete_body,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        meta.webhook_batch_submits(),
+        webhook_submits + 1,
+        "bulk delete must accumulate all matching webhooks into one EnqueueWebhooks commit"
+    );
+    assert_eq!(
+        meta.activity_submits(),
+        activity_submits + 1,
+        "bulk delete keeps its single aggregate RecordActivity"
+    );
+    let due = h.meta.list_due_webhooks(100, now).await.unwrap();
+    for key in ["d1", "d2", "d3"] {
+        assert!(
+            due.iter().any(|e| {
+                e.key.as_str() == key
+                    && matches!(
+                        e.event,
+                        cairn_types::notification::EventKind::ObjectRemovedDelete
+                    )
+            }),
+            "missing bulk delete notification for {key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sidecar_record_carries_final_commit_time_and_row_identity() {
+    let (h, meta, clock) = in_memory_harness_with_clock().await;
+    let create = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("commit-meta"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(create.0, StatusCode::OK);
+    let bucket = BucketName::parse("commit-meta").unwrap();
+    let key = ObjectKey::parse("slow").unwrap();
+    let preflight_time = clock.now();
+    let (request, _) = req(
+        Method::PUT,
+        Some("commit-meta"),
+        Some("slow"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let body_clock = clock.clone();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        body_clock.advance_secs(30);
+        Ok(Bytes::from_static(b"slow upload"))
+    }));
+    let (status, _, _) = drain(send(&h.svc, (request, body)).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("committed row");
+    assert!(
+        row.updated_at > preflight_time,
+        "the live row keeps the commit timestamp after staging"
+    );
+    let storage_path = row.storage_path.clone().expect("storage path");
+    let bytes = std::fs::read(h._dir.path().join(storage_path.as_str())).unwrap();
+    let (record, payload_len) =
+        cairn_types::storage::ObjectMetadataRecord::decode_inline_file(&bytes)
+            .unwrap()
+            .expect("inline protocol-3 record");
+    assert_eq!(payload_len, row.size_physical);
+    assert_eq!(record.row_id, row.id);
+    assert_eq!(record.created_at, row.created_at);
+    assert_eq!(record.updated_at, row.updated_at);
+    assert_eq!(record.expire_at, row.expire_at);
+    assert_eq!(record.updated_at, clock.now());
+}
+
+/// STO-03: a rejected ordinary PUT (post-stage conditional failure) must commit exact cleanup
+/// debt before the error response returns, even when the recovery worker is paused. A crash after
+/// the response can therefore never let startup rebuild resurrect the rejected upload over the
+/// existing object.
+#[tokio::test]
+async fn rejected_conditional_put_durably_abandons_staged_write() {
+    let (mut h, concrete) = in_memory_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("reject-put"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("reject-put"),
+                Some("key"),
+                &[],
+                &[],
+                b"original".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bucket = BucketName::parse("reject-put").unwrap();
+    let key = ObjectKey::parse("key").unwrap();
+    let original = concrete
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("original row");
+
+    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover =
+        Arc::new(move |recovery: StorageWriteRecovery| recovery_tx.send(recovery).is_ok());
+    h.svc = h
+        .svc
+        .clone()
+        .with_storage_runtime(storage_runtime(h.meta.clone(), h.blob.clone(), Some(recover)).await);
+
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("reject-put"),
+                Some("key"),
+                &[],
+                &[("if-none-match", "*")],
+                b"rejected replacement".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    // The recovery callback has not run, yet the exact staged file still exists while its durable
+    // cleanup debt is already committed.
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(1), recovery_rx.recv())
+        .await
+        .expect("rejection must durably abandon and enqueue recovery")
+        .expect("recovery receiver remains open");
+    let abandoned_path = recovery.plan.final_path().unwrap().clone();
+    assert!(
+        h.blob.probe(&abandoned_path).await.is_ok(),
+        "paused worker has not physically unlinked the abandoned file"
+    );
+    let (abandoned_record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(abandoned_path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("rejected file still carries its inline metadata trailer");
+    assert!(
+        abandoned_record.is_staged(),
+        "a rejected write must leave its durable metadata staged/uncommitted"
+    );
+    let batch = match h
+        .meta
+        .submit(cairn_types::Mutation::ClaimStorageCleanup {
+            generation: recovery.plan.generation.clone(),
+            limit: 64,
+            now: cairn_types::Timestamp(1),
+            lease_secs: 60,
+        })
+        .await
+        .unwrap()
+    {
+        cairn_types::MutationOutcome::StorageCleanupBatch(batch) => batch,
+        other => panic!("unexpected cleanup outcome: {other:?}"),
+    };
+    assert!(
+        batch
+            .iter()
+            .any(|cleanup| cleanup.bucket == bucket && cleanup.path == abandoned_path),
+        "durable cleanup debt must protect the rejected file from rebuild resurrection"
+    );
+    let current = concrete
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("original row remains");
+    assert_eq!(current.id, original.id);
+}
+
+/// STO-19: a fixed clock makes delete+recreate land at the same owner and creation millisecond;
+/// the durable immutable incarnation id must still distinguish the two buckets.
+#[tokio::test]
+async fn bucket_create_delete_recreate_at_same_millisecond_gets_a_new_incarnation_id() {
+    let (h, meta, clock) = in_memory_harness_with_clock().await;
+    let name = "same-ms-recreate";
+    let bucket_name = BucketName::parse(name).unwrap();
+    let (status, _, _) =
+        drain(send(&h.svc, req(Method::PUT, Some(name), None, &[], &[], vec![])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = meta
+        .get_bucket(&bucket_name)
+        .await
+        .unwrap()
+        .expect("first bucket");
+    assert_eq!(first.created_at, clock.now());
+    assert!(first.incarnation_id.is_well_formed());
+
+    let (status, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::DELETE, Some(name), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) =
+        drain(send(&h.svc, req(Method::PUT, Some(name), None, &[], &[], vec![])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = meta
+        .get_bucket(&bucket_name)
+        .await
+        .unwrap()
+        .expect("recreated bucket");
+    assert_eq!(
+        second.created_at, first.created_at,
+        "the fixed clock keeps both creates in the same millisecond"
+    );
+    assert_eq!(
+        second.owner_id, first.owner_id,
+        "the same principal creates both"
+    );
+    assert_ne!(
+        second.incarnation_id, first.incarnation_id,
+        "delete+recreate must mint a fresh immutable incarnation id"
+    );
+}
+
+/// STO-04: the shared bucket fence serializes object publication with exclusive bucket delete and
+/// quota/configuration operations, so an overlay-fast acknowledgement cannot interleave with a
+/// bucket deletion or configuration change.
+#[tokio::test]
+async fn bucket_fence_serializes_publication_and_bucket_operations() {
+    let (mut h, _) = in_memory_harness().await;
+    let fence = Arc::new(cairn_types::WriteFence::new());
+    h.svc = h.svc.clone().with_write_fence(fence.clone());
+    for bucket in ["fenced-put", "fenced-delete"] {
+        let (status, _, _) = drain(
+            send(
+                &h.svc,
+                req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let exclusive = fence.write_bucket("fenced-put").await;
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("fenced-put"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"value".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !put.is_finished(),
+        "object publication must wait for the exclusive bucket operation"
+    );
+    drop(exclusive);
+    let (status, _, _) = put.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+
+    let shared = fence.read_bucket("fenced-delete").await;
+    let svc = h.svc.clone();
+    let delete = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::DELETE,
+                    Some("fenced-delete"),
+                    None,
+                    &[],
+                    &[],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !delete.is_finished(),
+        "bucket delete must wait for in-flight object publication readers"
+    );
+    drop(shared);
+    let (status, _, _) = delete.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+struct BlockingTagAuthz {
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    blocked: AtomicBool,
+}
+
+impl cairn_types::traits::AuthorizationEngine for BlockingTagAuthz {
+    fn evaluate(&self, input: &cairn_types::authz::AuthzInput) -> cairn_types::authz::Decision {
+        use cairn_types::authz::{Action, Decision, DenyReason};
+        if matches!(input.action, Action::GetObject | Action::GetObjectVersion) {
+            if !self.blocked.swap(true, Ordering::AcqRel) {
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+            if input
+                .context
+                .existing_tags
+                .iter()
+                .any(|(key, value)| key == "visibility" && value == "public")
+            {
+                return Decision::Allow;
+            }
+            return Decision::Deny(DenyReason::DefaultDeny);
+        }
+        Decision::Allow
+    }
+}
+
+/// SEC-03: authorization evaluates the current object's tags, but a concurrent overwrite must not
+/// let the request read the replacement version using the old authorization decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorization_snapshot_prevents_reading_concurrently_overwritten_private_object() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let authz = Arc::new(BlockingTagAuthz {
+        entered_tx,
+        release_rx: Mutex::new(release_rx),
+        blocked: AtomicBool::new(false),
+    });
+    let h = harness_with_authz(authz).await;
+    let bucket = "sec-tag-race";
+    let create = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(create.0, StatusCode::OK);
+    // A bucket policy makes authorization consult object tags even for the owner-created bucket.
+    let bucket_name = BucketName::parse(bucket).unwrap();
+    h.meta
+        .submit(cairn_types::Mutation::SetBucketConfig {
+            bucket: bucket_name.clone(),
+            aspect: cairn_types::ConfigAspect::Policy,
+            doc: Some(cairn_types::ConfigDoc(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::sec-tag-race/*"}]}"#
+                    .to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    let put_public = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some(bucket),
+                Some("key"),
+                &[],
+                &[("x-amz-tagging", "visibility=public")],
+                b"public bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(put_public.0, StatusCode::OK);
+
+    let svc = h.svc.clone();
+    let get = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(Method::GET, Some(bucket), Some("key"), &[], &[], vec![]),
+            )
+            .await,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("GET authorization must reach the blocked tag decision")
+    })
+    .await
+    .unwrap();
+
+    let overwrite = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some(bucket),
+                Some("key"),
+                &[],
+                &[("x-amz-tagging", "visibility=private")],
+                b"private bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(overwrite.0, StatusCode::OK);
+    release_tx.send(()).unwrap();
+
+    let (status, _, body) = get.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body, b"public bytes",
+        "the request must act on the exact object snapshot authorization evaluated"
+    );
+    assert_ne!(body, b"private bytes");
+}
+
+#[tokio::test]
+async fn sidecar_record_stores_resolved_object_lock_intent() {
+    let (h, meta, _clock) = in_memory_harness_with_clock().await;
+    create_lock_bucket(&h, "resolved-lock").await;
+    let (status, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("resolved-lock"),
+                None,
+                &[("object-lock", "")],
+                &[],
+                default_retention_body("GOVERNANCE", "Days", 2),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("resolved-lock"),
+                Some("locked"),
+                &[],
+                &[],
+                b"locked bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bucket = BucketName::parse("resolved-lock").unwrap();
+    let key = ObjectKey::parse("locked").unwrap();
+    let row = meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("row");
+    let storage_path = row.storage_path.clone().unwrap();
+    let bytes = std::fs::read(h._dir.path().join(storage_path.as_str())).unwrap();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(&bytes)
+        .unwrap()
+        .expect("inline record");
+    let lock = meta
+        .get_object_lock(&bucket, &key, &row.version_id)
+        .await
+        .unwrap();
+    assert_eq!(record.lock_intent.retention, lock.retention);
+    assert_eq!(record.lock_intent.legal_hold, Some(lock.legal_hold));
+    assert_eq!(
+        record.lock_intent.retention.unwrap().retain_until,
+        row.created_at.plus_secs(2 * 86_400)
+    );
+}
+
+fn published_record(
+    h: &Harness,
+    row: &cairn_types::ObjectVersionRow,
+) -> cairn_types::storage::ObjectMetadataRecord {
+    let data = row.storage_path.clone().expect("physical row");
+    if let Some(metadata) = cairn_types::storage::object_metadata_path(&data) {
+        let path = h._dir.path().join(metadata.as_str());
+        if path.exists() {
+            let bytes = std::fs::read(path).unwrap();
+            return cairn_types::storage::ObjectMetadataRecord::decode(&bytes).unwrap();
+        }
+    }
+    let data_bytes = std::fs::read(h._dir.path().join(data.as_str())).unwrap();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(&data_bytes)
+        .unwrap()
+        .expect("inline metadata trailer");
+    record
+}
+
+#[tokio::test]
+async fn sidecar_record_ttl_matches_the_live_row_for_relative_and_copy() {
+    let h = harness().await;
+    for bucket in ["sidecar-ttl-src", "sidecar-ttl-dst", "sidecar-ttl-off"] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for bucket in ["sidecar-ttl-src", "sidecar-ttl-dst"] {
+        h.meta
+            .submit(cairn_types::Mutation::SetBucketConfig {
+                bucket: BucketName::parse(bucket).unwrap(),
+                aspect: cairn_types::bucket::ConfigAspect::ObjectTtl,
+                doc: Some(cairn_types::bucket::ConfigDoc(
+                    r#"{"enabled":true,"max_ttl_secs":7200}"#.to_owned(),
+                )),
+            })
+            .await
+            .unwrap();
+    }
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("sidecar-ttl-src"),
+                Some("relative"),
+                &[],
+                &[("x-amz-meta-object-expires", "+1h")],
+                b"body".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let src_key = ObjectKey::parse("relative").unwrap();
+    let src_bucket = BucketName::parse("sidecar-ttl-src").unwrap();
+    let src_row = h
+        .meta
+        .get_version(&src_bucket, &src_key, &VersionId::null())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(src_row.expire_at.is_some(), "relative TTL resolved");
+    assert_eq!(
+        published_record(&h, &src_row).expire_at,
+        src_row.expire_at,
+        "durable sidecar must carry the same resolved relative deadline as the row"
+    );
+
+    // Copying a TTL-bearing source into a non-opted-in destination drops expiry from BOTH the row
+    // and the durable sidecar (it must not reappear as expired after a rebuild).
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("sidecar-ttl-off"),
+                Some("copied"),
+                &[],
+                &[("x-amz-copy-source", "/sidecar-ttl-src/relative")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dropped = h
+        .meta
+        .get_version(
+            &BucketName::parse("sidecar-ttl-off").unwrap(),
+            &ObjectKey::parse("copied").unwrap(),
+            &VersionId::null(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dropped.expire_at, None);
+    assert_eq!(
+        published_record(&h, &dropped).expire_at,
+        dropped.expire_at,
+        "copied-to-non-TTL sidecar must not retain the source expiry"
+    );
+
+    // Copying into an opted-in TTL destination carries the same absolute deadline into both.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("sidecar-ttl-dst"),
+                Some("copied"),
+                &[],
+                &[("x-amz-copy-source", "/sidecar-ttl-src/relative")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let carried = h
+        .meta
+        .get_version(
+            &BucketName::parse("sidecar-ttl-dst").unwrap(),
+            &ObjectKey::parse("copied").unwrap(),
+            &VersionId::null(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(carried.expire_at, src_row.expire_at);
+    assert_eq!(published_record(&h, &carried).expire_at, carried.expire_at);
+}
+
+#[tokio::test]
+async fn expired_ttl_objects_are_hidden_from_copy_upload_part_copy_attributes_and_metadata() {
+    let (h, meta, clock) = in_memory_harness_with_clock().await;
+    for bucket in ["ttl-hidden", "ttl-copy-dest"] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for bucket in ["ttl-hidden", "ttl-copy-dest"] {
+        meta.submit(cairn_types::Mutation::SetBucketConfig {
+            bucket: BucketName::parse(bucket).unwrap(),
+            aspect: cairn_types::bucket::ConfigAspect::ObjectTtl,
+            doc: Some(cairn_types::bucket::ConfigDoc(
+                r#"{"enabled":true,"max_ttl_secs":7200}"#.to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    }
+    // A small payroll object for metadata/attribute paths and a >=5 MiB source for part copy.
+    for (key, body) in [
+        ("meta.txt", vec![b'm'; 16]),
+        ("big.bin", vec![b'b'; 5 * 1024 * 1024]),
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("ttl-hidden"),
+                    Some(key),
+                    &[],
+                    &[("x-amz-meta-object-expires", "+1h")],
+                    body,
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "seed {key}");
+    }
+    clock.advance_secs(3_600);
+
+    // CopyObject (REPLACE + explicit fresh TTL) must not resurrect the expired source.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ttl-copy-dest"),
+                Some("copied"),
+                &[],
+                &[
+                    ("x-amz-copy-source", "/ttl-hidden/meta.txt"),
+                    ("x-amz-metadata-directive", "REPLACE"),
+                    ("x-amz-meta-object-expires", "+1h"),
+                ],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "expired copy source hidden");
+    assert!(
+        meta.get_version(
+            &BucketName::parse("ttl-copy-dest").unwrap(),
+            &ObjectKey::parse("copied").unwrap(),
+            &VersionId::null(),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // UploadPartCopy from the expired 5 MiB source is hidden after multipart initiation.
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("ttl-copy-dest"),
+                Some("multipart"),
+                &[("uploads", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let xml = String::from_utf8(body).unwrap();
+    let upload_id = xml
+        .split_once("<UploadId>")
+        .and_then(|(_, rest)| rest.split_once("</UploadId>"))
+        .map(|(id, _)| id.to_owned())
+        .expect("multipart initiate returns UploadId");
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ttl-copy-dest"),
+                Some("multipart"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[("x-amz-copy-source", "/ttl-hidden/big.bin")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "expired upload-part-copy source hidden"
+    );
+
+    // GetObjectAttributes and every metadata handler resolve through the same visibility predicate.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("ttl-hidden"),
+                Some("meta.txt"),
+                &[("attributes", "")],
+                &[("x-amz-object-attributes", "ETag,ObjectSize")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    for (method, query) in [
+        (Method::GET, vec![("tagging", "")]),
+        (Method::PUT, vec![("tagging", "")]),
+        (Method::DELETE, vec![("tagging", "")]),
+        (Method::GET, vec![("acl", "")]),
+        (Method::PUT, vec![("acl", "")]),
+        (Method::GET, vec![("retention", "")]),
+        (Method::GET, vec![("legal-hold", "")]),
+    ] {
+        let body = if method == Method::PUT && query[0].0 == "tagging" {
+            b"<Tagging><TagSet/></Tagging>".to_vec()
+        } else {
+            vec![]
+        };
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    method.clone(),
+                    Some("ttl-hidden"),
+                    Some("meta.txt"),
+                    &query,
+                    &[],
+                    body,
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "{method} ?{} must hide expired object",
+            query[0].0
+        );
+    }
+}
+
+#[tokio::test]
+async fn block_public_access_rejects_public_acl_and_policy_writes() {
+    let h = harness_with_authz(Arc::new(cairn_authz::PolicyEngine)).await;
+    acl_enabled_bucket(&h, "bpa-enforce").await;
+    let cfg = b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-enforce"),
+                None,
+                &[("publicAccessBlock", "")],
+                &[],
+                cfg,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed a private object so ACL subresource writes have a target.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-enforce"),
+                Some("obj"),
+                &[],
+                &[],
+                b"body".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Inline canned public ACL on PutObject is rejected before the object is stored.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-enforce"),
+                Some("inline-public"),
+                &[],
+                &[("x-amz-acl", "public-read")],
+                b"body".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        h.meta
+            .current_version(
+                &BucketName::parse("bpa-enforce").unwrap(),
+                &ObjectKey::parse("inline-public").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // PutObjectAcl and PutBucketAcl public grants are rejected with 403.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-enforce"),
+                Some("obj"),
+                &[("acl", "")],
+                &[("x-amz-acl", "public-read")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-enforce"),
+                None,
+                &[("acl", "")],
+                &[("x-amz-acl", "public-read")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Public bucket policy write is rejected when BlockPublicPolicy is on.
+    let public_policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bpa-enforce/*"}]}"#.to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-enforce"),
+                None,
+                &[("policy", "")],
+                &[],
+                public_policy,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Anonymous access remains denied (nothing public was stored).
+    let (mut anon, anon_body) = req(
+        Method::GET,
+        Some("bpa-enforce"),
+        Some("obj"),
+        &[],
+        &[],
+        vec![],
+    );
+    anon.principal = None;
+    let (st, _, _) = drain(h.svc.handle(anon, anon_body).await).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Account-level BlockPublicAcls also applies to a fresh bucket.
+    h.meta
+        .submit(cairn_types::Mutation::SetAccountPublicAccessBlock(
+            cairn_types::authz::PublicAccessBlock {
+                block_public_acls: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    acl_enabled_bucket(&h, "bpa-account").await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("bpa-account"),
+                Some("inline"),
+                &[],
+                &[("x-amz-acl", "public-read")],
+                b"body".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn inline_write_headers_require_dedicated_actions() {
+    let h = harness_with_authz(Arc::new(cairn_authz::PolicyEngine)).await;
+    acl_enabled_bucket(&h, "inline-acl").await;
+    create_lock_bucket(&h, "inline-lock").await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("inline-tags"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Seed a private object for plain-put success.
+    let writer = member_with_policy(
+        "writer",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":["arn:aws:s3:::inline-tags/*","arn:aws:s3:::inline-lock/*","arn:aws:s3:::inline-acl/*"]}]}"#,
+    );
+
+    // Plain PutObject is allowed by the PutObject-only grant.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::PUT,
+                Some("inline-tags"),
+                Some("plain"),
+                &[],
+                &[],
+                b"ok".to_vec(),
+                writer.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Inline tagging on PutObject requires PutObjectTagging.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::PUT,
+                Some("inline-tags"),
+                Some("tagged"),
+                &[],
+                &[("x-amz-tagging", "team=eng")],
+                b"body".to_vec(),
+                writer.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Inline tagging on CreateMultipartUpload likewise requires PutObjectTagging.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::POST,
+                Some("inline-tags"),
+                Some("mpu"),
+                &[("uploads", "")],
+                &[("x-amz-tagging", "team=eng")],
+                vec![],
+                writer.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Inline Object Lock headers on PutObject require the dedicated retention/legal-hold actions.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::PUT,
+                Some("inline-lock"),
+                Some("locked"),
+                &[],
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2099-01-01T00:00:00Z",
+                    ),
+                ],
+                b"body".to_vec(),
+                writer.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Inline canned ACL on PutObject requires PutObjectAcl.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req_with_principal(
+                Method::PUT,
+                Some("inline-acl"),
+                Some("canned"),
+                &[],
+                &[("x-amz-acl", "public-read")],
+                b"body".to_vec(),
+                writer,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Granting the dedicated actions lets each inline write succeed.
+    let privileged = member_with_policy(
+        "privileged",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging","s3:PutObjectRetention","s3:PutObjectLegalHold","s3:PutObjectAcl"],"Resource":["arn:aws:s3:::inline-tags/*","arn:aws:s3:::inline-lock/*","arn:aws:s3:::inline-acl/*"]}]}"#,
+    );
+    for (bucket, headers) in [
+        ("inline-tags", vec![("x-amz-tagging", "team=eng")]),
+        (
+            "inline-lock",
+            vec![
+                ("x-amz-object-lock-mode", "GOVERNANCE"),
+                (
+                    "x-amz-object-lock-retain-until-date",
+                    "2099-01-01T00:00:00Z",
+                ),
+            ],
+        ),
+        ("inline-acl", vec![("x-amz-acl", "public-read")]),
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req_with_principal(
+                    Method::PUT,
+                    Some(bucket),
+                    Some("allowed"),
+                    &[],
+                    &headers,
+                    b"body".to_vec(),
+                    privileged.clone(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "dedicated-action grant succeeds on {bucket}"
+        );
+    }
+}
+
+/// Audit PERF-05: a versioned GET on one key must not wait on another key's pending overlay
+/// fold. The fold for `pending` is deliberately held in flight; with a policy on the bucket the
+/// version-scoped authorization path also runs, and `seed` still answers promptly while a
+/// versioned read of `pending` itself still waits for its own key.
+#[tokio::test]
+async fn versioned_get_waits_only_for_its_own_overlay_key() {
+    use std::time::Duration;
+    let (h, meta) = in_memory_harness().await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("perf05"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let vcfg =
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf05"),
+                None,
+                &[("versioning", "")],
+                &[],
+                vcfg,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::perf05/*"}]}"#.to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf05"),
+                None,
+                &[("policy", "")],
+                &[],
+                policy,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, seed_headers, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("perf05"),
+                Some("seed"),
+                &[],
+                &[],
+                b"seed".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let seed_version = header(&seed_headers, "x-amz-version-id")
+        .expect("versioned seed response")
+        .to_owned();
+
+    let meta_dyn: Arc<dyn MetadataStore> = meta.clone();
+    let overlay = cairn_protocol::Overlay::start(meta_dyn, 16);
+    let svc = h.svc.with_overlay(overlay);
+    meta.hang_next_object_put_ack();
+    let (st, _, _) = drain(
+        send(
+            &svc,
+            req(
+                Method::PUT,
+                Some("perf05"),
+                Some("pending"),
+                &[],
+                &[],
+                b"pending".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for _ in 0..1000 {
+        if meta.object_put_ack_is_hanging() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        meta.object_put_ack_is_hanging(),
+        "the pending key's overlay fold should be held in flight"
+    );
+
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(2), async {
+        let resp = send(
+            &svc,
+            req(
+                Method::GET,
+                Some("perf05"),
+                Some("seed"),
+                &[("versionId", seed_version.as_str())],
+                &[],
+                vec![],
+            ),
+        )
+        .await;
+        drain(resp).await
+    })
+    .await
+    .expect("versioned GET of an unrelated key must not wait for the global overlay");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"seed");
+
+    let pending = tokio::time::timeout(Duration::from_millis(50), async {
+        send(
+            &svc,
+            req(
+                Method::GET,
+                Some("perf05"),
+                Some("pending"),
+                &[("versionId", "null")],
+                &[],
+                vec![],
+            ),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        pending.is_err(),
+        "a versioned read of the pending key itself must wait for its own fold"
+    );
+}
+
+// --- audit remediation regression tests (low lane) -------------------------------------------
+
+async fn harness_with_max_object_size(max: u64) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+    let blob: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let clock = Arc::new(cairn_types::testing::TestClock::default());
+    let crypto: Arc<dyn cairn_types::traits::Crypto> =
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into()));
+    let (runtime, recovery_slots) = storage_runtime_with_slots(meta.clone(), blob.clone()).await;
+    let svc = S3Service::new(
+        meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        clock,
+        crypto,
+        "us-east-1".to_owned(),
+        max,
+    )
+    .with_storage_runtime(runtime.clone());
+    Harness {
+        svc,
+        runtime,
+        recovery_slots,
+        meta,
+        blob,
+        _dir: dir,
+    }
+}
+
+async fn harness_with_clock_and_after_assemble_gate() -> (
+    Harness,
+    Arc<AssembleGateBlob>,
+    Arc<cairn_types::testing::TestClock>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
+    let inner: Arc<dyn BlobStore> = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), cairn_types::testing::fixture_storage_io())
+            .await
+            .unwrap(),
+    );
+    let gate = Arc::new(AssembleGateBlob::new_after_assemble(inner));
+    let blob: Arc<dyn BlobStore> = gate.clone();
+    let clock = Arc::new(cairn_types::testing::TestClock::default());
+    let (runtime, recovery_slots) = storage_runtime_with_slots(meta.clone(), blob.clone()).await;
+    let svc = S3Service::new(
+        meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        clock.clone(),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    (
+        Harness {
+            svc,
+            runtime,
+            recovery_slots,
+            meta,
+            blob,
+            _dir: dir,
+        },
+        gate,
+        clock,
+    )
+}
+
+#[tokio::test]
+async fn corrupt_bucket_encryption_config_fails_closed() {
+    let h = harness().await;
+    let bucket = BucketName::parse("badenccfg").unwrap();
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("badenccfg"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for corrupt in [
+        "{not json",
+        r#"{"required":"yes"}"#,
+        r#"{"algorithm":"rot13"}"#,
+    ] {
+        h.meta
+            .submit(cairn_types::Mutation::SetBucketConfig {
+                bucket: bucket.clone(),
+                aspect: cairn_types::ConfigAspect::Encryption,
+                doc: Some(cairn_types::ConfigDoc(corrupt.to_owned())),
+            })
+            .await
+            .unwrap();
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::GET,
+                    Some("badenccfg"),
+                    None,
+                    &[("encryption", "")],
+                    &[],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "GET {corrupt}");
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("badenccfg"),
+                    Some("k"),
+                    &[],
+                    &[],
+                    b"plaintext".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "PUT {corrupt}");
+        assert!(
+            h.meta
+                .current_version(&bucket, &ObjectKey::parse("k").unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "corrupt encryption config must not accept a write"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_commit_time_and_ttl_start_after_assembly() {
+    let (h, gate, clock) = harness_with_clock_and_after_assemble_gate().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("mpttl"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    h.meta
+        .submit(cairn_types::Mutation::SetBucketConfig {
+            bucket: BucketName::parse("mpttl").unwrap(),
+            aspect: cairn_types::ConfigAspect::ObjectTtl,
+            doc: Some(cairn_types::ConfigDoc(
+                r#"{"enabled":true,"max_ttl_secs":7200}"#.to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+    let upload = initiate(
+        &h.svc,
+        "mpttl",
+        "obj",
+        &[("x-amz-meta-object-expires", "+1h")],
+    )
+    .await;
+    let etag = upload_part(&h.svc, "mpttl", "obj", &upload, 1, b"body".to_vec()).await;
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let svc = h.svc.clone();
+    let upload_clone = upload.clone();
+    let task = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::POST,
+                    Some("mpttl"),
+                    Some("obj"),
+                    &[("uploadId", upload_clone.as_str())],
+                    &[],
+                    xml.into_bytes(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    gate.wait_until_entered().await;
+    let before = clock.now();
+    clock.advance_secs(600);
+    gate.release();
+    let (st, _, _) = task.await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let row = h
+        .meta
+        .current_version(
+            &BucketName::parse("mpttl").unwrap(),
+            &ObjectKey::parse("obj").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.created_at, clock.now());
+    assert!(row.created_at > before);
+    assert_eq!(row.expire_at, Some(clock.now().plus_secs(3_600)));
+}
+
+#[tokio::test]
+async fn multipart_default_object_lock_starts_after_assembly() {
+    let (h, gate, clock) = harness_with_clock_and_after_assemble_gate().await;
+    create_lock_bucket(&h, "mplock").await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("mplock"),
+                None,
+                &[("object-lock", "")],
+                &[],
+                default_retention_body("GOVERNANCE", "Days", 1),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let upload = initiate(&h.svc, "mplock", "obj", &[]).await;
+    let etag = upload_part(&h.svc, "mplock", "obj", &upload, 1, b"body".to_vec()).await;
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let svc = h.svc.clone();
+    let upload_clone = upload.clone();
+    let task = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::POST,
+                    Some("mplock"),
+                    Some("obj"),
+                    &[("uploadId", upload_clone.as_str())],
+                    &[],
+                    xml.into_bytes(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    gate.wait_until_entered().await;
+    clock.advance_secs(600);
+    gate.release();
+    let (st, _, _) = task.await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let bucket = BucketName::parse("mplock").unwrap();
+    let key = ObjectKey::parse("obj").unwrap();
+    let row = h
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    let lock = h
+        .meta
+        .get_object_lock(&bucket, &key, &row.version_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        lock.retention.unwrap().retain_until,
+        clock.now().plus_secs(86_400),
+        "assembly duration must not shorten bucket default retention"
+    );
+}
+
+#[tokio::test]
+async fn public_access_block_and_ownership_require_valid_xml() {
+    let h = harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("xmlcfg"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for bad in [
+        &b""[..],
+        b"not xml",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>",
+        b"<PublicAccessBlockConfiguration><BlockPublicAcls>yes</BlockPublicAcls></PublicAccessBlockConfiguration>",
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("xmlcfg"),
+                    None,
+                    &[("publicAccessBlock", "")],
+                    &[],
+                    bad.to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    // Malformed PAB documents must not have stored an all-false configuration.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("xmlcfg"),
+                None,
+                &[("publicAccessBlock", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "no partial PAB config stored");
+    // A namespace-prefixed valid document parses.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("xmlcfg"),
+                None,
+                &[("publicAccessBlock", "")],
+                &[],
+                b"<s3:PublicAccessBlockConfiguration xmlns:s3=\"x\"><s3:BlockPublicAcls>true</s3:BlockPublicAcls></s3:PublicAccessBlockConfiguration>".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for bad in [
+        &b"<OwnershipControls><Rule>"[..],
+        b"<OwnershipControls><!-- ObjectWriter --></OwnershipControls>",
+        b"<OwnershipControls><Rule><ObjectOwnership>Bogus</ObjectOwnership></Rule></OwnershipControls>",
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("xmlcfg"),
+                    None,
+                    &[("ownershipControls", "")],
+                    &[],
+                    bad.to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (_, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("xmlcfg"),
+                None,
+                &[("ownershipControls", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("BucketOwnerEnforced"),
+        "malformed ownership bodies must not change the mode"
+    );
+}
+
+#[tokio::test]
+async fn acl_ids_are_xml_escaped_on_read() {
+    let h = harness().await;
+    acl_enabled_bucket(&h, "aclx").await;
+    let body = b"<AccessControlPolicy>\
+        <Owner><ID>o&lt;&amp;</ID></Owner>\
+        <AccessControlList>\
+            <Grant><Grantee xsi:type=\"CanonicalUser\"><ID>u&lt;&amp;</ID></Grantee><Permission>READ</Permission></Grant>\
+        </AccessControlList>\
+        </AccessControlPolicy>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("aclx"), None, &[("acl", "")], &[], body),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("aclx"), None, &[("acl", "")], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let xml = String::from_utf8(body).unwrap();
+    assert!(xml.contains("o&lt;&amp;"), "escaped owner id: {xml}");
+    assert!(!xml.contains("<ID>o<&"), "raw owner id injected: {xml}");
+    let parsed = cairn_xml::parse_access_control_policy(xml.as_bytes()).unwrap();
+    assert_eq!(parsed.owner, UserId("o<&".to_owned()));
+}
+
+#[tokio::test]
+async fn put_bucket_versioning_rejects_missing_or_unversioned_status() {
+    let h = harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("verbad"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for bad in [
+        &b""[..],
+        b"not xml",
+        b"<VersioningConfiguration/>",
+        b"<VersioningConfiguration><Status></Status></VersioningConfiguration>",
+        b"<VersioningConfiguration><Status>Unversioned</Status></VersioningConfiguration>",
+    ] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::PUT,
+                    Some("verbad"),
+                    None,
+                    &[("versioning", "")],
+                    &[],
+                    bad.to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let enabled =
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("verbad"),
+                None,
+                &[("versioning", "")],
+                &[],
+                enabled.clone(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Enabled -> Unversioned is rejected and state stays Enabled.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("verbad"),
+                None,
+                &[("versioning", "")],
+                &[],
+                b"<VersioningConfiguration><Status>Unversioned</Status></VersioningConfiguration>"
+                    .to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("verbad"),
+                None,
+                &[("versioning", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("<Status>Enabled</Status>")
+    );
+}
+
+#[tokio::test]
+async fn streaming_put_at_ceiling_is_not_rejected_by_framed_content_length() {
+    let h = harness_with_max_object_size(64).await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("streambig"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let payload = vec![b'x'; 64];
+    let mut framed = Vec::new();
+    framed.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+    framed.extend_from_slice(&payload);
+    framed.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert!(framed.len() > 64);
+    let content_length = framed.len().to_string();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("streambig"),
+                Some("obj"),
+                &[],
+                &[
+                    ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD"),
+                    ("content-length", content_length.as_str()),
+                    ("x-amz-decoded-content-length", "64"),
+                ],
+                framed,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("streambig"),
+                Some("obj"),
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, payload);
+    // Declared decoded length above the ceiling is rejected before staging.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("streambig"),
+                Some("too-big"),
+                &[],
+                &[
+                    ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD"),
+                    ("x-amz-decoded-content-length", "65"),
+                ],
+                b"1\r\nx\r\n0\r\n\r\n".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Plain oversize declared length stays rejected.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("streambig"),
+                Some("plain-big"),
+                &[],
+                &[("content-length", "65")],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn bucket_existence_oracles_return_uniform_access_denied() {
+    let h = harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("oracleb"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    for bucket in ["oracleb", "no-such-oracle-bucket"] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::OPTIONS,
+                    Some(bucket),
+                    None,
+                    &[],
+                    &[
+                        ("origin", "https://app.example"),
+                        ("access-control-request-method", "GET"),
+                    ],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "preflight {bucket}");
+    }
+    // Copy from a non-existent bucket returns the same AccessDenied as an unauthorized existing one.
+    let h = harness_with_authz(Arc::new(DenyGetObjectOn("srcb"))).await;
+    for b in ["destb"] {
+        drain(send(&h.svc, req(Method::PUT, Some(b), None, &[], &[], vec![])).await).await;
+    }
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("destb"),
+                Some("dst"),
+                &[],
+                &[("x-amz-copy-source", "/missing-src-bucket/key")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        !String::from_utf8(body).unwrap().contains("NoSuchBucket"),
+        "missing source bucket must not be distinguishable"
+    );
+}
+
+#[tokio::test]
+async fn minor_protocol_validation_hardening() {
+    let h = harness().await;
+    acl_enabled_bucket(&h, "hardening").await;
+    // Invalid canned ACL is rejected instead of being silently ignored.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("k"),
+                &[],
+                &[("x-amz-acl", "not-a-canned-acl")],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        h.meta
+            .current_version(
+                &BucketName::parse("hardening").unwrap(),
+                &ObjectKey::parse("k").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Invalid bucket-key-enabled boolean is rejected.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("k"),
+                &[],
+                &[
+                    ("x-amz-server-side-encryption", "aws:kms"),
+                    ("x-amz-server-side-encryption-aws-kms-key-id", "alias/app"),
+                    ("x-amz-server-side-encryption-bucket-key-enabled", "maybe"),
+                ],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Invalid UTF-8 policy is rejected, not lossily stored.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                None,
+                &[("policy", "")],
+                &[],
+                vec![0xff, 0xfe, 0x00],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // list_parts rejects a malformed marker and accepts an empty marker.
+    let upload = initiate(&h.svc, "hardening", "obj", &[]).await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("hardening"),
+                Some("obj"),
+                &[("uploadId", upload.as_str()), ("part-number-marker", "abc")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::GET,
+                Some("hardening"),
+                Some("obj"),
+                &[("uploadId", upload.as_str()), ("part-number-marker", "")],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Upload listing rejects an unimplemented delimiter instead of ignoring it.
+    for (delimiter, expected) in [("", StatusCode::OK), ("/", StatusCode::NOT_IMPLEMENTED)] {
+        let (st, _, _) = drain(
+            send(
+                &h.svc,
+                req(
+                    Method::GET,
+                    Some("hardening"),
+                    None,
+                    &[("uploads", ""), ("delimiter", delimiter)],
+                    &[],
+                    vec![],
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, expected, "delimiter {delimiter:?}");
+    }
+    // Copy source range past the object end is rejected (no silent clamp).
+    drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("src"),
+                &[],
+                &[],
+                b"abc".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    let upload2 = initiate(&h.svc, "hardening", "dst", &[]).await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("dst"),
+                &[("uploadId", upload2.as_str()), ("partNumber", "1")],
+                &[
+                    ("x-amz-copy-source", "/hardening/src"),
+                    ("x-amz-copy-source-range", "bytes=0-10"),
+                ],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+    // Malformed copy-source percent escapes are rejected.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("hardening"),
+                Some("badcopy"),
+                &[],
+                &[("x-amz-copy-source", "/hardening/%ZZ")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn malformed_stored_sse_descriptor_fails_head_closed() {
+    use cairn_types::meta::{InitialObjectState, Precondition};
+    let (h, meta) = in_memory_harness().await;
+    drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("badsse"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("badsse"),
+                Some("k"),
+                &[],
+                &[],
+                b"x".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bucket = BucketName::parse("badsse").unwrap();
+    let key = ObjectKey::parse("k").unwrap();
+    let mut corrupt = meta.current_version(&bucket, &key).await.unwrap().unwrap();
+    corrupt.sse_descriptor = Some("{bad".to_owned());
+    let generation = StorageToken::generate();
+    meta.submit(cairn_types::Mutation::BeginStorageGeneration {
+        generation: generation.clone(),
+    })
+    .await
+    .unwrap();
+    corrupt.id = StorageToken::generate().as_str().to_owned();
+    let planned = h
+        .blob
+        .plan_write(
+            bucket.clone(),
+            generation,
+            StorageWriteTarget::Object {
+                key: key.clone(),
+                version_id: corrupt.version_id.clone(),
+                row_id: corrupt.id.clone(),
+            },
+        )
+        .unwrap();
+    let plan = planned.plan().clone();
+    let cairn_types::MutationOutcome::StorageAdmission(receipt) = h
+        .meta
+        .submit(cairn_types::Mutation::Storage {
+            bucket: bucket.clone(),
+            operation: StorageMutation::Reserve {
+                plan: Box::new(plan.clone()),
+                now: cairn_types::Timestamp(1),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("object admission expected")
+    };
+    let (_, lease) =
+        StorageIoWatch::new(plan.attempt.clone(), plan.generation.clone(), Arc::new(()));
+    let permit = planned.admit(receipt, lease).unwrap();
+    let path = plan.final_path().unwrap().clone();
+    let source = h
+        ._dir
+        .path()
+        .join(corrupt.storage_path.as_ref().unwrap().as_str());
+    let destination = h._dir.path().join(path.as_str());
+    let temporary = h._dir.path().join(
+        plan.paths
+            .iter()
+            .find(|path| path.role == cairn_types::storage::StoragePathRole::Temporary)
+            .unwrap()
+            .path
+            .as_str(),
+    );
+    std::fs::copy(&source, &temporary).unwrap();
+    std::fs::File::open(&temporary).unwrap().sync_all().unwrap();
+    std::fs::rename(temporary, &destination).unwrap();
+    std::fs::File::open(destination.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    corrupt.storage_path = Some(path);
+    h.meta
+        .submit(cairn_types::Mutation::PublishStorageWrite {
+            plan: Box::new(plan),
+            operation: Box::new(cairn_types::Mutation::PutObjectVersion {
+                row: Box::new(corrupt),
+                precondition: Precondition::default(),
+                initial_state: InitialObjectState::default(),
+                replication: Vec::new(),
+            }),
+            index_spool: cairn_types::blob::IndexSpoolState::Materialized,
+            activity: None,
+            webhooks: Vec::new(),
+        })
+        .await
+        .unwrap();
+    drop(permit);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::HEAD, Some("badsse"), Some("k"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("badsse"), Some("k"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// STO-03: after the Writer publication succeeds, a metadata-finalization failure returns no ACK
+/// but must never abandon or delete the live row/file; the durable record stays staged and a
+/// later reconciliation sees the path as live.
+#[tokio::test]
+async fn finalize_failure_after_publication_preserves_live_put_row_and_staged_metadata() {
+    let hf = harness_with_finalize_fault(false, false).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("fin-put"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-put"),
+                Some("object"),
+                &[],
+                &[],
+                b"published bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let bucket = BucketName::parse("fin-put").unwrap();
+    let key = ObjectKey::parse("object").unwrap();
+    let row = hf
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("the published row stays live after finalization failure");
+    let storage_path = row.storage_path.clone().unwrap();
+    let record = hf.record(&row);
+    assert!(
+        record.is_staged(),
+        "finalization failed before the committed marker was written"
+    );
+    let abs = h._dir.path().join(storage_path.as_str());
+    assert!(abs.is_file());
+    h.settle_recovery().await;
+    assert!(
+        abs.is_file(),
+        "a post-publication finalization failure must not abandon or unlink the live file"
+    );
+    assert_eq!(
+        hf.meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        row.id
+    );
+}
+
+#[tokio::test]
+async fn finalize_failure_after_publication_preserves_live_copy_and_complete_rows() {
+    let hf = harness_with_finalize_fault(false, false).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("fin-copy"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-copy"),
+                Some("src"),
+                &[],
+                &[],
+                b"copy source".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Copy: publication succeeded, then finalization fails.
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-copy"),
+                Some("dst"),
+                &[],
+                &[("x-amz-copy-source", "/fin-copy/src")],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let bucket = BucketName::parse("fin-copy").unwrap();
+    let dst = hf
+        .meta
+        .current_version(&bucket, &ObjectKey::parse("dst").unwrap())
+        .await
+        .unwrap()
+        .expect("copy row stays live");
+    let dst_path = dst.storage_path.clone().unwrap();
+    assert!(hf.record(&dst).is_staged());
+    assert!(h._dir.path().join(dst_path.as_str()).is_file());
+    h.settle_recovery().await;
+    assert!(h._dir.path().join(dst_path.as_str()).is_file());
+
+    // CompleteMultipartUpload: publication succeeded, then finalization fails.
+    let upload_id = init_mpu(h, "fin-complete", "done").await;
+    let (st, hdrs, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("fin-complete"),
+                Some("done"),
+                &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                &[],
+                b"assembled bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = header(&hdrs, "etag").unwrap().to_owned();
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::POST,
+                Some("fin-complete"),
+                Some("done"),
+                &[("uploadId", upload_id.as_str())],
+                &[("content-type", "application/xml")],
+                complete.into_bytes(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let complete_bucket = BucketName::parse("fin-complete").unwrap();
+    let done = hf
+        .meta
+        .current_version(&complete_bucket, &ObjectKey::parse("done").unwrap())
+        .await
+        .unwrap()
+        .expect("completed row stays live");
+    let done_path = done.storage_path.clone().unwrap();
+    assert!(hf.record(&done).is_staged());
+    assert!(h._dir.path().join(done_path.as_str()).is_file());
+    h.settle_recovery().await;
+    assert!(h._dir.path().join(done_path.as_str()).is_file());
+}
+
+/// STO-03 overlay-fast ordering: all checks and committed finalization happen before the overlay
+/// ACK; while finalization is paused the row is invisible and the durable record is still staged.
+#[tokio::test]
+async fn overlay_fast_finalization_precedes_ack_and_failure_leaves_no_row() {
+    let hf = harness_with_finalize_fault(true, false).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("ov-fin"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    hf.fault.pause_next();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("ov-fin"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"overlay bytes".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    hf.fault.wait_until_entered().await;
+    let bucket = BucketName::parse("ov-fin").unwrap();
+    let key = ObjectKey::parse("key").unwrap();
+    assert!(
+        hf.meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .is_none(),
+        "the fold cannot see the row before the overlay ACK"
+    );
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("ov-fin"), Some("key"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "no ACK before finalization");
+    let bucket_dir = h._dir.path().join(bucket.as_str());
+    let files: Vec<_> = std::fs::read_dir(&bucket_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "one staged inline object file");
+    let (staged_record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(&files[0]).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(
+        staged_record.is_staged(),
+        "finalization has not completed while paused"
+    );
+    hf.fault.release();
+    let (st, _, _) = put.await.unwrap();
+    assert_eq!(st, StatusCode::OK);
+    hf.overlay.as_ref().unwrap().drain().await.unwrap();
+    let row = hf
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("acknowledged overlay write folds");
+    assert!(
+        !hf.record(&row).is_staged(),
+        "ACK follows committed finalize"
+    );
+    let (st, _, body) = drain(
+        send(
+            &h.svc,
+            req(Method::GET, Some("ov-fin"), Some("key"), &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"overlay bytes");
+
+    // A finalization failure before overlay ACK leaves no row and durably abandons the staged file.
+    hf.fault.fail_next();
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("ov-fin"),
+                Some("other"),
+                &[],
+                &[],
+                b"must not ack".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        hf.meta
+            .current_version(&bucket, &ObjectKey::parse("other").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    h.settle_recovery().await;
+    assert_eq!(
+        blob_file_count(h._dir.path()),
+        1,
+        "only the committed key file remains after the rejected overlay write is reclaimed"
+    );
+}
+
+/// STO-03 cancellation: dropping an overlay-fast request while deferred before committed
+/// finalization leaves an uncommitted staged file and no visible row.
+#[tokio::test]
+async fn cancelled_overlay_fast_put_stays_staged_and_recoverable() {
+    let mut hf = harness_with_finalize_fault(true, true).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("ov-cancel"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.fault.pause_next();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("ov-cancel"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"cancelled bytes".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    hf.fault.wait_until_entered().await;
+    put.abort();
+    let _ = put.await;
+    let recovery = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hf.recovery_rx.as_mut().unwrap().recv(),
+    )
+    .await
+    .expect("cancellation must enqueue recovery")
+    .expect("recovery channel stays open");
+    let staged_path = recovery.plan.final_path().unwrap().clone();
+    let abs = h._dir.path().join(staged_path.as_str());
+    assert!(
+        abs.is_file(),
+        "cancelled staged file remains until recovery"
+    );
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(&abs).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(record.is_staged());
+    assert!(
+        hf.meta
+            .current_version(
+                &BucketName::parse("ov-cancel").unwrap(),
+                &ObjectKey::parse("key").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// STO-03 cancellation after a synchronous publication but during finalization: cleanup is
+/// already disarmed, so the live row and file survive even though no ACK was returned.
+#[tokio::test]
+async fn cancelled_sync_put_during_finalize_preserves_live_row_and_file() {
+    let mut hf = harness_with_finalize_fault(false, true).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("sync-cancel"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.fault.pause_next();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("sync-cancel"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"published before cancel".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    hf.fault.wait_until_entered().await;
+    put.abort();
+    let _ = put.await;
+    let bucket = BucketName::parse("sync-cancel").unwrap();
+    let key = ObjectKey::parse("key").unwrap();
+    let row = hf
+        .meta
+        .current_version(&bucket, &key)
+        .await
+        .unwrap()
+        .expect("publication committed before cancellation");
+    let storage_path = row.storage_path.clone().unwrap();
+    assert!(hf.record(&row).is_staged());
+    let abs = h._dir.path().join(storage_path.as_str());
+    assert!(abs.is_file());
+    assert!(
+        hf.recovery_rx.as_mut().unwrap().try_recv().is_err(),
+        "a disarmed post-publication guard must not enqueue cleanup on cancellation"
+    );
+    h.settle_recovery().await;
+    assert!(abs.is_file());
+    assert_eq!(
+        hf.meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        row.id
+    );
+}
+
+/// STO-03 cancellation before publication leaves only an uncommitted staged file and enqueues
+/// recovery; no row becomes visible.
+#[tokio::test]
+async fn cancelled_sync_put_before_publication_stays_staged_with_no_row() {
+    let mut hf = harness_with_finalize_fault(false, true).await;
+    let h = &hf.harness;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("sync-pre-cancel"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    hf.meta.hang_next_publish_object_write();
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move {
+        drain(
+            send(
+                &svc,
+                req(
+                    Method::PUT,
+                    Some("sync-pre-cancel"),
+                    Some("key"),
+                    &[],
+                    &[],
+                    b"staged before cancel".to_vec(),
+                ),
+            )
+            .await,
+        )
+        .await
+    });
+    wait_publish_object_write_hanging(&hf.meta).await;
+    put.abort();
+    let _ = put.await;
+    let recovery = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hf.recovery_rx.as_mut().unwrap().recv(),
+    )
+    .await
+    .expect("pre-publication cancellation must enqueue recovery")
+    .expect("recovery channel stays open");
+    let staged_path = recovery.plan.final_path().unwrap().clone();
+    let abs = h._dir.path().join(staged_path.as_str());
+    assert!(abs.is_file());
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(&abs).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(record.is_staged());
+    assert!(
+        hf.meta
+            .current_version(
+                &BucketName::parse("sync-pre-cancel").unwrap(),
+                &ObjectKey::parse("key").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// STO-03 rejection ordering: bad-checksum and expired-TTL ordinary writes both leave only staged
+/// records before their durable abandonment, and the later bad-checksum/expiry decisions cannot
+/// mark them committed.
+#[tokio::test]
+async fn rejected_bad_checksum_and_expired_ttl_writes_keep_staged_metadata() {
+    let (mut h, meta, clock) = in_memory_harness_with_clock().await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some("reject-more"), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover =
+        Arc::new(move |recovery: StorageWriteRecovery| recovery_tx.send(recovery).is_ok());
+    h.svc = h
+        .svc
+        .clone()
+        .with_storage_runtime(storage_runtime(h.meta.clone(), h.blob.clone(), Some(recover)).await);
+
+    // Post-stage bad checksum rejection.
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("reject-more"),
+                Some("bad-checksum"),
+                &[],
+                &[("x-amz-checksum-crc32", "AAAAAA==")],
+                b"payload bytes".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(2), recovery_rx.recv())
+        .await
+        .expect("bad checksum rejection must abandon durably")
+        .expect("recovery channel open");
+    let path = recovery.plan.final_path().unwrap().clone();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("inline staged record");
+    assert!(record.is_staged());
+    resolve_storage(&*h.meta, &*h.blob, &recovery).await;
+
+    // Post-stage TTL expiry rejection (deadline lapses while the slow body is staged).
+    meta.submit(cairn_types::Mutation::SetBucketConfig {
+        bucket: BucketName::parse("reject-more").unwrap(),
+        aspect: cairn_types::bucket::ConfigAspect::ObjectTtl,
+        doc: Some(cairn_types::bucket::ConfigDoc(
+            r#"{"enabled":true,"max_ttl_secs":7200}"#.to_owned(),
+        )),
+    })
+    .await
+    .unwrap();
+    let (request, _) = req(
+        Method::PUT,
+        Some("reject-more"),
+        Some("expired-ttl"),
+        &[],
+        &[("x-amz-meta-object-expires", "+1h")],
+        Vec::new(),
+    );
+    let body_clock = clock.clone();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        body_clock.advance_secs(7_200);
+        Ok(Bytes::from_static(b"expired during staging"))
+    }));
+    let (st, _, _) = drain(send(&h.svc, (request, body)).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(2), recovery_rx.recv())
+        .await
+        .expect("expired TTL rejection must abandon durably")
+        .expect("recovery channel open");
+    let path = recovery.plan.final_path().unwrap().clone();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("inline staged record");
+    assert!(record.is_staged());
+    resolve_storage(&*h.meta, &*h.blob, &recovery).await;
+    assert!(
+        meta.current_version(
+            &BucketName::parse("reject-more").unwrap(),
+            &ObjectKey::parse("bad-checksum").unwrap()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+/// STO-03 bucket delete/recreate during staging: the publication check rejects, the staged record
+/// stays uncommitted and durably abandoned, and no row lands in the recreated bucket.
+#[tokio::test]
+async fn bucket_delete_recreate_during_staging_leaves_only_staged_rejected_file() {
+    let (mut h, meta, clock) = in_memory_harness_with_clock().await;
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("recreate-during-put"),
+                None,
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recover =
+        Arc::new(move |recovery: StorageWriteRecovery| recovery_tx.send(recovery).is_ok());
+    h.svc = h
+        .svc
+        .clone()
+        .with_storage_runtime(storage_runtime(h.meta.clone(), h.blob.clone(), Some(recover)).await);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        Ok(Bytes::from_static(b"staged while bucket is replaced"))
+    }));
+    let (request, _) = req(
+        Method::PUT,
+        Some("recreate-during-put"),
+        Some("key"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let svc = h.svc.clone();
+    let put = tokio::spawn(async move { drain(send(&svc, (request, body)).await).await });
+    started_rx.await.expect("put body reaches staging");
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::DELETE,
+                Some("recreate-during-put"),
+                None,
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    clock.advance_secs(10);
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some("recreate-during-put"),
+                None,
+                &[],
+                &[],
+                vec![],
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = release_tx.send(());
+    let (st, _, _) = put.await.unwrap();
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(2), recovery_rx.recv())
+        .await
+        .expect("recreated-bucket rejection must durably abandon")
+        .expect("recovery channel open");
+    let path = recovery.plan.final_path().unwrap().clone();
+    let (record, _) = cairn_types::storage::ObjectMetadataRecord::decode_inline_file(
+        &std::fs::read(h._dir.path().join(path.as_str())).unwrap(),
+    )
+    .unwrap()
+    .expect("staged inline record");
+    assert!(record.is_staged());
+    assert!(
+        meta.current_version(
+            &BucketName::parse("recreate-during-put").unwrap(),
+            &ObjectKey::parse("key").unwrap()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    resolve_storage(&*h.meta, &*h.blob, &recovery).await;
+}
+
+// ===========================================================================================
+// NV-07 — concrete x-amz-content-sha256 verification on bounded non-PUT/UploadPart bodies
+// ===========================================================================================
+
+const NV07_BAD_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn nv07_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BodyOp {
+    CompleteMultipart,
+    DeleteObjects,
+    PutBucketVersioning,
+    PutBucketTagging,
+    PutBucketCors,
+    PutBucketPolicy,
+    PutLifecycle,
+    PutReplication,
+    PutBucketEncryption,
+    PutBucketAcl,
+    PutPublicAccessBlock,
+    PutOwnershipControls,
+    PutBucketObjectLock,
+    PutObjectTagging,
+    PutObjectAcl,
+    PutObjectRetention,
+    PutObjectLegalHold,
+}
+
+const ALL_BODY_OPS: &[BodyOp] = &[
+    BodyOp::CompleteMultipart,
+    BodyOp::DeleteObjects,
+    BodyOp::PutBucketVersioning,
+    BodyOp::PutBucketTagging,
+    BodyOp::PutBucketCors,
+    BodyOp::PutBucketPolicy,
+    BodyOp::PutLifecycle,
+    BodyOp::PutReplication,
+    BodyOp::PutBucketEncryption,
+    BodyOp::PutBucketAcl,
+    BodyOp::PutPublicAccessBlock,
+    BodyOp::PutOwnershipControls,
+    BodyOp::PutBucketObjectLock,
+    BodyOp::PutObjectTagging,
+    BodyOp::PutObjectAcl,
+    BodyOp::PutObjectRetention,
+    BodyOp::PutObjectLegalHold,
+];
+
+fn body_op_name(op: BodyOp) -> &'static str {
+    match op {
+        BodyOp::CompleteMultipart => "CompleteMultipartUpload",
+        BodyOp::DeleteObjects => "DeleteObjects",
+        BodyOp::PutBucketVersioning => "PutBucketVersioning",
+        BodyOp::PutBucketTagging => "PutBucketTagging",
+        BodyOp::PutBucketCors => "PutBucketCors",
+        BodyOp::PutBucketPolicy => "PutBucketPolicy",
+        BodyOp::PutLifecycle => "PutLifecycle",
+        BodyOp::PutReplication => "PutReplication",
+        BodyOp::PutBucketEncryption => "PutBucketEncryption",
+        BodyOp::PutBucketAcl => "PutBucketAcl",
+        BodyOp::PutPublicAccessBlock => "PutPublicAccessBlock",
+        BodyOp::PutOwnershipControls => "PutOwnershipControls",
+        BodyOp::PutBucketObjectLock => "PutBucketObjectLock",
+        BodyOp::PutObjectTagging => "PutObjectTagging",
+        BodyOp::PutObjectAcl => "PutObjectAcl",
+        BodyOp::PutObjectRetention => "PutObjectRetention",
+        BodyOp::PutObjectLegalHold => "PutObjectLegalHold",
+    }
+}
+
+struct BodyScenario {
+    h: Harness,
+    bucket: String,
+    method: Method,
+    key: Option<String>,
+    query: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+    limit: usize,
+    ok_status: StatusCode,
+}
+
+fn nv07_single_request(
+    s: &BodyScenario,
+    headers: &[(&str, &str)],
+) -> (S3Request, cairn_types::BodyStream) {
+    let query: Vec<(&str, &str)> = s.query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (request, _) = req(
+        s.method.clone(),
+        Some(&s.bucket),
+        s.key.as_deref(),
+        &query,
+        headers,
+        Vec::new(),
+    );
+    let body_bytes = s.body.clone();
+    let body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async move {
+        Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(body_bytes))
+    }));
+    (request, body)
+}
+
+fn nv07_acl_body() -> Vec<u8> {
+    b"<AccessControlPolicy>\
+      <Owner><ID>admin</ID></Owner>\
+      <AccessControlList>\
+      <Grant><Grantee xsi:type=\"CanonicalUser\"><ID>admin</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant>\
+      </AccessControlList>\
+      </AccessControlPolicy>"
+        .to_vec()
+}
+
+const NV07_TAGGING_BODY: &[u8] =
+    b"<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>";
+
+async fn nv07_create_bucket(h: &Harness, bucket: &str) {
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(Method::PUT, Some(bucket), None, &[], &[], vec![]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+async fn nv07_put_object(h: &Harness, bucket: &str, key: &str) {
+    let (st, _, _) = drain(
+        send(
+            &h.svc,
+            req(
+                Method::PUT,
+                Some(bucket),
+                Some(key),
+                &[],
+                &[],
+                b"payload".to_vec(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+async fn nv07_status_and_code(
+    h: &Harness,
+    request: (S3Request, cairn_types::BodyStream),
+) -> (StatusCode, String) {
+    let (st, _, body) = drain(send(&h.svc, request).await).await;
+    (st, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn nv07_send_chunks(
+    h: &Harness,
+    method: Method,
+    bucket: &str,
+    key: Option<&str>,
+    query: &[(&str, &str)],
+    headers: &[(&str, &str)],
+    chunks: Vec<Vec<u8>>,
+) -> (StatusCode, String) {
+    let (request, _) = req(method, Some(bucket), key, query, headers, Vec::new());
+    let body: cairn_types::BodyStream =
+        Box::pin(futures_util::stream::iter(chunks.into_iter().map(
+            |chunk| Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(chunk)),
+        )));
+    nv07_status_and_code(h, (request, body)).await
+}
+
+/// Snapshot the bucket's durable metadata state (row, all config aspects, versions/tags/locks,
+/// multipart sessions/parts, activity, webhook outbox, and replication counts) to prove a rejected
+/// request neither mutated metadata nor emitted side effects.
+async fn nv07_snapshot(h: &Harness, bucket: &str) -> String {
+    use cairn_types::bucket::ConfigAspect;
+    let meta: &dyn MetadataStore = &*h.meta;
+    let name = BucketName::parse(bucket).unwrap();
+    let bucket_row = meta.get_bucket(&name).await.unwrap();
+    let mut configs = Vec::new();
+    for aspect in [
+        ConfigAspect::Policy,
+        ConfigAspect::Acl,
+        ConfigAspect::Cors,
+        ConfigAspect::Lifecycle,
+        ConfigAspect::Replication,
+        ConfigAspect::ReplicationTargets,
+        ConfigAspect::Tagging,
+        ConfigAspect::PublicAccessBlock,
+        ConfigAspect::Encryption,
+        ConfigAspect::ObjectLock,
+        ConfigAspect::Notification,
+        ConfigAspect::ObjectTtl,
+    ] {
+        let doc = meta
+            .get_bucket_config(&name, aspect)
+            .await
+            .unwrap()
+            .map(|d| d.0);
+        configs.push(format!("{aspect:?}={doc:?}"));
+    }
+    let query = cairn_types::meta::ListQuery {
+        limit: 1000,
+        ..Default::default()
+    };
+    let versions = meta.list_versions(&name, &query).await.unwrap();
+    let mut version_state = Vec::new();
+    for row in versions.items {
+        let tags = meta
+            .get_object_tags(&name, &row.key, &row.version_id)
+            .await
+            .unwrap();
+        let lock = meta
+            .get_object_lock(&name, &row.key, &row.version_id)
+            .await
+            .unwrap();
+        version_state.push(format!("{row:?} tags={tags:?} lock={lock:?}"));
+    }
+    let uploads = meta.list_multipart_uploads(&name, &query).await.unwrap();
+    let mut upload_state = Vec::new();
+    for session in uploads.items {
+        let parts = meta
+            .list_parts(&session.upload_id, 0, 1000)
+            .await
+            .unwrap()
+            .items;
+        upload_state.push(format!("{session:?} parts={parts:?}"));
+    }
+    let activity = meta.list_activity(100).await.unwrap();
+    let webhooks = meta
+        .list_due_webhooks(100, cairn_types::Timestamp(i64::MAX))
+        .await
+        .unwrap();
+    let replication = meta.replication_counts(Some(&name)).await.unwrap();
+    format!(
+        "bucket={bucket_row:?}\nconfigs={configs:?}\nversions={version_state:?}\nuploads={upload_state:?}\nactivity={activity:?}\nwebhooks={webhooks:?}\nreplication={replication:?}"
+    )
+}
+
+async fn body_op_scenario(op: BodyOp) -> BodyScenario {
+    let h = harness().await;
+    let mut s = BodyScenario {
+        h,
+        bucket: "nv07".to_owned(),
+        method: Method::PUT,
+        key: None,
+        query: Vec::new(),
+        body: Vec::new(),
+        limit: 64 * 1024,
+        ok_status: StatusCode::OK,
+    };
+    match op {
+        BodyOp::CompleteMultipart => {
+            let upload_id = init_mpu(&s.h, "nv07", "part.bin").await;
+            let (st, hdrs, _) = drain(
+                send(
+                    &s.h.svc,
+                    req(
+                        Method::PUT,
+                        Some("nv07"),
+                        Some("part.bin"),
+                        &[("uploadId", upload_id.as_str()), ("partNumber", "1")],
+                        &[],
+                        b"hello".to_vec(),
+                    ),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let etag = header(&hdrs, "etag").unwrap().to_owned();
+            s.method = Method::POST;
+            s.key = Some("part.bin".to_owned());
+            s.query = vec![("uploadId", upload_id)];
+            s.body = format!(
+                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+            )
+            .into_bytes();
+            s.limit = 8 * 1024 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::DeleteObjects => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            nv07_put_object(&s.h, "nv07", "victim").await;
+            s.method = Method::POST;
+            s.query = vec![("delete", String::new())];
+            s.body = b"<Delete><Object><Key>victim</Key></Object></Delete>".to_vec();
+            s.limit = 8 * 1024 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketVersioning => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("versioning", String::new())];
+            s.body = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                .to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketTagging => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("tagging", String::new())];
+            s.body = NV07_TAGGING_BODY.to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutBucketCors => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("cors", String::new())];
+            s.body = b"<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>".to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutBucketPolicy => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("policy", String::new())];
+            s.body = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::nv07/*"}]}"#.to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutLifecycle => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("lifecycle", String::new())];
+            s.body = br#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ID>nv07</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><Expiration><Days>2</Days></Expiration></Rule></LifecycleConfiguration>"#.to_vec();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutReplication => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            let (st, _, _) = drain(
+                send(
+                    &s.h.svc,
+                    req(
+                        Method::PUT,
+                        Some("nv07"),
+                        None,
+                        &[("versioning", "")],
+                        &[],
+                        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                            .to_vec(),
+                    ),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            s.query = vec![("replication", String::new())];
+            s.body = replication_config_xml("", false);
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::NO_CONTENT;
+        }
+        BodyOp::PutBucketEncryption => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("encryption", String::new())];
+            s.body =
+                cairn_xml::server_side_encryption_configuration("AES256", None, false).into_bytes();
+            s.limit = 1024 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketAcl => {
+            acl_enabled_bucket(&s.h, "nv07").await;
+            s.query = vec![("acl", String::new())];
+            s.body = nv07_acl_body();
+            s.limit = 256 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutPublicAccessBlock => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("publicAccessBlock", String::new())];
+            s.body = b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>".to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutOwnershipControls => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            s.query = vec![("ownershipControls", String::new())];
+            s.body = b"<OwnershipControls><Rule><ObjectOwnership>ObjectWriter</ObjectOwnership></Rule></OwnershipControls>".to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutBucketObjectLock => {
+            create_lock_bucket(&s.h, "nv07").await;
+            s.query = vec![("object-lock", String::new())];
+            s.body = default_retention_body("GOVERNANCE", "Days", 1);
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectTagging => {
+            nv07_create_bucket(&s.h, "nv07").await;
+            nv07_put_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("tagging", String::new())];
+            s.body = NV07_TAGGING_BODY.to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectAcl => {
+            acl_enabled_bucket(&s.h, "nv07").await;
+            nv07_put_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("acl", String::new())];
+            s.body = nv07_acl_body();
+            s.limit = 256 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectRetention => {
+            let version = lock_bucket_with_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("retention", String::new()), ("versionId", version)];
+            s.body = retention_body("GOVERNANCE", "2099-01-01T00:00:00Z");
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+        BodyOp::PutObjectLegalHold => {
+            let version = lock_bucket_with_object(&s.h, "nv07", "doc").await;
+            s.key = Some("doc".to_owned());
+            s.query = vec![("legal-hold", String::new()), ("versionId", version)];
+            s.body = b"<LegalHold><Status>ON</Status></LegalHold>".to_vec();
+            s.limit = 64 * 1024;
+            s.ok_status = StatusCode::OK;
+        }
+    }
+    s
+}
+
+#[tokio::test]
+async fn nv07_table_every_bounded_body_operation_verifies_concrete_sha256() {
+    for &op in ALL_BODY_OPS {
+        let s = body_op_scenario(op).await;
+        let name = body_op_name(op);
+        let good = nv07_sha256_hex(&s.body);
+        let before = nv07_snapshot(&s.h, &s.bucket).await;
+
+        // A concrete digest mismatch is BadDigest and occurs before parsing/mutation.
+        let (st, xml) = nv07_status_and_code(
+            &s.h,
+            nv07_single_request(&s, &[("x-amz-content-sha256", NV07_BAD_DIGEST)]),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: mismatch status");
+        assert!(
+            xml.contains("<Code>BadDigest</Code>"),
+            "{name}: mismatch must be BadDigest, got {xml}"
+        );
+        assert_eq!(
+            nv07_snapshot(&s.h, &s.bucket).await,
+            before,
+            "{name}: BadDigest must leave metadata and side effects untouched"
+        );
+
+        // Size violation keeps priority over digest verification and remains EntityTooLarge.
+        let mut oversize = s.body.clone();
+        oversize.resize(s.limit + 1, b'x');
+        let query: Vec<(&str, &str)> = s.query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (st, xml) = nv07_send_chunks(
+            &s.h,
+            s.method.clone(),
+            &s.bucket,
+            s.key.as_deref(),
+            &query,
+            &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+            vec![oversize],
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: oversize status");
+        assert!(
+            xml.contains("<Code>EntityTooLarge</Code>"),
+            "{name}: oversize must stay EntityTooLarge even with a bad digest, got {xml}"
+        );
+        assert_eq!(
+            nv07_snapshot(&s.h, &s.bucket).await,
+            before,
+            "{name}: EntityTooLarge must leave metadata untouched"
+        );
+
+        // The matching concrete digest succeeds with the operation's normal status.
+        let (st, xml) = nv07_status_and_code(
+            &s.h,
+            nv07_single_request(&s, &[("x-amz-content-sha256", good.as_str())]),
+        )
+        .await;
+        assert_eq!(
+            st, s.ok_status,
+            "{name}: matching digest must succeed; response={xml}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nv07_header_variants_duplicates_presigned_unsigned_and_chunked_bodies() {
+    let h = harness().await;
+    nv07_create_bucket(&h, "nv07").await;
+    let body = NV07_TAGGING_BODY.to_vec();
+    let good = nv07_sha256_hex(&body);
+    let tagging_query = [("tagging", "")];
+
+    // Absent, sentinel, or malformed headers are outside concrete verification and still parse.
+    let malformed_long = "z".repeat(64);
+    for value in [
+        None,
+        Some("UNSIGNED-PAYLOAD"),
+        Some("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+        Some("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+        Some("not-a-digest"),
+        Some(malformed_long.as_str()),
+    ] {
+        let headers: Vec<(&str, &str)> = value
+            .map(|v| ("x-amz-content-sha256", v))
+            .into_iter()
+            .collect();
+        let (st, xml) = nv07_send_chunks(
+            &h,
+            Method::PUT,
+            "nv07",
+            None,
+            &tagging_query,
+            &headers,
+            vec![body.clone()],
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NO_CONTENT,
+            "header {value:?} must not be treated as a concrete digest: {xml}"
+        );
+    }
+
+    // Whitespace-padded uppercase hex is trimmed/lowercased and matches across transport chunks.
+    let padded_upper = format!("  {}  ", good.to_ascii_uppercase());
+    let maybe_chunks = vec![
+        body[..5].to_vec(),
+        body[5..20].to_vec(),
+        body[20..].to_vec(),
+    ];
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", padded_upper.as_str())],
+        maybe_chunks,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "chunked body with uppercase+whitespace hex must verify: {xml}"
+    );
+    let stored = h
+        .meta
+        .get_bucket_config(
+            &BucketName::parse("nv07").unwrap(),
+            cairn_types::bucket::ConfigAspect::Tagging,
+        )
+        .await
+        .unwrap()
+        .expect("tagging stored");
+    assert!(stored.0.contains("prod"), "tagging stored: {}", stored.0);
+
+    // A chunked body with a wrong digest is rejected and leaves the prior config.
+    let before = nv07_snapshot(&h, "nv07").await;
+    let changed =
+        b"<Tagging><TagSet><Tag><Key>env</Key><Value>changed</Value></Tag></TagSet></Tagging>"
+            .to_vec();
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        vec![changed[..7].to_vec(), changed[7..].to_vec()],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(xml.contains("<Code>BadDigest</Code>"), "{xml}");
+    assert_eq!(
+        nv07_snapshot(&h, "nv07").await,
+        before,
+        "chunked mismatch must not mutate state"
+    );
+
+    // Duplicate headers follow SigV4 first-value selection: good first succeeds, bad first rejects.
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[
+            ("x-amz-content-sha256", good.as_str()),
+            ("x-amz-content-sha256", NV07_BAD_DIGEST),
+        ],
+        vec![body.clone()],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "first header value is the effective SigV4 value and matches: {xml}"
+    );
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &tagging_query,
+        &[
+            ("x-amz-content-sha256", NV07_BAD_DIGEST),
+            ("x-amz-content-sha256", good.as_str()),
+        ],
+        vec![body.clone()],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(xml.contains("<Code>BadDigest</Code>"), "{xml}");
+
+    // Presigned requests sign UNSIGNED-PAYLOAD regardless of headers, so they are excluded.
+    let mut presigned = admin();
+    presigned.method = AuthMethod::SigV4Presigned;
+    let presigned_body =
+        b"<Tagging><TagSet><Tag><Key>who</Key><Value>presigned</Value></Tag></TagSet></Tagging>"
+            .to_vec();
+    let (st, xml) = nv07_status_and_code(
+        &h,
+        (
+            req_with_principal(
+                Method::PUT,
+                Some("nv07"),
+                None,
+                &tagging_query,
+                &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+                Vec::new(),
+                presigned,
+            )
+            .0,
+            Box::pin(futures_util::stream::once(async move {
+                Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(presigned_body))
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "presigned request is not bound to a concrete payload header: {xml}"
+    );
+
+    // Anonymous/unsigned requests have no signature binding and are excluded too.
+    let unsigned_body =
+        b"<Tagging><TagSet><Tag><Key>who</Key><Value>unsigned</Value></Tag></TagSet></Tagging>"
+            .to_vec();
+    let (mut request, _) = req(
+        Method::PUT,
+        Some("nv07"),
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        Vec::new(),
+    );
+    request.principal = None;
+    let unsigned_stream: cairn_types::BodyStream =
+        Box::pin(futures_util::stream::once(async move {
+            Ok::<Bytes, cairn_types::error::BodyError>(Bytes::from(unsigned_body))
+        }));
+    let (st, xml) = nv07_status_and_code(&h, (request, unsigned_stream)).await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "anonymous/unsigned request has no signature binding: {xml}"
+    );
+
+    // A malformed body-stream error retains InvalidArgument precedence over digest checking.
+    let (request, _) = req(
+        Method::PUT,
+        Some("nv07"),
+        None,
+        &tagging_query,
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        Vec::new(),
+    );
+    let broken_body: cairn_types::BodyStream = Box::pin(futures_util::stream::once(async {
+        Err::<Bytes, cairn_types::error::BodyError>(cairn_types::error::BodyError::Malformed(
+            "broken".to_owned(),
+        ))
+    }));
+    let (st, xml) = nv07_status_and_code(&h, (request, broken_body)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        xml.contains("<Code>InvalidArgument</Code>"),
+        "stream error precedence: {xml}"
+    );
+}
+
+#[tokio::test]
+async fn nv07_malformed_xml_matching_hash_is_malformed_xml_but_mismatch_is_bad_digest() {
+    let h = harness().await;
+    nv07_create_bucket(&h, "nv07").await;
+    let malformed = b"<VersioningConfiguration><Status>Enabled</Status>".to_vec();
+    let good = nv07_sha256_hex(&malformed);
+
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &[("versioning", "")],
+        &[("x-amz-content-sha256", good.as_str())],
+        vec![malformed.clone()],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        xml.contains("<Code>MalformedXML</Code>"),
+        "matching hash reaches parser: {xml}"
+    );
+
+    let (st, xml) = nv07_send_chunks(
+        &h,
+        Method::PUT,
+        "nv07",
+        None,
+        &[("versioning", "")],
+        &[("x-amz-content-sha256", NV07_BAD_DIGEST)],
+        vec![malformed],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        xml.contains("<Code>BadDigest</Code>"),
+        "mismatch rejects before XML parsing: {xml}"
+    );
+}
+
+#[tokio::test]
+async fn nv07_auth_denied_remains_403_for_matching_and_mismatching_digests() {
+    use cairn_types::authz::OwnershipMode;
+    use cairn_types::bucket::{Bucket, VersioningState};
+
+    let h = harness_with_authz(Arc::new(cairn_types::testing::DenyAll)).await;
+    h.meta
+        .submit(cairn_types::Mutation::CreateBucket(Box::new(Bucket::new(
+            BucketName::parse("nv07").unwrap(),
+            UserId("admin".to_owned()),
+            cairn_types::Timestamp::from_secs(0),
+            VersioningState::Unversioned,
+            OwnershipMode::BucketOwnerEnforced,
+            "us-east-1",
+            None,
+        ))))
+        .await
+        .unwrap();
+    let body = NV07_TAGGING_BODY.to_vec();
+    let good = nv07_sha256_hex(&body);
+    let delete_body = b"<Delete><Object><Key>victim</Key></Object></Delete>".to_vec();
+    let delete_good = nv07_sha256_hex(&delete_body);
+    let cases = [
+        (
+            "tagging matching",
+            Method::PUT,
+            "tagging",
+            body.clone(),
+            good.clone(),
+        ),
+        (
+            "tagging mismatch",
+            Method::PUT,
+            "tagging",
+            body,
+            NV07_BAD_DIGEST.to_owned(),
+        ),
+        (
+            "delete matching",
+            Method::POST,
+            "delete",
+            delete_body.clone(),
+            delete_good,
+        ),
+        (
+            "delete mismatch",
+            Method::POST,
+            "delete",
+            delete_body,
+            NV07_BAD_DIGEST.to_owned(),
+        ),
+    ];
+    for (label, method, subresource, body_bytes, hash) in cases {
+        let (st, xml) = nv07_send_chunks(
+            &h,
+            method,
+            "nv07",
+            None,
+            &[(subresource, "")],
+            &[("x-amz-content-sha256", hash.as_str())],
+            vec![body_bytes],
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label}: auth denial precedes body verification"
+        );
+        assert!(
+            xml.contains("<Code>AccessDenied</Code>") && !xml.contains("BadDigest"),
+            "{label}: denial must not leak body-vs-auth: {xml}"
+        );
     }
 }

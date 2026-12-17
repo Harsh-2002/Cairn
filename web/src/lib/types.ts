@@ -423,6 +423,7 @@ export interface ImportBucketProgress {
   dest_bucket: string;
   state: ImportState;
   objects_done: number;
+  objects_failed?: number;
   objects_total: number;
   bytes_done: number;
   bytes_total: number;

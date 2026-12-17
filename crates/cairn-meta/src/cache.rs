@@ -1,12 +1,13 @@
 //! A read-through cache decorator for the hot, read-mostly config reads consulted on the
 //! authorization path (ARCH 11.5 / finding F-10).
 //!
-//! [`CachedMetadataStore`] wraps any [`MetadataStore`] and memoises exactly three lookups —
-//! [`get_bucket`](MetadataStore::get_bucket),
-//! [`get_bucket_config`](MetadataStore::get_bucket_config), and
-//! [`get_account_public_access_block`](MetadataStore::get_account_public_access_block) — that
-//! every authorized request reconsults. Every other trait method forwards straight to the
-//! inner store untouched. Writes flow through [`submit`](MetadataStore::submit), which the
+//! [`CachedMetadataStore`] wraps any [`MetadataStore`] and memoises only the hot lookups every
+//! authorized request reconsults — [`get_bucket`](MetadataStore::get_bucket),
+//! [`get_bucket_config`](MetadataStore::get_bucket_config),
+//! [`get_account_public_access_block`](MetadataStore::get_account_public_access_block), and the
+//! quota-presence checks [`get_bucket_quota`](MetadataStore::get_bucket_quota) /
+//! [`get_user_quota`](MetadataStore::get_user_quota) used by the ordinary-write overlay decision.
+//! Every other trait method forwards straight to the inner store untouched. Writes flow through [`submit`](MetadataStore::submit), which the
 //! decorator inspects to invalidate exactly the entries a mutation could have changed (when in
 //! doubt it invalidates the whole affected bucket — correctness over precision).
 //!
@@ -28,9 +29,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cairn_types::authz::PublicAccessBlock;
+use cairn_types::Policy;
+use cairn_types::authz::{Acl, PublicAccessBlock};
 use cairn_types::bucket::{Bucket, ConfigAspect, ConfigDoc};
 use cairn_types::error::MetaError;
 use cairn_types::id::{BucketName, ObjectKey, StoragePath, UploadId, UserId, VersionId};
@@ -62,9 +65,31 @@ fn shard_of<K: Hash>(key: &K) -> usize {
     (h.finish() as usize) & (SHARDS - 1)
 }
 
-/// One cached config value: either a present document or a remembered absence. Both are hot
+/// One cached config entry: the raw document plus lazily parsed typed forms for the aspects the
+/// authorization hot path consults (policy, ACL, bucket Block Public Access). Parsing is cached in
+/// the entry itself, so invalidating the config aspect drops the raw document and every typed
+/// projection together — there is no second cache to keep coherent.
+struct CachedConfigEntry {
+    doc: ConfigDoc,
+    policy: OnceLock<Result<Policy, String>>,
+    acl: OnceLock<Result<Acl, String>>,
+    public_access_block: OnceLock<Result<PublicAccessBlock, String>>,
+}
+
+impl CachedConfigEntry {
+    fn new(doc: ConfigDoc) -> Self {
+        Self {
+            doc,
+            policy: OnceLock::new(),
+            acl: OnceLock::new(),
+            public_access_block: OnceLock::new(),
+        }
+    }
+}
+
+/// One cached config value: either a present entry or a remembered absence. Both are hot
 /// authorization answers worth caching.
-type CachedConfig = Option<Arc<ConfigDoc>>;
+type CachedConfig = Option<Arc<CachedConfigEntry>>;
 
 /// One sharded cache over key `K` to `Arc<V>`-style value `Val`, with an approximate byte budget.
 struct ShardedCache<K, Val> {
@@ -192,6 +217,10 @@ pub struct CachedMetadataStore {
     bucket: ShardedCache<BucketName, Option<Arc<Bucket>>>,
     /// `get_bucket_config` cache, keyed by `(bucket, aspect)`.
     config: ShardedCache<(BucketName, ConfigAspect), CachedConfig>,
+    /// `get_bucket_quota` cache, keyed by bucket name (present or absent).
+    bucket_quota: ShardedCache<BucketName, Option<u64>>,
+    /// `get_user_quota` cache, keyed by user id (present or absent).
+    user_quota: ShardedCache<UserId, Option<u64>>,
     /// `get_account_public_access_block` cache (a single account-wide value). The whole
     /// [`PublicAccessBlock`] is four booleans, so it packs into the low 8 bits (bit 0 = "present",
     /// bits 1-4 = the flags) of a lock-free `AtomicU64` whose high bits carry the `account_bpa_gen`
@@ -263,6 +292,17 @@ impl std::fmt::Debug for CachedMetadataStore {
     }
 }
 
+/// The cache invalidation a mutation requires, computed before the mutation is moved into the
+/// inner store so the decorator never has to deep-clone the full `Mutation` (PERF-16).
+#[derive(Debug)]
+enum Invalidation {
+    None,
+    Bucket(BucketName),
+    Aspect(BucketName, ConfigAspect),
+    AccountBpa,
+    UserQuota(UserId),
+}
+
 impl CachedMetadataStore {
     /// Wrap `inner`, caching the hot config reads within an approximate `budget_bytes`.
     ///
@@ -270,19 +310,25 @@ impl CachedMetadataStore {
     /// `inner` with no memoisation and no invalidation bookkeeping.
     #[must_use]
     pub fn new(inner: Arc<dyn MetadataStore>, budget_bytes: u64) -> Self {
-        // Split the byte budget across the two byte-counted caches. The account-BPA slot is a
+        // Split the byte budget across the four byte-counted caches. The account-BPA slot is a
         // single small `Copy` value, so it is not charged against the budget.
-        let half = budget_bytes / 2;
-        let bucket_budget = if budget_bytes == 0 { 0 } else { half.max(1) };
-        let config_budget = if budget_bytes == 0 {
+        let quarter = budget_bytes / 4;
+        let bucket_budget = if budget_bytes == 0 { 0 } else { quarter.max(1) };
+        let config_budget = if budget_bytes == 0 { 0 } else { quarter.max(1) };
+        let bucket_quota_budget = if budget_bytes == 0 { 0 } else { quarter.max(1) };
+        let user_quota_budget = if budget_bytes == 0 {
             0
         } else {
-            (budget_bytes - half).max(1)
+            budget_bytes
+                .saturating_sub(quarter.saturating_mul(3))
+                .max(1)
         };
         Self {
             inner,
             bucket: ShardedCache::new(bucket_budget),
             config: ShardedCache::new(config_budget),
+            bucket_quota: ShardedCache::new(bucket_quota_budget),
+            user_quota: ShardedCache::new(user_quota_budget),
             account_bpa: AtomicU64::new(0),
             account_bpa_gen: AtomicU64::new(0),
             enabled: budget_bytes != 0,
@@ -305,15 +351,21 @@ impl CachedMetadataStore {
     /// identity policy — the inputs the authenticator caches. Runs regardless of `enabled` (the
     /// auth cache is independent of the config cache). `SetUserQuota` is intentionally excluded:
     /// quota is enforced at write time and is not part of any cached authentication answer.
-    fn note_user_mutation(&self, mutation: &Mutation) {
-        if matches!(
+    fn is_user_mutation(mutation: &Mutation) -> bool {
+        matches!(
             mutation,
             Mutation::CreateUser(_)
                 | Mutation::UpdateUser(_)
+                | Mutation::PatchUser { .. }
+                | Mutation::RotateUserCredentials { .. }
                 | Mutation::DeactivateUser(_)
                 | Mutation::DeleteUser(_)
                 | Mutation::SetUserPolicy { .. }
-        ) {
+        )
+    }
+
+    fn note_user_mutation(&self, is_user_mutation: bool) {
+        if is_user_mutation {
             self.auth_epoch.fetch_add(1, Ordering::Release);
         }
     }
@@ -326,6 +378,31 @@ impl CachedMetadataStore {
             self.hits.load(Ordering::Relaxed),
             self.misses.load(Ordering::Relaxed),
         )
+    }
+
+    /// Fetch (and cache) one bucket config entry with the generation-checked install shared by
+    /// raw and typed config reads. A hit returns the cached entry (raw doc + typed projections).
+    async fn cached_config_entry(
+        &self,
+        name: &BucketName,
+        aspect: ConfigAspect,
+    ) -> Result<Option<Arc<CachedConfigEntry>>, MetaError> {
+        let key = (name.clone(), aspect);
+        if let Some(cached) = self.config.get(&key) {
+            self.hit();
+            return Ok(cached);
+        }
+        self.miss();
+        // Snapshot the invalidation epoch *before* reading inner, mirroring `get_bucket`: if a
+        // concurrent `submit` invalidates this aspect while we are parked at the `.await`, the
+        // epoch advances and we must not install our (now possibly pre-commit, stale) snapshot.
+        let gen_before = self.generation();
+        let fetched = self.inner.get_bucket_config(name, aspect).await?;
+        let entry: CachedConfig = fetched.map(|doc| Arc::new(CachedConfigEntry::new(doc)));
+        let cost = Self::config_cost(&entry);
+        self.config
+            .put_checked(key, entry.clone(), cost, gen_before, &self.generation);
+        Ok(entry)
     }
 
     fn hit(&self) {
@@ -352,8 +429,8 @@ impl CachedMetadataStore {
     }
 
     /// Approximate the cached byte cost of a config document.
-    fn config_cost(doc: &CachedConfig) -> u64 {
-        doc.as_ref().map_or(0, |d| d.0.len() as u64)
+    fn config_cost(entry: &CachedConfig) -> u64 {
+        entry.as_ref().map_or(0, |e| e.doc.0.len() as u64)
     }
 
     /// Approximate the cached byte cost of a bucket row.
@@ -368,8 +445,16 @@ impl CachedMetadataStore {
     fn invalidate_bucket(&self, bucket: &BucketName) {
         self.bump_generation();
         self.bucket.invalidate(bucket);
+        self.bucket_quota.invalidate(bucket);
         let b = bucket.clone();
         self.config.invalidate_matching(move |(name, _)| name == &b);
+    }
+
+    /// Drop one user's cached quota presence. Any user row create/delete/update can change the
+    /// quota answer; invalidating conservatively keeps quota enforcement exact.
+    fn invalidate_user_quota(&self, user: &UserId) {
+        self.bump_generation();
+        self.user_quota.invalidate(user);
     }
 
     /// Invalidate one specific config aspect of a bucket (and the bucket row, cheaply, since a
@@ -401,45 +486,51 @@ impl CachedMetadataStore {
         }
     }
 
-    /// Inspect a mutation and invalidate exactly the cache entries it could have affected.
-    /// Conservative by construction: any mutation naming a bucket whose config *might* change
-    /// drops that bucket's whole config set.
-    fn invalidate_for(&self, mutation: &Mutation) {
+    /// Classify a mutation into the cache invalidation it requires. Conservative by construction:
+    /// any mutation naming a bucket whose config *might* change drops that bucket's whole config
+    /// set. Returning a small plan lets `submit` move the mutation into the inner store without
+    /// deep-cloning it (PERF-16).
+    fn invalidation_for(&self, mutation: &Mutation) -> Invalidation {
         if !self.enabled {
-            return;
+            return Invalidation::None;
         }
         match mutation {
             // --- mutations that change a bucket's row and/or config ---
             Mutation::CreateBucket(b) | Mutation::CreateObjectLockBucket(b) => {
-                self.invalidate_bucket(&b.name);
+                Invalidation::Bucket(b.name.clone())
             }
-            Mutation::DeleteBucket(name) => self.invalidate_bucket(name),
-            Mutation::SetBucketConfig { bucket, aspect, .. } => {
-                // The exact aspect is known; drop just it, and refresh the bucket row defensively
-                // (PublicAccessBlock-as-config never touches the row, but a stale row never hurts).
-                self.invalidate_bucket_aspect(bucket, *aspect);
-                self.bucket.invalidate(bucket);
+            Mutation::DeleteBucket(name) => Invalidation::Bucket(name.clone()),
+            Mutation::SetBucketConfig { bucket, aspect, .. }
+            | Mutation::SetBucketConfigCas { bucket, aspect, .. }
+            | Mutation::CompareAndSetBucketConfig { bucket, aspect, .. } => {
+                Invalidation::Aspect(bucket.clone(), *aspect)
             }
             Mutation::UpdateObjectLockConfiguration { bucket, .. } => {
-                self.invalidate_bucket_aspect(bucket, ConfigAspect::ObjectLock);
-                self.bucket.invalidate(bucket);
+                Invalidation::Aspect(bucket.clone(), ConfigAspect::ObjectLock)
             }
             Mutation::SetVersioning { bucket, .. }
             | Mutation::SetOwnership { bucket, .. }
             | Mutation::SetBucketQuota { bucket, .. }
-            | Mutation::SetBucketCompression { bucket, .. } => {
-                // These change the bucket row directly; aspects are untouched but invalidating
-                // the whole bucket is cheap and unambiguously correct.
-                self.invalidate_bucket(bucket);
-            }
-
+            | Mutation::SetBucketCompression { bucket, .. } => Invalidation::Bucket(bucket.clone()),
             // --- the account-wide public-access-block singleton ---
-            Mutation::SetAccountPublicAccessBlock(_) => self.invalidate_account_bpa(),
+            Mutation::SetAccountPublicAccessBlock(_) => Invalidation::AccountBpa,
+
+            // --- user quota presence ---
+            Mutation::SetUserQuota { user_id, .. } => Invalidation::UserQuota(user_id.clone()),
+            Mutation::CreateUser(rec) | Mutation::UpdateUser(rec) => {
+                Invalidation::UserQuota(rec.user.id.clone())
+            }
+            Mutation::DeactivateUser(id) | Mutation::DeleteUser(id) => {
+                Invalidation::UserQuota(id.clone())
+            }
+            Mutation::PatchUser { user_id, .. }
+            | Mutation::RotateUserCredentials { user_id, .. } => {
+                Invalidation::UserQuota(user_id.clone())
+            }
 
             // --- mutations that never touch cached config reads: nothing to do here ---
             // (the user-identity mutations below are handled for the auth cache by
-            // `note_user_mutation`, which bumps the shared auth epoch; the config cache holds no
-            // user rows, so they are no-ops for *this* cache).
+            // `note_user_mutation`, which bumps the shared auth epoch).
             Mutation::PutObjectVersion { .. }
             | Mutation::ResolveObjectWrite { .. }
             | Mutation::CreateDeleteMarker { .. }
@@ -459,14 +550,10 @@ impl CachedMetadataStore {
             | Mutation::CompleteMultipart { .. }
             | Mutation::AbortMultipart(_)
             | Mutation::SetUserPolicy { .. }
-            | Mutation::SetUserQuota { .. }
+            | Mutation::GuardObjectVersion { .. }
             | Mutation::PutObjectTags { .. }
             | Mutation::DeleteObjectTags { .. }
             | Mutation::SetObjectAcl { .. }
-            | Mutation::CreateUser(_)
-            | Mutation::UpdateUser(_)
-            | Mutation::DeactivateUser(_)
-            | Mutation::DeleteUser(_)
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
             | Mutation::DeleteSessionCredential { .. }
@@ -496,8 +583,6 @@ impl CachedMetadataStore {
             | Mutation::ClaimReplicationUploadCleanup { .. }
             | Mutation::RecoverClaimedReplication
             | Mutation::EnqueueReplication(_)
-            // Touches only `replication_outbox` and `object_versions.replication_status`; this
-            // cache holds bucket rows and config aspects, neither of which changes.
             | Mutation::RequeueReplicationVersions { .. }
             | Mutation::EnqueueWebhooks(_)
             | Mutation::ClaimWebhookBatch { .. }
@@ -512,7 +597,21 @@ impl CachedMetadataStore {
             | Mutation::CreateImportJob(_)
             | Mutation::UpdateImportJobProgress { .. }
             | Mutation::SetImportJobState { .. }
-            | Mutation::PruneImportJobs { .. } => {}
+            | Mutation::PruneImportJobs { .. } => Invalidation::None,
+        }
+    }
+
+    /// Apply a precomputed invalidation plan around a write.
+    fn apply_invalidation(&self, invalidation: &Invalidation) {
+        match invalidation {
+            Invalidation::None => {}
+            Invalidation::Bucket(bucket) => self.invalidate_bucket(bucket),
+            Invalidation::Aspect(bucket, aspect) => {
+                self.invalidate_bucket_aspect(bucket, *aspect);
+                self.bucket.invalidate(bucket);
+            }
+            Invalidation::AccountBpa => self.invalidate_account_bpa(),
+            Invalidation::UserQuota(user_id) => self.invalidate_user_quota(user_id),
         }
     }
 }
@@ -547,13 +646,31 @@ impl MetadataStore for CachedMetadataStore {
         // Invalidate around the write so no reader can repopulate a stale entry from a snapshot
         // taken before the commit: drop before forwarding, and again after it lands. The auth
         // epoch is bumped on the same before/after schedule so the authenticator's cache cannot
-        // serve a credential/policy minted from a pre-commit view.
-        self.note_user_mutation(&mutation);
-        self.invalidate_for(&mutation);
-        let outcome = self.inner.submit(mutation.clone()).await;
+        // serve a credential/policy minted from a pre-commit view. Invalidation is precomputed and
+        // the mutation is moved (never deep-cloned) into the inner store (PERF-16).
+        let user_mutation = Self::is_user_mutation(&mutation);
+        let invalidation = self.invalidation_for(&mutation);
+        self.note_user_mutation(user_mutation);
+        self.apply_invalidation(&invalidation);
+        let outcome = self.inner.submit(mutation).await;
         if outcome.is_ok() {
-            self.note_user_mutation(&mutation);
-            self.invalidate_for(&mutation);
+            self.note_user_mutation(user_mutation);
+            self.apply_invalidation(&invalidation);
+        }
+        outcome
+    }
+
+    async fn submit_shared(&self, mutation: Arc<Mutation>) -> Result<MutationOutcome, MetaError> {
+        // Same before/after invalidation schedule as `submit`, forwarding the shared mutation
+        // through the decorator chain with only an Arc clone (PERF-16).
+        let user_mutation = Self::is_user_mutation(mutation.as_ref());
+        let invalidation = self.invalidation_for(mutation.as_ref());
+        self.note_user_mutation(user_mutation);
+        self.apply_invalidation(&invalidation);
+        let outcome = self.inner.submit_shared(Arc::clone(&mutation)).await;
+        if outcome.is_ok() {
+            self.note_user_mutation(user_mutation);
+            self.apply_invalidation(&invalidation);
         }
         outcome
     }
@@ -591,22 +708,56 @@ impl MetadataStore for CachedMetadataStore {
         name: &BucketName,
         aspect: ConfigAspect,
     ) -> Result<Option<ConfigDoc>, MetaError> {
-        let key = (name.clone(), aspect);
-        if let Some(cached) = self.config.get(&key) {
-            self.hit();
-            return Ok(cached.as_deref().cloned());
-        }
-        self.miss();
-        // Snapshot the invalidation epoch *before* reading inner, mirroring `get_bucket`: if a
-        // concurrent `submit` invalidates this aspect while we are parked at the `.await`, the
-        // epoch advances and we must not install our (now possibly pre-commit, stale) snapshot.
-        let gen_before = self.generation();
-        let fetched = self.inner.get_bucket_config(name, aspect).await?;
-        let arc: CachedConfig = fetched.clone().map(Arc::new);
-        let cost = Self::config_cost(&arc);
-        self.config
-            .put_checked(key, arc, cost, gen_before, &self.generation);
-        Ok(fetched)
+        Ok(self
+            .cached_config_entry(name, aspect)
+            .await?
+            .map(|entry| entry.doc.clone()))
+    }
+
+    async fn get_bucket_policy(&self, name: &BucketName) -> Result<Option<Policy>, MetaError> {
+        let Some(entry) = self.cached_config_entry(name, ConfigAspect::Policy).await? else {
+            return Ok(None);
+        };
+        let parsed = entry.policy.get_or_init(|| {
+            cairn_types::policy::parse_policy(&entry.doc.0).map_err(|error| error.to_string())
+        });
+        parsed
+            .clone()
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket policy: {error}")))
+    }
+
+    async fn get_bucket_acl(&self, name: &BucketName) -> Result<Option<Acl>, MetaError> {
+        let Some(entry) = self.cached_config_entry(name, ConfigAspect::Acl).await? else {
+            return Ok(None);
+        };
+        let parsed = entry
+            .acl
+            .get_or_init(|| serde_json::from_str(&entry.doc.0).map_err(|e| e.to_string()));
+        parsed
+            .clone()
+            .map(Some)
+            .map_err(|error| MetaError::Engine(format!("invalid stored bucket ACL: {error}")))
+    }
+
+    async fn get_bucket_public_access_block(
+        &self,
+        name: &BucketName,
+    ) -> Result<Option<PublicAccessBlock>, MetaError> {
+        let Some(entry) = self
+            .cached_config_entry(name, ConfigAspect::PublicAccessBlock)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parsed = entry
+            .public_access_block
+            .get_or_init(|| serde_json::from_str(&entry.doc.0).map_err(|e| e.to_string()));
+        (*parsed).clone().map(Some).map_err(|error| {
+            MetaError::Engine(format!(
+                "invalid stored public access block config: {error}"
+            ))
+        })
     }
 
     async fn get_account_public_access_block(&self) -> Result<PublicAccessBlock, MetaError> {
@@ -830,11 +981,29 @@ impl MetadataStore for CachedMetadataStore {
     }
 
     async fn get_bucket_quota(&self, bucket: &BucketName) -> Result<Option<u64>, MetaError> {
-        self.inner.get_bucket_quota(bucket).await
+        if let Some(cached) = self.bucket_quota.get(bucket) {
+            self.hit();
+            return Ok(cached);
+        }
+        self.miss();
+        let gen_before = self.generation();
+        let fetched = self.inner.get_bucket_quota(bucket).await?;
+        self.bucket_quota
+            .put_checked(bucket.clone(), fetched, 16, gen_before, &self.generation);
+        Ok(fetched)
     }
 
     async fn get_user_quota(&self, user: &UserId) -> Result<Option<u64>, MetaError> {
-        self.inner.get_user_quota(user).await
+        if let Some(cached) = self.user_quota.get(user) {
+            self.hit();
+            return Ok(cached);
+        }
+        self.miss();
+        let gen_before = self.generation();
+        let fetched = self.inner.get_user_quota(user).await?;
+        self.user_quota
+            .put_checked(user.clone(), fetched, 16, gen_before, &self.generation);
+        Ok(fetched)
     }
 
     async fn user_by_bearer_key(
@@ -886,6 +1055,13 @@ impl MetadataStore for CachedMetadataStore {
 
     async fn next_import_job_id(&self, state: ImportState) -> Result<Option<String>, MetaError> {
         self.inner.next_import_job_id(state).await
+    }
+
+    async fn expired_running_import_job_ids(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<String>, MetaError> {
+        self.inner.expired_running_import_job_ids(now).await
     }
 
     async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
@@ -965,6 +1141,39 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     #[test]
+    fn invalidation_plan_matches_cache_effects() {
+        let store = Arc::new(CountingStore::new());
+        let cache = CachedMetadataStore::new(store, 64 * 1024);
+        let bucket = BucketName::parse("plan-bucket").unwrap();
+        let plan = cache.invalidation_for(&Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: ConfigAspect::Policy,
+            doc: None,
+        });
+        assert!(matches!(
+            plan,
+            Invalidation::Aspect(name, ConfigAspect::Policy) if name == bucket
+        ));
+        assert!(matches!(
+            cache.invalidation_for(&Mutation::DeleteBucket(bucket.clone())),
+            Invalidation::Bucket(name) if name == bucket
+        ));
+        assert!(matches!(
+            cache.invalidation_for(&Mutation::SetAccountPublicAccessBlock(
+                PublicAccessBlock::default()
+            )),
+            Invalidation::AccountBpa
+        ));
+        assert!(matches!(
+            cache.invalidation_for(&Mutation::SetUserQuota {
+                user_id: UserId("u".to_owned()),
+                quota_bytes: None,
+            }),
+            Invalidation::UserQuota(id) if id == UserId("u".to_owned())
+        ));
+    }
+
+    #[test]
     fn bpa_packing_round_trips_every_flag_combination() {
         // The "not cached" sentinel decodes to None.
         assert_eq!(decode_bpa(0), None);
@@ -1035,10 +1244,14 @@ mod tests {
     /// second inner call.
     struct CountingStore {
         inner: InMemoryMetadataStore,
+        submit_owned: AtomicU64,
+        submit_shared: AtomicU64,
         read_probe: AtomicU64,
         get_bucket: AtomicU64,
         get_config: AtomicU64,
         get_bpa: AtomicU64,
+        get_bucket_quota: AtomicU64,
+        get_user_quota: AtomicU64,
         // When `bpa_gated` is set, `get_account_public_access_block` signals `bpa_entered` and then
         // parks on `bpa_release`, letting a test interleave an invalidation mid-read.
         bpa_gated: std::sync::atomic::AtomicBool,
@@ -1050,10 +1263,14 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: InMemoryMetadataStore::new(),
+                submit_owned: AtomicU64::new(0),
+                submit_shared: AtomicU64::new(0),
                 read_probe: AtomicU64::new(0),
                 get_bucket: AtomicU64::new(0),
                 get_config: AtomicU64::new(0),
                 get_bpa: AtomicU64::new(0),
+                get_bucket_quota: AtomicU64::new(0),
+                get_user_quota: AtomicU64::new(0),
                 bpa_gated: std::sync::atomic::AtomicBool::new(false),
                 bpa_entered: tokio::sync::Notify::new(),
                 bpa_release: tokio::sync::Notify::new(),
@@ -1070,7 +1287,15 @@ mod tests {
     #[async_trait]
     impl MetadataStore for CountingStore {
         async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+            self.submit_owned.fetch_add(1, Ordering::Relaxed);
             self.inner.submit(mutation).await
+        }
+        async fn submit_shared(
+            &self,
+            mutation: Arc<Mutation>,
+        ) -> Result<MutationOutcome, MetaError> {
+            self.submit_shared.fetch_add(1, Ordering::Relaxed);
+            self.inner.submit_shared(mutation).await
         }
         async fn read_probe(&self) -> Result<(), MetaError> {
             self.read_probe.fetch_add(1, Ordering::Relaxed);
@@ -1267,10 +1492,12 @@ mod tests {
             self.inner.list_failed_webhooks(limit).await
         }
         async fn get_bucket_quota(&self, bucket: &BucketName) -> Result<Option<u64>, MetaError> {
+            self.get_bucket_quota.fetch_add(1, Ordering::Relaxed);
             self.inner.get_bucket_quota(bucket).await
         }
 
         async fn get_user_quota(&self, user: &UserId) -> Result<Option<u64>, MetaError> {
+            self.get_user_quota.fetch_add(1, Ordering::Relaxed);
             self.inner.get_user_quota(user).await
         }
         async fn user_by_bearer_key(
@@ -1317,6 +1544,12 @@ mod tests {
             state: ImportState,
         ) -> Result<Option<String>, MetaError> {
             self.inner.next_import_job_id(state).await
+        }
+        async fn expired_running_import_job_ids(
+            &self,
+            now: Timestamp,
+        ) -> Result<Vec<String>, MetaError> {
+            self.inner.expired_running_import_job_ids(now).await
         }
         async fn get_import_job(&self, id: &str) -> Result<Option<ImportJob>, MetaError> {
             self.inner.get_import_job(id).await
@@ -1387,6 +1620,7 @@ mod tests {
             name: name.clone(),
             owner_id: UserId("owner".into()),
             created_at: Timestamp::from_secs(1),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
             versioning: VersioningState::Unversioned,
             ownership_mode: OwnershipMode::BucketOwnerEnforced,
             region: "us-east-1".into(),
@@ -1399,6 +1633,29 @@ mod tests {
             .submit(Mutation::CreateBucket(Box::new(make_bucket(name))))
             .await
             .expect("create bucket");
+    }
+
+    #[tokio::test]
+    async fn delete_and_recreate_invalidates_cached_bucket_incarnation() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("cache-reincarnate");
+        seed_bucket(&counting, &name).await;
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        let first = cache.get_bucket(&name).await.unwrap().unwrap();
+        cache
+            .submit(Mutation::DeleteBucket(name.clone()))
+            .await
+            .unwrap();
+        assert!(cache.get_bucket(&name).await.unwrap().is_none());
+        let mut next = make_bucket(&name);
+        next.incarnation_id = cairn_types::BucketIncarnationId::generate();
+        cache
+            .submit(Mutation::CreateBucket(Box::new(next.clone())))
+            .await
+            .unwrap();
+        let recreated = cache.get_bucket(&name).await.unwrap().unwrap();
+        assert_eq!(recreated.incarnation_id, next.incarnation_id);
+        assert_ne!(recreated.incarnation_id, first.incarnation_id);
     }
 
     #[tokio::test]
@@ -1567,6 +1824,121 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn shared_submit_invalidates_and_forwards_without_owned_submit() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("shared-mut-bucket");
+        seed_bucket(&counting, &name).await;
+        counting
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc("old".into())),
+            })
+            .await
+            .expect("set config");
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        assert_eq!(
+            cache
+                .get_bucket_config(&name, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("old".into()))
+        );
+        let owned_before = counting.submit_owned.load(Ordering::Relaxed);
+        let shared_before = counting.submit_shared.load(Ordering::Relaxed);
+        cache
+            .submit_shared(Arc::new(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc("new".into())),
+            }))
+            .await
+            .expect("shared update config");
+        assert_eq!(
+            counting.submit_shared.load(Ordering::Relaxed),
+            shared_before + 1
+        );
+        assert_eq!(
+            counting.submit_owned.load(Ordering::Relaxed),
+            owned_before,
+            "cached submit_shared must not fall back to the inner owned submit"
+        );
+        assert_eq!(
+            cache
+                .get_bucket_config(&name, ConfigAspect::Policy)
+                .await
+                .unwrap(),
+            Some(ConfigDoc("new".into())),
+            "shared submission must invalidate cached reads exactly like submit"
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_presence_caches_and_invalidates_on_quota_and_user_changes() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("quota-bucket");
+        seed_bucket(&counting, &name).await;
+        let user_id = UserId("quota-user".into());
+        counting
+            .submit(Mutation::CreateUser(Box::new(
+                cairn_types::meta::UserRecord {
+                    user: cairn_types::meta::User {
+                        id: user_id.clone(),
+                        display_name: "Quota User".into(),
+                        access_key_id: "quota-key".into(),
+                        sigv4_access_key_id: None,
+                        role: cairn_types::auth::Role::Member,
+                        is_active: true,
+                        quota_bytes: None,
+                        created_at: Timestamp(1),
+                        updated_at: Timestamp(1),
+                    },
+                    bearer_secret_hash: "hash".into(),
+                    sigv4_secret_ciphertext: None,
+                    sigv4_secret_nonce: None,
+                },
+            )))
+            .await
+            .unwrap();
+
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        assert_eq!(cache.get_bucket_quota(&name).await.unwrap(), None);
+        assert_eq!(cache.get_bucket_quota(&name).await.unwrap(), None);
+        assert_eq!(counting.get_bucket_quota.load(Ordering::Relaxed), 1);
+
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), None);
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), None);
+        assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 1);
+
+        cache
+            .submit(Mutation::SetBucketQuota {
+                bucket: name.clone(),
+                quota_bytes: Some(4096),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cache.get_bucket_quota(&name).await.unwrap(), Some(4096));
+        assert_eq!(counting.get_bucket_quota.load(Ordering::Relaxed), 2);
+
+        cache
+            .submit(Mutation::SetUserQuota {
+                user_id: user_id.clone(),
+                quota_bytes: Some(8192),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), Some(8192));
+        assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 2);
+
+        cache
+            .submit(Mutation::DeleteUser(user_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(cache.get_user_quota(&user_id).await.unwrap(), None);
+        assert_eq!(counting.get_user_quota.load(Ordering::Relaxed), 3);
+    }
+
     /// (c) `budget_bytes == 0` is a pure pass-through: every read hits inner, nothing is cached.
     #[tokio::test]
     async fn zero_budget_always_forwards() {
@@ -1600,5 +1972,75 @@ mod tests {
         let (hits, misses) = cache.stats();
         assert_eq!(hits, 0);
         assert_eq!(misses, 9);
+    }
+
+    #[tokio::test]
+    async fn typed_policy_and_bpa_reads_cache_and_invalidate_with_the_aspect() {
+        let counting = Arc::new(CountingStore::new());
+        let name = bucket_name("typed-config");
+        seed_bucket(&counting, &name).await;
+        let first_policy = r#"{"Version":"2012-10-17","Statement":[{"Sid":"one","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::typed-config/*"}]}"#;
+        counting
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc(first_policy.to_owned())),
+            })
+            .await
+            .expect("set policy");
+        counting
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::PublicAccessBlock,
+                doc: Some(ConfigDoc(
+                    r#"{"block_public_acls":true,"ignore_public_acls":false,"block_public_policy":false,"restrict_public_buckets":false}"#
+                        .to_owned(),
+                )),
+            })
+            .await
+            .expect("set bpa");
+
+        let cache = CachedMetadataStore::new(counting.clone(), 64 * 1024);
+        let first = cache.get_bucket_policy(&name).await.unwrap().unwrap();
+        let second = cache.get_bucket_policy(&name).await.unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(second.statements[0].sid.as_deref(), Some("one"));
+        assert_eq!(
+            counting.get_config.load(Ordering::Relaxed),
+            1,
+            "typed policy read uses the config cache entry"
+        );
+
+        let bpa = cache
+            .get_bucket_public_access_block(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        let bpa_again = cache
+            .get_bucket_public_access_block(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bpa, bpa_again);
+        assert!(bpa.block_public_acls);
+        assert_eq!(counting.get_config.load(Ordering::Relaxed), 2);
+
+        // Replacing the policy through the decorator invalidates the typed projection too.
+        let second_policy = r#"{"Version":"2012-10-17","Statement":[{"Sid":"two","Effect":"Allow","Principal":{"AWS":"bob"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::typed-config/*"}]}"#;
+        cache
+            .submit(Mutation::SetBucketConfig {
+                bucket: name.clone(),
+                aspect: ConfigAspect::Policy,
+                doc: Some(ConfigDoc(second_policy.to_owned())),
+            })
+            .await
+            .expect("replace policy");
+        let refreshed = cache.get_bucket_policy(&name).await.unwrap().unwrap();
+        assert_eq!(
+            refreshed.statements[0].sid.as_deref(),
+            Some("two"),
+            "typed cache must be invalidated with the config aspect"
+        );
+        assert_eq!(counting.get_config.load(Ordering::Relaxed), 3);
     }
 }

@@ -205,7 +205,13 @@ fn control_observes_objects(method: &Method, subpath: &str) -> bool {
     let parts: Vec<&str> = subpath.trim_matches('/').split('/').collect();
     matches!(
         (method, parts.as_slice()),
-        (&Method::GET, ["buckets", _, "objects"])
+        // Aggregate/overview roll-ups and per-bucket detail totals read object-index state.
+        (&Method::GET, ["overview"])
+            | (&Method::GET, ["overview", "buckets"])
+            | (&Method::GET, ["tags"])
+            | (&Method::GET, ["tags", "objects"])
+            | (&Method::GET, ["buckets", _])
+            | (&Method::GET, ["buckets", _, "objects"])
             | (&Method::DELETE, ["buckets", _, "objects"])
             | (&Method::DELETE, ["buckets", _])
     )
@@ -233,6 +239,10 @@ fn is_console_asset(path: &str) -> bool {
         .is_some_and(|relative| cairn_web::asset(relative).is_some())
 }
 
+/// Headers exposed to the embedded console's cross-origin S3 fetches (CON-10: object-expiry
+/// metadata must be readable by console uploads so they can display expiry state).
+const CONSOLE_CORS_EXPOSE_HEADERS: &str = "ETag, Content-Length, Content-Range, Content-Type, Content-Disposition, Last-Modified, x-amz-version-id, x-amz-meta-object-expires, x-amz-request-id";
+
 /// Handle one request under the immutable role of the listener that accepted it.
 ///
 /// Response builders always emit `Strict-Transport-Security`; this wrapper removes it unless the
@@ -259,7 +269,7 @@ pub async fn handle(
             .map(|(k, v)| {
                 (
                     k.as_str().to_ascii_lowercase(),
-                    v.to_str().unwrap_or("").to_owned(),
+                    std::str::from_utf8(v.as_bytes()).unwrap_or("").to_owned(),
                 )
             })
             .collect();
@@ -295,20 +305,40 @@ async fn handle_request(
     let method = req.method().clone();
     let raw_path = req.uri().path().to_owned();
     let query_str = req.uri().query().unwrap_or("").to_owned();
-    let mut headers: Vec<(String, String)> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_ascii_lowercase(),
-                v.to_str().unwrap_or("").to_owned(),
-            )
-        })
-        .collect();
+    // PR-09: preserve raw UTF-8 header values (HeaderValue::to_str rejects visible ASCII + obs-text
+    // such as `café`) and fail closed with a typed 400 when a value is not valid UTF-8.
+    let mut headers = match collect_request_headers(req.headers()) {
+        Ok(headers) => headers,
+        Err(()) => {
+            let has_body = raw_request_has_body(req.headers());
+            let response = render_negotiated(
+                error_response(
+                    &Error::InvalidArgument("header value is not valid UTF-8".to_owned()),
+                    &raw_path,
+                    &request_id,
+                ),
+                false,
+                &raw_path,
+            );
+            return drain_or_close(response, has_body, req.into_body()).await;
+        }
+    };
     // HTTP/1 normally carries the request authority in `Host`, while HTTP/2 carries it in
     // `:authority` (represented by Hyper as the URI authority) and may omit `Host`. Resolve both
-    // forms once and fail closed on duplicates or disagreement.
-    let host = request_authority(req.uri(), &headers).unwrap_or_default();
+    // forms once and fail closed on missing/duplicate/disagreement (SEC-09): `host` is the ONE
+    // canonical value used for routing, Origin checks, and SigV4 canonicalization.
+    let Some(host) = request_authority(req.uri(), &headers) else {
+        let response = render_negotiated(
+            error_response(
+                &Error::InvalidArgument("missing or ambiguous Host authority".to_owned()),
+                &raw_path,
+                &request_id,
+            ),
+            crate::error_page::wants_html_pairs(&method, &headers),
+            &raw_path,
+        );
+        return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
+    };
     // Resolve client-address provenance once and carry that typed result through authentication and
     // authorization. An untrusted peer's forwarding headers are ignored; a trusted peer that omits
     // or contradicts them produces `Unavailable`, never the proxy's address.
@@ -738,7 +768,7 @@ async fn handle_request(
         merge_csv_header(
             response.headers_mut(),
             "access-control-expose-headers",
-            "ETag, Content-Length, Content-Range, Content-Type, Content-Disposition, Last-Modified, x-amz-version-id, x-amz-request-id",
+            CONSOLE_CORS_EXPOSE_HEADERS,
         );
     }
     // If the service returned before consuming the body — e.g. an UploadPart rejected for an unknown
@@ -848,10 +878,22 @@ async fn handle_sts(
 }
 
 /// Render an [`crate::sts::StsHttpResponse`] onto the wire with `text/xml` and the request id.
+/// STS bodies carry temporary credentials, so they get the same hardened no-store header set as
+/// every other authenticated control/JSON response (CON-07).
 fn sts_response(resp: crate::sts::StsHttpResponse, request_id: &str) -> Response<ResponseBody> {
     let mut builder = Response::builder()
         .status(resp.status)
-        .header("content-type", "text/xml");
+        .header("content-type", "text/xml")
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header(
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        )
+        .header("cross-origin-opener-policy", "same-origin")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("strict-transport-security", "max-age=31536000");
     if let Ok(v) = http::HeaderValue::from_str(request_id) {
         builder = builder.header("x-amz-request-id", v);
     }
@@ -866,14 +908,29 @@ fn web_asset_response(
     bytes: Vec<u8>,
     api_origin: Option<&str>,
 ) -> Response<ResponseBody> {
-    let connect_src = match api_origin {
-        Some(origin) => format!("connect-src 'self' {origin}"),
-        None => "connect-src 'self' https: http:".to_owned(),
+    // Object previews (image/video/audio/PDF) live on the distinct API data origin, so the data
+    // origin belongs in img-src/media-src/frame-src as well as connect-src. Without an explicit
+    // public URL keep the historical scheme-wide fallback used by connect-src. Scripts/objects/
+    // base/frame-ancestors stay strictly locked down.
+    let (connect_src, media_src, frame_src, img_extra) = match api_origin {
+        Some(origin) => (
+            format!("connect-src 'self' {origin}"),
+            format!("media-src 'self' {origin}"),
+            format!("frame-src 'self' {origin}"),
+            origin.to_owned(),
+        ),
+        None => (
+            "connect-src 'self' https: http:".to_owned(),
+            "media-src 'self' https: http:".to_owned(),
+            "frame-src 'self' https: http:".to_owned(),
+            "https: http:".to_owned(),
+        ),
     };
     let csp = format!(
         "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; \
          form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data: blob:; font-src 'self' data:; {connect_src}"
+         img-src 'self' data: blob: {img_extra}; font-src 'self' data:; {media_src}; \
+         {frame_src}; {connect_src}"
     );
     Response::builder()
         .status(200)
@@ -891,7 +948,10 @@ fn web_asset_response(
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         )
         .header("cross-origin-opener-policy", "same-origin")
-        .header("cross-origin-embedder-policy", "require-corp")
+        // Credentialless COEP still gives the console cross-origin isolation while allowing the
+        // signed (cookie-less) API-origin media/PDF preview responses to load without needing a
+        // CORP header on every S3 object response.
+        .header("cross-origin-embedder-policy", "credentialless")
         .header("cross-origin-resource-policy", "same-origin")
         .header("strict-transport-security", "max-age=31536000")
         .body(full_body(Bytes::from(bytes)))
@@ -2212,15 +2272,36 @@ async fn crypto_status_response(
         "rewrap": rewrap,
     })
     .to_string();
-    let mut builder = Response::builder()
-        .status(200)
-        .header("content-type", "application/json");
+    // CON-07: route the success response through the shared hardened JSON builder (no-store +
+    // browser security headers); the wrapper gates HSTS on the effective scheme.
+    let mut response = json_status(200, &body);
     if let Ok(v) = http::HeaderValue::from_str(request_id) {
-        builder = builder.header("x-amz-request-id", v);
+        response.headers_mut().insert("x-amz-request-id", v);
     }
-    builder
-        .body(full_body(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
+    response
+}
+
+/// Collect request headers with raw UTF-8 values intact; fail when any value is invalid UTF-8.
+fn collect_request_headers(headers: &http::HeaderMap) -> Result<Vec<(String, String)>, ()> {
+    let mut collected = Vec::with_capacity(headers.len());
+    for (name, value) in headers.iter() {
+        let value = std::str::from_utf8(value.as_bytes()).map_err(|_| ())?;
+        collected.push((name.as_str().to_ascii_lowercase(), value.to_owned()));
+    }
+    Ok(collected)
+}
+
+/// Whether a raw header map declares a body (used before the UTF-8 header collection succeeds).
+fn raw_request_has_body(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|length| length > 0)
+        || headers
+            .get(http::header::TRANSFER_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
 }
 
 /// Route a request to a `(bucket, key)`, preferring virtual-host-style addressing when configured.
@@ -2498,9 +2579,10 @@ fn render(resp: S3Response) -> Response<ResponseBody> {
     for (k, v) in resp.headers {
         builder = builder.header(k, v);
     }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
+    match builder.body(body) {
+        Ok(response) => response,
+        Err(_) => render_fallback(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 /// Render an [`S3Response`], swapping the machine-readable error body for a human-readable HTML
@@ -2630,29 +2712,35 @@ mod tests {
     #[test]
     fn console_object_routes_drain_the_acknowledged_write_overlay() {
         use super::control_observes_objects;
-        // Object-paging and deleting routes see rows that may still be folding.
-        assert!(control_observes_objects(
-            &http::Method::GET,
-            "buckets/photos/objects"
-        ));
-        assert!(control_observes_objects(
-            &http::Method::DELETE,
-            "buckets/photos/objects"
-        ));
-        assert!(control_observes_objects(
-            &http::Method::DELETE,
-            "buckets/photos"
-        ));
-        // Everything else keeps its current cost and does not wait for the fold.
-        assert!(!control_observes_objects(
-            &http::Method::GET,
-            "buckets/photos"
-        ));
-        assert!(!control_observes_objects(&http::Method::GET, "overview"));
-        assert!(!control_observes_objects(
-            &http::Method::GET,
-            "buckets/photos/objects/shares"
-        ));
+        // Object-paging, overview, bucket detail, tag browsing and deleting routes all derive from
+        // object-index rows that may still be folding, so every one drains the overlay first.
+        for (method, path) in [
+            (http::Method::GET, "buckets/photos/objects"),
+            (http::Method::DELETE, "buckets/photos/objects"),
+            (http::Method::DELETE, "buckets/photos"),
+            (http::Method::GET, "buckets/photos"),
+            (http::Method::GET, "overview"),
+            (http::Method::GET, "overview/buckets"),
+            (http::Method::GET, "tags"),
+            (http::Method::GET, "tags/objects"),
+        ] {
+            assert!(
+                control_observes_objects(&method, path),
+                "{method} {path} must drain the overlay"
+            );
+        }
+        // Routes that do not read object rows keep their path free of an overlay barrier.
+        for (method, path) in [
+            (http::Method::GET, "buckets"),
+            (http::Method::GET, "buckets/photos/config"),
+            (http::Method::GET, "buckets/photos/objects/shares"),
+            (http::Method::GET, "system"),
+        ] {
+            assert!(
+                !control_observes_objects(&method, path),
+                "{method} {path} does not read object rows"
+            );
+        }
     }
 
     use super::*;
@@ -3022,9 +3110,35 @@ mod tests {
                 .headers()
                 .get("cross-origin-embedder-policy")
                 .unwrap(),
-            "require-corp"
+            "credentialless"
         );
         assert!(response.headers().get("permissions-policy").is_some());
+
+        // With an explicit API origin the media/PDF preview directives name exactly that origin
+        // while the injection-sensitive directives remain locked to 'self'/'none'.
+        let response = web_asset_response(
+            "text/html".to_owned(),
+            b"console".to_vec(),
+            Some("https://api.example.test"),
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        for directive in [
+            "img-src 'self' data: blob: https://api.example.test",
+            "media-src 'self' https://api.example.test",
+            "frame-src 'self' https://api.example.test",
+            "connect-src 'self' https://api.example.test",
+            "script-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}: {csp}");
+        }
     }
 
     #[test]
@@ -3514,6 +3628,21 @@ mod tests {
         // Three source chunks must surface as three distinct data frames: proof the body streams
         // rather than collecting everything into a single buffer first.
         assert_eq!(frames, 3, "each source chunk must be its own frame");
+    }
+
+    #[test]
+    fn render_rejects_invalid_response_headers_as_server_error_not_empty_ok() {
+        let resp = S3Response {
+            status: StatusCode::OK,
+            headers: vec![("x-test".to_owned(), "bad\r\nX-Injected: yes".to_owned())],
+            body: S3Body::Bytes(Bytes::from_static(b"body")),
+        };
+        let rendered = render(resp);
+        assert_eq!(
+            rendered.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "an invalid header value must not downgrade to a 200 empty response"
+        );
     }
 
     /// The session cookie round-trips a Bearer token through base64url, and a missing/garbled cookie
@@ -4035,6 +4164,82 @@ mod tests {
         assert!(
             !request_has_body(&[("host".to_owned(), "example".to_owned())]),
             "a request with no length and no transfer-encoding has no body"
+        );
+    }
+
+    #[test]
+    fn request_authority_rejects_missing_or_empty_host() {
+        let uri: http::Uri = "/api/v1/session".parse().unwrap();
+        assert!(request_authority(&uri, &[]).is_none(), "missing Host");
+        assert!(
+            request_authority(&uri, &[("host".to_owned(), "   ".to_owned())]).is_none(),
+            "blank Host"
+        );
+        assert!(
+            request_authority(&uri, &[("host".to_owned(), String::new())]).is_none(),
+            "empty Host"
+        );
+    }
+
+    #[test]
+    fn collect_request_headers_preserves_utf8_and_rejects_invalid_bytes() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-note",
+            http::HeaderValue::from_bytes("café".as_bytes()).unwrap(),
+        );
+        let collected = collect_request_headers(&headers).expect("visible UTF-8 accepted");
+        assert_eq!(
+            collected,
+            vec![("x-note".to_owned(), "café".to_owned())],
+            "PR-09: UTF-8 header bytes must be preserved, not collapsed to empty"
+        );
+        let mut invalid = http::HeaderMap::new();
+        invalid.insert("x-bad", http::HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(
+            collect_request_headers(&invalid).is_err(),
+            "PR-09: invalid UTF-8 header values fail closed"
+        );
+    }
+
+    #[test]
+    fn sts_and_crypto_success_responses_carry_hardened_no_store_headers() {
+        let resp = sts_response(
+            crate::sts::StsHttpResponse {
+                status: 200,
+                body: "<ok/>".to_owned(),
+            },
+            "req-1",
+        );
+        for header in [
+            "cache-control",
+            "x-content-type-options",
+            "referrer-policy",
+            "permissions-policy",
+            "cross-origin-opener-policy",
+            "cross-origin-resource-policy",
+            "strict-transport-security",
+        ] {
+            assert!(
+                resp.headers().get(header).is_some(),
+                "STS response missing {header}"
+            );
+        }
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(resp.headers().get("x-amz-request-id").unwrap(), "req-1");
+        let json = json_status(200, "{}");
+        assert_eq!(json.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(
+            json.headers().get("strict-transport-security").unwrap(),
+            "max-age=31536000"
+        );
+    }
+
+    #[test]
+    fn console_cors_expose_includes_object_expiry_metadata() {
+        assert!(
+            CONSOLE_CORS_EXPOSE_HEADERS.contains("x-amz-meta-object-expires"),
+            "CON-10: object-expiry response header must be CORS-exposed"
         );
     }
 }

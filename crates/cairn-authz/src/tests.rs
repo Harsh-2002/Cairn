@@ -627,6 +627,32 @@ fn not_principal_allow_is_public_and_suppressed_by_bpa() {
         evaluate(&input),
         Decision::Deny(DenyReason::BlockPublicAccess)
     );
+
+    // SEC-08: an authenticated member who is not excluded must be suppressed by the same public
+    // policy gate — the NotPrincipal Allow is not a private user-principal grant.
+    let mut member = base_input();
+    member.requester = RequesterClass::AuthenticatedMember(uid("bob"));
+    member.action = Action::GetObject;
+    member.policy = Some(policy(vec![Statement {
+        sid: None,
+        effect: Effect::Allow,
+        principals: PrincipalSpec::NotUsers(vec![uid("alice")]),
+        actions: ActionMatch::In(vec![ActionPattern::Exact("s3:GetObject".to_owned())]),
+        resources: ResourceMatch::In(vec!["arn:aws:s3:::my-bucket/*".to_owned()]),
+        conditions: vec![],
+    }]));
+    assert_eq!(evaluate(&member), Decision::Allow);
+    member.bucket_bpa.block_public_policy = true;
+    assert_eq!(
+        evaluate(&member),
+        Decision::Deny(DenyReason::BlockPublicAccess)
+    );
+    member.bucket_bpa.block_public_policy = false;
+    member.account_bpa.restrict_public_buckets = true;
+    assert_eq!(
+        evaluate(&member),
+        Decision::Deny(DenyReason::BlockPublicAccess)
+    );
 }
 
 #[test]

@@ -50,8 +50,8 @@ case "${1:?CI task required}" in
     sudo chown "$(id -u):$(id -g)" "$mount_dir"
     findmnt --noheadings --output FSTYPE --target "$mount_dir" | grep -qx xfs
     export CAIRN_REFLINK_TEST_DIR="$mount_dir" CAIRN_REQUIRE_REFLINK=1
-    cargo test -p cairn-reflink -- --test-threads=1
-    cargo test -p cairn-blob reflink -- --test-threads=1
+    cargo test --locked -p cairn-reflink -- --test-threads=1
+    cargo test --locked -p cairn-blob reflink -- --test-threads=1
     ;;
   rust-audit-1)
     set -euo pipefail
@@ -75,10 +75,10 @@ case "${1:?CI task required}" in
     case "$TARGET" in
       *musl) EXTRA=(--exclude cairn-meta-async) ;;
     esac
-    cargo nextest run --workspace "${EXTRA[@]}" --target "$TARGET"
+    cargo nextest run --locked --workspace "${EXTRA[@]}" --target "$TARGET"
     if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
       # Match Nextest's target-specific build directory and compilation mode.
-      cargo test --workspace --doc --target "$TARGET"
+      cargo test --locked --workspace --doc --target "$TARGET"
     fi
     ;;
   fuzz-smoke)
