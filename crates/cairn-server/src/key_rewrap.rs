@@ -37,6 +37,7 @@ pub(crate) enum SealedSecretStream {
     Notifications,
     SessionCredentials,
     ImportJobs,
+    OidcConfig,
 }
 
 impl SealedSecretStream {
@@ -49,18 +50,20 @@ impl SealedSecretStream {
             Self::Notifications => "bucket_config.notifications",
             Self::SessionCredentials => "session_credentials.secret",
             Self::ImportJobs => "import_jobs.secret",
+            Self::OidcConfig => "oidc_config.client_secret",
         }
     }
 }
 
 /// The single sealed-secret registry consumed by the worker, startup retire gate, and status API.
-pub(crate) const SEALED_SECRET_STREAMS: [SealedSecretStream; 6] = [
+pub(crate) const SEALED_SECRET_STREAMS: [SealedSecretStream; 7] = [
     SealedSecretStream::ObjectVersions,
     SealedSecretStream::Users,
     SealedSecretStream::ReplicationTargets,
     SealedSecretStream::Notifications,
     SealedSecretStream::SessionCredentials,
     SealedSecretStream::ImportJobs,
+    SealedSecretStream::OidcConfig,
 ];
 
 fn now_ms() -> i64 {
@@ -138,6 +141,7 @@ async fn run_once(
                 rewrap_session_credentials(store, crypto).await?
             }
             SealedSecretStream::ImportJobs => rewrap_import_jobs(store, crypto).await?,
+            SealedSecretStream::OidcConfig => rewrap_oidc_secret(store, crypto).await?,
         }
     }
     Ok(())
@@ -502,6 +506,53 @@ async fn rewrap_import_jobs(
     store
         .rewrap_finish_pass(stream.to_owned(), done_id, now_ms())
         .await
+}
+
+async fn rewrap_oidc_secret(
+    store: &SqliteMetadataStore,
+    crypto: &SystemCrypto,
+) -> Result<(), MetaError> {
+    let stream = SealedSecretStream::OidcConfig.name().to_owned();
+    let pass = async {
+        let Some(ciphertext) = store
+            .oidc_config()
+            .await?
+            .and_then(|config| config.client_secret_sealed)
+        else {
+            return Ok(0);
+        };
+        if !crypto.needs_rewrap(&ciphertext) {
+            return Ok(0);
+        }
+        let sealed = crypto
+            .open(&ciphertext, &Nonce(Vec::new()))
+            .and_then(|secret| crypto.seal(&secret))
+            .map_err(|_| MetaError::Engine("OIDC client secret could not be rewrapped".into()))?;
+        store
+            .submit(Mutation::RewrapOidcSecret {
+                expected: ciphertext,
+                replacement: sealed.ciphertext,
+            })
+            .await?;
+        Ok(1)
+    }
+    .await;
+    let done_id = if pass.is_ok() {
+        crypto.active_key_id()
+    } else {
+        0
+    };
+    store
+        .rewrap_set_progress(
+            stream.clone(),
+            None,
+            pass.as_ref().copied().unwrap_or_default(),
+            u64::from(pass.is_err()),
+            now_ms(),
+        )
+        .await?;
+    store.rewrap_finish_pass(stream, done_id, now_ms()).await?;
+    pass.map(|_| ())
 }
 
 async fn rewrap_targets(
@@ -1037,7 +1088,7 @@ mod tests {
     async fn every_registered_durable_secret_blocks_retirement_until_rewrapped() {
         assert_eq!(
             SEALED_SECRET_STREAMS.len(),
-            6,
+            7,
             "the registry must name every durable re-wrap stream"
         );
         let names: HashSet<&str> = SEALED_SECRET_STREAMS
@@ -1237,6 +1288,29 @@ mod tests {
         rewrap_session_credentials(&store, &rotated).await.unwrap();
         assert!(retirement_is_blocked(registry_min_done(&store).await));
         rewrap_import_jobs(&store, &rotated).await.unwrap();
+        let oidc_secret = old.seal(b"oidc-client-secret").unwrap();
+        store
+            .submit(Mutation::SetOidcConfig(Box::new(
+                cairn_types::meta::OidcConfigRecord {
+                    client_secret_sealed: Some(oidc_secret.ciphertext),
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        assert!(retirement_is_blocked(registry_min_done(&store).await));
+        super::rewrap_oidc_secret(&store, &rotated).await.unwrap();
+        let oidc = store.oidc_config().await.unwrap().unwrap();
+        assert_eq!(
+            oidc.revision, 1,
+            "rewrapping must not alter the editable revision"
+        );
+        let oidc = oidc.client_secret_sealed.unwrap();
+        assert!(!rotated.needs_rewrap(&oidc));
+        assert_eq!(
+            &*rotated.open(&oidc, &Nonce(Vec::new())).unwrap(),
+            b"oidc-client-secret"
+        );
 
         let min_done = registry_min_done(&store).await;
         assert_eq!(min_done, 2);

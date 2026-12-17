@@ -38,6 +38,8 @@ pub struct AppStack {
     pub s3: S3Service,
     /// The management JSON API service.
     pub control: cairn_control::ControlService,
+    /// Guarded provider client and console OIDC login admission state.
+    pub oidc: crate::oidc::Runtime,
     /// The acknowledged-write overlay shared with the S3 service. Console operations that page or
     /// delete object rows drain it first, so they never act on a view the index has not caught up
     /// with.
@@ -710,6 +712,31 @@ pub async fn build(
     let update_status = Arc::new(std::sync::RwLock::new(
         cairn_control::UpdateStatus::default(),
     ));
+    let environment_oidc = cfg.oidc_environment().map_err(|error| error.to_string())?;
+    let oidc = crate::oidc::Runtime::new(cfg.allow_internal_endpoints, environment_oidc.is_some())
+        .ok_or_else(|| "could not initialize OIDC session entropy".to_owned())?;
+    let environment_oidc = if let Some(settings) = environment_oidc {
+        let client_secret_sealed = cfg
+            .oidc_client_secret
+            .as_ref()
+            .filter(|secret| !secret.is_empty())
+            .map(|secret| crypto.seal(secret.expose_secret().as_bytes()))
+            .transpose()
+            .map_err(|_| "could not seal environment OIDC client secret".to_owned())?
+            .map(|secret| secret.ciphertext);
+        // A restart with environment authority invalidates old sessions, including sessions
+        // created under a previously effective database configuration.
+        meta.submit(cairn_types::Mutation::RevokeOidcSessions)
+            .await
+            .map_err(|error| error.to_string())?;
+        Some(cairn_types::meta::OidcConfigRecord {
+            settings,
+            client_secret_sealed,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
     let control = cairn_control::ControlService::new(
         meta.clone(),
         blob.clone(),
@@ -729,6 +756,10 @@ pub async fn build(
             update_status: update_status.clone(),
         },
     )
+    .with_oidc(cairn_control::oidc::OidcControl {
+        environment: environment_oidc,
+        probe: oidc.provider.clone(),
+    })
     .with_replication_wake({
         let n = replication_notify.clone();
         Arc::new(move || n.notify_one())
@@ -814,6 +845,7 @@ pub async fn build(
     Ok(AppStack {
         s3,
         control,
+        oidc,
         overlay: Some(overlay),
         update_status,
         auth,

@@ -19,6 +19,7 @@
 mod service;
 mod wire;
 
+pub use service::oidc;
 pub use service::{
     ControlResponse, ControlService, ControlTaskShutdownReport, SystemInfo, UpdateStatus,
 };

@@ -64,6 +64,8 @@ pub enum AuthMethod {
     Development,
     /// A Cairn signed public-read URL.
     PublicUrl,
+    /// An opaque, server-side OIDC browser session on the console listener.
+    OidcConsole,
 }
 
 /// The SigV4 signed-streaming context a header-form principal carries when the request body is a
