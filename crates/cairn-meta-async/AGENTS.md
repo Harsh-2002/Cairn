@@ -111,7 +111,7 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   as an async-backend retirement guarantee; operators keep every historical key id in the ring.
 - `OpenOptions` mirrors `cairn-meta`: WAL + `synchronous=NORMAL` by default, `FULL` opt-in.
 - Spec: `docs/metadata.md` (11), concurrency model `docs/data-plane.md` (7.2/7.3). See the root
-  `../../CLAUDE.md` for the workspace gate and conventions.
+  `../../AGENTS.md` for the workspace gate and conventions.
 
 Replication outbox migration v30 adds exact attempt ownership. Done/fail/defer/renew validate the
 claimed status, token, and lease inside the writer savepoint; every backend and shard fan-out must

@@ -182,13 +182,13 @@ Mechanically (`writer.rs:475-600`):
 **Rebuild required:** nested, per-item rollback inside one durable outer commit; a
 durable-before-ack barrier; a truncating checkpoint with *immediate-busy* semantics (the current
 code drops `busy_timeout` so a reader-contended checkpoint does not stall every PUT —
-`cairn-meta/CLAUDE.md:14-16`, `writer.rs:441`); and a control channel that can run an arbitrary
+`cairn-meta/AGENTS.md:14-16`, `writer.rs:441`); and a control channel that can run an arbitrary
 serialized closure (used by master-key re-wrap, `store.rs:270-629`).
 
 ### 2.2 The read pool and snapshot isolation
 
 `r2d2` + `r2d2_sqlite` (`lib.rs:16-17`), per-connection PRAGMAs on open, `wal_autocheckpoint=0`
-so the background loop is the *sole* checkpointer (`cairn-meta/CLAUDE.md:9-10`), and
+so the background loop is the *sole* checkpointer (`cairn-meta/AGENTS.md:9-10`), and
 `read_probe` = `SELECT 1` on a checked-out connection (`store.rs:32`, `:972`) — explicitly *not*
 `list_buckets`, so probe cost is independent of object count (`docs/metadata.md:89`).
 
@@ -210,12 +210,12 @@ shapes (`docs/metadata.md:87-105`):
   the next query applies the ordered-pair predicate *in SQL* before its internal `LIMIT`
   (`docs/metadata.md:89`) — this is the guard against gaps/duplicates/memory spikes on a key with
   thousands of versions.
-- **Delimiter grouping** with the empty-delimiter normalisation. `cairn-meta/CLAUDE.md:47-51`
+- **Delimiter grouping** with the empty-delimiter normalisation. `cairn-meta/AGENTS.md:47-51`
   records the exact bug this prevents: `"".find` is `Some(0)`, so an unguarded empty delimiter
   collapses every key into one prefix and returns zero objects — which broke warp/minio-go.
 - **Byte-order primitives**: `range.rs` `successor()` (append `\u{0}`) and
   `prefix_upper_bound()` (increment last code point with carry, `None` for empty/all-`char::MAX`),
-  unit-tested against empty/maximal/multibyte inputs. `cairn-meta/CLAUDE.md:46-47`: *"their
+  unit-tested against empty/maximal/multibyte inputs. `cairn-meta/AGENTS.md:46-47`: *"their
   correctness is listing's correctness."*
 - **O(1) roll-ups** replacing scans: `bucket_stats.objects` (v34, `schema.rs:832`),
   `bucket_stats.logical_bytes`, `user_stats`, `multipart_bucket_stats`,
@@ -249,7 +249,7 @@ write actually changed a row).
 
 ### 2.5 Writer-authoritative conditional logic
 
-All inside the savepoint, by design (`cairn-meta/CLAUDE.md:26-30`): *"Preconditions are evaluated
+All inside the savepoint, by design (`cairn-meta/AGENTS.md:26-30`): *"Preconditions are evaluated
 **here, inside the savepoint**, so check-and-upsert is atomic."*
 
 | Function | Line | Role |
@@ -332,9 +332,9 @@ Without this the only supported DR story (`docs/disaster-recovery.md:19-24`) sto
 ### 2.9 The sharding router (`shard.rs`, 1,676 LOC)
 
 FNV-1a bucket hash (deliberately not `DefaultHasher`, so the mapping is stable across releases —
-`cairn-meta/CLAUDE.md:89-91`), an exhaustive `submit` routing match, an exhaustive `mutation_bucket`
+`cairn-meta/AGENTS.md:89-91`), an exhaustive `submit` routing match, an exhaustive `mutation_bucket`
 classification for all 78 variants (both compile-forced, `docs/metadata.md` 4-site rule +
-shard site in `CLAUDE.md`), global-shard rules for account-wide tables, cross-shard fan-out/merge
+shard site in `AGENTS.md`), global-shard rules for account-wide tables, cross-shard fan-out/merge
 for reads, per-shard generation broadcast, and a rule that no release change may re-shard
 (`docs/scaling-limits.md:83`).
 
@@ -345,7 +345,7 @@ for reads, per-shard generation broadcast, and a rule that no release change may
   `invalidate_for(&Mutation)` which pattern-matches every mutation shape (`cache.rs:407`, dispatched from `submit` at `:549`).
   This layer survives an engine swap **only if** `Mutation` stays a typed enum.
 - **Async parity backend** (`cairn-meta-async`, 10,687 LOC, 265 distinct SQL, 130 tests): the
-  4(+1)-site rule (`crates/cairn-meta-async/CLAUDE.md:39`, `:43`) means every change lands twice today.
+  4(+1)-site rule (`crates/cairn-meta-async/AGENTS.md:39`, `:43`) means every change lands twice today.
   A custom engine either deletes this crate or rebuilds parity across libSQL and Turso.
 - **In-memory double** (`testing/meta.rs`, 3,973 LOC) — the engine-neutral object-lifecycle spec,
   though it does not implement the protocol-2 journal contracts. Along with the three shared
@@ -506,7 +506,7 @@ tests plus the 2.9k LOC of shared contract suites re-baselined. Call it **~30k�
 
 | Rank | Risk | Why it ranks here |
 |---:|---|---|
-| 1 | **Listing/pagination correctness** | Highest-frequency read path, byte-order and delimiter subtleties, and a documented historical bug (`cairn-meta/CLAUDE.md:47-51`). Bugs are silent (missing or duplicated keys), not crashes. |
+| 1 | **Listing/pagination correctness** | Highest-frequency read path, byte-order and delimiter subtleties, and a documented historical bug (`cairn-meta/AGENTS.md:47-51`). Bugs are silent (missing or duplicated keys), not crashes. |
 | 2 | **Backup/restore parity** | Today's only supported DR path is single-SQLite-only and refuses other backends (`docs/backup-restore.md:3-6`). Replacing it means the DR story is unproven until a full drill matrix passes. |
 | 3 | **Conditional-write atomicity** (§3 rows 1–3, 6) | Data-integrity bugs that surface as wrong bytes served to a client, not as errors. |
 | 4 | **Storage journal / orphan vs double-free** (§3 row 4) | Either leaks disk forever or deletes a live object. |

@@ -163,7 +163,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, a local build/run walk
 required checks. The React console requires Node 26.13.0 or newer; build it before the Rust binary
 so it is embedded correctly.
 
-The [engineering specification](docs/CLAUDE.md) describes the architecture and invariants;
+The [engineering specification](docs/AGENTS.md) describes the architecture and invariants;
 [CONTRACT.md](CONTRACT.md) records architectural constraints.
 [Open issues](https://github.com/Harsh-2002/Cairn/issues) track work and bug reports.
 

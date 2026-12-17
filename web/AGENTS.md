@@ -6,7 +6,7 @@ embeds into the binary and the server serves at the root of the web-console list
 (`CAIRN_CONSOLE_ADDR`, :7374). **Excluded from the cargo workspace** — its gate is `npm run lint`
 (ESLint 10 with `jsx-a11y-x`) + `npm run build` (strict `tsc` + vite), followed by
 `npm audit --omit=dev --audit-level=moderate` and `npm audit --audit-level=high`; it is not covered
-by cargo (see the root `../CLAUDE.md`).
+by cargo (see the root `../AGENTS.md`).
 
 For a live browser pass against a disposable running node, set `CAIRN_E2E_CONSOLE_URL`,
 `CAIRN_E2E_ACCESS_KEY`, and `CAIRN_E2E_SECRET_KEY`, then run `npm run e2e`. The Chrome/axe harness

@@ -15,8 +15,7 @@ true before relying on it**, the same way you'd distrust a stale comment.
 
 ## 1. Orientation — read before anything else
 
-1. `CLAUDE.md` (repo root, `AGENTS.md` is a symlink to it) — project map, build/test gate, crate
-   layout, invariants.
+1. `AGENTS.md` (repo root) — project map, build/test gate, crate layout, invariants.
 2. `CONTRACT.md` — the hard architectural ceilings (single-node, one SQLite writer, env-only config,
    append-only schema, fail-closed crypto, etc). A finding that requires *crossing* a ceiling to fix is
    a recommendation for a human decision, not something to patch around.
@@ -26,8 +25,8 @@ true before relying on it**, the same way you'd distrust a stale comment.
 4. `SECURITY.md` — disclosure policy and the release-signing/verification story.
 5. Whichever of `docs/auth.md`, `docs/storage-durability.md`, `docs/replication.md`,
    `docs/control-plane.md`, `docs/scaling-limits.md` matches the area you're deep-diving.
-6. The per-crate `CLAUDE.md` for every crate you touch (e.g. `crates/cairn-meta/CLAUDE.md`,
-   `crates/cairn-net/CLAUDE.md`) — folder-scoped constraints not repeated at the root.
+6. The per-crate `AGENTS.md` for every crate you touch (e.g. `crates/cairn-meta/AGENTS.md`,
+   `crates/cairn-server/AGENTS.md`) — folder-scoped constraints not repeated at the root.
 
 ## 2. Context
 

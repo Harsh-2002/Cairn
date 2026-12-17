@@ -18,4 +18,4 @@ The workspace's only dedicated `unsafe` crate. It exists so every other crate ca
 - The range contract is the caller's: aligned offsets/length, same filesystem, non-zero length.
   Keep the wrapper's documentation explicit and keep the unsafe surface to this file.
 - Run the strict XFS CI job when touching the wrapper or its callers; ext4 only exercises the
-  fallback. See `crates/cairn-blob/CLAUDE.md` for the shared-extent cleanup invariant.
+  fallback. See `crates/cairn-blob/AGENTS.md` for the shared-extent cleanup invariant.

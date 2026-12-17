@@ -57,4 +57,4 @@ network**. Depends only on `cairn-types`; the caller assembles the `AuthzInput`.
   so an explicit `Deny` with `NotIpAddress` remains active when provenance is lost.
 - Spec: `docs/auth.md` 15 (15.3 order, 15.5 policy language, 15.6 conditions, 15.7 ACLs).
   Sibling `cairn-auth` does authentication (SigV4/Bearer) and builds the `AuthzInput`.
-  See the root `../../CLAUDE.md`.
+  See the root `../../AGENTS.md`.

@@ -54,4 +54,4 @@ the row done / rescheduled-with-backoff / terminally failed.
 - Driven by `webhook_loop` in `cairn-server/background.rs` (`CAIRN_WEBHOOK_INTERVAL_SECS`, default
   15; `max_batches = 50` per tick); within a batch deliveries run `buffer_unordered` at
   `max_concurrency` so one hung endpoint (bounded by the sink's 10s timeout) can't stall the outbox.
-- Spec: `docs/replication.md` 20.6. See the root `../../CLAUDE.md` for the gate and conventions.
+- Spec: `docs/replication.md` 20.6. See the root `../../AGENTS.md` for the gate and conventions.

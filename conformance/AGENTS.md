@@ -454,7 +454,7 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   `upgrade_drill.py`, `replication_perf.py`) whose gating signal is already covered by the CI
   correctness jobs; run them by hand for numbers.
 - Spec: replication ARCH 20, durability/storage `docs/storage-durability.md` 8–10, blob limits ARCH 9,
-  testing/conformance/perf `docs/testing-performance.md` 29–30. Build/gate: root `../CLAUDE.md`.
+  testing/conformance/perf `docs/testing-performance.md` 29–30. Build/gate: root `../AGENTS.md`.
 
 Protocol-2 crash recovery can reclaim through exact journals before the full scan. Crash harnesses
 must verify retired alias absence and empty recovered intent/debt rather than require the scan's

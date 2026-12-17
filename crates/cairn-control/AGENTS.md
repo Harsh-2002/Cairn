@@ -62,7 +62,7 @@ in-memory doubles).
   store), and `cairn-replication` (canned destination policy). It does **not** depend on a metadata or
   blob backend.
 - All writes go through `meta.submit(Mutation::…)` — the single `Writer`. Adding a `Mutation` is the
-  4(+1)-site rule (see the root `../../CLAUDE.md`); this crate is only the *caller*.
+  4(+1)-site rule (see the root `../../AGENTS.md`); this crate is only the *caller*.
 - Object-**share minting** lives in the server adapter (it streams bytes on redemption); only share
   list/get/revoke — pure metadata ops — live here (ARCH 15.8).
 - `with_replication_wake` pulses the replication pool after operator actions (resync/retry/target
@@ -75,4 +75,4 @@ in-memory doubles).
 - `request_metrics` converts the store's epoch **seconds** to **milliseconds** (`ts_ms`) for the web console.
 - Spec: `docs/control-plane.md` (ARCH 22); request-id/error envelope ARCH 25.1, readiness ARCH 26.4.
   Tests: `tests/gate.rs` (the admin-gate, lifecycle, and secret-once contract). See the root
-  `../../CLAUDE.md`.
+  `../../AGENTS.md`.

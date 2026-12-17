@@ -1541,7 +1541,7 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
         // shard 0, and every account-global table (users, sessions, activity, shares, metrics,
         // account BPA) lands on shard 0. Listed EXPLICITLY (no wildcard) so a new per-bucket
         // Mutation fails to compile here until it is classified — matching `submit`'s exhaustive
-        // routing match, which is the other half of the +routing site (see the root CLAUDE.md).
+        // routing match, which is the other half of the +routing site (see the root AGENTS.md).
         Mutation::CreateMultipart { .. }
         | Mutation::ReserveMultipartPart { .. }
         | Mutation::ReleaseMultipartReservation { .. }

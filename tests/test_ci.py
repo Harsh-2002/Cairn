@@ -56,7 +56,7 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual(ci.classify(paths), 'docs')
         for paths in [[], ['web/src/app.tsx'], ['install.sh'], ['Cargo.lock'], ['.github/workflows/ci.yml'],
-                      ['.github/CLAUDE.md'], ['docs/CLAUDE.md'], ['CLAUDE.md'], ['AGENTS.md'], ['CONTRACT.md'],
+                      ['.github/AGENTS.md'], ['docs/AGENTS.md'], ['AGENTS.md'], ['CONTRACT.md'],
                       ['unknown.md'], ['docs/test.sh'], ['README.md', 'crates/cairn-blob/src/lib.rs'],
                       ['docs/readme.md', 'web/readme.md']]:
             with self.subTest(paths=paths):

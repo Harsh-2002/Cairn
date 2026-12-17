@@ -212,7 +212,7 @@ CLI. This is the **only crate that names concrete impls** — everything else is
 ## Pointers
 - Spec: `docs/configuration.md` (28), `docs/control-plane.md` (22–24), `docs/data-plane.md` (6–7),
   `docs/delivery.md` (31). #29 key-rotation runbook: `docs/operations.md`.
-- See the root `../../CLAUDE.md` for the gate, the 4(+1)-site mutation rule, and workspace invariants.
+- See the root `../../AGENTS.md` for the gate, the 4(+1)-site mutation rule, and workspace invariants.
 
 - Scrub prefers the internal ingest BLAKE3/SHA-256, then legacy FULL_OBJECT checksums, then single-part
   MD5. Composite-only legacy rows remain counted skips; never invent a baseline by scrubbing. A

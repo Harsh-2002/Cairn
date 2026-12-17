@@ -1,8 +1,8 @@
 # Contributing to Cairn
 
 Start with an [issue](https://github.com/Harsh-2002/Cairn/issues) for a bug report or proposed change.
-The [architecture constraints](CONTRACT.md) and [engineering specification](docs/CLAUDE.md) describe
-what an implementation must preserve. Folder-level `CLAUDE.md` files provide context for each crate.
+The [architecture constraints](CONTRACT.md) and [engineering specification](docs/AGENTS.md) describe
+what an implementation must preserve. Folder-level `AGENTS.md` files provide context for each crate.
 
 ## Build and run locally
 
@@ -70,7 +70,7 @@ shellcheck -s sh install.sh tests/install.sh && sh tests/install.sh
 `make check` runs formatting, default-feature Clippy, nextest and doctests. `make check-all` also
 runs all-feature Clippy, the web build and installer checks; web lint and dependency audits still
 need the commands above. See `make help` for focused targets and
-[conformance guidance](conformance/CLAUDE.md) for the live-server CI harnesses.
+[conformance guidance](conformance/AGENTS.md) for the live-server CI harnesses.
 
 For automation edits, also run `python3 tests/release_policy.py`,
 `python3 -m unittest discover -s tests -p test_ci.py`, ShellCheck on the changed shell scripts,
@@ -78,7 +78,7 @@ and the checksum-pinned `actionlint` used by the workflow.
 
 ## Making a change
 
-- Read the relevant specification and nearest `CLAUDE.md` before changing a crate. Update the
+- Read the relevant specification and nearest `AGENTS.md` before changing a crate. Update the
   affected documentation with behavior changes.
 - Keep configuration in validated `CAIRN_*` environment variables.
 - Mirror shared metadata operations across both SQL backends and the in-memory double. Classify
@@ -88,7 +88,7 @@ and the checksum-pinned `actionlint` used by the workflow.
   conformance harness and CI job. Warnings are denied.
 - Describe the problem, resulting behavior and validation in the PR. Keep unrelated changes out.
 
-The full conventions and backend update rules are in [CLAUDE.md](CLAUDE.md).
+The full conventions and backend update rules are in [AGENTS.md](AGENTS.md).
 
 ## License
 

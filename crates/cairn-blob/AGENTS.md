@@ -234,7 +234,7 @@ SQLite index remains `cairn-meta`'s.
   pending during SIGKILL and exclusion holds through process teardown until thaw/reap. This is not
   evidence of a post-exit detached-kernel-reference interval or power-loss durability. Its fixture
   owns and cleans up its mount, loop device and image. Spec: `docs/storage-durability.md` (8–10),
-  SSE-S3 in `docs/security-errors.md` 27. Gate: see the root `../../CLAUDE.md`.
+  SSE-S3 in `docs/security-errors.md` 27. Gate: see the root `../../AGENTS.md`.
 
 New writes remain flat. Linux reconciliation recognizes only the approved nested UUID grammar,
 keeps bounded bucket/leaf pages and one leaf cursor per worker, and preserves/reports unknown paths and symlinks.
