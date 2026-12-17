@@ -213,7 +213,9 @@ local development. Every allowed OIDC user is provisioned as an active Cairn adm
 console is administrator-only); email is never used for linking. If the provider is down or
 misconfigured, use local access-key sign-in, correct the settings/test result, and save again
 (saving/revoking settings invalidates all OIDC sessions immediately). Cairn logout is local only
-and does not sign out the provider. Back up the database and master key together so the sealed OIDC
+and does not sign out the provider. A restart with `CAIRN_OIDC_*` present revokes all existing
+OIDC console sessions; database-managed sessions survive an ordinary restart while the database
+remains the source. Back up the database and master key together so the sealed OIDC
 client secret remains recoverable and rotatable.
 
 ### Per-object TTL
