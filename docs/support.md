@@ -7,9 +7,9 @@ third-party certification. The measured evidence is in
 
 ## Supported deployment
 
-- **One node.** Cairn is a single-node object store: one process, one embedded SQLite database, one
-  data directory. There is no clustering, consensus, leader election, or shared-nothing sharding.
-  Cross-host redundancy is asynchronous bucket replication or backup/restore.
+- **One deployment.** Cairn runs as one process with one embedded SQLite database and one data
+  directory per deployment. Copies on other hosts use asynchronous bucket replication or
+  backup/restore.
 - **Linux 5.6 or newer**, x86_64 or aarch64. The data namespace requires `openat2` with
   `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS` and `RESOLVE_NO_XDEV`.
 - **Local filesystem.** XFS is recommended; btrfs also supports reflink completion. ext4 and other
@@ -43,8 +43,8 @@ third-party certification. The measured evidence is in
 
 ## Not supported or deliberately limited
 
-- **High availability / automatic failover.** Replication is asynchronous and manual to promote; a
-  single node is a single failure domain.
+- **High availability / automatic failover.** Replication is asynchronous and manual to promote; each
+  deployment is an independent failure domain.
 - **Rate limiting on the authentication path.** Cairn does not implement it. Put a reverse proxy,
   firewall, or upstream rate limiter in front of a public endpoint. Adding it is a product decision,
   not a hidden default.
