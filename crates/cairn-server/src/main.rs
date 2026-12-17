@@ -63,8 +63,8 @@ use std::sync::Arc;
 /// Surfaced by `cairn --version` and by `SystemInfo` (`GET /system`, the console footer).
 pub(crate) const CAIRN_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version.txt"));
 
-/// Cairn — a production-grade, S3-compatible object storage server. Configuration is
-/// environment-only: set `CAIRN_*` variables (there is no configuration file).
+/// Cairn — a production-grade, S3-compatible object storage server. Set `CAIRN_*`
+/// environment variables to configure node startup.
 #[derive(Debug, Parser)]
 // `version` is the build-injected `CAIRN_VERSION` (the calendar release, or a `-dev` marker for a
 // local build) — never the bare crate `CARGO_PKG_VERSION`. See `build.rs::emit_version`.
@@ -171,6 +171,16 @@ enum Command {
         #[command(subcommand)]
         cmd: cli_remote::ImportCmd,
     },
+    /// Manage OpenID Connect sign-in on a running server.
+    Oidc {
+        #[command(flatten)]
+        opts: cli_remote::RemoteOpts,
+        /// Emit machine-readable JSON (also available as --json).
+        #[arg(short, long, global = true, value_parser = ["json"])]
+        output: Option<String>,
+        #[command(subcommand)]
+        cmd: cli_remote::OidcCmd,
+    },
     /// Print a running server's store overview.
     Overview {
         #[command(flatten)]
@@ -212,6 +222,14 @@ fn main() -> ExitCode {
         }
         Command::Import { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Import { cmd });
+        }
+        Command::Oidc {
+            mut opts,
+            output,
+            cmd,
+        } => {
+            opts.json |= output.is_some();
+            return cli_remote::run(&opts, cli_remote::RemoteCommand::Oidc { cmd });
         }
         Command::Overview { opts } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Overview);
@@ -360,6 +378,7 @@ fn main() -> ExitCode {
         | Command::Object { .. }
         | Command::Share { .. }
         | Command::Import { .. }
+        | Command::Oidc { .. }
         | Command::Overview { .. } => unreachable!("client commands dispatched above"),
     }
 }
@@ -3258,6 +3277,54 @@ mod tests {
             .is_err(),
             "max-days and disable are mutually exclusive"
         );
+    }
+
+    #[test]
+    fn oidc_commands_parse_with_remote_options_and_safe_secret_input() {
+        let cli = Cli::try_parse_from([
+            "cairn",
+            "oidc",
+            "status",
+            "-o",
+            "json",
+            "--api-endpoint",
+            "https://cairn.test",
+        ])
+        .expect("oidc status accepts remote options after the subcommand");
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Oidc { opts, output, cmd: crate::cli_remote::OidcCmd::Status })
+                if opts.api_endpoint == "https://cairn.test" && output.as_deref() == Some("json")
+        ));
+        Cli::try_parse_from([
+            "cairn",
+            "oidc",
+            "--json",
+            "test",
+            "--issuer",
+            "https://id.test",
+        ])
+        .expect("oidc test accepts an issuer and the shared JSON flag");
+        Cli::try_parse_from([
+            "cairn",
+            "oidc",
+            "set",
+            "--enabled",
+            "false",
+            "--client-secret-file",
+            "-",
+        ])
+        .expect("oidc set accepts an explicit false and a piped secret");
+        for args in [
+            &["cairn", "oidc", "set", "--revision", "12"][..],
+            &["cairn", "oidc", "set", "--enabled"],
+            &["cairn", "oidc", "set", "--client-secret", "inline"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "{args:?} must not parse"
+            );
+        }
     }
 
     #[test]
