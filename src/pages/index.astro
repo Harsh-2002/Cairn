@@ -143,7 +143,7 @@ const benchmarks = [
     </h1>
     <p class="lead">
       Keep files, backups and app data on your own server. Cairn speaks the S3 API, stores
-      everything as normal files, and runs as one binary — no external database or cluster.
+      everything as normal files, and runs as one binary — with no external database to manage.
     </p>
     <div class="cta">
       <a class="btn" href="#get-started">Get started</a>
@@ -153,7 +153,7 @@ const benchmarks = [
   </section>
 
   {/* 2 — What it is */}
-  <Section eyebrow="What it is" title="A single-node object store that speaks S3">
+  <Section eyebrow="What it is" title="A self-hosted object store that speaks S3">
     <p>
       Point any S3 client at it — the AWS CLI, an SDK, or the built-in console — and it keeps your
       data as files on a normal disk. A small SQLite database holds the index and settings, not the
@@ -245,10 +245,10 @@ const benchmarks = [
   </Section>
 
   {/* 6 — Why Cairn */}
-  <Section eyebrow="Why Cairn" title="Built to replace a single-node MinIO">
+  <Section eyebrow="Why Cairn" title="Built to replace MinIO">
     <p>
-      If you run a single-node MinIO, Cairn is a simpler replacement: one binary, normal files, a
-      built-in console and async replication — without a cluster to operate.
+      If you run MinIO, Cairn is a simpler replacement: one binary, normal files, a built-in console
+      and async replication.
     </p>
     <dl class="points">
       <div>
@@ -261,18 +261,18 @@ const benchmarks = [
       </div>
       <div>
         <dt>Honest about limits</dt>
-        <dd>Single-node by design. The trade-offs are written down, not hidden.</dd>
+        <dd>Small and predictable. The trade-offs are written down, not hidden.</dd>
       </div>
     </dl>
   </Section>
 
   {/* 7 — Scope */}
-  <Section eyebrow="Scope" title="Single-node by design">
-    <p>That is deliberate — it keeps the system small and easy to run.</p>
+  <Section eyebrow="Scope" title="Simple by design">
+    <p>That keeps the system small and easy to run.</p>
     <ul class="scope">
       <li>
-        <strong>Need a copy elsewhere?</strong> Use async bucket replication. It is not a cluster, and
-        it does not fail over automatically.
+        <strong>Need a copy elsewhere?</strong> Use async bucket replication. It does not fail over
+        automatically.
       </li>
       <li>
         <strong>Disk redundancy</strong> is your filesystem&apos;s job: ZFS, RAID or a replicated
@@ -395,7 +395,7 @@ const benchmarks = [
       verification guide</a> before deploying.
     </p>
     <p>
-      Current status: <strong>1.0</strong> for a single node with backups and a tested restore. The
+      Current status: <strong>1.0</strong> with backups and a tested restore. The
       evidence and limits are in the{" "}
       <a class="link" href={`${docs}/stability-2026-11-05.md`}>stability record</a> and{" "}
       <a class="link" href={`${docs}/support.md`}>support statement</a>. The binary reports its
