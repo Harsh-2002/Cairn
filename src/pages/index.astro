@@ -121,76 +121,16 @@ const features = [
 ];
 
 const benchmarks = [
-  {
-    workload: "PUT 4 KiB (upload, c32)",
-    cairn: "273.3 obj/s median (266–292)",
-    rustfs: "234.8 obj/s median (192–243)",
-    ratio: "1.25× mean (1.12–1.38)",
-    pairs: "3",
-  },
-  {
-    workload: "PUT 1 MiB (upload, c16)",
-    cairn: "84.8 obj/s (84.8 MiB/s)",
-    rustfs: "69.0 obj/s",
-    ratio: "1.23×",
-    pairs: "1",
-  },
-  {
-    workload: "GET 4 KiB (download, c16)",
-    cairn: "14,695.7 obj/s",
-    rustfs: "12,990.0 obj/s",
-    ratio: "1.13×",
-    pairs: "1",
-  },
-  {
-    workload: "GET 1 MiB (download, c16)",
-    cairn: "3,923.7 obj/s",
-    rustfs: "1,673.1 obj/s",
-    ratio: "2.35×",
-    pairs: "1",
-  },
-  {
-    workload: "HEAD 4 KiB (metadata check, c16)",
-    cairn: "18,409.4 obj/s",
-    rustfs: "16,646.4 obj/s",
-    ratio: "1.11×",
-    pairs: "1",
-  },
-  {
-    workload: "LIST 1,000 keys (c16)",
-    cairn: "159,045.8 obj/s",
-    rustfs: "92,953.5 obj/s",
-    ratio: "1.71×",
-    pairs: "1",
-  },
-  {
-    workload: "Mixed 1 MiB (c16)",
-    cairn: "398.8 obj/s (238.9 MiB/s)",
-    rustfs: "186.6 obj/s",
-    ratio: "2.14×",
-    pairs: "1",
-  },
-  {
-    workload: "Multipart part GET 5 MiB (c16)",
-    cairn: "979.6 obj/s (4,897.8 MiB/s)",
-    rustfs: "285.6 obj/s",
-    ratio: "3.43×",
-    pairs: "1",
-  },
-  {
-    workload: "Multipart upload — PUTPART 5 MiB (4×4)",
-    cairn: "20.5 part-ops/s (102.5 MiB/s)",
-    rustfs: "18.3 part-ops/s",
-    ratio: "1.12×",
-    pairs: "1",
-  },
-  {
-    workload: "Bulk unversioned DELETE 4 KiB (batch 100, c16)",
-    cairn: "2,464.0 obj/s",
-    rustfs: "55.7 obj/s",
-    ratio: "44.22×",
-    pairs: "1",
-  },
+  { workload: "PUT 4 KiB (upload)", cairn: "273.3 obj/s", rustfs: "234.8 obj/s", ratio: "1.25×" },
+  { workload: "PUT 1 MiB (upload)", cairn: "84.8 obj/s", rustfs: "69.0 obj/s", ratio: "1.23×" },
+  { workload: "GET 4 KiB (download)", cairn: "14,696 obj/s", rustfs: "12,990 obj/s", ratio: "1.13×" },
+  { workload: "GET 1 MiB (download)", cairn: "3,924 obj/s", rustfs: "1,673 obj/s", ratio: "2.35×" },
+  { workload: "HEAD 4 KiB (metadata)", cairn: "18,409 obj/s", rustfs: "16,646 obj/s", ratio: "1.11×" },
+  { workload: "LIST 1,000 keys", cairn: "159,046 obj/s", rustfs: "92,954 obj/s", ratio: "1.71×" },
+  { workload: "Mixed 1 MiB", cairn: "398.8 obj/s", rustfs: "186.6 obj/s", ratio: "2.14×" },
+  { workload: "Multipart GET 5 MiB", cairn: "979.6 obj/s", rustfs: "285.6 obj/s", ratio: "3.43×" },
+  { workload: "Multipart PUT 5 MiB", cairn: "20.5 parts/s", rustfs: "18.3 parts/s", ratio: "1.12×" },
+  { workload: "Bulk DELETE 4 KiB", cairn: "2,464 obj/s", rustfs: "55.7 obj/s", ratio: "44.22×" },
 ];
 
 ---
@@ -263,24 +203,16 @@ const benchmarks = [
 
   {/* 6 — Performance */}
   <Section eyebrow="Performance" title="Measure the workload you run">
-    <p>
-      We compare Cairn with RustFS and MinIO&apos;s <code>warp</code> on the same host, with the same
-      workload and strict durability on both sides. Results depend on the hardware, object size and
-      background load, so read the ratios, not just the absolute numbers.
-    </p>
+    <p>Same host, same workload, strict durability on both sides. All ten rows passed; read the ratios.</p>
+    <p class="bench__meta">Cairn vs RustFS 1.0.7 · 2026-12-17</p>
     <div class="table-scroll">
       <table class="benchtbl">
-        <caption>
-          Latest spot check (2026-12-17) against RustFS 1.0.7. All ten workloads passed with zero
-          errors; Cairn was at or above parity on every row.
-        </caption>
         <thead>
           <tr>
             <th scope="col">Workload</th>
             <th scope="col">Cairn</th>
             <th scope="col">RustFS 1.0.7</th>
             <th scope="col">Ratio</th>
-            <th scope="col">Pairs</th>
           </tr>
         </thead>
         <tbody>
@@ -289,9 +221,8 @@ const benchmarks = [
               <tr>
                 <th scope="row">{b.workload}</th>
                 <td data-label="Cairn">{b.cairn}</td>
-                <td data-label="RustFS 1.0.7">{b.rustfs}</td>
+                <td data-label="RustFS">{b.rustfs}</td>
                 <td data-label="Ratio">{b.ratio}</td>
-                <td data-label="Pairs">{b.pairs}</td>
               </tr>
             ))
           }
@@ -299,19 +230,17 @@ const benchmarks = [
       </table>
     </div>
     <p class="note">
-      <code>obj/s</code> is operations per second and <code>MiB/s</code> is throughput.{" "}
-      <code>PUTPART</code> counts 5 MiB part uploads, not completed objects. The PUT 4 KiB row is
-      the mean of three paired runs; the other rows are one paired run each on a shared host, so
-      treat them as directional. The bulk DELETE row is RustFS&apos;s as-configured strict result,
-      not a new equal-durability proof; single-key and versioned deletes were not rerun. See the{" "}
-      <a
-        class="link"
-        href={`${docs}/benchmarks.md#18-current-head-warp-comparison-vs-rustfs-107-2026-12-17`}
-      >
-        benchmark record
-      </a>{" "}
-      for method, raw evidence and limits, and the{" "}
-      <a class="link" href={`${docs}/scaling-limits.md`}>scaling guide</a> for sizing.
+      <code>obj/s</code> = operations per second. PUT 4 KiB: 3 runs; others: 1 on a shared host
+      (directional). Multipart PUT counts 5 MiB parts. Bulk DELETE is RustFS strict as configured.{" "}
+      <span class="bench__links">
+        <a
+          class="link"
+          href={`${docs}/benchmarks.md#18-current-head-warp-comparison-vs-rustfs-107-2026-12-17`}
+        >
+          Method &amp; limits
+        </a>{" "}
+        · <a class="link" href={`${docs}/scaling-limits.md`}>Scaling</a>
+      </span>
     </p>
   </Section>
 
@@ -612,17 +541,22 @@ const benchmarks = [
   }
 
   /* benchmark comparison table */
+  .bench__meta {
+    margin-top: var(--space-4);
+    margin-bottom: 0.5rem;
+    font-size: var(--step--1);
+    color: var(--fg-muted);
+  }
+  .bench__meta + .table-scroll {
+    margin-top: 0;
+  }
+  .bench__links {
+    white-space: nowrap;
+  }
   table.benchtbl {
     width: 100%;
     border-collapse: collapse;
     font-size: var(--step--1);
-  }
-  .benchtbl caption {
-    caption-side: top;
-    padding: 0.65rem 0.85rem;
-    text-align: left;
-    color: var(--fg-muted);
-    border-bottom: 1px solid var(--hairline);
   }
   .benchtbl th,
   .benchtbl td {
@@ -655,9 +589,6 @@ const benchmarks = [
     color: var(--fg);
     font-weight: 600;
     white-space: nowrap;
-  }
-  .benchtbl td[data-label="Pairs"] {
-    text-align: right;
   }
 
   .linkrow {
@@ -740,7 +671,7 @@ const benchmarks = [
       margin-top: 0.35rem;
       min-width: 0;
     }
-    /* On phones, stack benchmark rows into labeled lines instead of squeezing five columns. */
+    /* On phones, stack benchmark rows into labeled lines. */
     .benchtbl,
     .benchtbl tbody,
     .benchtbl tr,
@@ -749,15 +680,11 @@ const benchmarks = [
       display: block;
       width: 100%;
     }
-    .benchtbl caption {
-      padding: 0.75rem 0.9rem 0.25rem;
-      border-bottom: 0;
-    }
     .benchtbl thead {
       display: none;
     }
     .benchtbl tr {
-      padding: 0.75rem 0.9rem;
+      padding: 0.65rem 0.85rem;
       border-bottom: 1px solid var(--hairline);
     }
     .benchtbl tbody tr:last-child {
@@ -771,10 +698,12 @@ const benchmarks = [
     .benchtbl td {
       display: flex;
       justify-content: space-between;
-      gap: 1rem;
-      margin-top: 0.2rem;
+      align-items: baseline;
+      gap: 0.75rem;
+      margin-top: 0.15rem;
       padding: 0;
       border: 0;
+      min-width: 0;
       text-align: right;
     }
     .benchtbl td::before {
@@ -783,8 +712,7 @@ const benchmarks = [
       color: var(--fg-faint);
       text-align: left;
     }
-    .benchtbl td[data-label="Ratio"],
-    .benchtbl td[data-label="Pairs"] {
+    .benchtbl td[data-label="Ratio"] {
       text-align: right;
     }
   }
