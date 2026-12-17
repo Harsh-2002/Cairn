@@ -470,6 +470,7 @@ pub fn apply(view: &mut Overlay<'_>, mutation: Mutation) -> Result<MutationOutco
         Mutation::DeleteWithActivity {
             operation,
             activity: _,
+            webhooks: _,
         } => match *operation {
             Mutation::DeleteVersion {
                 bucket,

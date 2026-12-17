@@ -294,6 +294,7 @@ pub async fn prepare(
                 name: bucket.clone(),
                 owner_id: owner(),
                 created_at: NOW,
+                incarnation_id: BucketIncarnationId::generate(),
                 versioning: VersioningState::Enabled,
                 ownership_mode: OwnershipMode::BucketOwnerEnforced,
                 region: "us-east-1".to_owned(),
