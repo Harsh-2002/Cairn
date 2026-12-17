@@ -182,7 +182,7 @@ struct View<'a> {
     source: &'static str,
     editable: bool,
     has_client_secret: bool,
-    callback_url: Option<String>,
+    callback_url: String,
     revision: i64,
 }
 
@@ -358,7 +358,8 @@ impl ControlService {
                 },
                 editable: !environment,
                 has_client_secret: record.client_secret_sealed.is_some(),
-                callback_url: origin.map(|origin| format!("{origin}{CALLBACK_PATH}")),
+                callback_url: origin
+                    .map_or_else(String::new, |origin| format!("{origin}{CALLBACK_PATH}")),
                 revision: record.revision,
             },
         )
