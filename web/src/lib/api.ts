@@ -30,6 +30,10 @@ import type {
   MintSessionResp,
   NotificationConfigInput,
   NotificationsResp,
+  OidcSettings,
+  OidcSettingsUpdate,
+  OidcStatus,
+  OidcTestResult,
   OverviewBucketsResp,
   OverviewResp,
   MetricsRange,
@@ -308,6 +312,14 @@ export const api = {
   // Sign out: expire the cookie server-side.
   endSession: () => request<{ ok: boolean }>("DELETE", "/session"),
 
+  // Public (no session needed): whether single sign-on is offered on the login screen.
+  oidcStatus: () => request<OidcStatus>("GET", "/session/oidc/status"),
+  // Admin: OIDC sign-in settings. The client secret is write-only and never returned.
+  getOidcSettings: () => request<OidcSettings>("GET", "/settings/oidc"),
+  setOidcSettings: (update: OidcSettingsUpdate) =>
+    request<OidcSettings>("PUT", "/settings/oidc", update),
+  testOidcDiscovery: (issuer?: string) =>
+    request<OidcTestResult>("POST", "/settings/oidc/test", issuer ? { issuer } : {}),
   overview: () => request<OverviewResp>("GET", "/overview"),
   overviewBuckets: () =>
     request<OverviewBucketsResp>("GET", "/overview/buckets"),
