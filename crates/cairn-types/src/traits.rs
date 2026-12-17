@@ -574,6 +574,24 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Vec<SessionCredentialSummary>, MetaError>;
     /// Count users (for bootstrap gating).
     async fn count_users(&self) -> Result<u64, MetaError>;
+
+    /// Read the account-global database configuration directly, bypassing caches.
+    async fn oidc_config(&self) -> Result<Option<crate::meta::OidcConfigRecord>, MetaError>;
+
+    /// Read an identity by its exact provider issuer and subject.
+    async fn oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<crate::meta::OidcIdentity>, MetaError>;
+
+    /// Read an unexpired console session, joining the current active administrator and policy.
+    /// The result must never be cached.
+    async fn oidc_session_user(
+        &self,
+        token_hash: &str,
+        now: Timestamp,
+    ) -> Result<Option<crate::meta::OidcSessionUser>, MetaError>;
     /// List all users.
     async fn list_users(&self) -> Result<Vec<User>, MetaError>;
     /// Fetch a user's attached identity-policy JSON document, or `None` if the user has none (or

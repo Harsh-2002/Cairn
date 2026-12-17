@@ -26,6 +26,28 @@ use serde::Deserialize;
 
 type R<T> = Result<T, MetaError>;
 
+pub(crate) async fn insert_user(
+    driver: &dyn AsyncSqlDriver,
+    rec: &cairn_types::meta::UserRecord,
+) -> R<()> {
+    driver
+        .execute(
+            "DELETE FROM user_quotas WHERE user_id=?1",
+            vec![Value::Text(rec.user.id.0.clone())],
+        )
+        .await?;
+    driver
+        .execute(
+            "INSERT INTO users
+             (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
+              sigv4_secret_ciphertext, sigv4_secret_nonce, role, is_active, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            model::user_record_values(rec),
+        )
+        .await?;
+    Ok(())
+}
+
 fn validate_bucket_incarnation(bucket: &cairn_types::bucket::Bucket) -> R<()> {
     if !bucket.incarnation_id.is_well_formed() {
         return Err(MetaError::Engine(
@@ -1224,6 +1246,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
                     ],
                 )
                 .await?;
+            crate::oidc::revoke_user(driver, user_id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::SetUserQuota {
@@ -1508,21 +1531,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateUser(rec) => {
-            driver
-                .execute(
-                    "DELETE FROM user_quotas WHERE user_id=?1",
-                    vec![Value::Text(rec.user.id.0.clone())],
-                )
-                .await?;
-            driver
-                .execute(
-                    "INSERT INTO users
-                     (id, display_name, access_key_id, secret_hash, sigv4_access_key_id,
-                      sigv4_secret_ciphertext, sigv4_secret_nonce, role, is_active, created_at, updated_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                    model::user_record_values(rec),
-                )
-                .await?;
+            insert_user(driver, rec).await?;
             Ok(MutationOutcome::UserCreated(rec.user.id.clone()))
         }
         Mutation::UpdateUser(rec) => {
@@ -1540,6 +1549,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
                     model::user_record_values(rec),
                 )
                 .await?;
+            crate::oidc::revoke_user(driver, &rec.user.id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeactivateUser(id) => {
@@ -1549,6 +1559,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
                     vec![Value::Text(id.0.clone())],
                 )
                 .await?;
+            crate::oidc::revoke_user(driver, id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::PatchUser {
@@ -1607,6 +1618,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
             if rows != 1 {
                 return Err(MetaError::PreconditionFailed);
             }
+            crate::oidc::revoke_user(driver, user_id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::RotateUserCredentials {
@@ -1632,6 +1644,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
             if rows != 1 {
                 return Err(MetaError::PreconditionFailed);
             }
+            crate::oidc::revoke_user(driver, user_id).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::DeleteUser(id) => {
@@ -1643,6 +1656,13 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
             driver
                 .execute(
                     "DELETE FROM session_credentials WHERE parent_user_id=?1",
+                    vec![Value::Text(id.0.clone())],
+                )
+                .await?;
+            crate::oidc::revoke_user(driver, id).await?;
+            driver
+                .execute(
+                    "DELETE FROM oidc_identities WHERE user_id=?1",
                     vec![Value::Text(id.0.clone())],
                 )
                 .await?;
@@ -1658,6 +1678,40 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
                     vec![Value::Text(id.0.clone())],
                 )
                 .await?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::SetOidcConfig(record) => crate::oidc::set_config(driver, record).await,
+        Mutation::FinishOidcLogin(login) => crate::oidc::finish_login(driver, login).await,
+        Mutation::RewrapOidcSecret {
+            expected,
+            replacement,
+        } => {
+            let count = driver
+                .execute(
+                    "UPDATE oidc_config SET client_secret_sealed=?1
+                     WHERE id=1 AND client_secret_sealed=?2",
+                    vec![
+                        Value::Blob(replacement.clone()),
+                        Value::Blob(expected.clone()),
+                    ],
+                )
+                .await?;
+            if count != 1 {
+                return Err(MetaError::PreconditionFailed);
+            }
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::DeleteOidcSession(hash) => {
+            driver
+                .execute(
+                    "DELETE FROM oidc_sessions WHERE token_hash=?1",
+                    vec![Value::Text(hash.clone())],
+                )
+                .await?;
+            Ok(MutationOutcome::Ack)
+        }
+        Mutation::RevokeOidcSessions => {
+            driver.execute("DELETE FROM oidc_sessions", vec![]).await?;
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateSessionCredential(rec) => {

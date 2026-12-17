@@ -31,6 +31,7 @@ mod metrics_agg;
 mod multipart_claim_recovery;
 mod node_lock;
 mod observability;
+mod oidc;
 mod proxy;
 mod replication_audit;
 mod server;

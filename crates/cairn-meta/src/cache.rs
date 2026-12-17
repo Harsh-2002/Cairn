@@ -360,6 +360,7 @@ impl CachedMetadataStore {
                 | Mutation::RotateUserCredentials { .. }
                 | Mutation::DeactivateUser(_)
                 | Mutation::DeleteUser(_)
+                | Mutation::FinishOidcLogin(_)
                 | Mutation::SetUserPolicy { .. }
         )
     }
@@ -520,6 +521,7 @@ impl CachedMetadataStore {
             Mutation::CreateUser(rec) | Mutation::UpdateUser(rec) => {
                 Invalidation::UserQuota(rec.user.id.clone())
             }
+            Mutation::FinishOidcLogin(login) => Invalidation::UserQuota(login.user.user.id.clone()),
             Mutation::DeactivateUser(id) | Mutation::DeleteUser(id) => {
                 Invalidation::UserQuota(id.clone())
             }
@@ -554,6 +556,10 @@ impl CachedMetadataStore {
             | Mutation::PutObjectTags { .. }
             | Mutation::DeleteObjectTags { .. }
             | Mutation::SetObjectAcl { .. }
+            | Mutation::SetOidcConfig(_)
+            | Mutation::RewrapOidcSecret { .. }
+            | Mutation::DeleteOidcSession(_)
+            | Mutation::RevokeOidcSessions
             | Mutation::CreateSessionCredential(_)
             | Mutation::DeleteExpiredSessionCredentials { .. }
             | Mutation::DeleteSessionCredential { .. }
@@ -1032,6 +1038,26 @@ impl MetadataStore for CachedMetadataStore {
         now: Timestamp,
     ) -> Result<Vec<SessionCredentialSummary>, MetaError> {
         self.inner.list_session_credentials(now).await
+    }
+
+    async fn oidc_config(&self) -> Result<Option<cairn_types::meta::OidcConfigRecord>, MetaError> {
+        self.inner.oidc_config().await
+    }
+
+    async fn oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<cairn_types::meta::OidcIdentity>, MetaError> {
+        self.inner.oidc_identity(issuer, subject).await
+    }
+
+    async fn oidc_session_user(
+        &self,
+        token_hash: &str,
+        now: Timestamp,
+    ) -> Result<Option<cairn_types::meta::OidcSessionUser>, MetaError> {
+        self.inner.oidc_session_user(token_hash, now).await
     }
 
     async fn count_users(&self) -> Result<u64, MetaError> {
@@ -1524,6 +1550,28 @@ mod tests {
         ) -> Result<Vec<SessionCredentialSummary>, MetaError> {
             self.inner.list_session_credentials(now).await
         }
+        async fn oidc_config(
+            &self,
+        ) -> Result<Option<cairn_types::meta::OidcConfigRecord>, MetaError> {
+            self.inner.oidc_config().await
+        }
+
+        async fn oidc_identity(
+            &self,
+            issuer: &str,
+            subject: &str,
+        ) -> Result<Option<cairn_types::meta::OidcIdentity>, MetaError> {
+            self.inner.oidc_identity(issuer, subject).await
+        }
+
+        async fn oidc_session_user(
+            &self,
+            token_hash: &str,
+            now: Timestamp,
+        ) -> Result<Option<cairn_types::meta::OidcSessionUser>, MetaError> {
+            self.inner.oidc_session_user(token_hash, now).await
+        }
+
         async fn count_users(&self) -> Result<u64, MetaError> {
             self.inner.count_users().await
         }

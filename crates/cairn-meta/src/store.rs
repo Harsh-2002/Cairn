@@ -1915,6 +1915,31 @@ impl MetadataStore for SqliteMetadataStore {
         .await
     }
 
+    async fn oidc_config(&self) -> Result<Option<cairn_types::meta::OidcConfigRecord>, MetaError> {
+        self.with_read(crate::oidc::config).await
+    }
+
+    async fn oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<cairn_types::meta::OidcIdentity>, MetaError> {
+        let issuer = issuer.to_owned();
+        let subject = subject.to_owned();
+        self.with_read(move |conn| crate::oidc::identity(conn, &issuer, &subject))
+            .await
+    }
+
+    async fn oidc_session_user(
+        &self,
+        token_hash: &str,
+        now: Timestamp,
+    ) -> Result<Option<cairn_types::meta::OidcSessionUser>, MetaError> {
+        let token_hash = token_hash.to_owned();
+        self.with_read(move |conn| crate::oidc::session_user(conn, &token_hash, now))
+            .await
+    }
+
     async fn count_users(&self) -> Result<u64, MetaError> {
         self.with_read(move |conn| {
             conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))

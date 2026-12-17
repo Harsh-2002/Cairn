@@ -50,6 +50,22 @@ pub struct Config {
     pub api_public_url: Option<String>,
     /// External console origin used for forced-download public share links.
     pub console_public_url: Option<String>,
+    /// Enable OpenID Connect console sign-in for an environment-managed provider.
+    pub oidc_enabled: Option<bool>,
+    /// Label shown on the console sign-in button.
+    pub oidc_display_name: Option<String>,
+    /// Exact OIDC provider issuer URL.
+    pub oidc_issuer: Option<String>,
+    /// OIDC OAuth client identifier.
+    pub oidc_client_id: Option<String>,
+    /// OIDC OAuth client secret; Debug output is always redacted.
+    pub oidc_client_secret: Option<cairn_types::SecretString>,
+    /// Comma-separated OAuth scopes; defaults to openid,profile,email,groups.
+    pub oidc_scopes: Option<String>,
+    /// ID-token claim containing provider groups; defaults to groups.
+    pub oidc_group_claim: Option<String>,
+    /// Comma-separated exact provider group names permitted to sign in.
+    pub oidc_allowed_groups: Option<String>,
     /// TLS certificate path (enables built-in TLS when set together with the key).
     pub tls_cert_path: Option<PathBuf>,
     /// TLS private-key path.
@@ -467,6 +483,14 @@ impl Default for Config {
             meta_backend: "sqlite".to_owned(),
             api_public_url: None,
             console_public_url: None,
+            oidc_enabled: None,
+            oidc_display_name: None,
+            oidc_issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_scopes: None,
+            oidc_group_claim: None,
+            oidc_allowed_groups: None,
             tls_cert_path: None,
             tls_key_path: None,
             trusted_proxies: None,
@@ -711,6 +735,13 @@ impl Config {
         for (env, field) in [
             ("CAIRN_ROOT_ACCESS_KEY", "root_access_key"),
             ("CAIRN_ROOT_SECRET_KEY", "root_secret_key"),
+            ("CAIRN_OIDC_DISPLAY_NAME", "oidc_display_name"),
+            ("CAIRN_OIDC_ISSUER", "oidc_issuer"),
+            ("CAIRN_OIDC_CLIENT_ID", "oidc_client_id"),
+            ("CAIRN_OIDC_CLIENT_SECRET", "oidc_client_secret"),
+            ("CAIRN_OIDC_SCOPES", "oidc_scopes"),
+            ("CAIRN_OIDC_GROUP_CLAIM", "oidc_group_claim"),
+            ("CAIRN_OIDC_ALLOWED_GROUPS", "oidc_allowed_groups"),
         ] {
             match std::env::var(env) {
                 Ok(value) => figment = figment.merge(Serialized::default(field, value)),
@@ -725,6 +756,67 @@ impl Config {
             .map_err(|e| ConfigError::Parse(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Return environment-managed OIDC settings when any supported OIDC variable was set.
+    pub(crate) fn oidc_environment(
+        &self,
+    ) -> Result<Option<cairn_types::meta::OidcSettings>, ConfigError> {
+        if self.oidc_enabled.is_none()
+            && self.oidc_display_name.is_none()
+            && self.oidc_issuer.is_none()
+            && self.oidc_client_id.is_none()
+            && self.oidc_client_secret.is_none()
+            && self.oidc_scopes.is_none()
+            && self.oidc_group_claim.is_none()
+            && self.oidc_allowed_groups.is_none()
+        {
+            return Ok(None);
+        }
+        let mut settings = cairn_types::meta::OidcSettings::default();
+        let csv = |raw: &str| {
+            if raw.trim().is_empty() {
+                Vec::new()
+            } else {
+                raw.split(',').map(|part| part.trim().to_owned()).collect()
+            }
+        };
+        settings.enabled = self.oidc_enabled.unwrap_or_default();
+        if let Some(value) = &self.oidc_display_name {
+            settings.display_name.clone_from(value);
+        }
+        if let Some(value) = &self.oidc_issuer {
+            settings.issuer.clone_from(value);
+        }
+        if let Some(value) = &self.oidc_client_id {
+            settings.client_id.clone_from(value);
+        }
+        if let Some(value) = &self.oidc_scopes {
+            settings.scopes = csv(value);
+        }
+        if let Some(value) = &self.oidc_group_claim {
+            settings.group_claim.clone_from(value);
+        }
+        if let Some(value) = &self.oidc_allowed_groups {
+            settings.allowed_groups = csv(value);
+        }
+        if self
+            .oidc_client_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() > 4096)
+        {
+            return Err(ConfigError::Invalid(
+                "CAIRN_OIDC_CLIENT_SECRET exceeds 4096 bytes".into(),
+            ));
+        }
+        cairn_control::oidc::validate_oidc_settings(
+            &mut settings,
+            self.oidc_client_secret
+                .as_ref()
+                .is_some_and(|secret| !secret.is_empty()),
+        )
+        .map_err(|message| ConfigError::Invalid(format!("CAIRN_OIDC_*: {message}")))?;
+        Ok(Some(settings))
     }
 
     /// Deployment guardrail (release hardening): refuse to serve on a non-loopback interface while
@@ -807,6 +899,7 @@ impl Config {
     /// # Errors
     /// Returns a [`ConfigError`] describing the first invalid setting.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.oidc_environment()?;
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("data_dir must not be empty".into()));
         }
@@ -2161,6 +2254,57 @@ mod tests {
             assert_eq!(cfg.api_addr, Config::default().api_addr);
             assert_eq!(cfg.region, "us-east-1");
             assert!(cfg.replication_targets.is_none());
+            assert!(cfg.oidc_environment().unwrap().is_none());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn oidc_environment_is_authoritative_even_when_disabled() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("CAIRN_OIDC_ENABLED", "false");
+            let config = Config::load().unwrap();
+            let settings = config.oidc_environment().unwrap().unwrap();
+            assert!(!settings.enabled);
+            assert_eq!(settings.display_name, "Single sign-on");
+            assert_eq!(settings.scopes, ["openid", "profile", "email", "groups"]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn oidc_environment_credentials_are_opaque_and_configuration_is_strict() {
+        figment::Jail::expect_with(|jail| {
+            const SECRET: &str = " \"test opaque client secret\" ";
+            jail.set_env("CAIRN_OIDC_ENABLED", "true");
+            jail.set_env("CAIRN_OIDC_ISSUER", "https://oidc.example");
+            jail.set_env("CAIRN_OIDC_CLIENT_ID", "12345");
+            jail.set_env("CAIRN_OIDC_CLIENT_SECRET", SECRET);
+            assert!(
+                Config::load()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("allowed_groups")
+            );
+            jail.set_env("CAIRN_OIDC_ALLOWED_GROUPS", " administrators, team-a ");
+            let config = Config::load().unwrap();
+            assert!(!format!("{config:?}").contains(SECRET.trim()));
+            assert_eq!(
+                config.oidc_client_secret.as_ref().unwrap().expose_secret(),
+                SECRET
+            );
+            let settings = config.oidc_environment().unwrap().unwrap();
+            assert_eq!(settings.client_id, "12345");
+            assert_eq!(settings.allowed_groups, ["administrators", "team-a"]);
+            jail.set_env("CAIRN_OIDC_SCOPES", "openid,profile");
+            assert!(Config::load().unwrap_err().to_string().contains("scopes"));
+            jail.set_env("CAIRN_OIDC_SCOPES", "openid,groups");
+            jail.set_env("CAIRN_OIDC_ISSUER", "http://oidc.example");
+            assert!(Config::load().unwrap_err().to_string().contains("issuer"));
+            jail.set_env("CAIRN_OIDC_ISSUER", "http://[::1]:3000");
+            assert!(Config::load().is_ok());
+            jail.set_env("CAIRN_OIDC_UNKNOWN_FIELD", "1");
+            assert!(Config::load().is_err());
             Ok(())
         });
     }

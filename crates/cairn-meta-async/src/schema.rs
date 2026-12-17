@@ -978,6 +978,44 @@ UPDATE buckets SET incarnation_id = lower(hex(randomblob(16)));
 CREATE UNIQUE INDEX idx_buckets_incarnation_id ON buckets (incarnation_id);
 "#,
     },
+    Migration {
+        version: 46,
+        name: "OIDC provider settings, identities and console sessions",
+        sql: r#"
+CREATE TABLE oidc_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    display_name TEXT NOT NULL DEFAULT 'Single sign-on',
+    issuer TEXT NOT NULL DEFAULT '',
+    client_id TEXT NOT NULL DEFAULT '',
+    client_secret_sealed BLOB,
+    scopes TEXT NOT NULL DEFAULT '["openid","profile","email","groups"]',
+    group_claim TEXT NOT NULL DEFAULT 'groups',
+    allowed_groups TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE oidc_identities (
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_login_at INTEGER NOT NULL,
+    PRIMARY KEY (issuer, subject),
+    UNIQUE (user_id, issuer)
+);
+CREATE TABLE oidc_sessions (
+    token_hash TEXT NOT NULL PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_oidc_sessions_user ON oidc_sessions(user_id);
+CREATE INDEX idx_oidc_sessions_expiry ON oidc_sessions(expires_at);
+"#,
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.

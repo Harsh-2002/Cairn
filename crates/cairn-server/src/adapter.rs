@@ -27,7 +27,7 @@ use cairn_types::time::Timestamp;
 use cairn_types::traits::{Clock, Crypto};
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full, StreamBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Body as _, Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use std::net::IpAddr;
 use zeroize::Zeroizing;
@@ -142,7 +142,23 @@ fn control_body_limit(
     if principal.map(|p| p.role) != Some(Role::Administrator) {
         return Err(ControlBodyError::Forbidden);
     }
+    if oidc_settings_path(subpath) {
+        return Ok(128 * 1024);
+    }
     Ok(MAX_API_BODY)
+}
+
+fn oidc_settings_path(subpath: &str) -> bool {
+    matches!(
+        subpath.trim_matches('/'),
+        "settings/oidc" | "settings/oidc/test"
+    )
+}
+
+fn control_adapter_error(status: StatusCode, message: &str, id: &str) -> Response<ResponseBody> {
+    render_control_response(cairn_control::ControlResponse::adapter_error(
+        status, message, id,
+    ))
 }
 
 /// Apply control-plane admission before collecting a body. Generic over the HTTP body so tests can
@@ -367,6 +383,10 @@ async fn handle_request(
         let response = json_status(404, r#"{"error":"not found"}"#);
         return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
     }
+    let oidc_settings = route == ListenerRoute::Management
+        && raw_path
+            .strip_prefix("/api/v1")
+            .is_some_and(oidc_settings_path);
     // Object bytes are deliberately hosted on an untrusted data origin. They must not become a
     // persistent network interceptor for that origin: every conforming browser marks a service
     // worker script fetch with `Service-Worker: script`, so refuse it before S3/share dispatch.
@@ -419,7 +439,29 @@ async fn handle_request(
         return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
     }
 
-    // Console session cookie → Bearer. On the web-console listener only, a request carrying the
+    if listener_role.is_console()
+        && matches!(
+            raw_path.as_str(),
+            crate::oidc::LOGIN_PATH | crate::oidc::STATUS_PATH | cairn_control::oidc::CALLBACK_PATH
+        )
+    {
+        let has_body = request_has_body(&headers) || !req.body().is_end_stream();
+        if method != Method::GET || has_body {
+            let response = if method == Method::GET {
+                json_status(400, r#"{"error":"request body is not supported"}"#)
+            } else {
+                json_status(405, r#"{"error":"method not allowed"}"#)
+            };
+            return drain_or_close(response, has_body, req.into_body()).await;
+        }
+        return match raw_path.as_str() {
+            crate::oidc::LOGIN_PATH => crate::oidc::login(&stack, endpoint_request, source).await,
+            crate::oidc::STATUS_PATH => crate::oidc::status(&stack).await,
+            _ => crate::oidc::callback(&stack, endpoint_request, &headers, &query_str).await,
+        };
+    }
+
+    // Console session cookie authentication. On the web-console listener only, a request carrying the
     // `cairn_session` httpOnly cookie (and no explicit Authorization header) is authenticated as if
     // it sent the Bearer token the cookie holds — so the console never has to keep the credential in
     // JS-readable storage. Gated on the control role because cookies are NOT port-isolated: a cookie
@@ -441,13 +483,25 @@ async fn handle_request(
         return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
     }
     let mut authenticated_from_cookie = false;
+    let mut oidc_cookie = None;
+    let explicit_auth =
+        listener_role.is_console() && headers.iter().any(|(key, _)| key == "authorization");
+    let is_logout =
+        listener_role.is_console() && method == Method::DELETE && raw_path == "/api/v1/session";
     if listener_role.is_console()
         && !is_login
-        && !headers.iter().any(|(k, _)| k == "authorization")
+        && (!explicit_auth || is_logout)
         && let Some(token) = session_cookie_token(&headers)
     {
-        headers.push(("authorization".to_owned(), format!("Bearer {token}")));
-        authenticated_from_cookie = true;
+        if token.starts_with(crate::oidc::SESSION_PREFIX) {
+            if route == ListenerRoute::Management {
+                oidc_cookie = Some(stack.oidc.session_hash(&token));
+                authenticated_from_cookie = true;
+            }
+        } else if !explicit_auth {
+            headers.push(("authorization".to_owned(), format!("Bearer {token}")));
+            authenticated_from_cookie = true;
+        }
     }
 
     // SameSite is a SITE boundary, not an ORIGIN boundary: the data and control listeners on two
@@ -459,10 +513,18 @@ async fn handle_request(
     if authenticated_from_cookie
         && !cookie_request_has_control_origin(&method, &headers, &host, cookie_secure)
     {
-        let response = json_status(
-            403,
-            r#"{"error":"forbidden","message":"cookie-authenticated changes require a same-origin request"}"#,
-        );
+        let response = if oidc_settings {
+            control_adapter_error(
+                StatusCode::FORBIDDEN,
+                "cookie-authenticated changes require a same-origin request",
+                &request_id,
+            )
+        } else {
+            json_status(
+                403,
+                r#"{"error":"forbidden","message":"cookie-authenticated changes require a same-origin request"}"#,
+            )
+        };
         return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
     }
 
@@ -481,7 +543,31 @@ async fn handle_request(
     }
 
     // Authenticate against a borrowed, library-neutral view.
-    let principal = {
+    let principal = if !explicit_auth && let Some(hash) = &oidc_cookie {
+        match hash {
+            Some(hash) => match crate::oidc::session_principal(&stack, hash).await {
+                Ok(Some(principal)) => Some(principal),
+                Ok(None) => {
+                    let response = invalid_oidc_session(cookie_secure, &request_id);
+                    return drain_or_close(response, request_has_body(&headers), req.into_body())
+                        .await;
+                }
+                Err(_) => {
+                    let response = control_adapter_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "session check is unavailable",
+                        &request_id,
+                    );
+                    return drain_or_close(response, request_has_body(&headers), req.into_body())
+                        .await;
+                }
+            },
+            None => {
+                let response = invalid_oidc_session(cookie_secure, &request_id);
+                return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
+            }
+        }
+    } else {
         let view = RequestView {
             method: method.as_str(),
             path: &raw_path,
@@ -496,11 +582,15 @@ async fn handle_request(
             AuthOutcome::NotApplicable => None,
             AuthOutcome::Denied(e) => {
                 let resource = raw_path.clone();
-                let response = render_negotiated(
-                    error_response(&Error::from(e), &resource, &request_id),
-                    crate::error_page::wants_html_pairs(&method, &headers),
-                    &resource,
-                );
+                let response = if oidc_settings {
+                    control_adapter_error(StatusCode::FORBIDDEN, "forbidden", &request_id)
+                } else {
+                    render_negotiated(
+                        error_response(&Error::from(e), &resource, &request_id),
+                        crate::error_page::wants_html_pairs(&method, &headers),
+                        &resource,
+                    )
+                };
                 // Authentication rejects before any handler touches the body, so a body-bearing
                 // request (e.g. a bad-signature PUT) leaves its bytes entirely unread. Drain them
                 // (bounded) so the client can finish sending and reliably receive this 4xx, else
@@ -517,15 +607,19 @@ async fn handle_request(
             .as_ref()
             .is_some_and(|p| p.method == AuthMethod::SigV4Presigned)
         {
-            return drain_or_close(
+            let response = if oidc_settings {
+                control_adapter_error(
+                    StatusCode::FORBIDDEN,
+                    "management requires explicit credentials",
+                    &request_id,
+                )
+            } else {
                 json_status(
                     403,
                     r#"{"error":"forbidden","message":"Management requires explicit credentials"}"#,
-                ),
-                request_has_body(&headers),
-                req.into_body(),
-            )
-            .await;
+                )
+            };
+            return drain_or_close(response, request_has_body(&headers), req.into_body()).await;
         }
         let subpath = raw_path
             .strip_prefix("/api/v1")
@@ -562,6 +656,13 @@ async fn handle_request(
                 return response;
             }
             Err(ControlBodyError::TooLarge) => {
+                if oidc_settings {
+                    return control_adapter_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "OIDC settings request is too large",
+                        &request_id,
+                    );
+                }
                 return payload_too_large_response(&request_id);
             }
             // A transient read error (e.g. the client hung up): preserve the prior behavior of
@@ -575,6 +676,13 @@ async fn handle_request(
             .is_some_and(|p| p.method == AuthMethod::SigV4Header)
             && !management_payload_valid(&headers, &body_bytes, body_bearing)
         {
+            if oidc_settings {
+                return control_adapter_error(
+                    StatusCode::BAD_REQUEST,
+                    "management SigV4 requests require a matching non-streaming SHA-256 payload digest",
+                    &request_id,
+                );
+            }
             return json_status(
                 400,
                 r#"{"error":"InvalidRequest","message":"Management SigV4 requests require a matching non-streaming SHA-256 payload digest"}"#,
@@ -646,6 +754,16 @@ async fn handle_request(
         // cairn-control, because it sets/clears the httpOnly `Set-Cookie` and validates login against
         // the server auth chain — both transport concerns the JSON control plane does not own.
         if subpath == "/session" {
+            if method == Method::DELETE
+                && let Some(Some(hash)) = oidc_cookie
+                && stack
+                    .meta
+                    .submit(Mutation::DeleteOidcSession(hash))
+                    .await
+                    .is_err()
+            {
+                return json_status(503, r#"{"error":"session logout is unavailable"}"#);
+            }
             let session_transport = SessionTransport {
                 host: &host,
                 source,
@@ -673,9 +791,25 @@ async fn handle_request(
                 &format!("object index is catching up: {error}"),
             ));
         }
+        let console_origin = if oidc_settings {
+            stack
+                .endpoints
+                .resolve(ListenerRole::Console, endpoint_request)
+                .ok()
+                .map(|origin| origin.to_string())
+        } else {
+            None
+        };
         let resp = stack
             .control
-            .handle(&method, subpath, &query, principal.as_ref(), body_bytes)
+            .handle_with_console_origin(
+                &method,
+                subpath,
+                &query,
+                principal.as_ref(),
+                body_bytes,
+                console_origin.as_deref(),
+            )
             .await;
         return render_control_response(resp);
     }
@@ -985,7 +1119,7 @@ fn render_control_response(resp: cairn_control::ControlResponse) -> Response<Res
 }
 
 /// Build a JSON response with the given status.
-fn json_status(status: u16, body: &str) -> Response<ResponseBody> {
+pub(crate) fn json_status(status: u16, body: &str) -> Response<ResponseBody> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -1054,7 +1188,7 @@ fn json_status_with_headers(
 /// Name of the console's httpOnly session cookie (set on the web-console listener only).
 const SESSION_COOKIE: &str = "cairn_session";
 /// How long the browser keeps the session cookie before it must sign in again.
-const SESSION_COOKIE_MAX_AGE_SECS: u64 = 43_200; // 12 hours
+pub(crate) const SESSION_COOKIE_MAX_AGE_SECS: u64 = 43_200; // 12 hours
 
 /// Extract the Bearer token carried by the console session cookie, if present and well-formed.
 fn session_cookie_token(headers: &[(String, String)]) -> Option<String> {
@@ -1158,7 +1292,7 @@ fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
 /// proxy provenance); a direct loopback HTTP dev listener can still store it. `SameSite=Strict` is
 /// defense in depth; [`cookie_request_has_control_origin`] is the unsafe-request CSRF boundary
 /// because same-site cross-origin requests can still carry this cookie.
-fn set_session_cookie(token: &str, secure: bool) -> String {
+pub(crate) fn set_session_cookie(token: &str, secure: bool) -> String {
     let value = B64URL.encode(token.as_bytes());
     let mut c = format!(
         "{SESSION_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}"
@@ -1176,6 +1310,17 @@ fn clear_session_cookie(secure: bool) -> String {
         c.push_str("; Secure");
     }
     c
+}
+
+fn invalid_oidc_session(secure: bool, request_id: &str) -> Response<ResponseBody> {
+    let mut response =
+        control_adapter_error(StatusCode::UNAUTHORIZED, "not authenticated", request_id);
+    response.headers_mut().insert(
+        http::header::SET_COOKIE,
+        http::HeaderValue::from_str(&clear_session_cookie(secure))
+            .expect("fixed console session deletion cookie is valid"),
+    );
+    response
 }
 
 /// Prevent an object response from claiming the directory-wide default service-worker scope.
