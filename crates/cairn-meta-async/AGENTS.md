@@ -107,7 +107,7 @@ range-seek, same outcomes. `cairn-meta` is left untouched. Selected at runtime b
   guardrail doesn't apply). libSQL mirrors the rusqlite store: `wal_autocheckpoint=0` + a background
   checkpointer.
 - Auto re-wrap, durable id→hash binding/retirement gate, and the durable seal counter (#29) are
-  **not** implemented — rotate-and-read only. The SQLite six-stream registry must not be presented
+  **not** implemented — rotate-and-read only. The SQLite seven-stream registry must not be presented
   as an async-backend retirement guarantee; operators keep every historical key id in the ring.
 - `OpenOptions` mirrors `cairn-meta`: WAL + `synchronous=NORMAL` by default, `FULL` opt-in.
 - Spec: `docs/metadata.md` (11), concurrency model `docs/data-plane.md` (7.2/7.3). See the root

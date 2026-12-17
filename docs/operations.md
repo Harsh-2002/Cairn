@@ -354,7 +354,8 @@ the index, and rerun with `--upgrade-v1` until `candidates=0`.
 
 Secrets at rest — per-object data keys (SSE-S3, `aws:kms`, and transparent at-rest), users' SigV4
 secrets, replication-target credentials, notification HMAC keys, temporary-session signing
-secrets, and S3-import source credentials — are sealed under a 32-byte master key. A single key is
+secrets, S3-import source credentials, and database-managed OIDC client secrets — are sealed under
+a 32-byte master key. A single key is
 fine for most deployments (`CAIRN_MASTER_KEY`, 64 hex chars). To rotate the master key without
 re-encrypting object data, use a **key ring** and follow this procedure. The whole flow is online;
 no downtime and no re-upload of objects.
@@ -391,10 +392,11 @@ backend.
    `[{"id":1,"key":"<current CAIRN_MASTER_KEY>"}]`.)
 2. **Let re-wrap run.** A background worker immediately runs once at startup and then follows the
    configured cadence. One exhaustive registry drives the worker, startup gate, and status API. It
-   re-seals six durable streams onto the active key: object DEKs, user SigV4 secrets,
-   replication-target credentials, webhook HMAC keys, temporary-session secrets, and import-job
-   source secrets (including terminal import history retained in metadata), resumably and
-   idempotently. Legacy plaintext webhook keys are handled even earlier by a mandatory pre-bind,
+   re-seals seven durable streams onto the active key: object DEKs, user SigV4 secrets,
+   replication-target credentials, webhook HMAC keys, temporary-session secrets, import-job
+   source secrets (including terminal import history retained in metadata), and database-managed
+   OIDC client secrets (environment-provided OIDC secrets are re-sealed at each startup), resumably
+   and idempotently. Legacy plaintext webhook keys are handled even earlier by a mandatory pre-bind,
    cross-backend migration, so disabling periodic rewrap cannot leave them exposed. The worker
    never deletes or rewrites data it cannot open; it only re-seals.
 3. **Wait for completion.** Poll the admin endpoint:
@@ -406,7 +408,7 @@ backend.
    It reports the active id, the seal count vs the 75%/95% thresholds, per-key state (with only the
    short eight-hex display fingerprint, never the durable full hash or key material), per-stream
    re-wrap completion, and a
-   `retire_eligible` flag per key. **Wait until the old key shows `retire_eligible: true`** (all six
+   `retire_eligible` flag per key. **Wait until the old key shows `retire_eligible: true`** (all seven
    registry streams re-wrapped onto the active key, on every shard, with no read/open/write
    failures or config CAS misses). A status read error returns an opaque 500; it never reports
    eligibility from partial state.
