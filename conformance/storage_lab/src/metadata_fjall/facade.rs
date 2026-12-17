@@ -270,6 +270,30 @@ impl MetadataStore for Store {
         ))
     }
 
+    async fn oidc_config(&self) -> Result<Option<OidcConfigRecord>, MetaError> {
+        Err(kv::error(
+            "oidc_config is outside the isolated Fjall workload contract",
+        ))
+    }
+    async fn oidc_identity(
+        &self,
+        _issuer: &str,
+        _subject: &str,
+    ) -> Result<Option<OidcIdentity>, MetaError> {
+        Err(kv::error(
+            "oidc_identity is outside the isolated Fjall workload contract",
+        ))
+    }
+    async fn oidc_session_user(
+        &self,
+        _token_hash: &str,
+        _now: Timestamp,
+    ) -> Result<Option<OidcSessionUser>, MetaError> {
+        Err(kv::error(
+            "oidc_session_user is outside the isolated Fjall workload contract",
+        ))
+    }
+
     async fn get_bucket_quota(&self, bucket: &BucketName) -> Result<Option<u64>, MetaError> {
         let bucket = bucket.clone();
         self.read(move |view| {

@@ -102,7 +102,7 @@ pub enum RemoteCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum OidcCmd {
-    /// Show effective settings and whether a client secret is configured.
+    /// Show effective settings without displaying the client secret.
     Status,
     /// Update settings and revoke existing Cairn OIDC sessions.
     ///
@@ -2083,14 +2083,7 @@ async fn oidc(client: &HttpClient, cfg: &ClientConfig, cmd: OidcCmd) -> Result<(
     println!("Display name:   {}", settings.fields.display_name);
     println!("Issuer:         {}", settings.fields.issuer);
     println!("Client ID:      {}", settings.fields.client_id);
-    println!(
-        "Client secret:  {}",
-        if settings.has_client_secret {
-            "configured"
-        } else {
-            "not configured"
-        }
-    );
+    println!("Client secret:  write-only (never printed)");
     println!("Scopes:         {}", settings.fields.scopes.join(", "));
     println!("Group claim:    {}", settings.fields.group_claim);
     println!(
