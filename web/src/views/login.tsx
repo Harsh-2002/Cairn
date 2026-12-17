@@ -9,9 +9,11 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Navigate, useLocation, useNavigate } from "react-router";
+import { Navigate, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Eye, EyeOff } from "lucide-react";
-import { errorMessage } from "@/lib/api";
+import { api, errorMessage } from "@/lib/api";
+import { oidcDisplayName, oidcLoginError } from "@/lib/oidc";
+import type { OidcStatus } from "@/lib/types";
 import { useAuth } from "@/providers/auth-provider";
 import { FieldError } from "@/components/field-error";
 import { Button } from "@/components/primitives/button";
@@ -32,6 +34,30 @@ export function Login() {
   const [capsOn, setCapsOn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Single sign-on: the server redirects back here with a fixed `oidc_error` code (in the hash
+  // route's query, or the page query). Only the code's static message is ever shown.
+  const [searchParams] = useSearchParams();
+  const [oidcError, setOidcError] = useState<string | null>(() =>
+    oidcLoginError(
+      searchParams.get("oidc_error") ??
+        new URLSearchParams(window.location.search).get("oidc_error"),
+    ),
+  );
+  // A failed status request silently hides SSO; it must never block local sign-in.
+  const [sso, setSso] = useState<OidcStatus | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .oidcStatus()
+      .then((s) => {
+        if (live && s?.enabled === true) setSso(s);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const accessKeyId = "cairn-username";
   const secretKeyId = "cairn-current-password";
@@ -60,6 +86,7 @@ export function Login() {
     const id = form.get("username");
     const secret = form.get("password");
     setError(null);
+    setOidcError(null);
     if (typeof id !== "string" || typeof secret !== "string" || !id || !secret) {
       setError("Enter your access key and secret key.");
       return;
@@ -98,6 +125,27 @@ export function Login() {
           </p>
         </CardHeader>
         <CardContent>
+          {sso ? (
+            <div className="mb-5 space-y-4">
+              <Button asChild variant="outline" className="w-full">
+                {/* A full-page navigation, not a fetch: the provider redirects the browser. */}
+                <a href="/api/v1/session/oidc/login">
+                  <span className="truncate">
+                    Sign in with {oidcDisplayName(sso.display_name)}
+                  </span>
+                </a>
+              </Button>
+              <div
+                className="flex items-center gap-3 text-xs text-muted-foreground"
+                role="separator"
+                aria-label="or sign in with an access key"
+              >
+                <span aria-hidden="true" className="h-px flex-1 bg-border" />
+                <span aria-hidden="true">or</span>
+                <span aria-hidden="true" className="h-px flex-1 bg-border" />
+              </div>
+            </div>
+          ) : null}
           <form
             id="cairn-login"
             method="post"
@@ -107,7 +155,7 @@ export function Login() {
             className="space-y-4"
             noValidate
           >
-            <FieldError>{error}</FieldError>
+            <FieldError>{error ?? oidcError}</FieldError>
 
             <div className="space-y-2">
               <Label htmlFor={accessKeyId}>Access key</Label>
