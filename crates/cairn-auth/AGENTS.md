@@ -17,6 +17,9 @@ do) is `cairn-authz`** — this crate depends on it only to parse the identity p
   Header verification takes an `expected_service` (`"s3"` | `"sts"`) and a `payload_hash_override`
   (the STS path hashes the buffered form body itself).
 - `bearer.rs` — legacy and lossless versioned Bearer encode/parse + fast-hash; `hash_session_token`.
+- `oidc_signature.rs` — asymmetric JWS algorithm allowlist (RSA PKCS#1/PSS and ECDSA) over
+  `aws-lc-rs`, plus random OIDC state/nonce/verifier bytes and SHA-256 helpers shared with the
+  server's console OIDC flow. No OIDC/OAuth/JWT crate dependency.
 - `chunked.rs` — streaming chunk-signature primitives; the rolling chain is **verified by the ingest
   decoder in `cairn-protocol`**, seeded by the `ChunkSigningContext` `verify_header` returns.
 - `cache.rs` — `AuthCache`: sealed-credential + parsed-policy memoization, epoch + TTL invalidated.
@@ -64,4 +67,5 @@ documents and read failures deny the request and remain misses.
   `verify_presigned`; the chunk chain matches the documented streaming format (the AWS doc's
   *published* chunk signature is a known erratum — see the `chunked.rs` test note). End-to-end
   streaming is covered by the aws-sdk PUT in `conformance/`.
-- Spec: `docs/auth.md` (14–15). Chain tests: `tests/chain.rs`. See the root `../../AGENTS.md`.
+- Spec: `docs/auth.md` (14–15). Chain tests: `tests/chain.rs`; OIDC signature algorithm tests live
+  in `oidc_signature.rs`/server OIDC tests. See the root `../../AGENTS.md`.

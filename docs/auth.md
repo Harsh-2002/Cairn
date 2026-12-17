@@ -71,8 +71,54 @@ document aborts the STS request as opaque `InternalFailure` before any credentia
 There is no fallback that drops identity statements and retains synthesized owner grants, because
 that would erase explicit Denies.
 
----
+### 14.8 Single sign-on (external OIDC)
 
+The web console can delegate administrator sign-in to one external OpenID Connect provider (Pocket
+ID is the reference local provider); this is a relying party layered beside the S3 authentication
+chain, not a second way to authenticate S3 requests. OIDC browser start/callback/status routes exist
+only on the console listener; OIDC tokens are never accepted as Bearer or SigV4 credentials. Local
+access-key sign-in remains the break-glass path and is unaffected when OIDC is disabled or the
+provider is unavailable.
+
+Provider settings come from `CAIRN_OIDC_*` environment variables when any of them is set, which is
+authoritative and read-only in the UI/CLI; otherwise an administrator can save them in SQLite
+through the management API, the System → Authentication console page, or `cairn oidc` CLI. The
+client secret is submitted write-only, sealed with the master key (CRK1), never returned or logged,
+and included in the exhaustive re-wrap/retirement registry (Section 27.4). Every configuration save
+uses a revision compare-and-swap through the single Writer and revokes all OIDC console sessions in
+the same transaction.
+
+Sign-in uses Authorization Code flow with PKCE `S256`, high-entropy state and nonce, and a
+short-lived sealed HttpOnly `SameSite=Lax` transaction cookie bound to the exact callback URL, which
+must be resolved from the configured console public origin (or the verified console request origin)
+without redirect inputs. Discovery, JWKS, token-exchange, and discovery-test requests are bounded
+in time and size, reject redirects, and dial only through the `cairn-net` guarded connector; issuer
+and endpoint URLs require HTTPS except explicit loopback HTTP for local development, discovery's
+issuer must equal the configured issuer exactly, and the authorization endpoint may not pre-bind
+OIDC request parameters. Token exchange uses `client_secret_basic` plus the PKCE verifier and the
+stored exact redirect URI.
+
+The ID token must carry a supported asymmetric signature from the provider JWKS (RSA or EC JWS
+algorithms advertised by discovery; `none`, HMAC, unknown or ambiguous keys fail closed), exact
+issuer, audience containing the client id with `azp == client_id` when required, valid `exp`/`nbf`
+within bounded clock skew and `iat` not before the transaction, and the exact transaction nonce. The
+configured group claim must be an array of strings intersecting the configured non-empty
+`allowed_groups`; missing, malformed, or unmatched groups deny sign-in. Identity is keyed only by
+`(issuer, subject)`: an existing link resolves to its account only when that user is an active
+administrator; an unlinked subject atomically provisions a new active administrator account with a
+random unusable Bearer credential and disabled/unused SigV4 credentials. Email and display name
+are profile data and are never used to link accounts.
+
+A successful callback issues a random opaque OIDC console-session token with a fixed prefix, stores
+only its domain-separated SHA-256 hash with the user id and expiry in `oidc_sessions`, and reuses
+the ordinary `cairn_session` cookie attributes and lifetime. Console requests verify the session row
+and the current active-administrator role on every use; logout deletes the row before clearing the
+cookie, and user deactivation/deletion or a configuration save/revocation removes or invalidates
+sessions. Logout is local to Cairn and does not end the provider session. Browser flows are
+rate-limited and log only fixed failure codes, never codes, tokens, client secrets, or raw provider
+responses.
+
+---
 
 ## 15. Authorization model
 
@@ -80,7 +126,7 @@ Authorization decides whether the authenticated principal, or an anonymous reque
 
 ### 15.1 The model and its relation to AWS
 
-Cairn implements the S3 authorization concepts that govern access to buckets and objects: resource-based bucket policies, ACLs, Block Public Access, and Object Ownership. It has its own user and credential model rather than full AWS accounts and IAM, but it does support AWS-style identity-based policies attached to a user: where AWS would consult an identity-based IAM policy attached to a principal, Cairn evaluates the user's optional attached identity policy. An administrator is implicitly permitted, subject to an explicit deny in the bucket policy or the user's own identity policy; a member's access to a resource is the union of what the resource's policy and ACL grant and what the member's identity policy grants. This keeps Cairn a storage server rather than a full identity provider, and the boundary is stated so that conformance expectations are realistic: bucket-policy, identity-policy, ACL, and public-access semantics are implemented faithfully, while cross-account principals, IAM roles, and federation are out of scope (Section 2.3). Temporary credentials are in scope: Cairn mints STS-style session credentials via the management API (14.6) and the AWS-STS wire surface (14.7, `AssumeRole`/`GetSessionToken`), consumed with `X-Amz-Security-Token` and evaluated least-privilege so a session never exceeds the minter. Principals in a bucket policy are expressed either as the wildcard meaning anyone including anonymous, or as a specific Cairn user identity.
+Cairn implements the S3 authorization concepts that govern access to buckets and objects: resource-based bucket policies, ACLs, Block Public Access, and Object Ownership. It has its own user and credential model rather than full AWS accounts and IAM, but it does support AWS-style identity-based policies attached to a user: where AWS would consult an identity-based IAM policy attached to a principal, Cairn evaluates the user's optional attached identity policy. An administrator is implicitly permitted, subject to an explicit deny in the bucket policy or the user's own identity policy; a member's access to a resource is the union of what the resource's policy and ACL grant and what the member's identity policy grants. This keeps Cairn a storage server rather than a full identity provider, and the boundary is stated so that conformance expectations are realistic: bucket-policy, identity-policy, ACL, and public-access semantics are implemented faithfully, while cross-account principals, IAM roles, and S3 federation are out of scope (Section 2.3); external OIDC login is limited to console sign-in and yields a normal local administrator session, never an S3 credential (Section 14.8). Temporary credentials are in scope: Cairn mints STS-style session credentials via the management API (14.6) and the AWS-STS wire surface (14.7, `AssumeRole`/`GetSessionToken`), consumed with `X-Amz-Security-Token` and evaluated least-privilege so a session never exceeds the minter. Principals in a bucket policy are expressed either as the wildcard meaning anyone including anonymous, or as a specific Cairn user identity.
 
 ### 15.2 The decision inputs
 

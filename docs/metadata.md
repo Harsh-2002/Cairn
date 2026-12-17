@@ -191,6 +191,15 @@ field existed recover through the conservative owner+creation-time fallback, whi
 always carry and require the exact id. A barrier reports failure if a fold failed while it was
 draining. Startup runs the index rebuild after migrations and before readiness.
 
+Migration v49 (SQLite; v46 in libSQL/Turso) adds account-global control-plane tables for OIDC
+console sign-in: singleton `oidc_config` with a revision CAS counter and sealed client-secret
+envelope, `oidc_identities` links keyed by `(issuer, subject)` and referencing users with cascade
+delete, and `oidc_sessions` rows keyed by a domain-separated SHA-256 token hash with user id and
+expiry. Every config save deletes all OIDC sessions in the same Writer savepoint; first-login
+provisioning inserts the user and identity link atomically; session lookups require an unexpired
+row whose user is an active administrator. The three tables live on the account-global shard and
+are mirrored through the cache/shard wrappers and in-memory double.
+
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current
 generation, exact persisted intent and normalized ownership index, and the cancellation flag.
 An absent, stale or cancelled owner returns `StoragePublicationNotApplied`. Direct physical

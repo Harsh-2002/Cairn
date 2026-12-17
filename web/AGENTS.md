@@ -51,10 +51,16 @@ waits two seconds after SIGTERM before falling back to SIGKILL with a second two
 - **Persistent-share links are one-time output.** `share-dialog.tsx` may show/copy the URL returned
   by mint, but list/manage views receive only a stable non-secret share id and must never
   reconstruct `/share/{token}` or offer an existing-link copy action.
-- **Auth is the server's httpOnly session cookie**, set by `POST /session` at sign-in. Management
-  calls use `credentials: "same-origin"` and send **no** `Authorization` header; the cookie is never
-  readable from JS — **never** put a token in `localStorage`/`sessionStorage`. The server honours
-  that cookie only on the control listener. `lib/s3.ts` asks the management API for an exact
+- **Auth is the server's httpOnly session cookie**, set by `POST /session` for local access-key
+  sign-in or by the console-listener OIDC callback as an opaque prefixed token whose hash lives in
+  `oidc_sessions`. Management calls use `credentials: "same-origin"` and send **no** `Authorization`
+  header; the cookie is never readable from JS — **never** put a token in `localStorage`/
+  `sessionStorage`. The server honours that cookie only on the control listener. Login offers the
+  OIDC link only when `/session/oidc/status` says enabled (status failure hides SSO, never blocks
+  local sign-in), and maps fixed `oidc_error` hash-query codes to static copy without rendering raw
+  query or provider text. System → Authentication (`views/authentication.tsx`) is the write-only
+  OIDC settings page: never prefill/render the client secret, show environment-managed fields
+  disabled, send the loaded `revision`, confirm disabling, and keep all calls through `lib/api.ts`. `lib/s3.ts` asks the management API for an exact
   data-origin SigV4 URL backed by a durable, bucket-scoped temporary session, then sends the raw S3
   request with `credentials: "omit"`. JavaScript retains only the public session handle in memory;
   the signing secret never leaves the server. (The "Bearer" copy in

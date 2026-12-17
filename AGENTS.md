@@ -120,7 +120,12 @@ above remain the source of truth.
 
 - **Configuration is environment-only.** Everything is `CAIRN_*` env vars parsed by strict Figment
   (`deny_unknown_fields`) — no config file, no CLI flags. Add new knobs to
-  `crates/cairn-server/src/config.rs` with a doc comment **and** validation (ARCH 28).
+  `crates/cairn-server/src/config.rs` with a doc comment **and** validation (ARCH 28). The sole
+  human-approved runtime-setting exception is OIDC console provider configuration (ARCH 14.8):
+  `CAIRN_OIDC_*` is authoritative when any variable is set; otherwise settings live in SQLite via
+  the admin API/console/`cairn oidc` CLI, with the client secret sealed under the master key and
+  registered in the sealed-secret rewrap stream. OIDC browser routes are console-listener-only,
+  never S3 credentials; local access-key sign-in remains break-glass.
 - **Two listeners.** S3 + native `/api/v1` administration on `:7373` (`CAIRN_API_ADDR`); web console + session-authenticated `/api/v1` and forced-download shares on
   `:7374` (`CAIRN_CONSOLE_ADDR`; set to `off`/`none` for headless). `/healthz`, `/readyz`, `/metrics` are
   served on the S3 port under a small dedicated infrastructure concurrency budget. The AWS-STS surface (AssumeRole /
@@ -133,7 +138,7 @@ above remain the source of truth.
   `cairn-meta/src/shard.rs` — both `ShardedMetadataStore::submit`'s routing match and
   `mutation_bucket` (both now exhaustive, so the compiler forces this). Schema changes are
   **append-only** migrations in `cairn-meta/src/schema.rs` (never edit an applied migration; latest
-  is v48 — v21 per-part multipart DEKs, v22 multipart KMS intent, v23
+  is v49 — v21 per-part multipart DEKs, v22 multipart KMS intent, v23
   `object_versions.replicated_at` + the outbox `(bucket_name, key)` index, v24 bounded import
   scheduling/history/retention indexes, v25 hash-only one-time object-share capabilities, v26
   bounded multipart staging reservations, cleanup debt, and O(1) quota/cardinality counters, v27
@@ -161,12 +166,13 @@ above remain the source of truth.
   and v47 added the shared replication/webhook outbox predecessor and claim-order indexes
   (`idx_outbox_predecessor`, `idx_outbox_claim_due`, `idx_events_outbox_claim_due`), and v48 added
   the immutable bucket incarnation id (`buckets.incarnation_id`, a unique 32-hex UUID backfilled
-  for existing rows and minted fresh at every create). The libSQL
-  backend cannot enable `WITHOUT ROWID` (experimental in its engine), so it keeps the rowid layout
-  and its schema stops at v45 (its v28 `latest_cover` still serves current lookups; v43 adds the
-  sharded quota projection, import run fencing and multipart index, v44 adds the outbox indexes,
-  and v45 adds the bucket incarnation id); the semantic contract is identical and only the default
-  SQLite backend takes the clustered layout.
+  for existing rows and minted fresh at every create), and v49 adds the OIDC config, identity-link
+  and console-session tables (`oidc_config`, `oidc_identities`, `oidc_sessions`, ARCH 14.8). The
+  libSQL backend cannot enable `WITHOUT ROWID` (experimental in its engine), so it keeps the rowid
+  layout and its schema stops at v46 (its v28 `latest_cover` still serves current lookups; v43 adds
+  the sharded quota projection, import run fencing and multipart index, v44 adds the outbox indexes,
+  v45 adds the bucket incarnation id, and v46 adds the OIDC tables); the semantic contract is
+  identical and only the default SQLite backend takes the clustered layout.
 - **Crypto fails closed.** A missing/wrong key or tampered envelope must return an error — never
   plaintext, zeros, or partial data. Server-side encryption (SSE-S3, transparent at-rest via
   `CAIRN_ENCRYPT_AT_REST`, SSE-KMS via `CAIRN_KMS_KEY_IDS`) is **label-only** in v1: every DEK is

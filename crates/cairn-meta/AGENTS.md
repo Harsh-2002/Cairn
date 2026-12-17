@@ -37,7 +37,7 @@ metadata commit is **the single linearization point of control-plane and multipa
   quiescence resolution, bounded intent recovery and leased cleanup. Validate the normalized
   path/upload/reservation index against each persisted plan; mirror SQL and typed outcomes across
   both metadata crates and the in-memory double.
-- `schema.rs` — migrations: **append-only**, monotonic `version` (latest is 48 — multipart SSE
+- `schema.rs` — migrations: **append-only**, monotonic `version` (latest is 49 — multipart SSE
   columns: `multipart_uploads.sse_requested` v15, `.encrypt_parts` + `multipart_parts.part_dek` v21,
   `.sse_kms_requested`/`sse_kms_key_id`/`sse_bucket_key_enabled` v22; `object_versions.replicated_at`
   + `idx_outbox_bucket_key` v23; bounded import scheduling/history/retention indexes v24; hash-only
@@ -50,8 +50,9 @@ metadata commit is **the single linearization point of control-plane and multipa
   object_versions v44 and slim current index v45; per-shard `user_quotas` projection,
   `import_jobs.run_token` claim fence, and `multipart_uploads (bucket_name,status,key,id)` index
   v46; replication/webhook outbox predecessor and claim-order indexes v47; immutable unique bucket
-  `incarnation_id` with unique backfill for existing rows v48); never edit an applied migration,
-  never reorder — add a new one.
+  `incarnation_id` with unique backfill for existing rows v48; OIDC provider config (sealed client
+  secret), identity links, and hashed console sessions v49); never edit an applied migration, never
+  reorder — add a new one.
 - `model.rs` — SQL row ↔ domain-type conversions; complex fields (compression, ACL, checksums,
   user-metadata) are JSON columns. `engine_err` maps constraint violations → `MetaError::Conflict`.
 - `range.rs` — `successor`/`prefix_upper_bound` for the listing range seek (UTF-8 byte order);
@@ -180,3 +181,9 @@ Schema v48 adds `buckets.incarnation_id`, an immutable unique 32-hex UUID (exist
 uniquely, non-empty, fresh at every create). Bucket reads reject malformed/empty ids; bucket-row
 admission, publication and overlay fold checks compare the exact id for new plans, while legacy
 serialized plans without the field retain only the conservative owner+creation-time fallback.
+
+Schema v49 adds account-global OIDC console sign-in tables (`oidc_config`, `oidc_identities`,
+`oidc_sessions`; libSQL/Turso v46) and the mutations/reads in `oidc.rs`: revision-CAS config updates
+that atomically revoke all OIDC sessions, sealed client-secret re-wrap preserving the singleton
+revision, atomic first-login administrator provisioning/identity linking by `(issuer, subject)`, and
+hashed opaque session lookup joined against active administrators.

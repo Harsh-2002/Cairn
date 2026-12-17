@@ -185,6 +185,37 @@ Prometheus metrics `/metrics`. Signals to watch:
 - **out-of-space (507) rate** vs capacity.
 - **replication lag and failures** — the health of redundancy.
 
+### Single sign-on (OIDC)
+
+The console can sign administrators in through one external OIDC provider (Pocket ID is the
+reference local provider) while local access-key sign-in remains available as break-glass. Configure
+it either entirely through `CAIRN_OIDC_*` environment variables (authoritative when any is set;
+restart to apply) or, when none is set, at **System → Authentication** in the console, through
+`GET`/`PUT /api/v1/settings/oidc` + `POST /api/v1/settings/oidc/test`, or with the remote CLI:
+
+```sh
+cairn oidc status
+cairn oidc test --issuer https://auth.example.test
+printf '%s' "$CLIENT_SECRET" | cairn oidc set \
+  --enabled true --display-name "Pocket ID" --issuer https://auth.example.test \
+  --client-id cairn --scopes openid,profile,email,groups \
+  --allowed-groups infrastructure-admins --client-secret-file -
+```
+
+Register the **Callback URL** shown by `status`/Settings with the provider
+(`https://<console-origin>/api/v1/session/oidc/callback`, derived from `CAIRN_CONSOLE_PUBLIC_URL`
+or the verified console request origin). The provider client must be confidential with client
+secret authentication enabled, allow PKCE `S256`, include the `groups` scope/claim, and restrict
+client access to the same allowed groups; the deployment reverse proxy must preserve the external
+console Host/scheme as for local console login. On a local node, a loopback/private Pocket ID
+requires `CAIRN_ALLOW_INTERNAL_ENDPOINTS=true` and a loopback `http://` issuer is accepted only for
+local development. Every allowed OIDC user is provisioned as an active Cairn administrator (the
+console is administrator-only); email is never used for linking. If the provider is down or
+misconfigured, use local access-key sign-in, correct the settings/test result, and save again
+(saving/revoking settings invalidates all OIDC sessions immediately). Cairn logout is local only
+and does not sign out the provider. Back up the database and master key together so the sealed OIDC
+client secret remains recoverable and rotatable.
+
 ### Per-object TTL
 
 Per-object TTL is opt-in per bucket (`PUT /api/v1/buckets/{name}/object-ttl`, the console's

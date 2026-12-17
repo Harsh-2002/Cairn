@@ -30,8 +30,13 @@ third-party certification. The measured evidence is in
   redundancy and geo-distribution.
 - **Backup/restore** per [`backup-restore.md`](backup-restore.md), with the data directory and
   SQLite database kept together on the same filesystem.
+- **Console sign-in:** local access-key credentials or one external OpenID Connect provider
+  (Pocket ID is validated) configured through `CAIRN_OIDC_*` environment variables or the runtime
+  admin API/UI/CLI when no OIDC environment variable is set. OIDC is console-listener-only, requires
+  a matching allowed group claim, provisions active administrators keyed by issuer and subject, and
+  never authenticates S3; local access-key sign-in remains the break-glass path.
 - **Upgrade:** forward upgrade is supported from the last published release. The previous release
-  `v2026.09.13` (schema v39, protocol 2) upgraded through the current schema v48/protocol 3 and
+  `v2026.09.13` (schema v39, protocol 2) upgraded through the current schema v49/protocol 3 and
   verified by `conformance/upgrade_drill.py` (clustered table, Object Lock retention/legal-hold
   preservation, zero foreign-key violations, exact old-object reads and old-binary refusal). The
   release policy has since retired that release, so the drill now runs in CI against the latest
@@ -47,7 +52,12 @@ third-party certification. The measured evidence is in
   deployment is an independent failure domain.
 - **Rate limiting on the authentication path.** Cairn does not implement it. Put a reverse proxy,
   firewall, or upstream rate limiter in front of a public endpoint. Adding it is a product decision,
-  not a hidden default.
+  not a hidden default. (The OIDC browser start route applies a small per-client attempt cap, but
+  this is not a general authentication rate limiter.)
+- **OIDC scope.** One external provider for console sign-in only; no IdP group-to-role mapping
+  (every allowed OIDC user is an administrator, so restrict the provider client/allowed groups),
+  no RP-initiated or back-channel provider logout (Cairn logout is local), no OIDC bearer/S3
+  federation, and no auto-linking by email or username.
 - **OpenRC units.** The shipped service units and hardening target systemd.
 - **Reflink on every filesystem.** `FICLONERANGE` is used only for known-plaintext, uncompressed,
   unencrypted multipart completions on the same XFS/btrfs filesystem. Every other shape and

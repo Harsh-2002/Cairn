@@ -35,7 +35,9 @@ freezing this crate freezes the seams. `#![forbid(unsafe_code)]`.
   opaque internal error, not `AccessDenied`: it means valid credentials reached a policy
   read/integrity fault, and callers must stop rather than substitute policy absence.
 - `meta.rs` — the largest module: `Mutation` (the write enum), `ListQuery`/`ListPage`, `OutboxEntry`,
-  `WebhookEntry`, and the metadata DTOs/rollups returned by `MetadataStore`. `MultipartSession`
+  `WebhookEntry`, OIDC config/identity/login/session DTOs (`SetOidcConfig`, `RewrapOidcSecret`,
+  `FinishOidcLogin`, `DeleteOidcSession`, `RevokeOidcSessions` and the `oidc_*` shared reads), and
+  the metadata DTOs/rollups returned by `MetadataStore`. `MultipartSession`
   carries the multipart SSE intent pinned at initiate (`sse_requested`, `encrypt_parts`,
   `sse_kms_requested`/`sse_kms_key_id`/`sse_bucket_key_enabled`) and `PartRecord.part_dek` the
   per-part DEK label (ARCH 27), plus initial tags and explicit Object Lock intent consumed by the
@@ -56,6 +58,9 @@ freezing this crate freezes the seams. `#![forbid(unsafe_code)]`.
   field a newer node wrote.
 - `auth.rs` / `authz.rs` / `object.rs` / `bucket.rs` / `blob.rs` / `crypto.rs` / `notification.rs` /
   `replication.rs` / `time.rs` — the per-domain DTOs; `lib.rs` re-exports the most-used items.
+  `AuthMethod::OidcConsole` distinguishes OIDC console sessions from local Bearer/SigV4 credentials;
+  OIDC config/client-secret DTOs keep sealed `Vec<u8>` opaque and never derive a secret-revealing
+  `Debug`.
   SSE additions live here too: `blob.rs` `PartRef.cipher` (the staged part's DEK plus expected CRNB
   version), `authz.rs` the `Get`/`PutBucketEncryption` `Action`s.
 - `testing/` — **canonical in-memory doubles** behind `feature = "testing"`: `InMemoryMetadataStore`,
