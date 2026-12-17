@@ -45,7 +45,7 @@ protocol-3 design record and measurements).
   they disagree the spec is authoritative; reconcile, don't ignore.
 - **One section → one document.** Sections `0`–`34` partition across the reference docs above with no
   gaps and no overlap. A new section goes in exactly one doc; keep this map and the root
-  `../CLAUDE.md` doc table in sync when the partition changes.
+  `../AGENTS.md` doc table in sync when the partition changes.
 - The appendices in `delivery.md` (34.x) are reference tables that **must track the code**: 34.1 the
   metadata schema (mirror with `cairn-meta/src/schema.rs` migrations), 34.3 the API matrix, 34.4 the
   policy-action catalogue, 34.5 the condition-key catalogue. Stale appendix tables are a common trap.
@@ -55,9 +55,9 @@ protocol-3 design record and measurements).
 
 ## Pointers
 
-- Per-folder agent briefs live in `crates/*/CLAUDE.md`; the workspace brief, gate, and conventions
-  are the root `../CLAUDE.md` — start there. End-to-end verification harnesses: `../conformance/`.
-- `CLAUDE.md` files (this one included) are agent briefs, **not** part of the numbered spec.
+- Per-folder agent briefs live in `crates/*/AGENTS.md`; the workspace brief, gate, and conventions
+  are the root `../AGENTS.md` — start there. End-to-end verification harnesses: `../conformance/`.
+- `AGENTS.md` files (this one included) are agent briefs, **not** part of the numbered spec.
 - The dated performance work queue and decisions start at
   [`performance-execution-2026-09.md`](performance-execution-2026-09.md); their retained raw JSON
   lives under [`performance-evidence/`](performance-evidence/README.md), not in the docs root.

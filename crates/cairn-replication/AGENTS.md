@@ -145,7 +145,7 @@ counters. It is cheap to construct and safe to run from many workers at once.
   `conformance/stress_replication.py` SSE arm is the GATED regression guard for the DEK fix. Fault injection:
   `conformance/replication_chaos.sh`; two-node soak: `conformance/soak.sh`.
 - Spec: `docs/replication.md` (20). Env knobs/wiring: `cairn-server` `config.rs`/`background.rs`.
-  See the root `../../CLAUDE.md` for the gate.
+  See the root `../../AGENTS.md` for the gate.
 
 Claims renew every 60 seconds for a five-minute lease, including queued batch entries. Every status
 mutation carries its exact attempt token and a fresh clock; rejected bookkeeping cancels the batch.

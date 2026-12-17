@@ -35,7 +35,7 @@ This is a work tracker; entries must not claim completion until validation passe
 ## Every-phase gate
 
 Regressions first (demonstrate failure on prior behavior), owning-crate checks, then the complete
-root CLAUDE.md gate: fmt; Clippy default/all features; workspace nextest/doctests; cargo audit; web
+root AGENTS.md gate: fmt; Clippy default/all features; workspace nextest/doctests; cargo audit; web
 install/lint/build and both npm audits; installer shellcheck/tests; release-policy tests. New real
 conformance tests run in CI per commit. Confirm exact-head green CI before considering merge.
 Update ARCH specs, affected configuration/schema references, crate guidance, runbooks, conformance

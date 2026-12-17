@@ -59,4 +59,4 @@ domain types to and from the XML wire shapes S3 clients expect. Pure: depends on
 
 ## Pointers
 - Spec: `docs/s3-api.md` (ARCH 13, plus 21.4 for the request-lifecycle XML). See the root
-  `../../CLAUDE.md` for the gate.
+  `../../AGENTS.md` for the gate.

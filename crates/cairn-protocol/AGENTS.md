@@ -132,7 +132,7 @@ Clock/Crypto>`) — never a concrete engine.
   generation, node lifetime, bounded async admission and synchronous recovery enqueue. The
   replication wake remains an injected callback. No hook exposes Tokio handles or detached tasks.
 - All writes go through `meta.submit(Mutation::…)`; never open an ad-hoc write path. A new mutation
-  obeys the 4(+1)-site rule (see the root `../../CLAUDE.md`).
+  obeys the 4(+1)-site rule (see the root `../../AGENTS.md`).
 
 ## Notes
 - The request head is `Sync`; the body is passed *separately* to `handle` so it can borrow across
@@ -155,7 +155,7 @@ Clock/Crypto>`) — never a concrete engine.
 - Tests: `tests/protocol_core.rs` (end-to-end against the real SQLite + filesystem backends);
   decoder bench `benches/decode.rs`. service.rs has no inline `#[test]`s.
 - Spec: `docs/s3-api.md` (13, 16–19, 21; decoder = 21.7); auth `docs/auth.md` (14–15); errors
-  `docs/security-errors.md` (25). See the root `../../CLAUDE.md` for the gate and conventions.
+  `docs/security-errors.md` (25). See the root `../../AGENTS.md` for the gate and conventions.
 
 - PUT, copy, and multipart completion persist the staged internal plaintext SHA-256 with the
   object row. Imports and replicas share these paths. Do not surface it as an unsolicited S3 checksum.

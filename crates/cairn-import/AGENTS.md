@@ -57,5 +57,5 @@ silently.
 - The server's concrete wiring (`LocalDestWriter`, the claim/lease/resume loop, migration v20
   schema) lives in `cairn-server` (`import_dest.rs`/`import_run.rs`) and `cairn-control`
   (the `/imports` control-plane routes) — see those crates' briefs.
-- Spec: `docs/migration.md` (the operator-facing import runbook). See the root `../../CLAUDE.md` for
+- Spec: `docs/migration.md` (the operator-facing import runbook). See the root `../../AGENTS.md` for
   the gate and workspace-wide conventions.

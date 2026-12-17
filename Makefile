@@ -78,7 +78,7 @@ conformance-suite: build ## Run the gated boto3 e2e harnesses (skips failpoints/
 bench: ## Run the workspace benchmarks
 	$(CARGO) bench --workspace
 
-run: ## Run `cairn serve` locally (set CAIRN_* env first; see CLAUDE.md)
+run: ## Run `cairn serve` locally (set CAIRN_* env first; see AGENTS.md)
 	$(CARGO) run --bin cairn -- serve
 
 clean: ## Remove the cargo target directory

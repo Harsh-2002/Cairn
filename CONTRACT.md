@@ -4,7 +4,7 @@
 one of these ceilings, **stop and ask**. Do not raise the ceiling, do not work around it, and do not
 edit this file to permit the thing you want to build.
 
-These are not conventions — conventions live in [`CLAUDE.md`](./CLAUDE.md), which tells you *how* to
+These are not conventions — conventions live in [`AGENTS.md`](./AGENTS.md), which tells you *how* to
 work here. This file tells you what you may **not decide alone**. Each line is the most complexity
 Cairn tolerates **right now**. "Right now" is deliberate: several of these will move, but only when a
 human decides they should, never as a side effect of a task.

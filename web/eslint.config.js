@@ -65,7 +65,7 @@ export default tseslint.config(
   },
   {
     // The shadcn/radix primitives are vendored generated code, regenerated through the shadcn CLI
-    // rather than hand-edited (see CLAUDE.md). They pair each component with its `cva` variant
+    // rather than hand-edited (see AGENTS.md). They pair each component with its `cva` variant
     // recipe in one file, which Fast Refresh dislikes; restructuring them would be undone by the
     // next regeneration, so the rule is off for that directory alone.
     files: ["src/components/primitives/**/*.{ts,tsx}"],

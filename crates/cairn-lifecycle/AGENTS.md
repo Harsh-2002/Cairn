@@ -70,4 +70,4 @@ expired-object-delete-marker removal, and abort-incomplete-multipart.
   (default 3600, must be positive). The server collects each bucket's stored `Lifecycle` config doc
   and calls `run_once`.
 - Spec: `docs/s3-api.md` 19 (19.1 config/filter, 19.2 scanner, 19.3 expiration, 19.4 abort,
-  19.5 transition). See the root `../../CLAUDE.md` for the gate and workspace invariants.
+  19.5 transition). See the root `../../AGENTS.md` for the gate and workspace invariants.

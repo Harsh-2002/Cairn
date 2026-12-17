@@ -3,7 +3,7 @@
 Embeds the built React management SPA (`web/dist`) into the server binary via `rust_embed`, so a
 Cairn deployment is one binary with no separate web console service to deploy or version-match (ARCH 23.1).
 This crate is the *embed + serve* surface only — the React/TypeScript source lives in **`web/`** (a
-separate npm project, excluded from the cargo workspace; see `../../web/CLAUDE.md`).
+separate npm project, excluded from the cargo workspace; see `../../web/AGENTS.md`).
 
 ## Layout (`src/`)
 - `lib.rs` — the whole public surface. `Assets` (`#[folder = "../../web/dist"]`) is the compile-time
@@ -27,4 +27,4 @@ separate npm project, excluded from the cargo workspace; see `../../web/CLAUDE.m
 - Keep the surface tiny: no HTTP, no auth, no state. It maps a request path to embedded bytes; the
   server owns response building, the two listeners, and explicit management and download routes.
 - Spec: `../../docs/control-plane.md` (ARCH 23). Visual system: `../../docs/design.md`,
-  `../../docs/product.md`. See the root `../../CLAUDE.md` for the gate and workspace-wide rules.
+  `../../docs/product.md`. See the root `../../AGENTS.md` for the gate and workspace-wide rules.

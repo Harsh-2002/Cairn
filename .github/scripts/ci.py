@@ -20,7 +20,7 @@ WORKFLOW = ".github/workflows/ci.yml"
 VERSION = 1
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DOCS = {"README.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md", "CODE_OF_CONDUCT.md"}
-INSTRUCTIONS = {"CLAUDE.md", "AGENTS.md", "CONTRACT.md"}
+INSTRUCTIONS = {"AGENTS.md", "CONTRACT.md"}
 MAX_RECEIPT = 64 * 1024
 MAX_ARCHIVE = 1024 * 1024
 

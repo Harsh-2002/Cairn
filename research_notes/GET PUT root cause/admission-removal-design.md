@@ -32,7 +32,7 @@ joint quota-reservation / completion-claim savepoint (`docs/metadata.md:122-127`
 
 **This is a storage-protocol-2 text change** (`docs/storage-durability.md:13-18`,
 `docs/metadata.md:122-127`, `docs/data-plane.md:70-75`, `docs/configuration.md:26`,
-`CLAUDE.md:182-186`, `docs/operations.md:237`). It does **not** cross a `CONTRACT.md` ceiling — the
+`AGENTS.md:182-186`, `docs/operations.md:237`). It does **not** cross a `CONTRACT.md` ceiling — the
 seven ordered durability steps (`CONTRACT.md:34-36`) are untouched, and no file is ever created
 before its plan is fixed — but it changes what "protocol 2" promises, so it needs an explicit human
 decision on record before implementation. No feature flag is proposed; a flag would violate
@@ -530,7 +530,7 @@ data repair — only the startup scan, which runs anyway.
 | `docs/operations.md:237` | "Every write first commits its exact intended filenames" → multipart only; objects publish once |
 | `docs/observability.md:107-110` | redefine the `storage_admission` stage |
 | `docs/delivery.md:81` | cancelled object writes |
-| `CLAUDE.md:182-186` | protocol-2 paragraph, same split |
+| `AGENTS.md:182-186` | protocol-2 paragraph, same split |
 | `docs/performance-get-put-fix-plan-2026-10.md:103-107` | mark Phase 3 decided + measured result |
 
 ---

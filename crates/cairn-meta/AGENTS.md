@@ -111,7 +111,7 @@ metadata commit is **the single linearization point of control-plane and multipa
   don't "optimize" it out of the lock.
 - Spec: `docs/metadata.md` (11), durability `docs/storage-durability.md` (8), sharding `docs/testing-performance.md`
   (30). Tests: `tests/store.rs`, `tests/sharding.rs`, `tests/listing_oracle.rs`.
-- See the root `../../CLAUDE.md` for the gate, env-only config, and the 4(+1)-site mutation rule.
+- See the root `../../AGENTS.md` for the gate, env-only config, and the 4(+1)-site mutation rule.
 
 Replication outbox migration v30 adds exact attempt ownership. Done/fail/defer/renew validate the
 claimed status, token, and lease inside the writer savepoint; every backend and shard fan-out must

@@ -58,4 +58,4 @@ rest), `Clock` (OS wall clock), `PublicUrl` (HMAC-SHA256 signed public-read URLs
   `#[cfg(test)]` units cover the envelope shape, AAD binding, fail-closed paths, and the seal bound.
 - Spec: `docs/metadata.md` (12.6), `docs/security-errors.md` (27); config knobs (`CAIRN_MASTER_KEY`,
   `CAIRN_MASTER_KEY_RING`) in `docs/configuration.md` (28); rotation runbook `docs/operations.md`.
-  See the root `../../CLAUDE.md` for the gate and the 4(+1)-site / append-only rules.
+  See the root `../../AGENTS.md` for the gate and the 4(+1)-site / append-only rules.

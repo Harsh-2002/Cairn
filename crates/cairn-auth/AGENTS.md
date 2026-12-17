@@ -58,10 +58,10 @@ documents and read failures deny the request and remain misses.
 ## Notes
 - Pure crate: no filesystem, no DB writes. Reads creds/policy through `MetadataStore` and decrypts
   via `Crypto` — both `dyn` traits from `cairn-types`. New credential lookups land as shared reads
-  (the 4(+1)-site rule, see the root `../../CLAUDE.md`).
+  (the 4(+1)-site rule, see the root `../../AGENTS.md`).
 - SigV4 service must be `s3` and `host` must be signed, else `Malformed`. Skew window is ±900s.
 - Validated against the AWS `get-vanilla` vector; `mint_presigned` round-trips through
   `verify_presigned`; the chunk chain matches the documented streaming format (the AWS doc's
   *published* chunk signature is a known erratum — see the `chunked.rs` test note). End-to-end
   streaming is covered by the aws-sdk PUT in `conformance/`.
-- Spec: `docs/auth.md` (14–15). Chain tests: `tests/chain.rs`. See the root `../../CLAUDE.md`.
+- Spec: `docs/auth.md` (14–15). Chain tests: `tests/chain.rs`. See the root `../../AGENTS.md`.

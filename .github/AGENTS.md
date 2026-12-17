@@ -1,6 +1,6 @@
 # GitHub automation — scoped agent guidance
 
-Read root [`CLAUDE.md`](../CLAUDE.md), [`CONTRACT.md`](../CONTRACT.md), and delivery ARCH 31 before
+Read root [`AGENTS.md`](../AGENTS.md), [`CONTRACT.md`](../CONTRACT.md), and delivery ARCH 31 before
 changing this directory. A release remains a deliberate human `workflow_dispatch`; agents must not
 tag, publish, dispatch, delete, or retire a release.
 
