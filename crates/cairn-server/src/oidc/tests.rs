@@ -791,9 +791,7 @@ async fn environment_settings_override_stored_settings_and_cannot_be_edited() {
     .await;
     app.stack
         .meta
-        .submit(Mutation::SetOidcConfig(Box::new(
-            OidcConfigRecord::default(),
-        )))
+        .submit(Mutation::SetOidcConfig(Box::default()))
         .await
         .unwrap();
     let client = client();

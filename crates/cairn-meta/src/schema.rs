@@ -419,7 +419,7 @@ CREATE TABLE object_locks (
 -- One row = one object event matched to one bucket webhook endpoint; the ready-to-POST JSON is
 -- pre-rendered into `payload`. status is 'pending'|'claimed'|'completed'|'failed'; the drain
 -- worker claims under a lease (lease_until) and retries with backoff (next_attempt_at).
-CREATE TABLE events_outbox (
+                  CREATE TABLE events_outbox (
     id              TEXT PRIMARY KEY,
     bucket_name     TEXT NOT NULL,
     key             TEXT NOT NULL,
@@ -2452,6 +2452,11 @@ mod tests {
                  );",
             )
             .unwrap();
+            // The hand-built v24 fixture skips already-recorded migrations. The OIDC upgrade
+            // carries forward key retirement proofs from the real v13/v14 tables.
+            for migration in MIGRATIONS.iter().filter(|m| matches!(m.version, 13 | 14)) {
+                conn.execute_batch(migration.sql).unwrap();
+            }
             run_migrations(&conn).unwrap();
 
             assert!(!column_exists(&conn, "object_shares", "token"));
