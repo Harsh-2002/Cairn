@@ -114,9 +114,13 @@ only its domain-separated SHA-256 hash with the user id and expiry in `oidc_sess
 the ordinary `cairn_session` cookie attributes and lifetime. Console requests verify the session row
 and the current active-administrator role on every use; logout deletes the row before clearing the
 cookie, and user deactivation/deletion or a configuration save/revocation removes or invalidates
-sessions. Logout is local to Cairn and does not end the provider session. Browser flows are
-rate-limited and log only fixed failure codes, never codes, tokens, client secrets, or raw provider
-responses.
+sessions. Database-managed OIDC sessions persist across an ordinary restart while the database stays
+the configuration source. Starting with environment authority (`CAIRN_OIDC_*` present) revokes all
+existing OIDC sessions, and environment-managed sessions do not survive a restart; in-flight
+authorization transactions are bound to the effective configuration and cannot complete across a
+configuration save, source switch, or process restart. Logout is local to Cairn and does not end the
+provider session. Browser flows are rate-limited and log only fixed failure codes, never codes,
+tokens, client secrets, or raw provider responses.
 
 ---
 
