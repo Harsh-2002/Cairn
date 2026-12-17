@@ -182,6 +182,8 @@ enum ClaimsCase {
     WrongIssuer,
     Expired,
     Future,
+    NotBeforeAfterExpiry,
+    NotBeforeEqualsExpiry,
     AccessToken,
     BadSignature,
     UnadvertisedAlgorithm,
@@ -337,6 +339,16 @@ fn signed_token(issuer: &str, nonce: &str, case: ClaimsCase) -> String {
         ClaimsCase::WrongIssuer => claims["iss"] = json!("https://wrong.example"),
         ClaimsCase::Expired => claims["exp"] = json!(now - 61),
         ClaimsCase::Future => claims["nbf"] = json!(now + 61),
+        ClaimsCase::NotBeforeAfterExpiry => {
+            claims["iat"] = json!(now - 10);
+            claims["exp"] = json!(now + 10);
+            claims["nbf"] = json!(now + 20);
+        }
+        ClaimsCase::NotBeforeEqualsExpiry => {
+            claims["iat"] = json!(now - 10);
+            claims["exp"] = json!(now + 10);
+            claims["nbf"] = json!(now + 10);
+        }
         ClaimsCase::AccessToken => header["typ"] = json!("at+jwt"),
         ClaimsCase::UnadvertisedAlgorithm => header["alg"] = json!("PS256"),
         ClaimsCase::WrongGroup => claims["groups"] = json!(["Admins", "admins-extra"]),
@@ -762,6 +774,8 @@ async fn provider_failures_are_bounded_and_claim_checks_precede_provisioning() {
         (ClaimsCase::WrongIssuer, "token_invalid"),
         (ClaimsCase::Expired, "token_invalid"),
         (ClaimsCase::Future, "token_invalid"),
+        (ClaimsCase::NotBeforeAfterExpiry, "token_invalid"),
+        (ClaimsCase::NotBeforeEqualsExpiry, "token_invalid"),
         (ClaimsCase::AccessToken, "token_invalid"),
         (ClaimsCase::BadSignature, "token_invalid"),
         (ClaimsCase::UnadvertisedAlgorithm, "token_invalid"),

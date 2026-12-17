@@ -220,6 +220,11 @@ impl ParsedToken<'_> {
         let latest = now.saturating_add(CLOCK_SKEW_SECS);
         let issued = seconds("iat")?;
         let expires = seconds("exp")?;
+        let not_before = if claims.contains_key("nbf") {
+            Some(seconds("nbf")?)
+        } else {
+            None
+        };
         let subject = string("sub")
             .filter(|sub| {
                 !sub.is_empty()
@@ -236,7 +241,7 @@ impl ParsedToken<'_> {
                     .saturating_sub(CLOCK_SKEW_SECS)
             || expires <= now.saturating_sub(CLOCK_SKEW_SECS)
             || expires <= issued
-            || (claims.contains_key("nbf") && seconds("nbf")? > latest)
+            || not_before.is_some_and(|value| value > latest || value >= expires)
             || !string("nonce")
                 .is_some_and(|value| crypto.ct_eq(value.as_bytes(), tx.nonce.as_bytes()))
         {
