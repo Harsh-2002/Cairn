@@ -28,3 +28,4 @@ theme toggle is `src/layouts/Base.astro`.
 Keep deployment examples and endpoint names aligned with the current release on `main`. Console
 screenshots are illustrative development captures. Performance claims must link to the documented
 workload and measurements in `docs/benchmarks.md` on `main`.
+Label features available only from a source build until they appear in a published release.

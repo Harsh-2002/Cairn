@@ -25,6 +25,11 @@ const dockerRun = `docker run -d --name cairn \\
 
 const awsConfig = "aws configure --profile cairn";
 
+const cairnUse = `cairn bucket ls
+cairn object stat reports q4.csv --json
+cairn object get reports q4.csv \\
+  --output ./q4.csv`;
+
 const awsUse = `# A short alias for the endpoint
 alias s3="aws --profile cairn --endpoint-url http://localhost:7373"
 
@@ -155,7 +160,7 @@ const benchmarks = [
   {/* 2 — What it is */}
   <Section eyebrow="What it is" title="A self-hosted object store that speaks S3">
     <p>
-      Point any S3 client at it — the AWS CLI, an SDK, or the built-in console — and it keeps your
+      Connect with an S3 client, an SDK, or the built-in console, and Cairn keeps your
       data as files on a normal disk. A small SQLite database holds the index and settings, not the
       data itself.
     </p>
@@ -196,6 +201,11 @@ const benchmarks = [
         ))
       }
     </dl>
+    <p class="note">
+      Builds from <code>main</code> also support{" "}
+      <a class="link" href={`${docs}/operations.md#single-sign-on-oidc`}>OpenID Connect sign-in</a>
+      for console administrators. Local access-key sign-in remains available.
+    </p>
   </Section>
 
   {/* 5 — Console gallery */}
@@ -367,8 +377,26 @@ const benchmarks = [
     </p>
   </Section>
 
-  {/* 10 — Using the AWS CLI */}
-  <Section eyebrow="Usage" title="Use it with the AWS CLI">
+  {/* 10 — Client usage */}
+  <Section eyebrow="Usage" title="Use Cairn from a terminal or agent" id="clients">
+    <p>
+      The standalone <code>cairn</code> CLI connects to a running node. Use it to manage buckets,
+      upload and download files, inspect object versions, and create or revoke shares.
+    </p>
+    <p class="note">
+      The commands below and <code>cairn mcp</code> need a build from <code>main</code> until the
+      next release. Set <code>CAIRN_API_ENDPOINT</code> and supply Cairn credentials through
+      your environment.
+    </p>
+    <CodeBlock code={cairnUse} />
+    <p>
+      For AI agents, configure your MCP host to launch <code>cairn mcp</code> over stdio. It uses
+      the same Cairn permissions; tools can browse, inspect, tag and manage objects. File bytes
+      move directly over S3, and link creation is opt-in.
+      See the <a class="link" href={`${docs}/operations.md#connect-with-the-cli-or-an-mcp-host`}>
+      CLI and MCP setup guide</a>.
+    </p>
+    <h3 class="deploy__h">AWS CLI and S3 SDKs</h3>
     <p>
       The <code>aws</code> CLI and the AWS SDKs work unchanged — just point them at the endpoint.
       Configure a profile with the keys from your installer or <code>cairn.env</code>:
@@ -412,6 +440,7 @@ const benchmarks = [
       <a class="link" href={`${docs}/overview.md`}>Overview</a>
       <a class="link" href={`${docs}/data-plane.md`}>Architecture</a>
       <a class="link" href={`${docs}/configuration.md`}>Configuration</a>
+      <a class="link" href={`${docs}/operations.md#connect-with-the-cli-or-an-mcp-host`}>CLI &amp; MCP</a>
       <a class="link" href={`${docs}/s3-api-matrix.md`}>S3 API matrix</a>
       <a class="link" href={`${docs}/operations.md`}>Operations</a>
       <a class="link" href={`${docs}/support.md`}>Support &amp; scope</a>
