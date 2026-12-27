@@ -33,6 +33,7 @@ import hashlib
 import http.client
 import sys
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 import boto3
 from botocore.auth import SigV4Auth
@@ -468,7 +469,14 @@ else:
     print("  note: malformed 'Range: bytes=not-a-range' -> "
           f"HTTP {st} (RFC 7233 and AWS S3 IGNORE an unparsable Range and return 200; "
           "service.rs `parse_range` returns Error::InvalidRange). Reported, not gated.")
-    check("malformed Range at least serves no partial body", st == 416 and b"abc" not in data)
+    # The error includes a hex request ID, which can legitimately contain "abc".
+    try:
+        error = ET.fromstring(data)
+    except ET.ParseError:
+        error = None
+    check("malformed Range -> 416 with an InvalidRange error document",
+          st == 416 and error is not None and error.tag == "Error"
+          and error.findtext("Code") == "InvalidRange")
 
 # --- ranges against a zero-byte object -----------------------------------------------------------
 try:
