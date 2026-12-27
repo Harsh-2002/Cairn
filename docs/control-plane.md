@@ -61,6 +61,8 @@ The browser flow exists only on the console listener and is public on purpose: `
 
 Only a persistent-share **mint** response carries its absolute data-origin URL; later management
 responses are capability-free. For raw console S3 operations, the presign endpoint mints or reuses a durable bucket-scoped temporary session, keeps its sealed signing secret server-side, and returns an exact SigV4 URL plus only the session's public key id and opaque token for reuse by the tab. The stored session policy combines that bucket boundary with every explicit Deny in the administrator's identity policy and aborts minting if the parent policy cannot be read or parsed. This flow never opens or exports the administrator's long-lived SigV4 secret.
+The presign endpoint accepts `["if-none-match", "*"]` in `headers` for a `PUT` URL. The S3
+client must send that signed condition, and the normal conditional write rejects an existing key.
 
 The management API accepts explicit Bearer and header SigV4 credentials, rejecting presigned-query administration and scoped S3 sessions. Body-bearing SigV4 management requests require a matching SHA-256 payload header verified after bounded collection and before dispatch; streaming encodings are rejected. Bodyless requests can use the unsigned-payload convention. It uses the same authentication chain as the rest of the system, with the Bearer scheme being the natural fit for the CLI and any non-browser client, and it requires the administrator role for all operations, refusing members and anonymous requests. That role admission happens before the server polls or buffers a private-route request body. The unauthenticated sign-in document has a separate 4 KiB ceiling, and the public health and event-stream routes accept no body; administrator-authenticated management documents retain the general 8 MiB ceiling. A rejected private request with a declared body closes its HTTP/1 connection after the standard forbidden response so unread bytes cannot become the next request. The web console signs in once at `POST /session`, where the server validates the administrator credential and returns it as an **httpOnly, `Secure`, `SameSite=Strict` session cookie**; the browser then attaches that cookie automatically to every same-origin call, so the credential is never held in JavaScript-readable storage (closing the cross-site-scripting exfiltration surface a stored token would present). The cookie is honoured **only on the web-console listener** — the S3 data plane on the other port ignores it, even though cookies are not port-isolated. `SameSite=Strict` is defense in depth, not the complete request-forgery boundary: browser “site” identity ignores ports and commonly includes sibling subdomains. The sign-in POST itself, and every later state-changing request authenticated from the ambient cookie, must therefore carry exactly one `Origin` matching the externally visible control origin; a missing or mismatched origin is rejected before body collection or dispatch. Origin-binding sign-in prevents active data-origin content from replacing a victim's console identity with attacker-chosen credentials. Explicit `Authorization` clients do not spend ambient cookie authority and remain origin-independent. `GET /session` reports the current identity, so the application chooses the console or the login screen without ever reading the cookie, and `DELETE /session` signs out by expiring it. Local access-key login remains the break-glass path; OIDC sign-in instead sets the same cookie to an opaque prefixed OIDC session token whose domain-separated SHA-256 hash is stored in `oidc_sessions`. The adapter resolves OIDC cookies only on the console listener, verifies expiry and the current active-administrator state from metadata on every request, and deletes the row on `DELETE /session`; configuration saves revoke all OIDC sessions atomically, and user deactivation or deletion invalidates them immediately. Because the control plane can read and change everything, it is held to the same wire-security expectations as the rest of the system: it is served over TLS, whether terminated by Cairn or by a proxy, and credentials never traverse an untrusted hop in clear. Native TLS is authoritative. When a reverse proxy terminates TLS, its immediate peer IP/network must be present in `CAIRN_TRUSTED_PROXIES` and it must overwrite `Forwarded` with a validated `for=…;proto=https` chain or overwrite `X-Forwarded-Proto` with the single value `https`; only then does Cairn mark the cookie `Secure`. It must also preserve the external request authority (`Host` on HTTP/1 or `:authority` on HTTP/2), because the origin check combines that authority with the authenticated effective scheme; duplicate or conflicting authority representations fail closed. Headers from an untrusted peer, an unparseable chain, duplicate/conflicting protocol assertions, and unverifiable multi-valued `X-Forwarded-Proto` are ignored in the privilege-increasing direction. A direct loopback plaintext listener deliberately keeps a non-`Secure` cookie for local development.
 
@@ -162,6 +164,38 @@ The command-line interface is the terminal-first way to operate Cairn and is a f
 
 As an API client the CLI offers commands mirroring the management API: creating, listing, and removing buckets and force-emptying them; reading any bucket configuration aspect through `config get`, and writing the bucket policy through `config set` taking the document from a file so it can live in version control; managing users and rotating credentials; browsing and listing objects; uploading, downloading, and removing objects; and configuring replication targets, and viewing, retrying, and resyncing (backfilling existing objects into) replication — `replication resync <bucket> [--force] [--all-versions]` and `replication target add`. OIDC settings are managed with `cairn oidc status`, `cairn oidc set` (remote-admin `PUT`: enabled/display-name/issuer/client-id/scopes/group-claim/allowed-groups, with the client secret read from `--client-secret-file <path>` or `-` for stdin, never printed, and revision handled automatically unless supplied), and `cairn oidc test [--issuer URL]`; JSON output never includes the secret, and environment-managed 409s and revision conflicts are reported distinctly. It is configured by flags or the corresponding `CAIRN_*` environment variables giving the endpoint, access key, and secret key, and it can emit either human-readable output for interactive use or structured output for scripting, so it composes into automation.
 
+The CLI is the same `cairn` executable in client-only use. It needs no server on the local
+machine. Run `cairn --help`, or append `--help` to a command group. For routine object workflows:
+
+```sh
+cairn bucket ls
+cairn object put reports quarterly.csv --file ./quarterly.csv --content-type text/csv
+cairn object stat reports quarterly.csv --json
+cairn object get reports quarterly.csv --output ./download.csv
+```
+
+`object stat`, `object get`, and `object delete` accept `--version-id`. Downloads to a file replace
+the destination after the full body is received; downloads to stdout are raw object bytes.
+`object put --json` returns the acknowledged ETag and version ID when supplied by the server.
+`object delete --json` includes the version and indicates a delete marker when applicable.
+The administrator `object ls` command returns one page; use `--limit` and the returned `--cursor`.
+For scoped S3 users, call `s3 request` with `list-type=2` instead.
+
+Use `cairn s3 request METHOD PATH` for supported S3 operations without a named subcommand and
+`cairn api request METHOD PATH` for native management. Supply the path-style, percent-encoded
+request target for S3 and a path relative to `/api/v1` for management. Both accept repeatable
+`--header`, a streamed `--file` request body, and `--output` for the response. `--show-headers`
+writes response status and headers to stderr. Success bodies are raw S3 data/XML or management
+JSON; a failed request exits nonzero. These commands keep Cairn Bearer authorization and use an
+HTTPS or literal loopback HTTP origin. AWS STS and other workflows that require SigV4 still use a
+standard S3 client. The [S3 operation matrix](s3-api-matrix.md) lists supported operations.
+
+```sh
+cairn s3 request GET '/reports?list-type=2&prefix=2026%2F&max-keys=50'
+cairn s3 request GET '/reports?versions'
+cairn api request GET /overview
+```
+
 ### 24.3 Node-local commands
 
 `healthcheck` reads the node configuration and probes its running S3 listener's `/readyz` without
@@ -176,5 +210,36 @@ backup topology. An interrupted baseline blocks ordinary startup and reclaiming 
 an explicit resume with a new empty backup destination succeeds. Full startup scans remain enabled.
 
 The local commands run on the host against the data directory and database directly. They include the bootstrap command that ensures the single root administrator exists (the same identity `serve` seeds from `CAIRN_ROOT_ACCESS_KEY` / `CAIRN_ROOT_SECRET_KEY`) and prints its credentials — idempotent, so it never produces a second default admin; an integrity command that runs reconciliation on demand and, in its repair mode, resolves divergences such as rows whose blobs are missing, which is the recovery tool referenced by the durability and backup sections. Repair uses the same writer-level Object Lock gate as every API path: a retained or legally-held missing-blob row is preserved, counted as `protected_unresolved`, and makes the command fail so an operator must resolve the damaged protected version explicitly rather than silently erase WORM metadata. The local set also includes a backup command that performs the consistent snapshot procedure of Section 31 and its counterpart `restore <DIR>` command that places a snapshot into the data directory and runs reconciliation (ARCH 31.4); a `replication audit --before <ts> [--bucket] [--json] [--verify]` command that reads the durable per-version `replication_status` ledger directly; configuration validation that checks a configuration without starting the server; and the database migration that the server also runs at startup, exposed for operators who prefer to migrate explicitly. These commands are how an operator bootstraps, verifies, backs up, and repairs a deployment from the host shell, complementing the remote administration that the API-client commands provide.
+
+### 24.4 Model Context Protocol over stdio
+
+Run `cairn mcp` as a local child process of the MCP host. Set `CAIRN_API_ENDPOINT`
+(an HTTPS origin, or a literal loopback HTTP origin) and pass `CAIRN_ACCESS_KEY` and
+`CAIRN_SECRET_KEY` through the host's secret environment. The command uses a running node;
+it does not load the node configuration, open storage, or bind an MCP network listener.
+The stdio transport serves MCP `2026-07-28` discovery and also supports legacy initialization.
+Protocol output is JSON-RPC only. Each tool request is subject to the configured Cairn identity's
+normal S3 or management API authorization.
+
+The core catalog lists buckets, objects, versions and delete markers; creates and deletes empty
+buckets; and inspects, tags or deletes an object or exact version. Object and version lists default to 20 rows and accept up to 50; continue
+with `next_cursor` under the same bucket and prefix. Bucket output is paged by name (`next_after`)
+over the node's existing S3 bucket inventory. Each upstream response is bounded to 512 KiB;
+oversized inventories fail without silent truncation. MCP accepts up to 64 KiB per request line
+and up to eight concurrent requests to Cairn per child process.
+
+For an administrator connection, set `CAIRN_MCP_EXPOSE_LINKS=true` to expose transfer URL and
+persistent share creation. Transfer URLs are exact S3 `GET` or single `PUT` requests, with a
+five-minute default and a one-hour maximum. Upload URLs are create-only: send the returned
+`If-None-Match: *` header. Select `replace` to allow overwriting. Persistent Quick Shares use forced attachment
+delivery, default to one hour, and are revocable by stable ID. Share expiry is capped at one day
+through MCP. Link tools return live bearer URLs in their results; only enable them on clients
+whose handling of tool output and transcripts you trust. Use a scoped member identity for routine
+storage operations, and keep administrator sharing separate.
+
+Transfer bytes directly with an HTTP/S3 client. Use the normal S3 multipart API or an S3 SDK's
+multipart uploader for large files and resumable workflows. MCP imposes no file-size limit of its
+own; the node's quotas, storage-format and transfer limits still apply (ARCH 9, 21, 28). Never
+send file contents as base64 in tool arguments or results.
 
 ---

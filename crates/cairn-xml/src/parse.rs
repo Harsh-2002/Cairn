@@ -287,6 +287,113 @@ pub fn parse_list_objects_v2(
     Ok((objects, next_token, is_truncated))
 }
 
+/// A version or delete marker from a path-style S3 version listing.
+#[derive(Debug)]
+pub struct ListedVersion {
+    /// Exact object key.
+    pub key: String,
+    /// Opaque version or delete-marker ID.
+    pub version_id: String,
+    /// Whether the entry is the current version.
+    pub is_latest: bool,
+    /// Logical size in bytes; absent for a delete marker.
+    pub size: Option<u64>,
+}
+
+/// One ungrouped S3 version page with both continuation markers when truncated.
+#[derive(Debug)]
+pub struct ListedVersions {
+    /// Versions in listing order.
+    pub entries: Vec<ListedVersion>,
+    /// The next key and version ID markers, or `None` on the last page.
+    pub next: Option<(String, String)>,
+}
+
+/// Parse an ungrouped and unencoded S3 `ListVersionsResult`.
+///
+/// # Errors
+/// Returns [`Error::MalformedXml`] for invalid framing, missing row fields or missing markers
+/// on a truncated page.
+pub fn parse_list_object_versions(body: &[u8]) -> Result<ListedVersions, Error> {
+    #[derive(Default)]
+    struct Entry {
+        key: Option<String>,
+        version_id: Option<String>,
+        is_latest: Option<bool>,
+        size: Option<u64>,
+    }
+
+    let mut entries = Vec::new();
+    let mut field = Vec::new();
+    let mut depth = 0;
+    let mut entry = None;
+    let mut truncated = None;
+    let mut key_marker = None;
+    let mut version_marker = None;
+    drive(body, |event| {
+        match event {
+            Sax::Open(name) => {
+                depth += 1;
+                match (depth, name.as_slice()) {
+                    (1, b"ListVersionsResult") => {}
+                    (1, _) | (2, b"CommonPrefixes" | b"EncodingType") => return Err(malformed()),
+                    (2, b"Version" | b"DeleteMarker") => entry = Some(Entry::default()),
+                    _ => {}
+                }
+                field = name;
+            }
+            Sax::Text(text) => match (depth, field.as_slice()) {
+                (2, b"IsTruncated") => {
+                    truncated = Some(text.parse::<bool>().map_err(|_| malformed())?)
+                }
+                (2, b"NextKeyMarker") => key_marker = Some(text.into_owned()),
+                (2, b"NextVersionIdMarker") => version_marker = Some(text.into_owned()),
+                (3, name) => {
+                    if let Some(entry) = &mut entry {
+                        match name {
+                            b"Key" => entry.key = Some(text.into_owned()),
+                            b"VersionId" => entry.version_id = Some(text.into_owned()),
+                            b"IsLatest" => {
+                                entry.is_latest =
+                                    Some(text.parse::<bool>().map_err(|_| malformed())?)
+                            }
+                            b"Size" => {
+                                entry.size = Some(text.parse::<u64>().map_err(|_| malformed())?)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Sax::Close(name) => {
+                if depth == 2
+                    && let Some(entry) = entry.take()
+                {
+                    if entry.size.is_none() != (name == b"DeleteMarker") {
+                        return Err(malformed());
+                    }
+                    entries.push(ListedVersion {
+                        key: entry.key.ok_or_else(malformed)?,
+                        version_id: entry.version_id.ok_or_else(malformed)?,
+                        is_latest: entry.is_latest.ok_or_else(malformed)?,
+                        size: entry.size,
+                    });
+                }
+                depth -= 1;
+                field.clear();
+            }
+        }
+        Ok(())
+    })?;
+    let next = if truncated.ok_or_else(malformed)? {
+        Some(key_marker.zip(version_marker).ok_or_else(malformed)?)
+    } else {
+        None
+    };
+    Ok(ListedVersions { entries, next })
+}
+
 /// Parse a `ListAllMyBucketsResult` (`GET /`) response into the list of bucket names, in document
 /// order.
 ///

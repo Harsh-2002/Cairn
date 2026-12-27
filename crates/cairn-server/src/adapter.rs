@@ -1754,10 +1754,17 @@ async fn presign(
     let mut extra_signed_headers = Vec::with_capacity(req.headers.len() + 1);
     for (name, value) in req.headers {
         let name = name.to_ascii_lowercase();
-        if !matches!(
-            name.as_str(),
-            "content-type" | "range" | "x-amz-copy-source" | "x-amz-bypass-governance-retention"
-        ) || value.len() > 4096
+        let create_only = name == "if-none-match" && http_method == "PUT" && value == "*";
+        let allowed = create_only
+            || matches!(
+                name.as_str(),
+                "content-type"
+                    | "range"
+                    | "x-amz-copy-source"
+                    | "x-amz-bypass-governance-retention"
+            );
+        if !allowed
+            || value.len() > 4096
             || extra_signed_headers
                 .iter()
                 .any(|(existing, _)| existing == &name)
