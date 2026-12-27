@@ -185,6 +185,46 @@ Prometheus metrics `/metrics`. Signals to watch:
 - **out-of-space (507) rate** vs capacity.
 - **replication lag and failures** — the health of redundancy.
 
+### Connect with the CLI or an MCP host
+
+The standalone `cairn` CLI and `cairn mcp` use the public API origin, not the web
+console origin. Run the same binary on the client machine without starting a local node. The
+expanded CLI commands and MCP require a build from `main` until the next release; they are
+not in `v2026.11.16`.
+
+Set `CAIRN_API_ENDPOINT` to your node's API origin and supply `CAIRN_ACCESS_KEY` and
+`CAIRN_SECRET_KEY` through your secret manager or host environment. Use the Cairn Bearer
+credential pair for these clients, and the S3 credential pair for standard SigV4 clients.
+MCP and the generic CLI request commands require HTTPS or literal loopback HTTP.
+
+For an administrator, the following commands upload, inspect, and download an object in an
+existing bucket:
+
+```sh
+cairn object put reports quarterly.csv --file ./quarterly.csv --content-type text/csv
+cairn object stat reports quarterly.csv --json
+cairn object get reports quarterly.csv --output ./download.csv
+```
+
+Use `--version-id` to inspect or retrieve an exact version. `cairn s3 request` and
+`cairn api request` cover operations without a named command; see the
+[CLI reference](control-plane.md#242-remote-administration-commands) for paths and headers.
+Use a standard S3 client for managed multipart uploads and operations that require SigV4.
+
+For MCP, set your host's transport to **stdio**, command to the installed `cairn` path, and
+arguments to `["mcp"]`. Pass the same three environment variables to the child process using
+your host's secret configuration. Start with a scoped member identity and a known bucket;
+S3 `ListBuckets` only shows member-owned buckets, even when a policy grants access to another
+bucket.
+
+Check the connection by listing objects in that bucket. For a large file, have the client
+transfer it through S3 instead of passing bytes through the tool call. If you need to mint
+transfer URLs or Quick Shares, use a separate administrator connection and explicitly set
+`CAIRN_MCP_EXPOSE_LINKS=true`. Those URLs are bearer capabilities visible in the tool result.
+For a create-only upload, send all headers returned with the URL, including `If-None-Match: *`.
+See the [MCP reference](control-plane.md#244-model-context-protocol-over-stdio) for protocol,
+pagination, and limits.
+
 ### Single sign-on (OIDC)
 
 The console can sign administrators in through one external OIDC provider (Pocket ID is the

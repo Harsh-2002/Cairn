@@ -20,6 +20,9 @@ third-party certification. The measured evidence is in
   checksums, range/conditional reads, tagging, CORS, lifecycle expiry and abort, Object Lock,
   presigned URLs, STS session credentials, and the documented management API. Unsupported S3
   features remain unsupported; the matrix is authoritative.
+- **Client access:** the standalone CLI and the [stdio MCP server](control-plane.md#244-model-context-protocol-over-stdio)
+  use the same S3 and management authorization. The expanded CLI and MCP currently require a
+  source build; see [client setup](operations.md#connect-with-the-cli-or-an-mcp-host).
 - **Durability:** `CAIRN_META_SYNCHRONOUS=full` (the default) commits the metadata transaction
   before the acknowledgement. The ACK also follows the data-file fsync, rename and destination
   directory barrier. A pre-upgrade snapshot and a tested restore are required operational
@@ -58,6 +61,9 @@ third-party certification. The measured evidence is in
   (every allowed OIDC user is an administrator, so restrict the provider client/allowed groups),
   no RP-initiated or back-channel provider logout (Cairn logout is local), no OIDC bearer/S3
   federation, and no auto-linking by email or username.
+- **MCP transport.** The server runs as a local stdio subprocess. Cairn exposes no remote
+  Streamable HTTP MCP endpoint or MCP OAuth flow. Files still move over S3, subject to the
+  node's configured quotas and size limits.
 - **OpenRC units.** The shipped service units and hardening target systemd.
 - **Reflink on every filesystem.** `FICLONERANGE` is used only for known-plaintext, uncompressed,
   unencrypted multipart completions on the same XFS/btrfs filesystem. Every other shape and

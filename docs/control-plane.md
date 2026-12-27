@@ -217,12 +217,13 @@ Run `cairn mcp` as a local child process of the MCP host. Set `CAIRN_API_ENDPOIN
 (an HTTPS origin, or a literal loopback HTTP origin) and pass `CAIRN_ACCESS_KEY` and
 `CAIRN_SECRET_KEY` through the host's secret environment. The command uses a running node;
 it does not load the node configuration, open storage, or bind an MCP network listener.
-The stdio transport serves MCP `2026-07-28` discovery and also supports legacy initialization.
+The stdio transport serves MCP `2026-07-28` discovery and `2025-11-25` legacy initialization.
 Protocol output is JSON-RPC only. Each tool request is subject to the configured Cairn identity's
 normal S3 or management API authorization.
 
 The core catalog lists buckets, objects, versions and delete markers; creates and deletes empty
-buckets; and inspects, tags or deletes an object or exact version. Object and version lists default to 20 rows and accept up to 50; continue
+buckets; and inspects, tags or deletes an object or exact version. Object and version lists
+default to 20 rows and accept up to 50; continue
 with `next_cursor` under the same bucket and prefix. Bucket output is paged by name (`next_after`)
 over the node's existing S3 bucket inventory. Each upstream response is bounded to 512 KiB;
 oversized inventories fail without silent truncation. MCP accepts up to 64 KiB per request line
@@ -231,8 +232,8 @@ and up to eight concurrent requests to Cairn per child process.
 For an administrator connection, set `CAIRN_MCP_EXPOSE_LINKS=true` to expose transfer URL and
 persistent share creation. Transfer URLs are exact S3 `GET` or single `PUT` requests, with a
 five-minute default and a one-hour maximum. Upload URLs are create-only: send the returned
-`If-None-Match: *` header. Select `replace` to allow overwriting. Persistent Quick Shares use forced attachment
-delivery, default to one hour, and are revocable by stable ID. Share expiry is capped at one day
+`If-None-Match: *` header. Select `replace` to allow overwriting. Persistent Quick Shares use
+forced attachment delivery, default to one hour, and are revocable by stable ID. Share expiry is capped at one day
 through MCP. Link tools return live bearer URLs in their results; only enable them on clients
 whose handling of tool output and transcripts you trust. Use a scoped member identity for routine
 storage operations, and keep administrator sharing separate.
