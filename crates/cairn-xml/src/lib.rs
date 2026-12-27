@@ -31,6 +31,10 @@ pub use parse::{
     parse_cors_configuration, parse_delete, parse_server_side_encryption_configuration,
 };
 pub use parse::{
+    ListedVersion, ListedVersions, parse_list_all_my_buckets, parse_list_object_versions,
+    parse_list_objects_v2,
+};
+pub use parse::{
     MAX_TAGS_BUCKET, MAX_TAGS_OBJECT, parse_ownership_controls,
     parse_public_access_block_configuration, parse_tagging, parse_versioning_configuration,
     validate_tags,
@@ -38,7 +42,6 @@ pub use parse::{
 pub use parse::{
     parse_legal_hold, parse_lock_mode, parse_object_lock_configuration, parse_retention,
 };
-pub use parse::{parse_list_all_my_buckets, parse_list_objects_v2};
 pub use timefmt::{format_iso8601, parse_iso8601};
 
 // ===========================================================================================

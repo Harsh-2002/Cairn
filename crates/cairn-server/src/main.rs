@@ -164,6 +164,22 @@ enum Command {
         #[command(subcommand)]
         cmd: cli_remote::ShareCmd,
     },
+    /// Serve Model Context Protocol tools over standard input and output.
+    Mcp,
+    /// Call any supported S3 operation using a path-style HTTP request.
+    S3 {
+        #[command(flatten)]
+        opts: cli_remote::RemoteOpts,
+        #[command(subcommand)]
+        cmd: cli_remote::wire::RequestCommand,
+    },
+    /// Call the native Cairn management API.
+    Api {
+        #[command(flatten)]
+        opts: cli_remote::RemoteOpts,
+        #[command(subcommand)]
+        cmd: cli_remote::wire::RequestCommand,
+    },
     /// Import buckets + objects from another S3-compatible store into a running server.
     Import {
         #[command(flatten)]
@@ -219,6 +235,13 @@ fn main() -> ExitCode {
         }
         Command::Share { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Share { cmd });
+        }
+        Command::Mcp => return cli_remote::mcp::run(),
+        Command::S3 { opts, cmd } => {
+            return cli_remote::run(&opts, cli_remote::RemoteCommand::S3(cmd));
+        }
+        Command::Api { opts, cmd } => {
+            return cli_remote::run(&opts, cli_remote::RemoteCommand::Api(cmd));
         }
         Command::Import { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Import { cmd });
@@ -377,6 +400,9 @@ fn main() -> ExitCode {
         | Command::Replication { .. }
         | Command::Object { .. }
         | Command::Share { .. }
+        | Command::Mcp
+        | Command::S3 { .. }
+        | Command::Api { .. }
         | Command::Import { .. }
         | Command::Oidc { .. }
         | Command::Overview { .. } => unreachable!("client commands dispatched above"),

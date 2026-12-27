@@ -1711,3 +1711,27 @@ fn parse_sse_config_rejects_malformed() {
           </ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
     ));
 }
+#[test]
+fn parse_version_listing_keeps_delete_markers_and_both_cursor_fields() {
+    let xml = br#"<ListVersionsResult>
+        <IsTruncated>true</IsTruncated>
+        <NextKeyMarker> a&amp;b </NextKeyMarker><NextVersionIdMarker>null</NextVersionIdMarker>
+        <DeleteMarker><Key> a&amp;b </Key><VersionId>marker</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+        <Version><Key> a&amp;b </Key><VersionId>null</VersionId><IsLatest>false</IsLatest><Size>0</Size></Version>
+    </ListVersionsResult>"#;
+    let page = crate::parse_list_object_versions(xml).unwrap();
+    assert_eq!(page.next, Some((" a&b ".into(), "null".into())));
+    assert_eq!(page.entries.len(), 2);
+    let marker = &page.entries[0];
+    assert_eq!(marker.key, " a&b ");
+    assert_eq!(marker.version_id, "marker");
+    assert!(marker.is_latest);
+    assert_eq!(marker.size, None);
+    let version = &page.entries[1];
+    assert_eq!(version.version_id, "null");
+    assert!(!version.is_latest);
+    assert_eq!(version.size, Some(0));
+
+    let incomplete = b"<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>";
+    assert!(crate::parse_list_object_versions(incomplete).is_err());
+}
