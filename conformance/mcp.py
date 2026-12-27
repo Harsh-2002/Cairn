@@ -201,11 +201,13 @@ def exercise_admin(binary, client_env, directory):
 
         first = {**bucket, "key": "prefix/a café+%?.bin"}
         second = {**bucket, "key": "prefix/z.bin"}
-        client.send("tools/call", {
+        invalid = client.send("tools/call", {
             "name": "cairn_delete_bucket",
             "arguments": {**bucket, "unexpected": True},
             "_meta": client.meta,
-        }, error_code=-32602)
+        })
+        assert invalid.get("isError") is True
+        assert "unknown field `unexpected`" in invalid["content"][0]["text"]
         assert client.call("cairn_list_buckets", {})["buckets"] == [bucket["bucket"]]
         payload = bytes(range(256)) * (24 * 1024)
         for target, data in ((first, payload), (second, b"second")):
