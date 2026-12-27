@@ -462,7 +462,7 @@ mod tests {
         ] {
             let mut connector = guarded_http_connector(enforce());
             let future = Service::call(&mut connector, endpoint.parse().unwrap());
-            let mut future = Box::pin(future);
+            let mut future = std::pin::pin!(future);
             let mut cx = Context::from_waker(std::task::Waker::noop());
             let Poll::Ready(result) = Future::poll(future.as_mut(), &mut cx) else {
                 panic!("{endpoint} was delegated instead of being rejected synchronously");
