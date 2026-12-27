@@ -178,7 +178,7 @@ jobs:
                     cairn: {
                       recipe: $recipe,
                       parameters: {target: $target, version: $version},
-                      details: {rust: "1.97.1", zig: "0.16.0", cargoZigbuild: "0.23.0"}
+                      details: {rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"}
                     }
                   },
                   resolvedDependencies: [{uri: $source, digest: {gitCommit: $sha}}]
@@ -252,7 +252,7 @@ jobs:
               and .buildDefinition.internalParameters.cairn.recipe == $recipe
               and .buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}
               and .buildDefinition.internalParameters.cairn.details == {
-                rust: "1.97.1", zig: "0.16.0", cargoZigbuild: "0.23.0"
+                rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"
               }
               and .buildDefinition.resolvedDependencies == [
                 {uri: $source, digest: {gitCommit: $sha}}
@@ -721,7 +721,7 @@ jobs:
               and .buildDefinition.internalParameters.cairn.recipe == $recipe
               and .buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}
               and .buildDefinition.internalParameters.cairn.details == {
-                rust: "1.97.1", zig: "0.16.0", cargoZigbuild: "0.23.0"
+                rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"
               }
               and .buildDefinition.resolvedDependencies == [
                 {uri: $source, digest: {gitCommit: $sha}}
@@ -906,7 +906,7 @@ jobs:
               and .buildDefinition.internalParameters.cairn.recipe == $recipe
               and .buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}
               and .buildDefinition.internalParameters.cairn.details == {
-                rust: "1.97.1", zig: "0.16.0", cargoZigbuild: "0.23.0"
+                rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"
               }
               and .buildDefinition.resolvedDependencies == [
                 {uri: $source, digest: {gitCommit: $sha}}

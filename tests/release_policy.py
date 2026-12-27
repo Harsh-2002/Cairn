@@ -576,7 +576,7 @@ binary_provenance_markers = (
     '--arg recipe "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/release.yml#binaries"',
     ".buildDefinition.internalParameters.cairn.recipe == $recipe",
     ".buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}",
-    'rust: "1.97.1", zig: "0.16.0", cargoZigbuild: "0.23.0"',
+    f'rust: "{channel}", zig: "0.16.0", cargoZigbuild: "0.23.0"',
 )
 image_provenance_markers = (
     '--arg recipe "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/release.yml#image-build"',
