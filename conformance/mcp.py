@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Cairn stdio MCP binary against a disposable Cairn node."""
+"""Exercise the standalone CLI and MCP stdio against a disposable Cairn node."""
 
 import contextlib
 import hashlib
@@ -51,7 +51,7 @@ class Stdio:
             "io.modelcontextprotocol/clientCapabilities": {},
         } if modern else {}
 
-    def send(self, method, params=None, notification=False):
+    def send(self, method, params=None, notification=False, *, error_code=None):
         request = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             request["params"] = params
@@ -63,10 +63,17 @@ class Stdio:
         if notification:
             return None
         assert select.select([self.process.stdout], [], [], 30)[0], f"{method}: reply timeout"
-        line = self.process.stdout.readline()
+        line = self.process.stdout.readline(128 * 1024)
         assert line, f"{method}: MCP closed stdout"
+        assert line.endswith(b"\n"), f"{method}: oversized or incomplete MCP reply"
         response = json.loads(line)
+        assert response.get("jsonrpc") == "2.0", f"{method}: wrong JSON-RPC version"
         assert response.get("id") == self.sequence, f"{method}: wrong reply ID"
+        if error_code is not None:
+            assert "result" not in response, f"{method}: expected a JSON-RPC error"
+            error = response.get("error", {})
+            assert error.get("code") == error_code, f"{method}: wrong error code"
+            return error
         assert "result" in response, f"{method}: JSON-RPC error {response.get('error', {}).get('code')}"
         return response["result"]
 
@@ -93,6 +100,8 @@ class Stdio:
 def cli(binary, env, *arguments, expected=0):
     result = subprocess.run([binary, *arguments], env=env, capture_output=True, timeout=30)
     assert result.returncode == expected, f"{arguments[:3]}: unexpected exit code {result.returncode}"
+    secret = env["CAIRN_SECRET_KEY"].encode()
+    assert secret not in result.stdout and secret not in result.stderr, "CLI echoed its credential"
     return result.stdout, result.stderr
 
 
@@ -177,6 +186,10 @@ def exercise_admin(binary, client_env, directory):
         discovered = client.send("server/discover", {"_meta": client.meta})
         assert {LATEST, LEGACY} == set(discovered["supportedVersions"])
         assert len(json.dumps(discovered, ensure_ascii=False).encode()) < 12 * 1024
+        unsupported = client.send("tools/list", {
+            "_meta": {**client.meta, "io.modelcontextprotocol/protocolVersion": "2099-01-01"},
+        }, error_code=-32022)
+        assert set(unsupported["data"]["supported"]) == {LATEST, LEGACY}
         tools = client.tools()
         assert tools["cairn_list_objects"]["annotations"]["readOnlyHint"] is True
         assert tools["cairn_delete_object"]["annotations"]["destructiveHint"] is True
@@ -188,6 +201,12 @@ def exercise_admin(binary, client_env, directory):
 
         first = {**bucket, "key": "prefix/a café+%?.bin"}
         second = {**bucket, "key": "prefix/z.bin"}
+        client.send("tools/call", {
+            "name": "cairn_delete_bucket",
+            "arguments": {**bucket, "unexpected": True},
+            "_meta": client.meta,
+        }, error_code=-32602)
+        assert client.call("cairn_list_buckets", {})["buckets"] == [bucket["bucket"]]
         payload = bytes(range(256)) * (24 * 1024)
         for target, data in ((first, payload), (second, b"second")):
             put = client.call("cairn_prepare_transfer", {"object": target, "direction": "upload"})
@@ -240,7 +259,7 @@ def exercise_admin(binary, client_env, directory):
         client.close()
 
 
-def exercise_member(binary, endpoint, client_env, authorization):
+def exercise_member(binary, endpoint, client_env, authorization, directory):
     auth = {"Authorization": authorization}
     bucket = "mcp-scoped"
     http(f"{endpoint}/{bucket}", "PUT", headers=auth)
@@ -258,10 +277,10 @@ def exercise_member(binary, endpoint, client_env, authorization):
             {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{bucket}/allowed.bin"},
         ],
     }
-    http(
-        f"{endpoint}/api/v1/users/{member['id']}/policy", "PUT", json.dumps(policy).encode(),
-        {**auth, "Content-Type": "application/json"},
-    )
+    policy_file = Path(directory) / "member-policy.json"
+    policy_file.write_text(json.dumps(policy))
+    policy_path = f"/users/{member['id']}/policy"
+    cli(binary, client_env, "api", "request", "PUT", policy_path, "--file", str(policy_file))
     member_env = {
         **client_env,
         "CAIRN_ACCESS_KEY": member["bearer_access_key_id"],
@@ -282,12 +301,18 @@ def exercise_member(binary, endpoint, client_env, authorization):
         assert [row["key"] for row in listing["objects"]] == ["allowed.bin", "private.bin"]
         assert client.call("cairn_stat_object", {"bucket": bucket, "key": "allowed.bin"})["size"] == 8
         client.call("cairn_stat_object", {"bucket": bucket, "key": "private.bin"}, denied=True)
+        client.call("cairn_delete_object", {"bucket": bucket, "key": "allowed.bin"}, denied=True)
         downloaded, _ = cli(binary, member_env, "s3", "request", "GET", f"/{bucket}/allowed.bin")
         assert downloaded == b"contents"
         cli(binary, member_env, "s3", "request", "GET", f"/{bucket}/private.bin", expected=1)
+        cli(binary, member_env, "api", "request", "GET", "/overview", expected=1)
         client.call("cairn_revoke_share", {
             "bucket": bucket, "share_id": "0123456789abcdef0123456789abcdef",
         }, denied=True)
+        cli(binary, client_env, "api", "request", "DELETE", policy_path)
+        client.call("cairn_stat_object", {"bucket": bucket, "key": "allowed.bin"}, denied=True)
+        cli(binary, member_env, "s3", "request", "GET", f"/{bucket}/allowed.bin", expected=1)
+        assert http(f"{endpoint}/{bucket}/allowed.bin", headers=auth) == b"contents"
         client.close()
 
 
@@ -331,7 +356,7 @@ def main():
                     assert node.poll() is None and time.monotonic() < deadline, "node never became ready"
                     time.sleep(0.1)
             exercise_admin(binary, client_env, workspace)
-            exercise_member(binary, endpoint, client_env, f"Bearer {access}.{secret}")
+            exercise_member(binary, endpoint, client_env, f"Bearer {access}.{secret}", workspace)
     print("CLI and MCP conformance passed: multipart, versions, discovery, paging, transfers, sharing, authorization")
 
 

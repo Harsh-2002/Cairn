@@ -12,6 +12,7 @@
   "test": "full",
   "test-all-features": "full",
   "conformance": "full",
+  "cli-mcp": "full",
   "routing": "full",
   "listing": "full",
   "multipart": "full",
