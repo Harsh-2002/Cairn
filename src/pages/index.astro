@@ -26,8 +26,11 @@ const dockerRun = `docker run -d --name cairn \\
 const awsConfig = "aws configure --profile cairn";
 
 const cairnUse = `cairn bucket ls
-cairn object stat reports q4.csv --json
-cairn object get reports q4.csv \\
+cairn object stat \\
+  reports q4.csv \\
+  --json
+cairn object get \\
+  reports q4.csv \\
   --output ./q4.csv`;
 
 const awsUse = `# A short alias for the endpoint
