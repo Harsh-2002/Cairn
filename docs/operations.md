@@ -228,8 +228,10 @@ pagination, and limits.
 ### Single sign-on (OIDC)
 
 The console can sign administrators in through one external OIDC provider (Pocket ID is the
-reference local provider) while local access-key sign-in remains available as break-glass. Configure
-it either entirely through `CAIRN_OIDC_*` environment variables (authoritative when any is set;
+reference local provider) while local access-key sign-in remains available as break-glass. This
+requires a build from `main` until the next release; it is not in `v2026.11.16`.
+
+Configure it either entirely through `CAIRN_OIDC_*` environment variables (authoritative when any is set;
 restart to apply) or, when none is set, at **System → Authentication** in the console, through
 `GET`/`PUT /api/v1/settings/oidc` + `POST /api/v1/settings/oidc/test`, or with the remote CLI:
 
