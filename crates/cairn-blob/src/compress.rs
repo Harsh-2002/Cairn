@@ -754,7 +754,7 @@ impl<R: Read + Seek> CompressedReader<R> {
                 fingerprint: Sha256::digest(&*bytes).into(),
                 physical_offset,
             });
-            for chunk in bytes.chunks_exact(INDEX_ENTRY_LEN) {
+            for chunk in bytes.as_chunks::<INDEX_ENTRY_LEN>().0 {
                 let entry = IndexEntry::parse(chunk)?;
                 // Non-final blocks are full; only the final one may be partial. The trusted
                 // count already pins exactly how many entries must cover the logical length.
@@ -906,7 +906,7 @@ impl<R: Read + Seek> CompressedReader<R> {
             }
             self.page_offsets.clear();
             let mut offset = summary.physical_offset;
-            for chunk in bytes.chunks_exact(INDEX_ENTRY_LEN) {
+            for chunk in bytes.as_chunks::<INDEX_ENTRY_LEN>().0 {
                 let entry = IndexEntry::parse(chunk)?;
                 self.page_offsets.push(offset);
                 offset = offset
