@@ -33,6 +33,9 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub(super) mod mcp;
+pub(super) mod wire;
+
 /// The default API endpoint (native administration and S3).
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7373";
 
@@ -81,6 +84,12 @@ pub enum RemoteCommand {
         #[command(subcommand)]
         cmd: ObjectCmd,
     },
+    /// Send a path-style S3 request.
+    #[command(skip)]
+    S3(wire::RequestCommand),
+    /// Send a native management request.
+    #[command(skip)]
+    Api(wire::RequestCommand),
     /// Object sharing: persistent share links + interoperable presigned URLs (ARCH 15.8).
     Share {
         #[command(subcommand)]
@@ -475,13 +484,30 @@ pub enum ReplicationTargetCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum ObjectCmd {
-    /// List objects in a bucket.
+    /// List one page of objects through the native management API (administrator).
+    #[command(visible_alias = "list")]
     Ls {
         /// The bucket.
         bucket: String,
         /// Restrict to keys under this prefix.
         #[arg(long)]
         prefix: Option<String>,
+        /// Continue with the cursor returned by the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum entries to return.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: Option<u16>,
+    },
+    /// Inspect the object's length, type, ETag and version without downloading it.
+    Stat {
+        /// The bucket.
+        bucket: String,
+        /// The object key.
+        key: String,
+        /// Inspect this exact version.
+        #[arg(long)]
+        version_id: Option<String>,
     },
     /// Download an object to stdout or a file.
     Get {
@@ -492,6 +518,9 @@ pub enum ObjectCmd {
         /// Write to this file instead of stdout.
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
+        /// Download this exact version.
+        #[arg(long)]
+        version_id: Option<String>,
     },
     /// Upload a file as an object.
     Put {
@@ -502,13 +531,20 @@ pub enum ObjectCmd {
         /// The local file to upload.
         #[arg(long)]
         file: PathBuf,
+        /// Record this media type instead of application/octet-stream.
+        #[arg(long)]
+        content_type: Option<String>,
     },
     /// Delete an object.
+    #[command(visible_alias = "delete")]
     Rm {
         /// The bucket.
         bucket: String,
         /// The object key.
         key: String,
+        /// Delete this exact version instead of targeting the current object.
+        #[arg(long)]
+        version_id: Option<String>,
     },
 }
 
@@ -596,6 +632,7 @@ struct ObjectListResp {
     objects: Vec<ObjectEntry>,
     #[serde(default)]
     common_prefixes: Vec<String>,
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -692,7 +729,7 @@ struct ClientConfig {
     /// The management endpoint base URL without a trailing slash.
     endpoint: String,
     /// The full Bearer token value (`<access>.<secret>`), or `None` when credentials are absent.
-    token: Option<String>,
+    token: Option<cairn_types::SecretString>,
     /// Whether to emit raw JSON.
     json: bool,
 }
@@ -702,7 +739,8 @@ impl ClientConfig {
     /// halves are present, join the access key and secret into the Bearer token.
     fn resolve(opts: &RemoteOpts) -> Self {
         let endpoint = opts.api_endpoint.trim_end_matches('/').to_owned();
-        let token = bearer_token(opts.access_key.as_deref(), opts.secret_key.as_deref());
+        let token = bearer_token(opts.access_key.as_deref(), opts.secret_key.as_deref())
+            .map(cairn_types::SecretString::from);
         Self {
             endpoint,
             token,
@@ -723,6 +761,25 @@ impl ClientConfig {
             pct_encode_segment(bucket),
             pct_encode_path(key)
         )
+    }
+
+    fn checked_object_url(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> Result<String, String> {
+        cairn_types::BucketName::parse(bucket).map_err(|_| "invalid bucket name")?;
+        cairn_types::ObjectKey::parse(key).map_err(|_| "invalid object key")?;
+        let mut url = self.object_url(bucket, key);
+        if let Some(version_id) = version_id {
+            if version_id.is_empty() || version_id.len() > 1024 {
+                return Err("invalid object version ID".into());
+            }
+            url.push_str("?versionId=");
+            url.push_str(&encode_query(version_id));
+        }
+        Ok(url)
     }
 }
 
@@ -920,10 +977,7 @@ async fn send_raw(
     content_length: Option<u64>,
     body: ClientBody,
 ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
-    let mut builder = Request::builder().method(method).uri(url);
-    if let Some(token) = &cfg.token {
-        builder = builder.header(http::header::AUTHORIZATION, authorization_value(token));
-    }
+    let mut builder = request_builder(cfg, method, url);
     if let Some(ct) = content_type {
         builder = builder.header(http::header::CONTENT_TYPE, ct);
     }
@@ -937,6 +991,16 @@ async fn send_raw(
         .request(req)
         .await
         .map_err(|e| format!("transport error talking to {url}: {e}"))
+}
+fn request_builder(cfg: &ClientConfig, method: Method, url: &str) -> http::request::Builder {
+    let mut builder = Request::builder().method(method).uri(url);
+    if let Some(token) = &cfg.token {
+        let mut value = http::HeaderValue::from_str(&authorization_value(token.expose_secret()))
+            .expect("encoded Cairn credentials are valid HTTP header values");
+        value.set_sensitive(true);
+        builder = builder.header(http::header::AUTHORIZATION, value);
+    }
+    builder
 }
 
 /// Send one request and buffer the full response body. The Bearer header is attached when a token
@@ -1070,6 +1134,8 @@ async fn dispatch(
         RemoteCommand::User { cmd } => user(client, cfg, cmd).await,
         RemoteCommand::Replication { cmd } => replication(client, cfg, cmd).await,
         RemoteCommand::Object { cmd } => object(client, cfg, cmd).await,
+        RemoteCommand::S3(cmd) => wire::run(client, cfg, wire::Surface::S3, cmd).await,
+        RemoteCommand::Api(cmd) => wire::run(client, cfg, wire::Surface::Api, cmd).await,
         RemoteCommand::Share { cmd } => share(client, cfg, cmd).await,
         RemoteCommand::Import { cmd } => import(client, cfg, cmd).await,
         RemoteCommand::Oidc { cmd } => oidc(client, cfg, cmd).await,
@@ -1760,12 +1826,25 @@ async fn replication(
 
 async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Result<(), String> {
     match cmd {
-        ObjectCmd::Ls { bucket, prefix } => {
+        ObjectCmd::Ls {
+            bucket,
+            prefix,
+            cursor,
+            limit,
+        } => {
             // Object listing is served by the management API, which folds delimiters and pages.
-            let mut subpath = format!("/buckets/{}/objects", pct_encode_segment(&bucket));
+            let mut subpath = format!(
+                "/buckets/{}/objects?limit={}",
+                pct_encode_segment(&bucket),
+                limit.unwrap_or(1000)
+            );
             if let Some(p) = &prefix {
-                subpath.push_str("?prefix=");
-                subpath.push_str(&pct_encode_segment(p));
+                subpath.push_str("&prefix=");
+                subpath.push_str(&encode_query(p));
+            }
+            if let Some(cursor) = cursor {
+                subpath.push_str("&cursor=");
+                subpath.push_str(&encode_query(&cursor));
             }
             let resp = api_get(client, cfg, &subpath).await?;
             if cfg.json {
@@ -1782,15 +1861,60 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
             if list.objects.is_empty() && list.common_prefixes.is_empty() {
                 println!("(no objects)");
             }
+            if let Some(next) = list.next {
+                eprintln!("Next cursor: {next:?} (pass it to --cursor)");
+            }
+            Ok(())
+        }
+        ObjectCmd::Stat {
+            bucket,
+            key,
+            version_id,
+        } => {
+            let url = cfg.checked_object_url(&bucket, &key, version_id.as_deref())?;
+            let response = send_raw(
+                client,
+                cfg,
+                Method::HEAD,
+                &url,
+                None,
+                None,
+                full_body(Bytes::new()),
+            )
+            .await?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Cairn returned HTTP {}",
+                    response.status().as_u16()
+                ));
+            }
+            let stat = wire::ObjectStat::from_headers(response.headers())?;
+            if cfg.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&stat).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Size: {} bytes", stat.size);
+                if let Some(etag) = stat.etag {
+                    println!("ETag: {etag}");
+                }
+                if let Some(content_type) = stat.content_type {
+                    println!("Content-Type: {content_type}");
+                }
+                if let Some(version) = stat.version_id {
+                    println!("Version: {version}");
+                }
+            }
             Ok(())
         }
         ObjectCmd::Get {
             bucket,
             key,
             output,
+            version_id,
         } => {
-            use std::io::Write;
-            let url = cfg.object_url(&bucket, &key);
+            let url = cfg.checked_object_url(&bucket, &key, version_id.as_deref())?;
             let resp = send_raw(
                 client,
                 cfg,
@@ -1806,25 +1930,7 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
                 let body = collect_error_body(resp.into_body()).await?;
                 return Err(format_api_error(&HttpResponse { status, body }));
             }
-            let mut body = resp.into_body();
-            let mut written = 0u64;
-            let mut sink: Box<dyn Write> = match output.as_ref() {
-                Some(path) => Box::new(
-                    std::fs::File::create(path)
-                        .map_err(|e| format!("failed to create {}: {e}", path.display()))?,
-                ),
-                None => Box::new(std::io::stdout()),
-            };
-            while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| format!("failed to read response body: {e}"))?;
-                if let Ok(data) = frame.into_data() {
-                    sink.write_all(&data)
-                        .map_err(|e| format!("failed to write object: {e}"))?;
-                    written += data.len() as u64;
-                }
-            }
-            sink.flush()
-                .map_err(|e| format!("failed to flush object: {e}"))?;
+            let written = wire::write_body(resp.into_body(), output.as_deref()).await?;
             if let Some(path) = output
                 && !cfg.json
             {
@@ -1832,20 +1938,24 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
             }
             Ok(())
         }
-        ObjectCmd::Put { bucket, key, file } => {
-            let opened = std::fs::File::open(&file)
-                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-            let len = opened
-                .metadata()
-                .map_err(|e| format!("failed to stat {}: {e}", file.display()))?
-                .len();
-            let url = cfg.object_url(&bucket, &key);
+        ObjectCmd::Put {
+            bucket,
+            key,
+            file,
+            content_type,
+        } => {
+            let url = cfg.checked_object_url(&bucket, &key, None)?;
+            let (opened, len) = wire::open_upload(&file)?;
             let resp = send_raw(
                 client,
                 cfg,
                 Method::PUT,
                 &url,
-                Some("application/octet-stream"),
+                Some(
+                    content_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream"),
+                ),
                 Some(len),
                 file_body(opened),
             )
@@ -1855,23 +1965,66 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
                 let body = collect_error_body(resp.into_body()).await?;
                 return Err(format_api_error(&HttpResponse { status, body }));
             }
+            let version = wire::header_text(resp.headers(), "x-amz-version-id");
+            let etag = wire::header_text(resp.headers(), "etag");
             if cfg.json {
-                println!("{{\"uploaded\":true,\"bytes\":{len}}}");
+                let mut result = serde_json::json!({"uploaded": true, "bytes": len});
+                if let Some(version) = version {
+                    result["version_id"] = version.into();
+                }
+                if let Some(etag) = etag {
+                    result["etag"] = etag.into();
+                }
+                println!("{result}");
             } else {
                 println!("uploaded {len} bytes to {bucket}/{key}");
+                if let Some(version) = version {
+                    println!("Version: {version}");
+                }
             }
             Ok(())
         }
-        ObjectCmd::Rm { bucket, key } => {
-            let url = cfg.object_url(&bucket, &key);
-            let resp = send(client, cfg, Method::DELETE, &url, None, Bytes::new()).await?;
-            if !(200..300).contains(&resp.status) {
-                return Err(format_api_error(&resp));
+        ObjectCmd::Rm {
+            bucket,
+            key,
+            version_id,
+        } => {
+            let url = cfg.checked_object_url(&bucket, &key, version_id.as_deref())?;
+            let resp = send_raw(
+                client,
+                cfg,
+                Method::DELETE,
+                &url,
+                None,
+                None,
+                full_body(Bytes::new()),
+            )
+            .await?;
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let body = collect_error_body(resp.into_body()).await?;
+                return Err(format_api_error(&HttpResponse { status, body }));
             }
+            let version = wire::header_text(resp.headers(), "x-amz-version-id");
+            let marker = wire::header_text(resp.headers(), "x-amz-delete-marker") == Some("true");
             if cfg.json {
-                println!("{{\"deleted\":true}}");
+                let mut result = serde_json::json!({"deleted": true});
+                if let Some(version) = version {
+                    result["version_id"] = version.into();
+                }
+                if marker {
+                    result["delete_marker"] = true.into();
+                }
+                println!("{result}");
             } else {
-                println!("deleted {bucket}/{key}");
+                if marker && version_id.is_none() {
+                    println!("created delete marker for {bucket}/{key}");
+                } else {
+                    println!("deleted {bucket}/{key}");
+                }
+                if let Some(version) = version {
+                    println!("Version: {version}");
+                }
             }
             Ok(())
         }
@@ -2672,14 +2825,19 @@ mod tests {
     fn config_resolve_trims_trailing_slash_and_builds_token() {
         let cfg = ClientConfig::resolve(&opts("http://h:7373/", Some("ak"), Some("sk"), true));
         assert_eq!(cfg.endpoint, "http://h:7373");
-        assert_eq!(cfg.token.as_deref(), Some("ak.sk"));
+        assert_eq!(
+            cfg.token
+                .as_ref()
+                .map(cairn_types::SecretString::expose_secret),
+            Some("ak.sk")
+        );
         assert!(cfg.json);
     }
 
     #[test]
     fn config_resolve_without_creds_has_no_token() {
         let cfg = ClientConfig::resolve(&opts("http://127.0.0.1:7373", None, None, false));
-        assert_eq!(cfg.token, None);
+        assert!(cfg.token.is_none());
         assert!(!cfg.json);
     }
 

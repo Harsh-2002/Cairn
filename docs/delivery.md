@@ -150,6 +150,8 @@ Every other change receives the complete correctness suite, including GNU/musl t
 features, audits, CodeQL, crash tests, bounded soaks and large encrypted replication. The required
 `console-browser` job checks native administration, headless S3/CLI operation, browser uploads and
 forced console downloads with browser API access blocked, using the shared server build.
+The required `cli-mcp` job uses the same build to test the standalone CLI and both supported
+MCP stdio revisions against a disposable Cairn node, including transfers, sharing and authorization.
 
 The final `required` job checks every selected result, including unexpected skips, before recording
 its versioned JSON receipt. A push to `main` can reuse a successful PR run only when its merged PR,

@@ -20,6 +20,9 @@ Asynchronous bucket replication provides copies on other hosts.
   TTL. See the [S3 compatibility matrix](docs/s3-api-matrix.md).
 - **Console:** manage buckets, users and policies; upload, preview and share objects; inspect usage,
   metrics, replication and import jobs.
+- **CLI and MCP:** use `cairn` as a [standalone CLI](docs/control-plane.md#242-remote-administration-commands)
+  for storage and administration, or launch [`cairn mcp`](docs/control-plane.md#244-model-context-protocol-over-stdio)
+  from an agent host. Files transfer directly over S3.
 - **Security:** native TLS, bucket policies, scoped temporary credentials, SSE-S3 and transparent
   object encryption at rest (`CAIRN_ENCRYPT_AT_REST=true`). The `aws:kms` interface uses key labels
   backed by the node's master-key ring; it does not integrate with an external KMS or provide
