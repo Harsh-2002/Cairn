@@ -155,20 +155,20 @@ for your durability requirements.
 ### Cairn vs RustFS 1.1.0
 
 Cairn led in both pairs across all ten workloads on a shared-core Google Cloud `e2-micro`.
-Each cell shows the two measured rates in pair order.
+Each result is the average of two runs per engine.
 
 | Workload | Cairn | RustFS 1.1.0 |
 |---|---:|---:|
-| PUT 4 KiB (upload) | 42.66 / 36.68 obj/s | 31.50 / 25.08 obj/s |
-| PUT 1 MiB (upload) | 4.89 / 4.73 MiB/s | 3.43 / 3.33 MiB/s |
-| GET 4 KiB (download) | 237.31 / 182.07 obj/s | 104.71 / 105.62 obj/s |
-| GET 1 MiB (download) | 51.62 / 57.50 MiB/s | 46.09 / 26.25 MiB/s |
-| HEAD 4 KiB (metadata) | 343.47 / 301.26 obj/s | 90.36 / 96.98 obj/s |
-| LIST 1,000 keys | 1,930.23 / 2,047.27 keys/s | 1,058.69 / 1,151.15 keys/s |
-| Mixed 1 MiB | 22.52 / 14.68 ops/s | 12.18 / 9.92 ops/s |
-| Multipart GET (5 MiB parts) | 71.08 / 93.10 MiB/s | 34.32 / 38.26 MiB/s |
-| Multipart PUT (5 MiB parts) | 5.56 / 5.47 MiB/s | 4.42 / 4.09 MiB/s |
-| Batch DELETE 4 KiB | 200.18 / 236.58 obj/s | 18.90 / 16.67 obj/s |
+| PUT 4 KiB (upload) | 39.67 obj/s | 28.29 obj/s |
+| PUT 1 MiB (upload) | 4.81 MiB/s | 3.38 MiB/s |
+| GET 4 KiB (download) | 209.69 obj/s | 105.17 obj/s |
+| GET 1 MiB (download) | 54.56 MiB/s | 36.17 MiB/s |
+| HEAD 4 KiB (metadata) | 322.37 obj/s | 93.67 obj/s |
+| LIST 1,000 keys | 1,988.75 keys/s | 1,104.92 keys/s |
+| Mixed 1 MiB | 18.60 ops/s | 11.05 ops/s |
+| Multipart GET (5 MiB parts) | 82.09 MiB/s | 36.29 MiB/s |
+| Multipart PUT (5 MiB parts) | 5.52 MiB/s | 4.26 MiB/s |
+| Batch DELETE 4 KiB | 218.38 obj/s | 17.79 obj/s |
 
 Both servers used the same workloads over local loopback. These results apply to the tested
 configurations and do not establish equivalent power-loss durability.
