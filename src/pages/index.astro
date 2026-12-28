@@ -9,6 +9,9 @@ const repo = "https://github.com/Harsh-2002/Cairn";
 const docs = `${repo}/blob/main/docs`;
 
 const install = "curl -fsSL https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh | sudo sh";
+const cliInstall = `curl -fsSL \\
+  https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh \\
+  | sh -s -- --cli`;
 
 const envFile = `(umask 077; set -C
   printf '%s\\n' \\
@@ -320,6 +323,23 @@ const benchmarks = [
       or a host service, creates credentials and a key, and keeps both ports on localhost.
     </p>
     <CodeBlock code={install} />
+
+    <h3 class="deploy__h" id="install-client">Install the CLI and MCP client</h3>
+    <p>
+      Connect to a running node from Linux (including Alpine), macOS, or Windows. The signed client
+      binaries cover x86-64 and ARM64 in the same release as the server.
+    </p>
+    <CodeBlock code={cliInstall} label="Linux and macOS · no sudo" />
+    <p>
+      On Windows, use the{" "}
+      <a class="link" href={`${repo}#install-the-cli-and-mcp-client`}>PowerShell installer</a>.
+      Once installed, set <code>CAIRN_API_ENDPOINT</code> and load your Cairn credentials.
+      See <a class="link" href="#clients">CLI and MCP usage</a>.
+    </p>
+    <p class="note">
+      The client installers require a release newer than <code>v2026.11.16</code>. Until then, use
+      the <a class="link" href={`${docs}/operations.md#connect-with-the-cli-or-an-mcp-host`}>source build instructions</a>.
+    </p>
 
     <h3 class="deploy__h">Run with Docker</h3>
     <p>
