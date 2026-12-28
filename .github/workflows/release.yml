@@ -1401,6 +1401,7 @@ jobs:
           import shlex
           import subprocess
           import tempfile
+          import time
 
           env = os.environ
           repo, tag = env["REPOSITORY"], env["TAG"]
@@ -1477,15 +1478,15 @@ jobs:
           if staged is None:
               require(current == previous_sha,
                       "a moved tag can only resume from this run's existing draft")
-              subprocess.run([gh, "release", "create", candidate, "--repo", repo, "--draft",
-                              "--target", new_sha, "--title", tag,
-                              "--notes", json.dumps(draft_intent(previous["id"]))], check=True)
-              pages = api("--paginate", "--slurp", f"{releases}?per_page=100")
-              staged = select_release(pages, candidate)
-              require(staged is not None, "the replacement draft could not be read back")
+              # Use the created record; the release list can lag behind a successful write.
+              staged = api("--method", "POST", releases, "-f", f"tag_name={candidate}",
+                           "-f", f"target_commitish={new_sha}", "-f", f"name={tag}",
+                           "-F", "draft=true", "-f", "make_latest=false",
+                           "-f", f'body={json.dumps(draft_intent(previous["id"]))}')
 
           require(staged["draft"] is True and staged["prerelease"] is False
-                  and staged["name"] == tag and staged["target_commitish"] == new_sha,
+                  and staged["tag_name"] == candidate and staged["name"] == tag
+                  and staged["target_commitish"] == new_sha,
                   "replacement draft does not belong to this candidate")
           intent = json.loads(staged["body"])
           prior_id = intent["previous_release_id"]
@@ -1495,6 +1496,23 @@ jobs:
                   "published release ID changed after the replacement draft was created")
 
           if current == previous_sha:
+              # gh upload resolves drafts by pending tag, which can also take time to appear.
+              for delay in (0, 1, 2, 4):
+                  if delay:
+                      time.sleep(delay)
+                  lookup = subprocess.run(
+                      [gh, "release", "view", candidate, "--repo", repo, "--json", "apiUrl,isDraft,tagName"],
+                      capture_output=True, text=True, timeout=30,
+                  )
+                  if lookup.returncode == 0:
+                      visible = json.loads(lookup.stdout)
+                      expected_url = f'{env["GITHUB_API_URL"]}{releases}/{staged["id"]}'
+                      require(visible["apiUrl"].casefold() == expected_url.casefold()
+                              and visible["isDraft"] is True and visible["tagName"] == candidate,
+                              "the upload target does not identify the run-owned draft")
+                      break
+              else:
+                  raise SystemExit("::error::replacement draft is not yet visible for upload; retry this run")
               subprocess.run([gh, "release", "upload", candidate, "--repo", repo, "--clobber",
                               *(local / name for name in asset_names)], check=True)
           with tempfile.TemporaryDirectory(prefix="reissue-assets-", dir=runner_temp) as download:

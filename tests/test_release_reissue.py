@@ -45,11 +45,19 @@ def simulate_github(args):
 
     if args[0] == "api":
         if args[1] == "--paginate":
-            response = [releases]
+            response = [[release for release in releases
+                         if operation != "draft-list-lags" or not release["draft"]]]
         elif "/compare/" in args[1]:
             response = {"status": state.get("comparison", "ahead")}
         elif "/git/ref/tags/" in args[1]:
             response = {"ref": TAG_REF, "object": {"type": "commit", "sha": ref_sha()}}
+        elif args[1:3] == ["--method", "POST"]:
+            fields = dict(field.split("=", 1) for field in args[5::2])
+            assert fields["draft"] == "true" and fields["make_latest"] == "false"
+            response = {"id": 2, "draft": True, "prerelease": False, "assets": [],
+                        **{key: fields[key] for key in ("tag_name", "name", "target_commitish", "body")}}
+            releases.append(response)
+            event("create-draft")
         else:
             release_id = int(next(arg for arg in args if arg.startswith("/repos/")).split("/")[-1])
             response = next(release for release in releases if release["id"] == release_id)
@@ -72,15 +80,15 @@ def simulate_github(args):
             print(json.dumps(response))
     else:
         _, command, candidate, *_ = args
-        if command == "create":
-            releases.append({
-                "id": 2, "tag_name": candidate, "draft": True, "prerelease": False,
-                "target_commitish": args[args.index("--target") + 1],
-                "name": args[args.index("--title") + 1],
-                "body": args[args.index("--notes") + 1],
-                "assets": [],
-            })
-            event("create-draft")
+        if command == "view":
+            if state.get("visibility_delay", 0):
+                state["visibility_delay"] -= 1
+                state_file.write_text(json.dumps(state))
+                event("draft-lookup-delay")
+                sys.exit("draft has not replicated to the tag lookup")
+            staged = next(release for release in releases if release["tag_name"] == candidate)
+            print(json.dumps({"tagName": staged["tag_name"], "isDraft": staged["draft"],
+                              "apiUrl": f'https://api.github.com/repos/owner/repo/releases/{staged["id"]}'}))
         elif command == "upload":
             staged = next(release for release in releases if release["tag_name"] == candidate)
             staged["assets"] = []
@@ -112,6 +120,7 @@ class ReissueTests(unittest.TestCase):
         self.env = {
             **os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
             "GITHUB_SERVER_URL": self.root.as_uri(), "GITHUB_RUN_ID": "100",
+            "GITHUB_API_URL": "https://api.github.com",
             "GITHUB_OUTPUT": str(self.root / "output"), "RUNNER_TEMP": temporary.name,
             "REPOSITORY": "owner/repo", "GH_VERSION": "fixture", "TAG": TAG,
             "IMAGE": "ghcr.io/owner/repo", "DIGEST": f"sha256:{'a' * 64}",
@@ -179,6 +188,15 @@ class ReissueTests(unittest.TestCase):
         self.assertEqual(self.ref(), self.replacement)
         self.assertEqual(self.events(), ["create-draft", "upload", "download", "delete-prior", "publish"])
         self.assertEqual([release["tag_name"] for release in self.state()["releases"]], [TAG])
+
+    def test_stale_release_list_and_delayed_draft_lookup_do_not_abort(self):
+        self.state_file.write_text(json.dumps({
+            **self.state(), "fault": "draft-list-lags", "visibility_delay": 1,
+        }))
+        result = self.reissue()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("draft-lookup-delay", self.events())
+        self.assertEqual(self.ref(), self.replacement)
 
     def test_wrong_prior_sha_refuses_without_mutation(self):
         result = self.reissue(REISSUE_FROM=self.raced)
