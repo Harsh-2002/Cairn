@@ -5,7 +5,10 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM rust:1.97.1-bookworm@sha256:77fac8b98f9f46062bb680b6d25d5bcaabfc400143952ebc572e924bcbedc3fa AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
+WORKDIR /src
+# Load the project toolchain before installing cargo tools or cross targets.
+COPY rust-toolchain.toml ./
 ARG BUILDARCH
 RUN case "$BUILDARCH" in \
       amd64) \
@@ -30,7 +33,6 @@ RUN case "$TARGETARCH" in \
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac > /tmp/triple \
     && rustup target add "$(cat /tmp/triple)"
-WORKDIR /src
 COPY . .
 COPY --from=web /web/dist ./web/dist
 RUN cargo zigbuild --locked --release --bin cairn --target "$(cat /tmp/triple)" \

@@ -573,7 +573,7 @@ fn launch_ready(
     while let Some(item) = deferred.pop_front() {
         if inflight.len() >= MAX_IN_FLIGHT {
             remaining.push_back(item);
-            remaining.extend(deferred.drain(..));
+            remaining.append(deferred);
             break;
         }
         let key = (item.bucket.clone(), item.key.clone());

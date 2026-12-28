@@ -41,7 +41,6 @@ impl ReadBufferLease {
     }
 
     /// Keep the reservation through the returned stream's last poll or cancellation.
-    #[must_use]
     pub fn hold_stream(self, body: crate::BlobStream) -> crate::BlobStream {
         Box::pin(LeasedReadStream { body, _lease: self })
     }

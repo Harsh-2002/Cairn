@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -192,13 +193,21 @@ class VerdictTests(unittest.TestCase):
             shutil.copyfile(ROOT/'Dockerfile',root/'Dockerfile')
             (root/'tests').mkdir()
             shutil.copyfile(ROOT/'tests/release_policy.py',root/'tests/release_policy.py')
-            for channel,code in [('1.97.1',0),('stable',1),('1.97.2',1)]:
+            pinned_channel=tomllib.loads((ROOT/'rust-toolchain.toml').read_text())['toolchain']['channel']
+            for channel,code in [(pinned_channel,0),('stable',1),('999.0.0',1)]:
                 with self.subTest(channel=channel):
                     (root/'rust-toolchain.toml').write_text(f'[toolchain]\nchannel = "{channel}"\n')
                     result=subprocess.run([sys.executable,str(root/'tests/release_policy.py')],capture_output=True,text=True)
                     self.assertEqual(result.returncode,code,result.stdout+result.stderr)
                     if code:
                         self.assertIn('must match installed CI targets and release provenance',result.stderr)
+
+    def test_docker_bootstraps_tools_and_cross_targets_with_the_project_pin(self):
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        toolchain_copy = dockerfile.index('COPY rust-toolchain.toml ./')
+        self.assertLess(dockerfile.index('WORKDIR /src'), toolchain_copy)
+        self.assertLess(toolchain_copy, dockerfile.index('cargo install '))
+        self.assertLess(toolchain_copy, dockerfile.index('rustup target add '))
 
 
 class EvidenceTests(unittest.TestCase):

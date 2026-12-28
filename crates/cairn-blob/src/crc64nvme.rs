@@ -73,9 +73,9 @@ impl Crc64Nvme {
     /// recurrence because the slice tables are derived from it.
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.crc;
-        let mut words = data.chunks_exact(8);
-        for word in &mut words {
-            crc ^= u64::from_le_bytes(word.try_into().expect("chunks_exact(8) yields eight bytes"));
+        let (words, remainder) = data.as_chunks::<8>();
+        for &word in words {
+            crc ^= u64::from_le_bytes(word);
             crc = TABLES[7][(crc & 0xff) as usize]
                 ^ TABLES[6][((crc >> 8) & 0xff) as usize]
                 ^ TABLES[5][((crc >> 16) & 0xff) as usize]
@@ -85,7 +85,7 @@ impl Crc64Nvme {
                 ^ TABLES[1][((crc >> 48) & 0xff) as usize]
                 ^ TABLES[0][(crc >> 56) as usize];
         }
-        for &b in words.remainder() {
+        for &b in remainder {
             let idx = ((crc ^ u64::from(b)) & 0xff) as usize;
             crc = TABLES[0][idx] ^ (crc >> 8);
         }

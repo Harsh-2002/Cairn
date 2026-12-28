@@ -8,6 +8,11 @@
 
 Cairn builds with a stable Rust toolchain into a single binary, with a release profile favouring optimisation and a small stripped artifact, and it targets a fully static build so the container needs no system libraries, with the C SQLite compiled in so there is no external database dependency. The embedded web console is produced by the two-stage build of Section 23.2, so a release build yields one binary that contains the server, the management web console, and the CLI subcommands, and a feature switch can omit the web console for a smaller artifact. The container image is built in stages with dependency caching so that incremental builds are fast, and the final image is a minimal distroless or empty base holding just the static binary, which keeps the attack surface and the image size small. Continuous integration mirrors the local gate — formatting, linting with warnings denied (including the all-features build), RustSec and production/full-tree npm dependency audits, shell lint and generation/argument regressions for the standalone installer, the release trust-boundary policy, the workspace test suite on both the glibc and the static-musl targets, the doctests, and the embedded-web console build — and is the authoritative definition of a green change; the end-to-end conformance suite and the crash-consistency and replication harnesses under `conformance/` run there as well, so a feature with a failure mode lands with a harness and a CI job that exercises it, alongside its in-crate regression test.
 
+The exact compiler is pinned in `rust-toolchain.toml`. The Docker build copies that file before
+installing Cargo tools and cross-compilation targets, so the pinned bootstrap image's bundled
+compiler does not select the compiler for Cairn. CI setup and release provenance use the same
+pin; the workspace's `rust-version` separately controls its declared minimum compiler.
+
 Both the Dockerfile and release-assembled image declare an exec-form `HEALTHCHECK` invoking
 `cairn healthcheck`: every 30 seconds, a 5-second Docker timeout, three consecutive failures, and
 a 60-second startup grace. The command uses the ordinary environment configuration and probes
