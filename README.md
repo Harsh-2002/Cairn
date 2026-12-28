@@ -22,13 +22,12 @@ Asynchronous bucket replication provides copies on other hosts.
   metrics, replication and import jobs.
 - **CLI and MCP:** use `cairn` as a [standalone CLI](docs/control-plane.md#242-remote-administration-commands)
   for storage and administration, or launch [`cairn mcp`](docs/control-plane.md#244-model-context-protocol-over-stdio)
-  from an agent host. Files transfer directly over S3. See [client setup](docs/operations.md#connect-with-the-cli-or-an-mcp-host)
-  for credentials, examples, and release availability.
+  from an agent host. Files transfer directly over S3.
 - **Security:** native TLS, bucket policies, scoped temporary credentials, SSE-S3 and transparent
   object encryption at rest (`CAIRN_ENCRYPT_AT_REST=true`). The `aws:kms` interface uses key labels
   backed by the node's master-key ring; it does not integrate with an external KMS or provide
-  independent cryptographic isolation between key IDs. Builds from `main` also support
-  [OpenID Connect sign-in](docs/operations.md#single-sign-on-oidc) for console administrators.
+  independent cryptographic isolation between key IDs.
+  [OpenID Connect sign-in](docs/operations.md#single-sign-on-oidc) is available for console administrators.
   Local access-key sign-in remains the break-glass path.
 - **Storage and operations:** block compression, durable writes, asynchronous replication,
   webhooks, S3 import, quotas, object expiry, integrity checks, backup/restore and Prometheus
@@ -49,14 +48,11 @@ configure TLS. Running it again updates the installation:
 curl -fsSL https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh | sudo sh
 ```
 
-See the [operations guide](docs/operations.md) for deployment details and
-[release verification](SECURITY.md#verifying-release-artifacts) for signatures, checksums and provenance.
+See the [operations guide](docs/operations.md) and [download verification](SECURITY.md#verifying-release-artifacts).
 
 ### Install the CLI and MCP client
 
-Connect to a running Cairn node from **Linux (including Alpine), macOS, or Windows**, on x86-64
-or ARM64. The client runs natively and can launch `cairn mcp` for an agent host. The installers use
-the same signed GitHub Release as the server and install into your user directory.
+Install the client on **Linux, macOS, or Windows** and connect it to a running Cairn server.
 
 **Linux and macOS**
 
@@ -72,13 +68,17 @@ Invoke-WebRequest https://raw.githubusercontent.com/Harsh-2002/Cairn/main/instal
 .\install-cli.ps1
 ```
 
-Add the printed install directory to your `PATH`. Set `CAIRN_API_ENDPOINT` to your node's API
-origin, load `CAIRN_ACCESS_KEY` and `CAIRN_SECRET_KEY` from your secret manager, and run
-`cairn bucket ls`. See the [CLI and MCP setup guide](docs/operations.md#connect-with-the-cli-or-an-mcp-host)
-for source builds, Docker, credentials, and transfer examples.
+Add the install directory to your `PATH` and set these environment variables:
 
-The new client installers target the first release that includes these commands. Release
-`v2026.11.16` does not include the new CLI or MCP, so use a source build until a new release is published.
+| Variable | Value |
+| --- | --- |
+| `CAIRN_API_ENDPOINT` | Your server's API URL, for example `https://s3.example.com` |
+| `CAIRN_ACCESS_KEY` | Your Cairn Bearer access key |
+| `CAIRN_SECRET_KEY` | The matching Bearer secret key |
+
+**CLI:** Run `cairn bucket ls`. **MCP:** Set your MCP client's command to `cairn`, arguments to
+`["mcp"]`, and transport to stdio. Pass the same environment variables. See the
+[CLI and MCP setup guide](docs/operations.md#connect-with-the-cli-or-an-mcp-host) for examples.
 
 ## Try it locally with Docker
 
@@ -152,29 +152,8 @@ for your durability requirements.
 
 ## Performance and planned work
 
-[Benchmarks and reproduction commands](docs/benchmarks.md) cover workload, hardware and
-measurement limits. In a 2026-12-17 strict-durability spot check against RustFS 1.0.7 (Cairn
-`0.1.0-dev+g31416a89`, Warp v1.8.2, shared host), Cairn was at or above parity on every row:
-
-| Workload | Cairn | RustFS 1.0.7 | Ratio |
-|---|---:|---:|---:|
-| PUT 4 KiB (upload) | 273.3 obj/s | 234.8 obj/s | **1.25×** |
-| PUT 1 MiB (upload) | 84.8 obj/s | 69.0 obj/s | **1.23×** |
-| GET 4 KiB (download) | 14,696 obj/s | 12,990 obj/s | **1.13×** |
-| GET 1 MiB (download) | 3,924 obj/s | 1,673 obj/s | **2.35×** |
-| HEAD 4 KiB (metadata) | 18,409 obj/s | 16,646 obj/s | **1.11×** |
-| LIST 1,000 keys | 159,046 obj/s | 92,954 obj/s | **1.71×** |
-| Mixed 1 MiB | 398.8 obj/s | 186.6 obj/s | **2.14×** |
-| Multipart GET 5 MiB | 979.6 obj/s | 285.6 obj/s | **3.43×** |
-| Multipart PUT 5 MiB | 20.5 parts/s | 18.3 parts/s | **1.12×** |
-| Bulk DELETE 4 KiB | 2,464 obj/s | 55.7 obj/s | **44.22×** |
-
-`obj/s` = operations per second; `Multipart PUT` counts 5 MiB part uploads, not completed objects.
-PUT 4 KiB uses three paired runs; other rows use one on a shared host (directional). Bulk DELETE
-is RustFS strict as configured, not a new equal-durability proof. Raw evidence and limits are in
-[§18](docs/benchmarks.md#18-current-head-warp-comparison-vs-rustfs-107-2026-12-17); the earlier
-[RustFS 1.0.4 scoreboard](docs/benchmarks.md#156-rustfs-104-paired-scoreboard-2026-11-08) remains
-the historical three-pair record. Do not pool absolutes across sessions.
+[Benchmarks](docs/benchmarks.md) include workload comparisons, hardware, measurement limits, and
+commands to reproduce the results.
 
 Optional io_uring writes, plaintext sendfile and kTLS encryption offload are experimental and
 disabled in standard builds; see
@@ -185,19 +164,12 @@ remote cold-tier transition/restore and zero-copy HTTPS reads.
 
 ## Stability
 
-Current status: **1.0** with backups and a tested restore (declared 2026-11-07, released as
-`v2026.11.16`). On the current schema the 24-hour soak passed with 1,734,228 PUTs, 0 errors,
-0 replication mismatches and 137,487 byte-verified reads, with anonymous RSS
-1,368.2 → 1,357.3 MiB (−0.8%). The full scoreboard, upgrade/rollback drill, replication baseline,
-abrupt-process-kill drill and independent review are recorded in
-[the stability record](docs/stability-2026-11-05.md). The supported deployment scope and known
-limits are in [the support statement](docs/support.md).
+See the [support statement](docs/support.md) for deployment scope and limits, and the
+[stability record](docs/stability-2026-11-05.md) for long-running and recovery test results.
 
 ## Build and contribute
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, a local build/run walkthrough and the
-required checks. The React console requires Node 26.13.0 or newer; build it before the Rust binary
-so it is embedded correctly.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, local builds, and required checks.
 
 The [engineering specification](docs/AGENTS.md) describes the architecture and invariants;
 [CONTRACT.md](CONTRACT.md) records architectural constraints.
