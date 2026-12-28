@@ -10,6 +10,7 @@
 //   pdf    -> <iframe> whose URL the server is FORCED to label `application/pdf` (+ nosniff), so a
 //             mistyped/HTML object is handed to the PDF viewer, never the HTML parser
 //   text   -> fetched as text and rendered as inert text nodes (never innerHTML, never navigation)
+//   office -> bounded XML extraction, rendered as inert text nodes
 // Detection is by key extension because object listings carry no content-type; the detected MIME also
 // drives the `response-content-type` override so an object stored as octet-stream still renders.
 
@@ -18,6 +19,7 @@ export type PreviewKind =
   | "video"
   | "audio"
   | "pdf"
+  | "office"
   | "markdown"
   | "json"
   | "csv"
@@ -40,6 +42,9 @@ const BY_EXT: Record<string, TypeInfo> = {
   gif: { kind: "image", mime: "image/gif" },
   webp: { kind: "image", mime: "image/webp" },
   avif: { kind: "image", mime: "image/avif" },
+  apng: { kind: "image", mime: "image/apng" },
+  tif: { kind: "image", mime: "image/tiff" },
+  tiff: { kind: "image", mime: "image/tiff" },
   bmp: { kind: "image", mime: "image/bmp" },
   ico: { kind: "image", mime: "image/x-icon" },
   svg: { kind: "image", mime: "image/svg+xml" },
@@ -50,6 +55,8 @@ const BY_EXT: Record<string, TypeInfo> = {
   ogv: { kind: "video", mime: "video/ogg" },
   mov: { kind: "video", mime: "video/quicktime" },
   mkv: { kind: "video", mime: "video/x-matroska" },
+  mpeg: { kind: "video", mime: "video/mpeg" },
+  mpg: { kind: "video", mime: "video/mpeg" },
   // audio
   mp3: { kind: "audio", mime: "audio/mpeg" },
   wav: { kind: "audio", mime: "audio/wav" },
@@ -59,8 +66,12 @@ const BY_EXT: Record<string, TypeInfo> = {
   flac: { kind: "audio", mime: "audio/flac" },
   m4a: { kind: "audio", mime: "audio/mp4" },
   aac: { kind: "audio", mime: "audio/aac" },
+  m4b: { kind: "audio", mime: "audio/mp4" },
   // documents
   pdf: { kind: "pdf", mime: "application/pdf" },
+  docx: { kind: "office", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+  xlsx: { kind: "office", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+  pptx: { kind: "office", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation" },
   // structured text (rendered specially)
   md: { kind: "markdown", mime: "text/plain" },
   markdown: { kind: "markdown", mime: "text/plain" },
@@ -72,6 +83,9 @@ const BY_EXT: Record<string, TypeInfo> = {
   // plain text + source code (shown as source, never executed)
   txt: { kind: "text", mime: "text/plain" },
   text: { kind: "text", mime: "text/plain" },
+  rtf: { kind: "text", mime: "text/plain" },
+  srt: { kind: "text", mime: "text/plain" },
+  vtt: { kind: "text", mime: "text/plain" },
   log: { kind: "text", mime: "text/plain" },
   conf: { kind: "text", mime: "text/plain" },
   cfg: { kind: "text", mime: "text/plain" },
@@ -155,7 +169,7 @@ export function extname(key: string): string {
 
 function typeInfo(key: string): TypeInfo | undefined {
   const ext = extname(key);
-  if (ext && BY_EXT[ext]) return BY_EXT[ext];
+  if (ext && Object.hasOwn(BY_EXT, ext)) return BY_EXT[ext];
   const nameLower = basename(key).toLowerCase().replace(/^\./, "");
   if (TEXT_BY_NAME.has(nameLower)) return { kind: "text", mime: "text/plain" };
   return undefined;

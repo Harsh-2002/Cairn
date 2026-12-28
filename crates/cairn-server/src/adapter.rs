@@ -877,6 +877,13 @@ async fn handle_request(
         .as_ref()
         .filter(|principal| principal.is_session)
         .and_then(|_| console_actual_cors_origin(&query_str, &headers));
+    let pdf_frame_origin = (method == Method::GET
+        && is_object_route
+        && principal.as_ref().is_some_and(|principal| {
+            principal.is_session && principal.method == AuthMethod::SigV4Presigned
+        }))
+    .then(|| console_pdf_query_origin(&query_str))
+    .flatten();
     let s3req = S3Request {
         method,
         bucket,
@@ -891,6 +898,9 @@ async fn handle_request(
     let mut response = render_negotiated(stack.s3.handle(s3req, body).await, wants_html, &raw_path);
     if is_object_route {
         constrain_service_worker_scope(&mut response, &raw_path);
+    }
+    if let Some(origin) = pdf_frame_origin {
+        permit_console_pdf_frame(&mut response, &origin);
     }
     if let Some(origin) = console_cors_origin {
         if let Ok(value) = origin.parse() {
@@ -2168,6 +2178,49 @@ fn console_actual_cors_origin(query: &str, headers: &[(String, String)]) -> Opti
     (marker == origin).then_some(origin)
 }
 
+pub(crate) fn console_pdf_query_origin(query: &str) -> Option<String> {
+    parse_query(query)
+        .iter()
+        .any(|(key, value)| key == "response-content-type" && value == "application/pdf")
+        .then(|| console_origin_query_marker(query))
+        .flatten()
+}
+
+/// A PDF navigation needs its own compatible COEP, even though the console is credentialless.
+/// Apply the opt-ins only after S3 succeeds and only to the inert, MIME-pinned PDF on the data origin.
+fn permit_console_pdf_frame(response: &mut Response<ResponseBody>, origin: &str) {
+    if !response.status().is_success()
+        || !origin
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":/.-_[]".contains(&byte))
+    {
+        return;
+    }
+    let headers = response.headers_mut();
+    if headers
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|v| v == "application/pdf")
+        && headers
+            .get("x-content-type-options")
+            .is_some_and(|v| v == "nosniff")
+        && headers
+            .get(http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(';').next() == Some("inline"))
+        && let Ok(policy) = format!("frame-ancestors {origin}").parse()
+    {
+        headers.append("content-security-policy", policy);
+        headers.insert(
+            "cross-origin-embedder-policy",
+            http::HeaderValue::from_static("credentialless"),
+        );
+        headers.insert(
+            "cross-origin-resource-policy",
+            http::HeaderValue::from_static("cross-origin"),
+        );
+    }
+}
+
 /// Format an instant as the SigV4 basic date `YYYYMMDDTHHMMSSZ`.
 fn format_amz_date(ts: Timestamp) -> String {
     let ms = ts.as_millis();
@@ -3397,6 +3450,48 @@ mod tests {
         .map(|(name, value)| format!("{name}={value}"))
         .collect::<Vec<_>>()
         .join("&")
+    }
+
+    #[test]
+    fn pdf_frames_require_a_successful_inline_nosniff_pdf_response() {
+        for (status, mime, disposition, nosniff, allowed) in [
+            (
+                206,
+                "application/pdf",
+                "inline; filename=\"a.pdf\"",
+                "nosniff",
+                true,
+            ),
+            (200, "application/pdf", "attachment", "nosniff", false),
+            (200, "text/html", "inline", "nosniff", false),
+            (200, "application/pdf", "inline", "", false),
+            (403, "application/pdf", "inline", "nosniff", false),
+        ] {
+            let mut response = Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_TYPE, mime)
+                .header(http::header::CONTENT_DISPOSITION, disposition)
+                .header("x-content-type-options", nosniff)
+                .body(full_body(Bytes::new()))
+                .unwrap();
+            permit_console_pdf_frame(&mut response, "https://console.example.test");
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key("cross-origin-embedder-policy"),
+                allowed
+            );
+            if allowed {
+                assert_eq!(
+                    response.headers()["cross-origin-embedder-policy"],
+                    "credentialless"
+                );
+                assert_eq!(
+                    response.headers()["content-security-policy"],
+                    "frame-ancestors https://console.example.test"
+                );
+            }
+        }
     }
 
     #[test]

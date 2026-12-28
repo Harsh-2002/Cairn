@@ -405,6 +405,9 @@ pub async fn try_sendfile_get(
             Some((p, q)) => (p.to_owned(), q.to_owned()),
             None => (head.target.clone(), String::new()),
         };
+        if crate::adapter::console_pdf_query_origin(&query).is_some() {
+            return fallback(stream, buf, "pdf_preview");
+        }
         if crate::adapter::listener_route(FAST_PATH_LISTENER_ROLE, &http::Method::GET, &path)
             != crate::adapter::ListenerRoute::S3
             || matches!(path.as_str(), "/healthz" | "/readyz" | "/metrics")
