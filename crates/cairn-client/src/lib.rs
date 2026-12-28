@@ -72,8 +72,8 @@ pub struct RemoteOpts {
     pub access_key: Option<String>,
     /// The secret key, passed as one exact string.
     #[arg(long, env = "CAIRN_SECRET_KEY", hide_env_values = true, global = true)]
-    pub secret_key: Option<String>,
-    /// Emit machine-readable JSON instead of the concise human summary.
+    pub secret_key: Option<cairn_types::SecretString>,
+    /// Emit machine-readable JSON for CLI commands. MCP always uses JSON-RPC.
     #[arg(long, global = true)]
     pub json: bool,
 }
@@ -729,8 +729,13 @@ impl ClientConfig {
     /// halves are present, join the access key and secret into the Bearer token.
     fn resolve(opts: &RemoteOpts) -> Self {
         let endpoint = opts.api_endpoint.trim_end_matches('/').to_owned();
-        let token = bearer_token(opts.access_key.as_deref(), opts.secret_key.as_deref())
-            .map(cairn_types::SecretString::from);
+        let token = bearer_token(
+            opts.access_key.as_deref(),
+            opts.secret_key
+                .as_ref()
+                .map(cairn_types::SecretString::expose_secret),
+        )
+        .map(cairn_types::SecretString::from);
         Self {
             endpoint,
             token,
@@ -1087,12 +1092,12 @@ fn print_json_body(body: &[u8]) {
 /// Run a remote-admin command. Spins a small current-thread tokio runtime (the CLI is one-shot, so
 /// a multi-thread pool would be wasteful) and drives the single async request to completion.
 pub fn run(opts: &RemoteOpts, command: RemoteCommand) -> ExitCode {
-    if matches!(command, RemoteCommand::Mcp) {
-        return run_mcp();
-    }
     if let Err(error) = reject_retired_environment() {
         eprintln!("{error}");
         return ExitCode::FAILURE;
+    }
+    if matches!(command, RemoteCommand::Mcp) {
+        return mcp::run(opts);
     }
     let mut cfg = ClientConfig::resolve(opts);
     cfg.json |= matches!(
@@ -1122,15 +1127,6 @@ pub fn run(opts: &RemoteOpts, command: RemoteCommand) -> ExitCode {
             }
         }
     })
-}
-
-/// Serve the Cairn tools over stdio.
-pub fn run_mcp() -> ExitCode {
-    if let Err(error) = reject_retired_environment() {
-        eprintln!("{error}");
-        return ExitCode::FAILURE;
-    }
-    mcp::run()
 }
 
 /// Reject retired endpoint variables shared by the node and client entry points.
@@ -2516,7 +2512,7 @@ mod tests {
         RemoteOpts {
             api_endpoint: endpoint.to_owned(),
             access_key: ak.map(str::to_owned),
-            secret_key: sk.map(str::to_owned),
+            secret_key: sk.map(cairn_types::SecretString::from),
             json,
         }
     }

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use super::wire::{ObjectStat, RequestPlane, endpoint_origin, header_text, secure_uri};
-use super::{ClientConfig, DEFAULT_ENDPOINT, HttpClient, bearer_token, build_client, encode_query};
+use super::{ClientConfig, HttpClient, RemoteOpts, build_client, encode_query};
 
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 const MAX_REPLY_BODY: usize = 512 * 1024;
@@ -32,8 +32,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PAGE_SIZE: u16 = 20;
 const MAX_PAGE_SIZE: u16 = 50;
 
-pub(crate) fn run() -> ExitCode {
-    match run_stdio() {
+pub(crate) fn run(opts: &RemoteOpts) -> ExitCode {
+    match run_stdio(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("cairn mcp: {error}");
@@ -42,25 +42,22 @@ pub(crate) fn run() -> ExitCode {
     }
 }
 
-fn run_stdio() -> Result<(), String> {
-    let endpoint = optional_env("CAIRN_API_ENDPOINT")?.unwrap_or_else(|| DEFAULT_ENDPOINT.into());
-    endpoint_origin(&endpoint)?;
-    let access_key = optional_env("CAIRN_ACCESS_KEY")?;
-    let secret_key = optional_env("CAIRN_SECRET_KEY")?.map(zeroize::Zeroizing::new);
-    let token = bearer_token(
-        access_key.as_deref(),
-        secret_key.as_deref().map(String::as_str),
-    )
-    .ok_or("set CAIRN_ACCESS_KEY and CAIRN_SECRET_KEY for the MCP client")?;
-    let expose_links = match optional_env("CAIRN_MCP_EXPOSE_LINKS")?.as_deref() {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => return Err("CAIRN_MCP_EXPOSE_LINKS must be true or false".into()),
-    };
-    let config = ClientConfig {
-        endpoint: endpoint.trim_end_matches('/').to_owned(),
-        token: Some(token.into()),
-        json: false,
+fn run_stdio(opts: &RemoteOpts) -> Result<(), String> {
+    if opts.json {
+        return Err("MCP already uses JSON-RPC; omit --json".into());
+    }
+    endpoint_origin(&opts.api_endpoint)?;
+    let config = ClientConfig::resolve(opts);
+    if config.token.is_none() {
+        return Err("set CAIRN_ACCESS_KEY and CAIRN_SECRET_KEY for the MCP client".into());
+    }
+    let expose_links = match env::var("CAIRN_MCP_EXPOSE_LINKS").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("false") => false,
+        Ok("true") => true,
+        Ok(_) => return Err("CAIRN_MCP_EXPOSE_LINKS must be true or false".into()),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("CAIRN_MCP_EXPOSE_LINKS must be UTF-8".into());
+        }
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -77,14 +74,6 @@ fn run_stdio() -> Result<(), String> {
         service.waiting().await.map_err(|_| "MCP service failed")?;
         Ok(())
     })
-}
-
-fn optional_env(name: &str) -> Result<Option<String>, String> {
-    match env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must be UTF-8")),
-    }
 }
 
 struct CairnTools {

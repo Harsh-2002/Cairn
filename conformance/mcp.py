@@ -179,6 +179,27 @@ def exercise_cli(binary, env, directory, bucket, payload, client):
         cli(binary, env, "object", "delete", bucket, key, "--version-id", selected)
 
 
+def exercise_connection_flags(binary, client_env):
+    args = [
+        "mcp",
+        "--api-endpoint", client_env["CAIRN_API_ENDPOINT"],
+        "--access-key", client_env["CAIRN_ACCESS_KEY"],
+        "--secret-key", client_env["CAIRN_SECRET_KEY"],
+    ]
+    conflicting_env = {
+        **client_env,
+        "CAIRN_API_ENDPOINT": "http://127.0.0.1/not-an-origin",
+        "CAIRN_ACCESS_KEY": "wrong-access-key",
+        "CAIRN_SECRET_KEY": "wrong-secret-key",
+    }
+    with child([binary, *args], conflicting_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        client = Stdio(process, modern=True)
+        assert client.call("cairn_list_buckets", {})["buckets"] == []
+        client.close()
+    stdout, stderr = cli(binary, client_env, "mcp", "--json", expected=1)
+    assert not stdout and b"MCP already uses JSON-RPC" in stderr
+
+
 def exercise_admin(binary, client_env, directory):
     with child([binary, "mcp"], {**client_env, "CAIRN_MCP_EXPOSE_LINKS": "true"},
                stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
@@ -358,6 +379,7 @@ def main():
                 except OSError:
                     assert node.poll() is None and time.monotonic() < deadline, "node never became ready"
                     time.sleep(0.1)
+            exercise_connection_flags(client, client_env)
             exercise_admin(client, client_env, workspace)
             exercise_member(client, endpoint, client_env, f"Bearer {access}.{secret}", workspace)
     print("CLI and MCP conformance passed: multipart, versions, discovery, paging, transfers, sharing, authorization")

@@ -216,11 +216,12 @@ The local commands run on the host against the data directory and database direc
 
 Run `cairn mcp` as a local child process of the MCP host. Set `CAIRN_API_ENDPOINT`
 (an HTTPS origin, or a literal loopback HTTP origin) and pass `CAIRN_ACCESS_KEY` and
-`CAIRN_SECRET_KEY` through the host's secret environment. The command uses a running node;
+`CAIRN_SECRET_KEY` through the host's secret environment. `--api-endpoint`, `--access-key`, and
+`--secret-key` override the corresponding variables. The command uses a running node;
 it does not load the node configuration, open storage, or bind an MCP network listener.
 The stdio transport serves MCP `2026-07-28` discovery and `2025-11-25` legacy initialization.
-Protocol output is JSON-RPC only. Each tool request is subject to the configured Cairn identity's
-normal S3 or management API authorization.
+Protocol output is always JSON-RPC; `--json` is a CLI-only option. Each tool request is subject to
+the configured Cairn identity's normal S3 or management API authorization.
 
 The core catalog lists buckets, objects, versions and delete markers; creates and deletes empty
 buckets; and inspects, tags or deletes an object or exact version. Object and version lists
