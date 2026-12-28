@@ -22,13 +22,14 @@ Asynchronous bucket replication provides copies on other hosts.
   metrics, replication and import jobs.
 - **CLI and MCP:** use `cairn` as a [standalone CLI](docs/control-plane.md#242-remote-administration-commands)
   for storage and administration, or launch [`cairn mcp`](docs/control-plane.md#244-model-context-protocol-over-stdio)
-  from an agent host. Files transfer directly over S3.
+  from an agent host. Files transfer directly over S3. See [client setup](docs/operations.md#connect-with-the-cli-or-an-mcp-host)
+  for credentials, examples, and release availability.
 - **Security:** native TLS, bucket policies, scoped temporary credentials, SSE-S3 and transparent
   object encryption at rest (`CAIRN_ENCRYPT_AT_REST=true`). The `aws:kms` interface uses key labels
   backed by the node's master-key ring; it does not integrate with an external KMS or provide
-  independent cryptographic isolation between key IDs. Console sign-in can use external OpenID
-  Connect (for example Pocket ID), configured in the dashboard/CLI or with `CAIRN_OIDC_*`; local
-  access-key sign-in remains the break-glass path.
+  independent cryptographic isolation between key IDs. Builds from `main` also support
+  [OpenID Connect sign-in](docs/operations.md#single-sign-on-oidc) for console administrators.
+  Local access-key sign-in remains the break-glass path.
 - **Storage and operations:** block compression, durable writes, asynchronous replication,
   webhooks, S3 import, quotas, object expiry, integrity checks, backup/restore and Prometheus
   metrics.
