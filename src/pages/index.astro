@@ -132,16 +132,16 @@ const features = [
 ];
 
 const benchmarks = [
-  { workload: "PUT 4 KiB (upload)", cairn: "273.3 obj/s", rustfs: "234.8 obj/s", ratio: "1.25×" },
-  { workload: "PUT 1 MiB (upload)", cairn: "84.8 obj/s", rustfs: "69.0 obj/s", ratio: "1.23×" },
-  { workload: "GET 4 KiB (download)", cairn: "14,696 obj/s", rustfs: "12,990 obj/s", ratio: "1.13×" },
-  { workload: "GET 1 MiB (download)", cairn: "3,924 obj/s", rustfs: "1,673 obj/s", ratio: "2.35×" },
-  { workload: "HEAD 4 KiB (metadata)", cairn: "18,409 obj/s", rustfs: "16,646 obj/s", ratio: "1.11×" },
-  { workload: "LIST 1,000 keys", cairn: "159,046 obj/s", rustfs: "92,954 obj/s", ratio: "1.71×" },
-  { workload: "Mixed 1 MiB", cairn: "398.8 obj/s", rustfs: "186.6 obj/s", ratio: "2.14×" },
-  { workload: "Multipart GET 5 MiB", cairn: "979.6 obj/s", rustfs: "285.6 obj/s", ratio: "3.43×" },
-  { workload: "Multipart PUT 5 MiB", cairn: "20.5 parts/s", rustfs: "18.3 parts/s", ratio: "1.12×" },
-  { workload: "Bulk DELETE 4 KiB", cairn: "2,464 obj/s", rustfs: "55.7 obj/s", ratio: "44.22×" },
+  { workload: "PUT 4 KiB (upload)", cairn: "42.66 / 36.68 obj/s", rustfs: "31.50 / 25.08 obj/s" },
+  { workload: "PUT 1 MiB (upload)", cairn: "4.89 / 4.73 MiB/s", rustfs: "3.43 / 3.33 MiB/s" },
+  { workload: "GET 4 KiB (download)", cairn: "237.31 / 182.07 obj/s", rustfs: "104.71 / 105.62 obj/s" },
+  { workload: "GET 1 MiB (download)", cairn: "51.62 / 57.50 MiB/s", rustfs: "46.09 / 26.25 MiB/s" },
+  { workload: "HEAD 4 KiB (metadata)", cairn: "343.47 / 301.26 obj/s", rustfs: "90.36 / 96.98 obj/s" },
+  { workload: "LIST 1,000 keys", cairn: "1,930.23 / 2,047.27 keys/s", rustfs: "1,058.69 / 1,151.15 keys/s" },
+  { workload: "Mixed 1 MiB", cairn: "22.52 / 14.68 ops/s", rustfs: "12.18 / 9.92 ops/s" },
+  { workload: "Multipart GET (5 MiB parts)", cairn: "71.08 / 93.10 MiB/s", rustfs: "34.32 / 38.26 MiB/s" },
+  { workload: "Multipart PUT (5 MiB parts)", cairn: "5.56 / 5.47 MiB/s", rustfs: "4.42 / 4.09 MiB/s" },
+  { workload: "Batch DELETE 4 KiB", cairn: "200.18 / 236.58 obj/s", rustfs: "18.90 / 16.67 obj/s" },
 ];
 
 ---
@@ -218,17 +218,19 @@ const benchmarks = [
   <Screenshots />
 
   {/* 6 — Performance */}
-  <Section eyebrow="Performance" title="Measure the workload you run">
-    <p>Same host, same workload, strict durability on both sides. All ten rows passed; read the ratios.</p>
-    <p class="bench__meta">Cairn vs RustFS 1.0.7 · 2026-12-17</p>
+  <Section id="performance" eyebrow="Performance" title="Cairn vs RustFS">
+    <p>
+      Cairn led in both pairs across all ten workloads on a shared-core Google Cloud <code>e2-micro</code>.
+      Each cell shows the two measured rates in pair order.
+    </p>
+    <p class="bench__meta" id="benchmark-context">Cairn vs RustFS 1.1.0 · 2026-12-28</p>
     <div class="table-scroll">
-      <table class="benchtbl">
+      <table class="benchtbl" aria-labelledby="benchmark-context">
         <thead>
           <tr>
             <th scope="col">Workload</th>
             <th scope="col">Cairn</th>
-            <th scope="col">RustFS 1.0.7</th>
-            <th scope="col">Ratio</th>
+            <th scope="col">RustFS 1.1.0</th>
           </tr>
         </thead>
         <tbody>
@@ -237,8 +239,7 @@ const benchmarks = [
               <tr>
                 <th scope="row">{b.workload}</th>
                 <td data-label="Cairn">{b.cairn}</td>
-                <td data-label="RustFS">{b.rustfs}</td>
-                <td data-label="Ratio">{b.ratio}</td>
+                <td data-label="RustFS 1.1.0">{b.rustfs}</td>
               </tr>
             ))
           }
@@ -246,12 +247,12 @@ const benchmarks = [
       </table>
     </div>
     <p class="note">
-      <code>obj/s</code> = operations per second. PUT 4 KiB: 3 runs; others: 1 on a shared host
-      (directional). Multipart PUT counts 5 MiB parts. Bulk DELETE is RustFS strict as configured.{" "}
+      Both servers used the same workloads over local loopback. These results apply to the tested
+      configurations and do not establish equivalent power-loss durability.{" "}
       <span class="bench__links">
         <a
           class="link"
-          href={`${docs}/benchmarks.md#18-current-head-warp-comparison-vs-rustfs-107-2026-12-17`}
+          href={`${docs}/benchmarks.md#19-paired-warp-comparison-vs-rustfs-110`}
         >
           Method &amp; limits
         </a>{" "}
@@ -636,11 +637,6 @@ const benchmarks = [
   .benchtbl td {
     color: var(--fg-muted);
     font-variant-numeric: tabular-nums;
-  }
-  .benchtbl td[data-label="Ratio"] {
-    color: var(--fg);
-    font-weight: 600;
-    white-space: nowrap;
   }
 
   .linkrow {
