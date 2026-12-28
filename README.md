@@ -79,6 +79,7 @@ Add the install directory to your `PATH` and set these environment variables:
 **CLI:** Run `cairn bucket ls`. **MCP:** Set your MCP client's command to `cairn`, arguments to
 `["mcp"]`, and transport to stdio. Pass the same environment variables. See the
 [CLI and MCP setup guide](docs/operations.md#connect-with-the-cli-or-an-mcp-host) for examples.
+For AI agents, use the [Cairn skill](docs/skills/cairn/SKILL.md) with any MCP host that supports stdio.
 
 ## Try it locally with Docker
 
