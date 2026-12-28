@@ -16,8 +16,9 @@ The boto3 harness (2) and `warp` (3) overlap deliberately: 2 is the always-avail
 dependency-free generator that the single-writer-ceiling analysis is built on; 3 is the external
 ground-truth tool. Where `warp` can run, it corroborates 2; see 3 for an important caveat.
 
-All numbers below were recorded on this host; they are illustrative of *shape*, not a hardware
-spec sheet. Re-run on the target hardware for absolute figures.
+The results below are specific to the hardware and workload described in each section.
+Re-run on the target hardware for absolute figures. The most recent paired comparison is
+[Cairn vs RustFS 1.1.0](#19-paired-warp-comparison-vs-rustfs-110).
 
 ---
 
@@ -1973,3 +1974,79 @@ Evidence: [`rustfs-1.0.7-put-4k`](performance-evidence/2026-12/rustfs-1.0.7-put-
 [`multipart-5m`](performance-evidence/2026-12/rustfs-1.0.7-multipart-5m-2026-12-17.json),
 [`multipart-put-5m`](performance-evidence/2026-12/rustfs-1.0.7-multipart-put-5m-2026-12-17.json)
 and [`delete-4k`](performance-evidence/2026-12/rustfs-1.0.7-delete-4k-2026-12-17.json).
+
+## 19. Paired Warp comparison vs RustFS 1.1.0
+
+On 2026-12-28, Cairn had higher throughput in both pairs on all ten workloads. All 40 scored runs
+completed with zero Warp-reported operation errors. The widest gap was batch DELETE
+(10.59× and 14.19×); the narrowest was the first 1 MiB GET pair (1.12×).
+
+| Workload | Cairn | RustFS 1.1.0 |
+|---|---:|---:|
+| PUT 4 KiB (upload) | 42.66 / 36.68 obj/s | 31.50 / 25.08 obj/s |
+| PUT 1 MiB (upload) | 4.89 / 4.73 MiB/s | 3.43 / 3.33 MiB/s |
+| GET 4 KiB (download) | 237.31 / 182.07 obj/s | 104.71 / 105.62 obj/s |
+| GET 1 MiB (download) | 51.62 / 57.50 MiB/s | 46.09 / 26.25 MiB/s |
+| HEAD 4 KiB (metadata) | 343.47 / 301.26 obj/s | 90.36 / 96.98 obj/s |
+| LIST 1,000 keys | 1,930.23 / 2,047.27 keys/s | 1,058.69 / 1,151.15 keys/s |
+| Mixed 1 MiB | 22.52 / 14.68 ops/s | 12.18 / 9.92 ops/s |
+| Multipart GET (5 MiB parts) | 71.08 / 93.10 MiB/s | 34.32 / 38.26 MiB/s |
+| Multipart PUT (5 MiB parts) | 5.56 / 5.47 MiB/s | 4.42 / 4.09 MiB/s |
+| Batch DELETE 4 KiB | 200.18 / 236.58 obj/s | 18.90 / 16.67 obj/s |
+
+Each cell shows pair 1 / pair 2. Per workload, Cairn ran first in pair 1 and RustFS first in pair 2.
+Each server ran alone with fresh data and the same fixture and concurrency as its counterpart.
+`obj/s` counts objects, `keys/s` counts LIST results, and `ops/s` counts mixed operations.
+
+**Host and settings.** Google Compute Engine shared-core `e2-micro` in `us-west1`, x86-64 Debian
+13, Linux `6.12.122+deb13-cloud-amd64`, 964 MiB observed RAM, 30 GiB ext4 Persistent Disk, and
+HTTP over isolated loopback. The VM exposes two logical CPUs, with a fractional CPU allocation
+and bursting. The benchmark cgroup capped the combined server, driver, and harness at
+1.25 vCPU, 320 MiB RAM, and 128 MiB swap; the memory pressure threshold was 270 MiB. CPU throttling
+and memory pressure were observed, with no OOM kills.
+
+**Builds and driver.** Cairn `0.1.0-dev+g7566865b` was a Linux GNU release-mode build with
+Rust 1.101.0 from the same source tree as merged `d67e7f3`. It used full metadata sync, one
+shard, and zero group-commit linger. RustFS used the official
+[1.1.0](https://github.com/rustfs/rustfs/releases/tag/1.1.0) Linux GNU x86-64 binary from
+`6fcef9a7`, with process and bucket durability set to `strict` and drive sync enabled.
+The harness confirmed the strict bucket setting before and after every scored RustFS run.
+The driver was [Warp 1.8.2](https://github.com/minio/warp/releases/tag/v1.8.2), RDMA-capable
+build over HTTP with a 64 MiB Go runtime memory target.
+
+| Binary | SHA-256 |
+|---|---|
+| Cairn | `9f13a5ef460f8fbc7ad4a584965e1669e7f2618d36a2811f3b20e311274dc928` |
+| RustFS | `591c3fbc2a98debaf71b2a6f23bd3b43cbc923a657549271ec9b1ec5a119a5fc` |
+| Warp | `118c359e4bafa292a61712b22141d0283855f38686a96a4aa4b95f7a9e59b488` |
+
+**Workload protocol.** The [paired harness](../conformance/rustfs_compare.py) requested
+14-second load windows. It used eight workers for 4 KiB PUT, GET, and HEAD; two for multipart PUT
+(two part workers per upload); and four for the remaining workloads. LIST enumerated a
+1,000-object pool. Mixed used a 45% GET, 30% HEAD, 15% PUT, 10% DELETE mix. Both scored multipart
+fixtures used 10 × 5 MiB parts. The initial 20-part GET fixture timed out on the RustFS arm and
+was excluded; both engines reran with 10 parts and a 45-second harness control-request timeout.
+For DELETE, prefill of 6,000 objects (batches of 100 during delete) took 123–125 s on Cairn and
+135–157 s on RustFS. Prefill was untimed for the throughput calculation. Warp's scored DELETE
+windows were 11–12 s for Cairn and 19–21 s for RustFS. The ten accepted cases took 46.9 minutes
+including setup and teardown.
+
+| Warp p99 request latency (ms) | Cairn | RustFS 1.1.0 |
+|---|---:|---:|
+| PUT 4 KiB | 725.3 / 744.7 | 703.7 / 1,993.3 |
+| PUT 1 MiB | 1,319.2 / 1,356.4 | 1,944.8 / 2,002.9 |
+| GET 4 KiB | 383.4 / 495.2 | 883.6 / 606.2 |
+| GET 1 MiB | 483.3 / 428.0 | 643.6 / 1,030.1 |
+| HEAD 4 KiB | 391.2 / 383.7 | 648.0 / 826.1 |
+| LIST 1,000 keys | 1,080.1 / 1,023.4 | 1,867.5 / 1,423.6 |
+| Multipart GET | 939.0 / 638.3 | 1,228.0 / 1,391.8 |
+| Multipart PUT | 4,231.2 / 4,804.6 | 5,746.7 / 6,367.9 |
+| Batch DELETE 4 KiB | 3,372.6 / 3,646.6 | 21,727.4 / 24,010.7 |
+
+Warp did not report an aggregate p99 for mixed traffic. Peak sampled server RSS was 41.1 MiB
+for Cairn and 194.8 MiB for RustFS; these are process samples, excluding filesystem cache.
+
+**Limits.** These are as-configured results under shared-core VM and cgroup constraints. Reads
+followed fixture upload, so they include filesystem cache effects. The comparison does not
+establish production network or TLS throughput, sustained capacity, or equivalent power-loss
+durability. In particular, batch DELETE compares the tested implementations and settings.
