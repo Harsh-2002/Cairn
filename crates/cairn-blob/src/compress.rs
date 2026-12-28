@@ -33,14 +33,16 @@ use cairn_types::error::BlobError;
 pub use cairn_types::object::CompressionDescriptor;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::cell::Cell;
+use std::io::{Read, Seek, SeekFrom};
 
 #[cfg(test)]
-static ZSTD_COMPRESSOR_CREATIONS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static ZSTD_DECOMPRESSOR_CREATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // The reuse test counts work on its own thread while other tests also use zstd.
+    static ZSTD_COMPRESSOR_CREATIONS: Cell<usize> = const { Cell::new(0) };
+    static ZSTD_DECOMPRESSOR_CREATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 const MAGIC: &[u8; 4] = b"CRNB";
 /// Format version for an unencrypted blob (byte-identical to the pre-SSE format).
@@ -324,7 +326,7 @@ impl BlockEncoder {
             .flatten();
         #[cfg(test)]
         if zstd.is_some() {
-            ZSTD_COMPRESSOR_CREATIONS.fetch_add(1, AtomicOrdering::Relaxed);
+            ZSTD_COMPRESSOR_CREATIONS.with(|count| count.set(count.get() + 1));
         }
         Self {
             algo,
@@ -822,7 +824,7 @@ impl<R: Read + Seek> CompressedReader<R> {
             .flatten();
         #[cfg(test)]
         if zstd.is_some() {
-            ZSTD_DECOMPRESSOR_CREATIONS.fetch_add(1, AtomicOrdering::Relaxed);
+            ZSTD_DECOMPRESSOR_CREATIONS.with(|count| count.set(count.get() + 1));
         }
         Ok(Self {
             inner,
@@ -1156,8 +1158,14 @@ mod tests {
 
     #[test]
     fn zstd_contexts_are_reused_per_encoder_and_reader() {
-        ZSTD_COMPRESSOR_CREATIONS.store(0, AtomicOrdering::Relaxed);
-        ZSTD_DECOMPRESSOR_CREATIONS.store(0, AtomicOrdering::Relaxed);
+        ZSTD_COMPRESSOR_CREATIONS.set(0);
+        ZSTD_DECOMPRESSOR_CREATIONS.set(0);
+        std::thread::spawn(|| {
+            let _other_encoder = BlockEncoder::new(CompressionAlgorithm::Zstd, 1024);
+        })
+        .join()
+        .expect("unrelated encoder can initialize on another test thread");
+
         let data = vec![42u8; 8 * 1024];
         let mut enc = BlockEncoder::new(CompressionAlgorithm::Zstd, 1024);
         let mut blob = Vec::new();
@@ -1166,7 +1174,7 @@ mod tests {
         }
         blob.extend_from_slice(&enc.finish().unwrap());
         assert_eq!(
-            ZSTD_COMPRESSOR_CREATIONS.load(AtomicOrdering::Relaxed),
+            ZSTD_COMPRESSOR_CREATIONS.get(),
             1,
             "one encoder reuses a single zstd compression context"
         );
@@ -1180,13 +1188,12 @@ mod tests {
             data.len() as u64,
         )
         .unwrap();
+        assert_eq!(reader.read_range(0, data.len() as u64).unwrap(), data);
         assert_eq!(
-            ZSTD_DECOMPRESSOR_CREATIONS.load(AtomicOrdering::Relaxed),
+            ZSTD_DECOMPRESSOR_CREATIONS.get(),
             1,
             "one reader reuses a single zstd decompression context"
         );
-        assert_eq!(reader.read_range(0, data.len() as u64).unwrap(), data);
-        assert_eq!(ZSTD_DECOMPRESSOR_CREATIONS.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]
