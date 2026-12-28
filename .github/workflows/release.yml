@@ -350,7 +350,8 @@ jobs:
               cairn-linux-amd64.provenance.json cairn-linux-arm64.provenance.json \
               cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
               cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe \
-              cairn-cli-*.provenance.json \
+              cairn-cli-darwin-amd64.provenance.json cairn-cli-darwin-arm64.provenance.json \
+              cairn-cli-windows-amd64.exe.provenance.json cairn-cli-windows-arm64.exe.provenance.json \
               RELEASE-COMMIT RELEASE-VERSION > RELEASE-MANIFEST.sha256
           )
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -363,10 +364,14 @@ jobs:
             rel/cairn-sbom.spdx.json
             rel/cairn-linux-amd64.provenance.json
             rel/cairn-linux-arm64.provenance.json
-            rel/cairn-cli-darwin-amd64*
-            rel/cairn-cli-darwin-arm64*
-            rel/cairn-cli-windows-amd64.exe*
-            rel/cairn-cli-windows-arm64.exe*
+            rel/cairn-cli-darwin-amd64
+            rel/cairn-cli-darwin-amd64.provenance.json
+            rel/cairn-cli-darwin-arm64
+            rel/cairn-cli-darwin-arm64.provenance.json
+            rel/cairn-cli-windows-amd64.exe
+            rel/cairn-cli-windows-amd64.exe.provenance.json
+            rel/cairn-cli-windows-arm64.exe
+            rel/cairn-cli-windows-arm64.exe.provenance.json
             rel/RELEASE-COMMIT
             rel/RELEASE-VERSION
             rel/RELEASE-MANIFEST.sha256
@@ -915,20 +920,16 @@ jobs:
         run: |
           set -euo pipefail
           cd rel
-          for file in cairn-linux-amd64 cairn-linux-arm64 \
+          subjects=(cairn-linux-amd64 cairn-linux-arm64 \
             cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
-            cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe SHA256SUMS; do
+            cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe)
+          for file in "${subjects[@]}" SHA256SUMS; do
             "${RUNNER_TEMP}/cosign" sign-blob --yes --bundle "${file}.cosign.bundle" "$file"
           done
           sha256sum \
-            cairn-linux-amd64 cairn-linux-arm64 SHA256SUMS cairn-sbom.spdx.json \
-            cairn-linux-amd64.provenance.json cairn-linux-arm64.provenance.json \
-            cairn-image.provenance.json \
-            cairn-linux-amd64.cosign.bundle cairn-linux-arm64.cosign.bundle \
-            cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
-            cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe \
-            cairn-cli-*.provenance.json cairn-cli-*.cosign.bundle \
-            SHA256SUMS.cosign.bundle IMAGE-DIGEST RELEASE-COMMIT RELEASE-VERSION \
+            "${subjects[@]}" "${subjects[@]/%/.provenance.json}" "${subjects[@]/%/.cosign.bundle}" \
+            SHA256SUMS SHA256SUMS.cosign.bundle cairn-sbom.spdx.json cairn-image.provenance.json \
+            IMAGE-DIGEST RELEASE-COMMIT RELEASE-VERSION \
             > PUBLISH-MANIFEST.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -944,10 +945,18 @@ jobs:
             rel/cairn-image.provenance.json
             rel/cairn-linux-amd64.cosign.bundle
             rel/cairn-linux-arm64.cosign.bundle
-            rel/cairn-cli-darwin-amd64*
-            rel/cairn-cli-darwin-arm64*
-            rel/cairn-cli-windows-amd64.exe*
-            rel/cairn-cli-windows-arm64.exe*
+            rel/cairn-cli-darwin-amd64
+            rel/cairn-cli-darwin-amd64.provenance.json
+            rel/cairn-cli-darwin-amd64.cosign.bundle
+            rel/cairn-cli-darwin-arm64
+            rel/cairn-cli-darwin-arm64.provenance.json
+            rel/cairn-cli-darwin-arm64.cosign.bundle
+            rel/cairn-cli-windows-amd64.exe
+            rel/cairn-cli-windows-amd64.exe.provenance.json
+            rel/cairn-cli-windows-amd64.exe.cosign.bundle
+            rel/cairn-cli-windows-arm64.exe
+            rel/cairn-cli-windows-arm64.exe.provenance.json
+            rel/cairn-cli-windows-arm64.exe.cosign.bundle
             rel/SHA256SUMS.cosign.bundle
             rel/RELEASE-COMMIT
             rel/RELEASE-VERSION

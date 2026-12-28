@@ -206,11 +206,23 @@ enum Command {
 
 #[derive(Debug, clap::Subcommand)]
 enum ServerReplicationCmd {
-    /// Report encrypted, terminally replicated versions from the node-local replication ledger.
+    /// NODE-LOCAL: report object versions that are encrypted AND terminally replicated, i.e. the
+    /// suspect population left by the pre-release-X SSE replication defect (`docs/replication.md`
+    /// 20.1, `docs/operations.md` 8.7).
     ///
-    /// The management API only exposes recent outbox failures; it does not expose this ledger.
+    /// Unlike every other `replication` subcommand this reads the local data dir directly (it needs
+    /// the durable version-row ledger, which no API exposes), so it honours `CAIRN_*` config and
+    /// ignores the connection flags. `GET /replication/failed` is NOT a substitute: the outbox is
+    /// pruned at `CAIRN_REPLICATION_RETENTION_SECS` (default 24 h) and shows only recent failures.
     Audit {
-        /// Upgrade cutoff (RFC-3339 or epoch seconds); defaults to CAIRN_REPLICATION_AUDIT_BEFORE.
+        /// REQUIRED cutoff: only versions created STRICTLY BEFORE this are suspect. RFC-3339
+        /// (`2026-07-23T10:00:00Z`) or whole epoch seconds (`1753264800`).
+        ///
+        /// Set it to the moment this node was upgraded past the SSE replication defect. Only
+        /// versions written by the pre-fix binary can be damaged; a version encrypted and replicated
+        /// *after* the fix is equally encrypted and equally `completed`, and is healthy. Without the
+        /// cutoff the count includes those too and can never reach zero, which makes it useless as
+        /// a repair-progress signal. Defaults to `CAIRN_REPLICATION_AUDIT_BEFORE` if that is set.
         #[arg(long)]
         before: Option<String>,
         /// Restrict the audit to one source bucket.
@@ -219,7 +231,10 @@ enum ServerReplicationCmd {
         /// Emit the full report as JSON.
         #[arg(long)]
         json: bool,
-        /// GET each suspect replica and compare it against the source plaintext.
+        /// EXPENSIVE: additionally GET every suspect replica from its destination and compare it
+        /// byte-for-byte against the source plaintext. This is a full transfer of the suspect set,
+        /// in both directions of the link. It is the only conclusive check — a corrupt replica has
+        /// exactly the right size, and the ETag differs even for a correct one.
         #[arg(long)]
         verify: bool,
     },
