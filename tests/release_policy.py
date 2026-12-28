@@ -865,6 +865,21 @@ if "publish-release" in blocks:
         fail(RELEASE, job_line, "publish-release must not use partial gh release/tag cleanup")
     if "--cleanup-tag" in publish_block or "|| true" in publish_block:
         fail(RELEASE, job_line, "exact-commit draft recovery errors must remain fatal")
+    reissue_markers = (
+        "inputs.reissue_from == ''",
+        "inputs.reissue_from != ''",
+        'comparison["status"] == "ahead"',
+        'intent == draft_intent(prior_id)',
+        "replacement draft assets differ from the signed bundle",
+        "assets_match(verified, fingerprints)",
+        'f"--force-with-lease={git_ref}:{previous_sha}"',
+        'api("--method", "DELETE", f"{releases}/{prior_id}")',
+        'api("--method", "PATCH", f\'{releases}/{staged["id"]}\'',
+        "assets_match(published, fingerprints)",
+    )
+    for required in reissue_markers:
+        if required not in publish_block:
+            fail(RELEASE, job_line, f"same-tag reissue is missing {required!r}")
 
 if "image-build" in blocks:
     job_line, image_block = blocks["image-build"]

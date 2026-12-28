@@ -28,7 +28,7 @@ otherwise only exercise the copy fallback.
 | `stage-image` | `packages: write` | checksum-verified OCI archive and recorded subject digest |
 | `sign-image` | OIDC, attestation, package write | run-unique candidate tag plus image-build SLSA predicate |
 | `sign-assets` | OIDC and attestation | checksum manifest plus binary-build SLSA predicates and image binding |
-| `publish-release` | `contents: write` | complete signed bundle; only an exact-commit draft or byte-identical published handoff is recoverable |
+| `publish-release` | `contents: write` | complete signed bundle and exact release state; a tag move also requires explicit reissue inputs and a verified run-owned draft |
 | `promote-latest` | `packages: write` | signed immutable digest plus successfully published release |
 | `retire-prior-releases` | `contents: write` | successfully promoted version/latest image tags |
 
@@ -49,8 +49,8 @@ never interrupts an in-flight run that may already have mutated one side of the 
 retains at most one pending run in a concurrency group and may replace an older pending dispatch;
 operators therefore dispatch only when the group has no pending run. `stage-image` first copies the verified OCI archive
 only to `candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT`; signing and attestation target its immutable
-digest, never `:latest`. `publish-release` refuses an orphan/conflicting tag or release/draft bound
-to another commit. It may recover only a same-tag draft whose target and optional lightweight tag
+digest, never `:latest`. Ordinary publication refuses an orphan/conflicting tag or release/draft
+bound to another commit. It may recover only a same-tag draft whose target and optional lightweight tag
 resolve to the exact `github.sha`; checked deletion removes that tag first and the draft second so
 every intermediate recovery state is rerunnable. It then uploads all assets into a new draft,
 verifies the complete draft asset set, publishes it, and asserts that its lightweight tag resolves
@@ -61,6 +61,14 @@ set, and every downloaded asset byte match the current signed bundle. Only then 
 digest. Before either recovery or publication, the job paginates releases and matching tag refs and
 refuses to continue if any exact CalVer name is newer than the current tag, preventing an older
 failed run from promoting `:latest` backward.
+
+An explicit human reissue supplies the exact existing tag and its previous commit. It verifies a
+replacement draft belonging to that workflow run before moving the lightweight ref with an
+expected-old-SHA lease. Only then can it delete the recorded prior release ID and publish the
+verified draft under the original tag. After a successful ref move, recovery requires that same
+run's byte-identical draft and never re-uploads its assets. Run
+`python3 -m unittest discover -s tests -p test_release_reissue.py` to exercise this handoff and
+its failure paths against a local bare Git remote.
 `retire-prior-releases` runs last, independently paginates releases and Git refs, deletes only exact
 older `vYYYY.MM.DD[.revision]` names (ordered numerically within a day), verifies both sets again, and fails on every unexpected error. Unrelated
 and later-dated releases and tags are untouched. A failed cross-service handoff can therefore leave

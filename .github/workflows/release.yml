@@ -11,6 +11,16 @@ on:
         required: false
         default: ""
         type: string
+      reissue_tag:
+        description: "Exact existing CalVer tag to reissue (requires reissue_from)"
+        required: false
+        default: ""
+        type: string
+      reissue_from:
+        description: "Full commit SHA currently published at reissue_tag"
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -51,10 +61,20 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           REVISION: ${{ inputs.revision }}
+          REISSUE_TAG: ${{ inputs.reissue_tag }}
+          REISSUE_FROM: ${{ inputs.reissue_from }}
         run: |
           set -euo pipefail
           version="$(date -u +v%Y.%m.%d)"
-          if [ -n "$REVISION" ]; then
+          if [ -n "$REISSUE_TAG" ] || [ -n "$REISSUE_FROM" ]; then
+            if ! [[ "$REISSUE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ \
+                 && "$REISSUE_FROM" =~ ^[0-9a-f]{40}$ \
+                 && "$REISSUE_FROM" != "$GITHUB_SHA" && -z "$REVISION" ]]; then
+              echo "::error::reissue needs an exact CalVer tag and a distinct prior commit SHA, without revision"
+              exit 1
+            fi
+            version="$REISSUE_TAG"
+          elif [ -n "$REVISION" ]; then
             [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "::error::revision must be a positive integer"; exit 1; }
             version="${version}.${REVISION}"
           fi
@@ -1087,12 +1107,13 @@ jobs:
             "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
           printf '%s  %s\n' "$GH_LINUX_AMD64_SHA256" "$archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
-      - name: Recover only an exact-commit draft and refuse all conflicts
+      - name: Check release state and recover ordinary exact-commit drafts
         id: release-state
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.verify-ci.outputs.version }}
+          REISSUE_FROM: ${{ inputs.reissue_from }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1234,7 +1255,7 @@ jobs:
           tag_status="$(get_status tag "$tag_url" "$tag_json")"
 
           if [ "$release_count" = 0 ]; then
-            if [ "$tag_status" = 200 ]; then
+            if [ -z "$REISSUE_FROM" ] && [ "$tag_status" = 200 ]; then
               echo "::error::tag ${TAG} already exists without a release; refusing to replace it" >&2
               exit 1
             fi
@@ -1261,6 +1282,11 @@ jobs:
             fi
             verify_published_assets
             echo "published=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$REISSUE_FROM" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -1294,7 +1320,7 @@ jobs:
           test "$(matching_release_count "$releases_json")" = 0
           echo "published=false" >> "$GITHUB_OUTPUT"
       - name: Upload and verify a draft release, then publish it at the exact commit
-        if: steps.release-state.outputs.published != 'true'
+        if: steps.release-state.outputs.published != 'true' && inputs.reissue_from == ''
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.verify-ci.outputs.image }}
@@ -1356,6 +1382,169 @@ jobs:
           ref="$("$GH" api "/repos/${REPO}/git/ref/tags/${TAG}")"
           test "$(printf '%s' "$ref" | jq -r '.object.type')" = "commit"
           test "$(printf '%s' "$ref" | jq -r '.object.sha')" = "$GITHUB_SHA"
+
+      - name: Reissue the exact tag from a verified run-owned draft
+        if: steps.release-state.outputs.published != 'true' && inputs.reissue_from != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.verify-ci.outputs.image }}
+          DIGEST: ${{ needs.stage-image.outputs.digest }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.verify-ci.outputs.version }}
+          REISSUE_FROM: ${{ inputs.reissue_from }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shlex
+          import subprocess
+          import tempfile
+
+          env = os.environ
+          repo, tag = env["REPOSITORY"], env["TAG"]
+          previous_sha, new_sha = env["REISSUE_FROM"], env["GITHUB_SHA"]
+          candidate = f'cairn-reissue-{env["GITHUB_RUN_ID"]}'
+          runner_temp = Path(env["RUNNER_TEMP"])
+          gh = runner_temp / f'gh_{env["GH_VERSION"]}_linux_amd64/bin/gh'
+          releases = f"/repos/{repo}/releases"
+          git_ref = f"refs/tags/{tag}"
+          tag_api = f"/repos/{repo}/git/ref/tags/{tag}"
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(f"::error::{message}")
+
+          def api(*args):
+              result = subprocess.check_output([gh, "api", *args], text=True)
+              return json.loads(result) if result.strip() else None
+
+          def select_release(pages, name):
+              matches = [release for page in pages for release in page if release["tag_name"] == name]
+              require(len(matches) <= 1, f"ambiguous releases for {name}")
+              return matches[0] if matches else None
+
+          def current_tag_sha():
+              ref = api(tag_api)
+              require(ref["ref"] == git_ref and ref["object"]["type"] == "commit",
+                      "reissue requires the exact lightweight tag")
+              return ref["object"]["sha"]
+
+          def prior_release_matches(release, release_id):
+              return (release["id"] == release_id and release["tag_name"] == tag
+                      and release["target_commitish"] == previous_sha
+                      and release["draft"] is False and release["prerelease"] is False
+                      and release["immutable"] is False)
+
+          def draft_intent(release_id):
+              return {"tag": tag, "previous_sha": previous_sha, "new_sha": new_sha,
+                      "previous_release_id": release_id}
+
+          def fingerprint(path):
+              with path.open("rb") as asset:
+                  return hashlib.file_digest(asset, "sha256").hexdigest()
+
+          def assets_match(release, fingerprints):
+              assets = release["assets"]
+              return (len(assets) == len(fingerprints)
+                      and all(asset["state"] == "uploaded" for asset in assets)
+                      and {asset["name"]: asset["digest"] for asset in assets}
+                      == {name: f"sha256:{digest}" for name, digest in fingerprints.items()})
+
+          local = Path("rel")
+          manifest = "PUBLISH-MANIFEST.sha256"
+          asset_names = [line.split("  ", 1)[1] for line in (local / manifest).read_text().splitlines()]
+          asset_names.append(manifest)
+          require(len(asset_names) == len(set(asset_names))
+                  and all(Path(name).name == name and name not in ("", ".", "..") for name in asset_names)
+                  and set(asset_names) == {asset.name for asset in local.iterdir() if asset.is_file()},
+                  "reissue bundle must contain exactly the manifest inventory")
+          fingerprints = {name: fingerprint(local / name) for name in asset_names}
+
+          pages = api("--paginate", "--slurp", f"{releases}?per_page=100")
+          previous = select_release(pages, tag)
+          staged = select_release(pages, candidate)
+          current = current_tag_sha()
+          require(current in (previous_sha, new_sha), "tag changed since this reissue was requested")
+          if previous is not None:
+              require(prior_release_matches(previous, previous["id"]),
+                      "reissue requires the expected published, mutable release")
+          if current == previous_sha:
+              require(previous is not None, "the prior tag no longer has its expected release")
+              comparison = api(f"/repos/{repo}/compare/{previous_sha}...{new_sha}")
+              require(comparison["status"] == "ahead", "replacement commit must descend from the prior tag")
+          if staged is None:
+              require(current == previous_sha,
+                      "a moved tag can only resume from this run's existing draft")
+              subprocess.run([gh, "release", "create", candidate, "--repo", repo, "--draft",
+                              "--target", new_sha, "--title", tag,
+                              "--notes", json.dumps(draft_intent(previous["id"]))], check=True)
+              pages = api("--paginate", "--slurp", f"{releases}?per_page=100")
+              staged = select_release(pages, candidate)
+              require(staged is not None, "the replacement draft could not be read back")
+
+          require(staged["draft"] is True and staged["prerelease"] is False
+                  and staged["name"] == tag and staged["target_commitish"] == new_sha,
+                  "replacement draft does not belong to this candidate")
+          intent = json.loads(staged["body"])
+          prior_id = intent["previous_release_id"]
+          require(type(prior_id) is int and prior_id > 0 and intent == draft_intent(prior_id),
+                  "replacement draft does not match this reissue")
+          require(previous is None or prior_release_matches(previous, prior_id),
+                  "published release ID changed after the replacement draft was created")
+
+          if current == previous_sha:
+              subprocess.run([gh, "release", "upload", candidate, "--repo", repo, "--clobber",
+                              *(local / name for name in asset_names)], check=True)
+          with tempfile.TemporaryDirectory(prefix="reissue-assets-", dir=runner_temp) as download:
+              subprocess.run([gh, "release", "download", candidate, "--repo", repo, "--dir", download],
+                             check=True)
+              downloaded = Path(download)
+              require({asset.name for asset in downloaded.iterdir()} == set(asset_names)
+                      and all(fingerprint(downloaded / name) == digest
+                              for name, digest in fingerprints.items()),
+                      "replacement draft assets differ from the signed bundle")
+
+          verified = api(f'{releases}/{staged["id"]}')
+          require(verified["draft"] is True and verified["tag_name"] == candidate
+                  and verified["target_commitish"] == new_sha and verified["body"] == staged["body"]
+                  and assets_match(verified, fingerprints),
+                  "replacement draft changed during verification")
+          if current == previous_sha:
+              require(prior_release_matches(api(f"{releases}/{prior_id}"), prior_id),
+                      "published release changed before moving its tag")
+              # Fetch only into a temporary bare repository; no source or artifacts are executed.
+              with tempfile.TemporaryDirectory(prefix="reissue-git-", dir=runner_temp) as bare:
+                  git_env = dict(env, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="2",
+                                 GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="",
+                                 GIT_CONFIG_KEY_1="credential.helper",
+                                 GIT_CONFIG_VALUE_1=f"!{shlex.quote(str(gh))} auth git-credential")
+                  git = ["git", "--git-dir", bare]
+                  remote = f'{env["GITHUB_SERVER_URL"]}/{repo}.git'
+                  subprocess.run([*git, "init", "--bare"], env=git_env, check=True)
+                  subprocess.run([*git, "fetch", "--no-tags", "--depth=1", remote, new_sha],
+                                 env=git_env, check=True)
+                  subprocess.run([*git, "push", f"--force-with-lease={git_ref}:{previous_sha}",
+                                  remote, f"{new_sha}:{git_ref}"], env=git_env, check=True)
+
+          require(current_tag_sha() == new_sha, "the tag does not identify the signed replacement")
+          if previous is not None:
+              require(prior_release_matches(api(f"{releases}/{prior_id}"), prior_id),
+                      "published release changed before retirement")
+              api("--method", "DELETE", f"{releases}/{prior_id}")
+          pages = api("--paginate", "--slurp", f"{releases}?per_page=100")
+          require(select_release(pages, tag) is None and current_tag_sha() == new_sha,
+                  "the replacement tag is no longer ready for publication")
+          notes = f'Signed Cairn binaries and container image `{env["IMAGE"]}@{env["DIGEST"]}`.'
+          published = api("--method", "PATCH", f'{releases}/{staged["id"]}',
+                          "-f", f"tag_name={tag}", "-f", f"target_commitish={new_sha}",
+                          "-F", "draft=false", "-f", "make_latest=true", "-f", f"body={notes}")
+          require(published["id"] == staged["id"] and published["tag_name"] == tag
+                  and published["draft"] is False and published["prerelease"] is False
+                  and published["target_commitish"] == new_sha and assets_match(published, fingerprints)
+                  and current_tag_sha() == new_sha, "published replacement is not bound to the exact commit")
+          PY
 
   promote-latest:
     name: promote the signed digest to version and latest tags
