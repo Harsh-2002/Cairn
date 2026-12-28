@@ -21,8 +21,9 @@ third-party certification. The measured evidence is in
   presigned URLs, STS session credentials, and the documented management API. Unsupported S3
   features remain unsupported; the matrix is authoritative.
 - **Client access:** the standalone CLI and the [stdio MCP server](control-plane.md#244-model-context-protocol-over-stdio)
-  use the same S3 and management authorization. The expanded CLI and MCP currently require a
-  source build; see [client setup](operations.md#connect-with-the-cli-or-an-mcp-host).
+  use the same S3 and management authorization. Client builds target Linux (static musl), macOS,
+  and Windows on x86-64 and ARM64. Native server hosting remains Linux only. See
+  [client setup](operations.md#connect-with-the-cli-or-an-mcp-host) for release availability.
 - **Durability:** `CAIRN_META_SYNCHRONOUS=full` (the default) commits the metadata transaction
   before the acknowledgement. The ACK also follows the data-file fsync, rename and destination
   directory barrier. A pre-upgrade snapshot and a tested restore are required operational

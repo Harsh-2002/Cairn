@@ -43,7 +43,6 @@ pub(crate) fn run() -> ExitCode {
 }
 
 fn run_stdio() -> Result<(), String> {
-    crate::config::reject_retired_environment().map_err(|error| error.to_string())?;
     let endpoint = optional_env("CAIRN_API_ENDPOINT")?.unwrap_or_else(|| DEFAULT_ENDPOINT.into());
     endpoint_origin(&endpoint)?;
     let access_key = optional_env("CAIRN_ACCESS_KEY")?;

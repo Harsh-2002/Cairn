@@ -70,8 +70,9 @@ unsigned or older image or silently claim that older releases were retired.
 Before signing assets, `sign-assets` downloads both original `binaries` artifacts independently of
 the assembly artifact. It rechecks each checksum, commit/version/target tuple, and builder-bound
 predicate; byte-compares the assembled binaries and predicates to those originals; regenerates and
-verifies the exact two-entry `SHA256SUMS`; and requires the image predicate's two binary-subject
-hashes to equal those exact bytes. Every check precedes both GitHub attestations and Cosign blob
+verifies the exact `SHA256SUMS` for both Linux node binaries and the four native client binaries;
+and requires the image predicate's binary-subject hashes to equal the exact two Linux binaries.
+Every check precedes both GitHub attestations and Cosign blob
 signatures. Every privileged provenance consumer also requires the exact build type, full builder
 identity, exact source/dependency shape, and an invocation under the current workflow run whose
 positive attempt number is no newer than the current rerun.

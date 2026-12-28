@@ -6,6 +6,7 @@
 # installation to the latest release. POSIX sh: works on any Unix shell (dash, ash/busybox, bash).
 #
 #   curl -fsSL https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh | sh -s -- --cli
 #   sudo sh install.sh                 # interactive
 #   sudo sh install.sh --docker --yes  # non-interactive Docker install
 #   sudo sh install.sh --update        # update an existing installation
@@ -32,6 +33,9 @@ CONSOLE_PORT="7374"
 # Options (defaults; overridden by flags / prompts).
 OPT_TARGET="auto"     # auto | host | docker
 OPT_MODE="auto"       # auto | install | update | uninstall
+OPT_CLI="0"
+OPT_BIN_DIR=""
+SERVER_OPTION=""
 OPT_YES="0"
 OPT_VERSION="latest"
 OPT_DATA_DIR="$HOST_DATA_DEFAULT"
@@ -94,9 +98,12 @@ usage() {
 Cairn installer / updater
 
 Usage: sudo sh install.sh [options]
+       sh install.sh --cli [--bin-dir <path>] [--version <tag>]
 
   --host             Install on the host (downloaded binary + service)
   --docker           Install with Docker (compose project in $DOCKER_DIR)
+  --cli              Install only the CLI on Linux or macOS (no sudo)
+  --bin-dir <path>   Absolute CLI install directory (default: \$HOME/.local/bin)
   --update           Update an existing installation to the latest release
   --uninstall        Stop and remove the installation (keeps your data)
   --version <tag>    Install a specific release tag (default: latest)
@@ -115,6 +122,7 @@ Usage: sudo sh install.sh [options]
 
 With no target flag the script asks; if Docker is present it offers Docker.
 Fresh host and Docker installs keep both listeners on 127.0.0.1 by default, including with TLS.
+CLI configuration uses CAIRN_API_ENDPOINT, CAIRN_ACCESS_KEY and CAIRN_SECRET_KEY.
 EOF
 }
 
@@ -284,13 +292,16 @@ manifest_digest() {
 
 bootstrap_cosign() {
   bc_arch=$(detect_arch)
-  case "$bc_arch" in
-    amd64) bc_hash=c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74 ;;
-    arm64) bc_hash=bedac92e8c3729864e13d4a17048007cfafa79d5deca993a43a90ffe018ef2b8 ;;
-    *) die "no pinned verification tool for $bc_arch" ;;
+  bc_os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$bc_os-$bc_arch" in
+    linux-amd64) bc_hash=c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74 ;;
+    linux-arm64) bc_hash=bedac92e8c3729864e13d4a17048007cfafa79d5deca993a43a90ffe018ef2b8 ;;
+    darwin-amd64) bc_hash=4c3e7af8372d3ca3296e62fa56f23fcbb5721cc6ac1827900d398f110d7cd280 ;;
+    darwin-arm64) bc_hash=5fadd012ae6381a6a29ff86a7d39aa873878852f1073fc90b15995961ecfb084 ;;
+    *) die "no pinned verification tool for $bc_os-$bc_arch" ;;
   esac
   COSIGN="$1/cosign"
-  fetch_to "https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-linux-$bc_arch" "$COSIGN" \
+  fetch_to "https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-$bc_os-$bc_arch" "$COSIGN" \
     || die "could not download pinned Cosign verifier"
   verify_sha256 "$COSIGN" "$bc_hash"
   chmod 0700 "$COSIGN" || die "could not prepare verified Cosign"
@@ -305,22 +316,52 @@ verify_release_blob() {
 # Verify everything before replacing the installed executable. Subshell-local traps remove only
 # this attempt's temporary files on every error, without disturbing the installer's caller.
 download_binary() (
-  db_arch=$(detect_arch); db_tag="$1"
+  db_tag="$1"; db_name="${2:-cairn-linux-$(detect_arch)}"; db_dest="${3:-$BIN_PATH}"
   db_tmp=$(mktemp -d) || die "cannot allocate download directory"
   trap 'rm -rf "$db_tmp"' EXIT
   trap 'exit 1' HUP INT TERM
   bootstrap_cosign "$db_tmp"
   db_base="https://github.com/$REPO/releases/download/$db_tag"
-  for db_asset in "cairn-linux-$db_arch" "cairn-linux-$db_arch.cosign.bundle" SHA256SUMS SHA256SUMS.cosign.bundle; do
+  for db_asset in "$db_name" "$db_name.cosign.bundle" SHA256SUMS SHA256SUMS.cosign.bundle; do
     fetch_to "$db_base/$db_asset" "$db_tmp/$db_asset" \
       || die "required signed release artifact unavailable: $db_asset (older releases may be unsupported)"
   done
   verify_release_blob "$db_tmp/SHA256SUMS"
-  db_hash=$(manifest_digest "$db_tmp/SHA256SUMS" "cairn-linux-$db_arch")
-  verify_sha256 "$db_tmp/cairn-linux-$db_arch" "$db_hash"
-  verify_release_blob "$db_tmp/cairn-linux-$db_arch"
-  install -m 0755 "$db_tmp/cairn-linux-$db_arch" "$BIN_PATH" || die "could not install verified binary"
+  db_hash=$(manifest_digest "$db_tmp/SHA256SUMS" "$db_name")
+  verify_sha256 "$db_tmp/$db_name" "$db_hash"
+  verify_release_blob "$db_tmp/$db_name"
+  install -m 0755 "$db_tmp/$db_name" "$db_dest" || die "could not install verified binary"
   ok "release signature and checksum verified"
+)
+
+install_client() (
+  [ -z "$SERVER_OPTION" ] || die "$SERVER_OPTION is only for server installs"
+  cli_arch=$(detect_arch)
+  case "$(uname -s)" in
+    Linux) cli_asset="cairn-linux-$cli_arch" ;;
+    Darwin) cli_asset="cairn-cli-darwin-$cli_arch" ;;
+    *) die "the shell CLI installer supports Linux and macOS; on Windows use install-cli.ps1" ;;
+  esac
+  cli_dir="${OPT_BIN_DIR:-${HOME:?HOME is required}/.local/bin}"
+  case "$cli_dir" in /*) ;; *) die "--bin-dir must be an absolute path" ;; esac
+  [ ! -d "$cli_dir/cairn" ] || die "$cli_dir/cairn is a directory"
+  cli_tag=$(resolve_version)
+  printf '%s\n' "$cli_tag" | grep -Eq '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$' \
+    || die "invalid release tag: $cli_tag"
+
+  mkdir -p "$cli_dir"
+  cli_stage=$(mktemp -d "$cli_dir/.cairn-install.XXXXXXXX") || die "cannot stage client installation"
+  trap 'rm -rf "$cli_stage"' EXIT
+  trap 'exit 1' HUP INT TERM
+  download_binary "$cli_tag" "$cli_asset" "$cli_stage/cairn"
+  "$cli_stage/cairn" mcp --help >/dev/null 2>&1 \
+    || die "$cli_tag does not provide a runnable CLI with MCP on this host"
+  mv -f "$cli_stage/cairn" "$cli_dir/cairn" || die "could not install $cli_dir/cairn"
+
+  ok "Cairn CLI $cli_tag installed at $cli_dir/cairn"
+  info "Add $cli_dir to PATH if needed."
+  info "Set CAIRN_API_ENDPOINT to the node's API origin and load CAIRN_ACCESS_KEY and CAIRN_SECRET_KEY from your secret manager."
+  info "Run cairn bucket ls, or configure your MCP host to run $cli_dir/cairn mcp."
 )
 
 bootstrap_gh() {
@@ -664,8 +705,17 @@ main() {
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --host|--docker|--update|--uninstall|--data-dir|--tls-cert|--tls-key|--expose-api|--expose-console|\
+      --api-public-url|--console-public-url|--acknowledge-public-http) SERVER_OPTION="$1" ;;
+    esac
+    case "$1" in
       --host) OPT_TARGET="host" ;;
       --docker) OPT_TARGET="docker" ;;
+      --cli) OPT_CLI="1" ;;
+      --bin-dir)
+        [ -n "${2:-}" ] || die "--bin-dir requires a value"
+        shift; OPT_BIN_DIR="$1"
+        ;;
       --update) OPT_MODE="update" ;;
       --uninstall) OPT_MODE="uninstall" ;;
       --yes | -y) OPT_YES="1" ;;
@@ -711,6 +761,11 @@ parse_args() {
 run_installer() {
   parse_args "$@"
   setup_color
+  if [ "$OPT_CLI" = "1" ]; then
+    install_client
+    return
+  fi
+  [ -z "$OPT_BIN_DIR" ] || die "--bin-dir requires --cli"
   require_root "$@"
   main
 }

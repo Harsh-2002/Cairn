@@ -55,6 +55,7 @@ fail = { workspace = true, optional = true }
 ktls = { version = "6", optional = true, default-features = false, features = ["aws_lc_rs", "tls12"] }
 libc = { version = "0.2", optional = true }
 cairn-types.workspace = true
+cairn-client.workspace = true
 cairn-protocol.workspace = true
 cairn-meta.workspace = true
 # The async (libSQL + Turso) metadata backends, selectable at runtime via CAIRN_META_BACKEND.
@@ -77,7 +78,6 @@ cairn-net.workspace = true
 cairn-import.workspace = true
 cairn-control.workspace = true
 cairn-web.workspace = true
-rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-io"] }
 
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "macros", "time", "sync", "io-util"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
@@ -85,10 +85,6 @@ tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-pemfile.workspace = true
 hyper = { workspace = true, features = ["server", "http1", "http2", "client"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "service", "client-legacy", "http1"] }
-# The remote-administration CLI (`cli_remote.rs`, ARCH 24.2) is a thin HTTP client over a running
-# server's management API and S3 data plane. It reuses the same legacy hyper-util client + rustls
-# connector the replication sink uses, so the binary links no new HTTP stack: `hyper-rustls` dials
-# plaintext for `http://` endpoints and negotiates rustls for `https://`.
 hyper-rustls = { workspace = true }
 http.workspace = true
 http-body-util.workspace = true

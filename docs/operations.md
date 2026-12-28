@@ -187,15 +187,37 @@ Prometheus metrics `/metrics`. Signals to watch:
 
 ### Connect with the CLI or an MCP host
 
-The standalone `cairn` CLI and `cairn mcp` use the public API origin, not the web
-console origin. Run the same binary on the client machine without starting a local node. The
-expanded CLI commands and MCP require a build from `main` until the next release; they are
-not in `v2026.11.16`.
+The `cairn` CLI and `cairn mcp` use the node's API origin, separate from the web console origin.
+The [client installers](../README.md#install-the-cli-and-mcp-client) select signed assets from the
+same release as the server. The static Linux binary (x86-64 or ARM64) can also run the node. The
+macOS and Windows assets (x86-64 or ARM64) contain only the CLI and stdio MCP server. The Windows
+installer requires PowerShell 7; Windows 11 on Arm runs the installer's pinned x64 verifier under
+emulation, then installs the native ARM64 client.
+
+The expanded CLI and MCP are absent from `v2026.11.16`. Until a newer release is published, build
+the portable client from a checkout of `main`. This needs the pinned Rust toolchain and a native
+C build toolchain; it does not build the server or the web console:
+
+```sh
+cargo build --locked --release -p cairn-client
+```
+
+Use `target/release/cairn-cli` (`cairn-cli.exe` on Windows) in place of `cairn` in the examples.
 
 Set `CAIRN_API_ENDPOINT` to your node's API origin and supply `CAIRN_ACCESS_KEY` and
 `CAIRN_SECRET_KEY` through your secret manager or host environment. Use the Cairn Bearer
 credential pair for these clients, and the S3 credential pair for standard SigV4 clients.
 MCP and the generic CLI request commands require HTTPS or literal loopback HTTP.
+
+The verified Linux container image can run the same client commands. Pass credentials as environment
+variable names, and use a node endpoint the container can reach. For file transfers, bind-mount the
+specific directory with the input or output and use its container path. For MCP, keep `-i` and omit
+`-t` so stdout carries only protocol messages:
+
+```sh
+docker run --rm -i -e CAIRN_API_ENDPOINT -e CAIRN_ACCESS_KEY -e CAIRN_SECRET_KEY \
+  ghcr.io/harsh-2002/cairn:latest bucket ls
+```
 
 For an administrator, the following commands upload, inspect, and download an object in an
 existing bucket:

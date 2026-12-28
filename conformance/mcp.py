@@ -320,6 +320,7 @@ def exercise_member(binary, endpoint, client_env, authorization, directory):
 
 def main():
     binary = str(Path(os.environ.get("BIN", "target/debug/cairn")).resolve())
+    client = str(Path(os.environ.get("CLI_BIN", binary)).resolve())
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -357,8 +358,8 @@ def main():
                 except OSError:
                     assert node.poll() is None and time.monotonic() < deadline, "node never became ready"
                     time.sleep(0.1)
-            exercise_admin(binary, client_env, workspace)
-            exercise_member(binary, endpoint, client_env, f"Bearer {access}.{secret}", workspace)
+            exercise_admin(client, client_env, workspace)
+            exercise_member(client, endpoint, client_env, f"Bearer {access}.{secret}", workspace)
     print("CLI and MCP conformance passed: multipart, versions, discovery, paging, transfers, sharing, authorization")
 
 

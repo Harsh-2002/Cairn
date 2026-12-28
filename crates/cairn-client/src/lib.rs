@@ -16,7 +16,7 @@
 //! from `cairn_control::wire`, whose `wire` module is private to that crate; mirroring keeps this
 //! client decoupled and avoids widening another crate's surface.
 
-use clap::{ArgGroup, Args, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -33,8 +33,25 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub(super) mod mcp;
-pub(super) mod wire;
+mod mcp;
+mod wire;
+
+pub use wire::RequestCommand;
+
+/// The published release tag or the qualified version of a development build.
+pub const CAIRN_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version.txt"));
+
+/// Arguments for a remote-only Cairn client.
+#[derive(Debug, Parser)]
+#[command(name = "cairn", version = CAIRN_VERSION, about = "Cairn storage client")]
+pub struct Cli {
+    /// Connection and output options.
+    #[command(flatten)]
+    pub opts: RemoteOpts,
+    /// Command to run against a Cairn node.
+    #[command(subcommand)]
+    pub command: RemoteCommand,
+}
 
 /// The default API endpoint (native administration and S3).
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7373";
@@ -85,11 +102,11 @@ pub enum RemoteCommand {
         cmd: ObjectCmd,
     },
     /// Send a path-style S3 request.
-    #[command(skip)]
-    S3(wire::RequestCommand),
+    #[command(subcommand)]
+    S3(RequestCommand),
     /// Send a native management request.
-    #[command(skip)]
-    Api(wire::RequestCommand),
+    #[command(subcommand)]
+    Api(RequestCommand),
     /// Object sharing: persistent share links + interoperable presigned URLs (ARCH 15.8).
     Share {
         #[command(subcommand)]
@@ -102,9 +119,14 @@ pub enum RemoteCommand {
     },
     /// OpenID Connect settings and provider discovery.
     Oidc {
+        /// Emit machine-readable JSON (also available as --json).
+        #[arg(short, long, global = true, value_parser = ["json"])]
+        output: Option<String>,
         #[command(subcommand)]
         cmd: OidcCmd,
     },
+    /// Serve Model Context Protocol tools over standard input and output.
+    Mcp,
     /// Print the store overview (`GET /api/v1/overview`).
     Overview,
 }
@@ -423,38 +445,6 @@ pub enum ReplicationCmd {
         /// believed they had widened it is exactly the failure mode this command exists to avoid.
         #[arg(long, requires = "force")]
         all_versions: bool,
-    },
-    /// NODE-LOCAL: report object versions that are encrypted AND terminally replicated, i.e. the
-    /// suspect population left by the pre-release-X SSE replication defect (`docs/replication.md`
-    /// 20.1, `docs/operations.md` 8.7).
-    ///
-    /// Unlike every other `replication` subcommand this reads the local data dir directly (it needs
-    /// the durable version-row ledger, which no API exposes), so it honours `CAIRN_*` config and
-    /// ignores the connection flags. `GET /replication/failed` is NOT a substitute: the outbox is
-    /// pruned at `CAIRN_REPLICATION_RETENTION_SECS` (default 24 h) and shows only recent failures.
-    Audit {
-        /// REQUIRED cutoff: only versions created STRICTLY BEFORE this are suspect. RFC-3339
-        /// (`2026-07-23T10:00:00Z`) or whole epoch seconds (`1753264800`).
-        ///
-        /// Set it to the moment this node was upgraded past the SSE replication defect. Only
-        /// versions written by the pre-fix binary can be damaged; a version encrypted and replicated
-        /// *after* the fix is equally encrypted and equally `completed`, and is healthy. Without the
-        /// cutoff the count includes those too and can never reach zero, which makes it useless as
-        /// a repair-progress signal. Defaults to `CAIRN_REPLICATION_AUDIT_BEFORE` if that is set.
-        #[arg(long)]
-        before: Option<String>,
-        /// Restrict the audit to one source bucket.
-        #[arg(long)]
-        bucket: Option<String>,
-        /// Emit the full report as JSON.
-        #[arg(long)]
-        json: bool,
-        /// EXPENSIVE: additionally GET every suspect replica from its destination and compare it
-        /// byte-for-byte against the source plaintext. This is a full transfer of the suspect set,
-        /// in both directions of the link. It is the only conclusive check — a corrupt replica has
-        /// exactly the right size, and the ETag differs even for a correct one.
-        #[arg(long)]
-        verify: bool,
     },
 }
 
@@ -1097,11 +1087,21 @@ fn print_json_body(body: &[u8]) {
 /// Run a remote-admin command. Spins a small current-thread tokio runtime (the CLI is one-shot, so
 /// a multi-thread pool would be wasteful) and drives the single async request to completion.
 pub fn run(opts: &RemoteOpts, command: RemoteCommand) -> ExitCode {
-    if let Err(error) = crate::config::reject_retired_environment() {
+    if matches!(command, RemoteCommand::Mcp) {
+        return run_mcp();
+    }
+    if let Err(error) = reject_retired_environment() {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
-    let cfg = ClientConfig::resolve(opts);
+    let mut cfg = ClientConfig::resolve(opts);
+    cfg.json |= matches!(
+        command,
+        RemoteCommand::Oidc {
+            output: Some(_),
+            ..
+        }
+    );
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1124,6 +1124,34 @@ pub fn run(opts: &RemoteOpts, command: RemoteCommand) -> ExitCode {
     })
 }
 
+/// Serve the Cairn tools over stdio.
+pub fn run_mcp() -> ExitCode {
+    if let Err(error) = reject_retired_environment() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    mcp::run()
+}
+
+/// Reject retired endpoint variables shared by the node and client entry points.
+///
+/// # Errors
+/// Returns the replacement name when a retired variable is present.
+pub fn reject_retired_environment() -> Result<(), String> {
+    for (old, new) in [
+        ("CAIRN_LISTEN_ADDR", "CAIRN_API_ADDR"),
+        ("CAIRN_WEB_ADDR", "CAIRN_CONSOLE_ADDR"),
+        ("CAIRN_PUBLIC_BASE_URL", "CAIRN_API_PUBLIC_URL"),
+        ("CAIRN_ENDPOINT", "CAIRN_API_ENDPOINT"),
+        ("CAIRN_S3_ENDPOINT", "CAIRN_API_ENDPOINT"),
+    ] {
+        if std::env::var_os(old).is_some() {
+            return Err(format!("{old} has been removed; use {new}"));
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch(
     client: &HttpClient,
     cfg: &ClientConfig,
@@ -1138,8 +1166,11 @@ async fn dispatch(
         RemoteCommand::Api(cmd) => wire::run(client, cfg, wire::Surface::Api, cmd).await,
         RemoteCommand::Share { cmd } => share(client, cfg, cmd).await,
         RemoteCommand::Import { cmd } => import(client, cfg, cmd).await,
-        RemoteCommand::Oidc { cmd } => oidc(client, cfg, cmd).await,
+        RemoteCommand::Oidc { cmd, .. } => oidc(client, cfg, cmd).await,
         RemoteCommand::Overview => overview(client, cfg).await,
+        RemoteCommand::Mcp => {
+            unreachable!("stdio MCP is dispatched before creating the CLI runtime")
+        }
     }
 }
 
@@ -1811,12 +1842,6 @@ async fn replication(
             }
             Ok(())
         }
-        // Node-local; intercepted in `main.rs` before this remote client is ever built.
-        ReplicationCmd::Audit { .. } => Err(
-            "`replication audit` is node-local and is dispatched before the remote client \
-                 (internal error: it should never reach here)"
-                .to_owned(),
-        ),
     }
 }
 
@@ -2604,10 +2629,10 @@ mod tests {
                 .chain(flags.iter().copied()),
         )
         .expect("OIDC set flags parse");
-        let Some(crate::Command::Oidc {
+        let RemoteCommand::Oidc {
             cmd: OidcCmd::Set(args),
             ..
-        }) = cli.command
+        } = cli.command
         else {
             panic!("expected OIDC set");
         };

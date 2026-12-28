@@ -10,7 +10,7 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   `backup <dir>`, `restore <dir>`, `storage-baseline <empty-backup-dir>`. `healthcheck` reads config
   but bypasses the node lock and storage: `healthcheck.rs` probes the configured S3 readiness
   endpoint, with bounded HTTP and exact configured-certificate TLS pinning. Remote-admin commands (`bucket`/`user`/`replication`/`object`/
-  `share`/`overview`/`oidc`, ARCH 24.2) are a thin HTTP client — dispatched **before**
+  `share`/`overview`/`oidc`, ARCH 24.2) use the shared `cairn-client` library — dispatched **before**
   `Config::load()`, they never touch the local data dir. `cairn oidc status|set|test` manage the
   remote OIDC settings API; `set` reads the client secret from a file/stdin, never prints it, and
   uses the server revision for optimistic concurrency. **One exception**: `replication audit` is NODE-LOCAL (a

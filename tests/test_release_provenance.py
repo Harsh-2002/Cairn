@@ -94,11 +94,18 @@ class ProvenanceTests(unittest.TestCase):
                 earlier['runDetails']['metadata']['invocationId'] = 'https://github.com/owner/repo/actions/runs/200/attempts/1'
                 self.assertEqual(run(command, earlier).returncode, 0)
         binary = next(command for command in self.commands if command[:2] == ('n', 'binary'))
-        arm_env = {**ENV, 'TARGET': 'aarch64-unknown-linux-musl', 'target': 'aarch64-unknown-linux-musl'}
-        arm = json.loads(run(binary, env=arm_env).stdout)
-        for command in self.commands:
-            if command[:2] == ('e', 'binary'):
-                self.assertEqual(run(command, arm, arm_env).returncode, 0)
+        targets = (
+            'aarch64-unknown-linux-musl', 'x86_64-apple-darwin', 'aarch64-apple-darwin',
+            'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc',
+        )
+        for target in targets:
+            env = {**ENV, 'TARGET': target, 'target': target}
+            predicate = json.loads(run(binary, env=env).stdout)
+            for command in self.commands:
+                if command[:2] == ('e', 'binary'):
+                    with self.subTest(target=target, query=command[3]):
+                        self.assertEqual(run(command, predicate, env).returncode, 0)
+                        self.assertNotEqual(run(command, predicate, ENV).returncode, 0)
 
     def test_all_consumers_refuse_changed_identity_or_configuration(self):
         for command in self.commands:
