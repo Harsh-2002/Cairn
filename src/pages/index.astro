@@ -337,8 +337,9 @@ const benchmarks = [
       See <a class="link" href="#clients">CLI and MCP usage</a>.
     </p>
     <p class="note">
-      The client installers require a release newer than <code>v2026.11.16</code>. Until then, use
-      the <a class="link" href={`${docs}/operations.md#connect-with-the-cli-or-an-mcp-host`}>source build instructions</a>.
+      The client installers require a release newer than <code>v2026.11.16</code>.
+      For unreleased changes, see the{" "}
+      <a class="link" href={`${docs}/operations.md#connect-with-the-cli-or-an-mcp-host`}>source build instructions</a>.
     </p>
 
     <h3 class="deploy__h">Run with Docker</h3>
@@ -407,9 +408,8 @@ const benchmarks = [
       upload and download files, inspect object versions, and create or revoke shares.
     </p>
     <p class="note">
-      The commands below and <code>cairn mcp</code> need a build from <code>main</code> until the
-      next release. Set <code>CAIRN_API_ENDPOINT</code> and supply Cairn credentials through
-      your environment.
+      These commands and <code>cairn mcp</code> are unavailable in <code>v2026.11.16</code>.
+      Set <code>CAIRN_API_ENDPOINT</code> and supply Cairn credentials through your environment.
     </p>
     <CodeBlock code={cairnUse} />
     <p>
