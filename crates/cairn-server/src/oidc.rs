@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub(crate) use provider::Provider;
+use provider::TokenAuth;
+pub(crate) use provider::{PrivateIssuer, Provider};
 
 pub(crate) const STATUS_PATH: &str = "/api/v1/session/oidc/status";
 pub(crate) const LOGIN_PATH: &str = "/api/v1/session/oidc/login";
@@ -53,14 +54,18 @@ struct LoginWindow {
 }
 
 impl Runtime {
-    pub(crate) fn new(allow_internal: bool, environment_managed: bool) -> Option<Self> {
+    pub(crate) fn new(
+        allow_internal: bool,
+        environment_managed: bool,
+        private_issuer: Option<PrivateIssuer>,
+    ) -> Option<Self> {
         let env_generation = if environment_managed {
             Some(random()?.into())
         } else {
             None
         };
         Some(Self {
-            provider: Arc::new(Provider::new(allow_internal)),
+            provider: Arc::new(Provider::new(allow_internal, private_issuer)),
             env_generation,
             limiter: Mutex::new(LoginWindow {
                 until: Instant::now() + RATE_PERIOD,
@@ -117,6 +122,8 @@ struct Transaction {
     verifier: SecretString,
     redirect_uri: String,
     token_endpoint: String,
+    #[serde(default)]
+    token_auth: TokenAuth,
     jwks_uri: String,
     algorithms: Vec<String>,
     created_at: i64,
@@ -216,6 +223,7 @@ async fn begin(
         verifier: random().ok_or(Failure::Unavailable)?.into(),
         redirect_uri,
         token_endpoint: discovery.endpoints.token_endpoint,
+        token_auth: discovery.token_auth,
         jwks_uri: discovery.endpoints.jwks_uri,
         algorithms: discovery.algorithms,
         created_at: now,
@@ -313,7 +321,7 @@ async fn finish(
     let secret = std::str::from_utf8(&plaintext).map_err(|_| Failure::ExchangeFailed)?;
     let provider = &stack.oidc.provider;
     let token = provider
-        .exchange(&transaction, &config.settings.client_id, secret, code)
+        .exchange(&transaction, &config.settings, secret, code)
         .await
         .ok_or(Failure::ExchangeFailed)?;
     drop(plaintext);
@@ -321,13 +329,13 @@ async fn finish(
         .parse(&transaction.algorithms)
         .ok_or(Failure::TokenInvalid)?;
     let keys = provider
-        .jwks(&transaction.jwks_uri)
+        .jwks(&config.settings.issuer, &transaction.jwks_uri)
         .await
         .ok_or(Failure::TokenInvalid)?;
     let verified = match parsed.verify(&keys) {
         token::Verification::UnknownKey => {
             let refreshed = provider
-                .jwks(&transaction.jwks_uri)
+                .jwks(&config.settings.issuer, &transaction.jwks_uri)
                 .await
                 .ok_or(Failure::TokenInvalid)?;
             parsed.verify(&refreshed)

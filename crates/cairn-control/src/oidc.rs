@@ -132,11 +132,8 @@ pub fn validate_oidc_settings(
                 .bytes()
                 .all(|b| matches!(b, b'!' | b'#'..=b'[' | b']'..=b'~'))
     }) || !settings.scopes.iter().any(|scope| scope == "openid")
-        || (settings.enabled && !settings.scopes.iter().any(|scope| scope == "groups"))
     {
-        return Err(
-            "OIDC scopes must contain unique tokens, including openid and, when enabled, groups",
-        );
+        return Err("OIDC scopes must contain unique tokens, including openid");
     }
     if settings.group_claim.trim().is_empty() || !printable(&settings.group_claim, 128) {
         return Err("OIDC group_claim must contain 1–128 printable characters");

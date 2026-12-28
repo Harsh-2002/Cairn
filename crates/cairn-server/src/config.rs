@@ -66,6 +66,9 @@ pub struct Config {
     pub oidc_group_claim: Option<String>,
     /// Comma-separated exact provider group names permitted to sign in.
     pub oidc_allowed_groups: Option<String>,
+    /// Exact HTTPS issuer trusted on a private LAN (`CAIRN_PRIVATE_OIDC_ISSUER`).
+    /// This process-level trust setting does not change where provider settings are stored.
+    pub private_oidc_issuer: Option<String>,
     /// TLS certificate path (enables built-in TLS when set together with the key).
     pub tls_cert_path: Option<PathBuf>,
     /// TLS private-key path.
@@ -491,6 +494,7 @@ impl Default for Config {
             oidc_scopes: None,
             oidc_group_claim: None,
             oidc_allowed_groups: None,
+            private_oidc_issuer: None,
             tls_cert_path: None,
             tls_key_path: None,
             trusted_proxies: None,
@@ -742,6 +746,7 @@ impl Config {
             ("CAIRN_OIDC_SCOPES", "oidc_scopes"),
             ("CAIRN_OIDC_GROUP_CLAIM", "oidc_group_claim"),
             ("CAIRN_OIDC_ALLOWED_GROUPS", "oidc_allowed_groups"),
+            ("CAIRN_PRIVATE_OIDC_ISSUER", "private_oidc_issuer"),
         ] {
             match std::env::var(env) {
                 Ok(value) => figment = figment.merge(Serialized::default(field, value)),
@@ -756,6 +761,20 @@ impl Config {
             .map_err(|e| ConfigError::Parse(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Parse the process-level private OIDC issuer trust restriction, if configured.
+    pub(crate) fn private_oidc_issuer(
+        &self,
+    ) -> Result<Option<crate::oidc::PrivateIssuer>, ConfigError> {
+        self.private_oidc_issuer
+            .as_deref()
+            .map(|issuer| {
+                crate::oidc::PrivateIssuer::parse(issuer).ok_or_else(|| {
+                    ConfigError::Invalid("CAIRN_PRIVATE_OIDC_ISSUER must be a valid HTTPS issuer URL on a permitted address".to_owned())
+                })
+            })
+            .transpose()
     }
 
     /// Return environment-managed OIDC settings when any supported OIDC variable was set.
@@ -900,6 +919,7 @@ impl Config {
     /// Returns a [`ConfigError`] describing the first invalid setting.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.oidc_environment()?;
+        self.private_oidc_issuer()?;
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("data_dir must not be empty".into()));
         }
@@ -2232,6 +2252,28 @@ mod tests {
         assert!(c.validate().is_ok());
     }
 
+    #[test]
+    fn private_oidc_issuer_alone_does_not_override_database_settings() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env(
+                "CAIRN_PRIVATE_OIDC_ISSUER",
+                "https://identity.example/realms/cairn",
+            );
+            let cfg = Config::load().expect("valid private issuer");
+            assert!(cfg.private_oidc_issuer().unwrap().is_some());
+            assert!(cfg.oidc_environment().unwrap().is_none());
+            assert!(!cfg.allow_internal_endpoints);
+            jail.set_env(
+                "CAIRN_PRIVATE_OIDC_ISSUER",
+                "https://identity.example/?unsafe",
+            );
+            assert!(Config::load().is_err());
+            jail.set_env("CAIRN_PRIVATE_OIDC_ISSUER", "http://localhost");
+            assert!(Config::load().is_err());
+            Ok(())
+        });
+    }
+
     /// Environment-only loading: with no `CAIRN_*` set, `load` returns the validated defaults.
     /// `Jail` clears the ambient environment, so this also proves the loader needs no config file.
     #[test]
@@ -2283,9 +2325,10 @@ mod tests {
             let settings = config.oidc_environment().unwrap().unwrap();
             assert_eq!(settings.client_id, "12345");
             assert_eq!(settings.allowed_groups, ["administrators", "team-a"]);
-            jail.set_env("CAIRN_OIDC_SCOPES", "openid,profile");
+            jail.set_env("CAIRN_OIDC_SCOPES", "profile");
             assert!(Config::load().unwrap_err().to_string().contains("scopes"));
-            jail.set_env("CAIRN_OIDC_SCOPES", "openid,groups");
+            jail.set_env("CAIRN_OIDC_SCOPES", "openid,profile");
+            assert!(Config::load().is_ok());
             jail.set_env("CAIRN_OIDC_ISSUER", "http://oidc.example");
             assert!(Config::load().unwrap_err().to_string().contains("issuer"));
             jail.set_env("CAIRN_OIDC_ISSUER", "http://[::1]:3000");

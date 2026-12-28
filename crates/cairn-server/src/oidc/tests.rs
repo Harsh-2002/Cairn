@@ -198,6 +198,8 @@ struct Mock {
     token_calls: AtomicUsize,
     jwks_calls: AtomicUsize,
     redirect_metadata: AtomicBool,
+    post_only: AtomicBool,
+    groups_without_scope: AtomicBool,
     stale_key_once: AtomicBool,
     case: Mutex<ClaimsCase>,
     codes: Mutex<HashMap<String, Authorization>>,
@@ -234,10 +236,18 @@ impl Mock {
                 "authorization_endpoint": format!("{origin}/authorize?static=1"),
                 "token_endpoint": format!("{origin}/token"),
                 "jwks_uri": format!("{origin}/jwks"),
-                "scopes_supported": ["openid", "profile", "email", "groups"],
+                "scopes_supported": if self.groups_without_scope.load(Ordering::Relaxed) {
+                    vec!["openid", "profile", "email"]
+                } else {
+                    vec!["openid", "profile", "email", "groups"]
+                },
                 "response_types_supported": ["code"],
                 "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                "token_endpoint_auth_methods_supported": [if self.post_only.load(Ordering::Relaxed) {
+                    "client_secret_post"
+                } else {
+                    "client_secret_basic"
+                }],
                 "id_token_signing_alg_values_supported": ["RS256"]
             })),
             (Method::GET, "/jwks") => {
@@ -259,7 +269,14 @@ impl Mock {
                 assert_eq!(pairs["static"], "1");
                 assert_eq!(pairs["response_type"], "code");
                 assert_eq!(pairs["client_id"], "test-client");
-                assert_eq!(pairs["scope"], "openid profile email groups");
+                assert_eq!(
+                    pairs["scope"],
+                    if self.groups_without_scope.load(Ordering::Relaxed) {
+                        "openid profile email"
+                    } else {
+                        "openid profile email groups"
+                    }
+                );
                 assert_eq!(pairs["code_challenge_method"], "S256");
                 assert_ne!(pairs["nonce"], pairs["state"]);
                 assert_eq!(pairs["nonce"].len(), 43);
@@ -289,17 +306,28 @@ impl Mock {
             }
             (Method::POST, "/token") => {
                 self.token_calls.fetch_add(1, Ordering::Relaxed);
-                let expected = format!(
-                    "Basic {}",
-                    STANDARD.encode("test-client:test+%3A%2B%26client+secret")
-                );
-                assert_eq!(req.headers()[header::AUTHORIZATION], expected);
+                let post_only = self.post_only.load(Ordering::Relaxed);
+                if post_only {
+                    assert!(!req.headers().contains_key(header::AUTHORIZATION));
+                } else {
+                    let expected = format!(
+                        "Basic {}",
+                        STANDARD.encode("test-client:test+%3A%2B%26client+secret")
+                    );
+                    assert_eq!(req.headers()[header::AUTHORIZATION], expected);
+                }
                 let raw = req.into_body().collect().await.unwrap().to_bytes();
                 let pairs: HashMap<_, _> = form_pairs(std::str::from_utf8(&raw).unwrap())
                     .unwrap()
                     .into_iter()
                     .collect();
                 assert_eq!(pairs["grant_type"], "authorization_code");
+                if post_only {
+                    assert_eq!(pairs["client_id"], "test-client");
+                    assert_eq!(pairs["client_secret"], SECRET);
+                } else {
+                    assert!(!pairs.contains_key("client_secret"));
+                }
                 let Some(auth) = self.codes.lock().unwrap().remove(&pairs["code"]) else {
                     return json_status(400, r#"{"error":"invalid_grant"}"#);
                 };
@@ -739,6 +767,40 @@ async fn provider_sign_in_settings_priority_and_session_lifecycle() {
 }
 
 #[tokio::test]
+async fn provider_can_use_client_secret_post_and_supply_groups_without_a_groups_scope() {
+    let mock = Arc::new(Mock::default());
+    mock.post_only.store(true, Ordering::Relaxed);
+    mock.groups_without_scope.store(true, Ordering::Relaxed);
+    let provider = mock.serve().await;
+    let app = App::new(|_| {}).await;
+    let client = client();
+    let mut config = settings(&provider, 0);
+    config["scopes"] = json!(["openid", "profile", "email"]);
+    assert_eq!(save(&client, &app, &config).await.status(), 200);
+    let (cookie, callback) = start(&client, &app).await;
+    let response = callback_response(&client, callback, &cookie).await;
+    assert_eq!(header_text(&response, "location"), "/");
+    let session = cookie_pair(&response, "cairn_session=");
+    let identity = send(
+        &client,
+        Method::GET,
+        format!("{}/api/v1/session", app.console.url()),
+        &[("cookie", &session)],
+        None,
+    )
+    .await;
+    assert_eq!(identity.status(), 200);
+    assert_eq!(mock.token_calls.load(Ordering::Relaxed), 1);
+    *mock.case.lock().unwrap() = ClaimsCase::MissingGroup;
+    let (cookie, callback) = start(&client, &app).await;
+    let response = callback_response(&client, callback, &cookie).await;
+    assert_eq!(
+        header_text(&response, "location"),
+        "/#/login?oidc_error=group_denied"
+    );
+}
+
+#[tokio::test]
 async fn provider_failures_are_bounded_and_claim_checks_precede_provisioning() {
     let mock = Arc::new(Mock::default());
     let provider = mock.serve().await;
@@ -755,7 +817,7 @@ async fn provider_failures_are_bounded_and_claim_checks_precede_provisioning() {
     );
     assert!(app.stack.meta.oidc_config().await.unwrap().is_none());
     assert!(
-        Provider::new(false)
+        Provider::new(false, None)
             .discover(&provider.url())
             .await
             .is_none(),
@@ -868,6 +930,7 @@ fn transaction_cookie_requires_the_correct_sealed_state_origin_and_lifetime() {
         verifier: "verifier".into(),
         redirect_uri: redirect_uri.into(),
         token_endpoint: "https://provider.example/token".into(),
+        token_auth: TokenAuth::Basic,
         jwks_uri: "https://provider.example/jwks".into(),
         algorithms: vec!["RS256".into()],
         created_at: 1000,

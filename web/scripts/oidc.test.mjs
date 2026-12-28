@@ -55,7 +55,7 @@ test("draft validation mirrors the enabled-only requirements", () => {
   assert.equal(validateOidcDraft({ ...valid, clientSecret: "s" }, false), null);
   assert.match(validateOidcDraft({ ...valid, issuer: "ftp://x" }, true), /issuer/i);
   assert.match(validateOidcDraft({ ...valid, scopes: "profile groups" }, true), /openid/);
-  assert.match(validateOidcDraft({ ...valid, scopes: "openid" }, true), /groups/);
+  assert.equal(validateOidcDraft({ ...valid, scopes: "openid" }, true), null);
   assert.match(validateOidcDraft({ ...valid, allowedGroups: " " }, true), /allowed group/);
   assert.match(validateOidcDraft({ ...valid, scopes: Array.from({ length: 17 }, (_, i) => `s${i}`).join(" ") }, true), /16/);
 });

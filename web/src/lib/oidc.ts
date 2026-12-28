@@ -73,7 +73,6 @@ export function validateOidcDraft(draft: OidcDraft, hasSavedSecret: boolean): st
   if (!draft.clientId.trim()) return "Enter the client ID.";
   if (!draft.clientSecret && !hasSavedSecret) return "Enter the client secret.";
   if (!scopes.includes("openid")) return "Scopes must include openid.";
-  if (!scopes.includes("groups")) return "Scopes must include groups so group membership is returned.";
   if (!draft.groupClaim.trim()) return "Enter the group claim name.";
   if (parseList(draft.allowedGroups).length === 0) {
     return "Add at least one allowed group; nobody can sign in with an empty list.";

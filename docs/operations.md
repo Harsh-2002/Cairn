@@ -268,12 +268,18 @@ printf '%s' "$CLIENT_SECRET" | cairn oidc set \
 
 Register the **Callback URL** shown by `status`/Settings with the provider
 (`https://<console-origin>/api/v1/session/oidc/callback`, derived from `CAIRN_CONSOLE_PUBLIC_URL`
-or the verified console request origin). The provider client must be confidential with client
-secret authentication enabled, allow PKCE `S256`, include the `groups` scope/claim, and restrict
-client access to the same allowed groups; the deployment reverse proxy must preserve the external
-console Host/scheme as for local console login. On a local node, a loopback/private Pocket ID
-requires `CAIRN_ALLOW_INTERNAL_ENDPOINTS=true` and a loopback `http://` issuer is accepted only for
-local development. Every allowed OIDC user is provisioned as an active Cairn administrator (the
+or the verified console request origin). The provider client must be confidential, allow
+PKCE `S256`, return the configured group claim in its ID token, and restrict access to the same
+allowed groups. Keep `openid` and add the `groups` scope only when the provider uses it to emit
+that claim.
+Cairn uses `client_secret_basic` by default and accepts `client_secret_post` when discovery
+advertises it without Basic. The reverse proxy must preserve the external console Host/scheme.
+For a private HTTPS provider, set `CAIRN_PRIVATE_OIDC_ISSUER` to its exact discovery issuer URL
+including any realm path. Endpoints that resolve to private addresses must be at the issuer's
+HTTPS origin, and their certificates must be trusted by Cairn. Leave
+`CAIRN_ALLOW_INTERNAL_ENDPOINTS` off for this setup and run the OIDC discovery test before enabling
+sign-in. Loopback HTTP is for local development and still needs the separate shared internal-endpoint
+override. Every allowed OIDC user is provisioned as an active Cairn administrator (the
 console is administrator-only); email is never used for linking. If the provider is down or
 misconfigured, use local access-key sign-in, correct the settings/test result, and save again
 (saving/revoking settings invalidates all OIDC sessions immediately). Cairn logout is local only
