@@ -117,6 +117,19 @@ GitHub Releases and GHCR are separate services, so no least-privilege workflow c
 
 The remaining platform trust root is GitHub's hosted runner: unlike an OCI base, a hosted-runner filesystem has no repository-selectable content digest. Workflows therefore name `ubuntu-24.04` instead of the moving `ubuntu-latest`, checksum the downloaded high-impact tools (Zig, Syft, ORAS, Cosign, and GitHub CLI), and use the runner's preinstalled `curl`, `tar`, `sha256sum`, `jq`, shell, Git/rustup, compiler/linker, and Docker daemon only as bootstrap/system tools. A deployment that requires a fully content-addressed build environment must supply a hardened, immutable self-hosted runner; the permission split and subject manifests remain required there.
 
+**Same-tag reissue.** To replace the currently published CalVer release, manually dispatch
+`Release` on the green `main` commit with `reissue_tag` set to the exact published tag and
+`reissue_from` set to its current full commit SHA. Leave `revision` blank. This is the explicit
+exception to ordinary conflict refusal. The prior release must be mutable and the new commit must
+descend from it. The replacement uses the same binary, image, signature, and provenance gates as
+an ordinary release. The workflow stages a private draft for the run and verifies the downloaded
+assets before moving the lightweight Git ref with an expected-old-SHA lease. It then removes the
+recorded prior release and publishes the verified draft under the same tag. GitHub release files
+can be briefly unavailable during the handoff; the previous image digest remains usable.
+After the tag moves, retry the failed jobs in the **same run** so recovery uses the same signed
+bundle and draft. Verify the new source commit and image digest before deploying or updating a
+digest-pinned installation.
+
 GitHub attestation storage requires its supported workflow build type,
 `https://actions.github.io/buildtypes/workflow/v1`. The predicate records the exact workflow
 repository, ref and path as external parameters, and GitHub repository/runner identity plus

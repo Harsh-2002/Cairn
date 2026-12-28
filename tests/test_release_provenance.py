@@ -186,7 +186,8 @@ class CalverTests(unittest.TestCase):
         for revision in ['', '1', '10', '0', '01', '-1', '1.2', '1\n2', '$(false)']:
             with tempfile.NamedTemporaryFile() as output:
                 result = subprocess.run(['bash', '-c', 'set -euo pipefail\nversion=v2026.09.10\n' + block],
-                                        env={**os.environ, 'REVISION': revision, 'GITHUB_OUTPUT': output.name},
+                                        env={**os.environ, 'REVISION': revision, 'REISSUE_TAG': '',
+                                             'REISSUE_FROM': '', 'GITHUB_OUTPUT': output.name},
                                         capture_output=True)
                 valid = revision in ['', '1', '10']
                 self.assertEqual(result.returncode == 0, valid, revision)

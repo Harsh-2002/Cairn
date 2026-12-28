@@ -1,0 +1,238 @@
+"""Exercise the workflow's actual reissue step with draft assets and a real Git ref lease."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+TAG = "v2026.12.28"
+TAG_REF = f"refs/tags/{TAG}"
+
+
+def workflow_step(name):
+    pattern = rf"      - name: {re.escape(name)}\n.*?        run: \|\n((?:          [^\n]*\n|\n)+)"
+    return textwrap.dedent(re.search(pattern, WORKFLOW.read_text(), re.S)[1])
+
+
+def git(*args, **kwargs):
+    return subprocess.check_output(["git", *args], text=True, **kwargs).strip()
+
+
+def simulate_github(args):
+    fixture = Path(os.environ["MOCK_GITHUB"])
+    state_file = fixture / "state.json"
+    state = json.loads(state_file.read_text())
+    releases = state["releases"]
+    operation = state.get("fault")
+    repo = fixture / "owner/repo.git"
+
+    def ref_sha():
+        return git("--git-dir", repo, "rev-parse", TAG_REF)
+
+    def event(name):
+        with (fixture / "events").open("a") as log:
+            log.write(f"{name}\n")
+
+    if args[0] == "api":
+        if args[1] == "--paginate":
+            response = [releases]
+        elif "/compare/" in args[1]:
+            response = {"status": state.get("comparison", "ahead")}
+        elif "/git/ref/tags/" in args[1]:
+            response = {"ref": TAG_REF, "object": {"type": "commit", "sha": ref_sha()}}
+        else:
+            release_id = int(next(arg for arg in args if arg.startswith("/repos/")).split("/")[-1])
+            response = next(release for release in releases if release["id"] == release_id)
+            if args[1:3] == ["--method", "DELETE"]:
+                assert ref_sha() == os.environ["GITHUB_SHA"]
+                releases.remove(response)
+                event("delete-prior")
+                response = None
+            elif args[1:3] == ["--method", "PATCH"]:
+                assert ref_sha() == os.environ["GITHUB_SHA"]
+                assert all(release["tag_name"] != TAG for release in releases)
+                if operation == "publish":
+                    sys.exit("injected publish failure")
+                fields = dict(field.split("=", 1) for field in args[5::2])
+                assert fields["draft"] == "false" and fields["make_latest"] == "true"
+                response.update(tag_name=fields["tag_name"], draft=False, body=fields["body"],
+                                target_commitish=fields["target_commitish"])
+                event("publish")
+        if response is not None:
+            print(json.dumps(response))
+    else:
+        _, command, candidate, *_ = args
+        if command == "create":
+            releases.append({
+                "id": 2, "tag_name": candidate, "draft": True, "prerelease": False,
+                "target_commitish": args[args.index("--target") + 1],
+                "name": args[args.index("--title") + 1],
+                "body": args[args.index("--notes") + 1],
+                "assets": [],
+            })
+            event("create-draft")
+        elif command == "upload":
+            staged = next(release for release in releases if release["tag_name"] == candidate)
+            staged["assets"] = []
+            for name in args[args.index("--clobber") + 1:]:
+                path = Path(name)
+                shutil.copyfile(path, fixture / "uploads" / path.name)
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                staged["assets"].append({"name": path.name, "digest": f"sha256:{digest}", "state": "uploaded"})
+            event("upload")
+        elif command == "download":
+            destination = Path(args[args.index("--dir") + 1])
+            for asset in (fixture / "uploads").iterdir():
+                shutil.copyfile(asset, destination / asset.name)
+            event("download")
+            if operation == "corrupt":
+                (destination / "fixture-binary").write_bytes(b"wrong bytes")
+            if operation == "race":
+                git("--git-dir", repo, "update-ref", TAG_REF, state["raced_sha"])
+        else:
+            raise AssertionError(args)
+    state_file.write_text(json.dumps(state))
+
+
+class ReissueTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.env = {
+            **os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+            "GITHUB_SERVER_URL": self.root.as_uri(), "GITHUB_RUN_ID": "100",
+            "GITHUB_OUTPUT": str(self.root / "output"), "RUNNER_TEMP": temporary.name,
+            "REPOSITORY": "owner/repo", "GH_VERSION": "fixture", "TAG": TAG,
+            "IMAGE": "ghcr.io/owner/repo", "DIGEST": f"sha256:{'a' * 64}",
+            "MOCK_GITHUB": temporary.name,
+        }
+        source = self.root / "work"
+        source.mkdir()
+
+        def source_git(*args):
+            return git("-C", source, *args, env=self.env, stderr=subprocess.DEVNULL)
+
+        source_git("init", "-q")
+        for description in ("published", "replacement", "unrelated update"):
+            source_git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                       "commit", "--allow-empty", "-qm", description)
+        self.previous, self.replacement, self.raced = source_git("rev-list", "--reverse", "HEAD").splitlines()
+        source_git("tag", TAG, self.previous)
+        self.remote = self.root / "owner/repo.git"
+        self.remote.parent.mkdir()
+        git("clone", "-q", "--bare", source, self.remote, env=self.env)
+        self.env.update(GITHUB_SHA=self.replacement, REISSUE_FROM=self.previous)
+        self.state_file = self.root / "state.json"
+        self.state_file.write_text(json.dumps({
+            "releases": [{"id": 1, "tag_name": TAG, "target_commitish": self.previous,
+                          "draft": False, "prerelease": False, "immutable": False}],
+            "raced_sha": self.raced,
+        }))
+        self.events_file = self.root / "events"
+        self.events_file.touch()
+        (self.root / "uploads").mkdir()
+        rel = self.root / "rel"
+        rel.mkdir()
+        content = b"signed bundle fixture"
+        (rel / "fixture-binary").write_bytes(content)
+        (rel / "PUBLISH-MANIFEST.sha256").write_text(
+            f"{hashlib.sha256(content).hexdigest()}  fixture-binary\n"
+        )
+        gh = self.root / "gh_fixture_linux_amd64/bin/gh"
+        gh.parent.mkdir(parents=True)
+        gh.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
+                      f'{shlex.quote(__file__)} fixture-gh "$@"\n')
+        gh.chmod(0o700)
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def fault(self, fault):
+        self.state_file.write_text(json.dumps({**self.state(), "fault": fault}))
+
+    def events(self):
+        return self.events_file.read_text().splitlines()
+
+    def ref(self):
+        return git("--git-dir", self.remote, "rev-parse", TAG_REF, env=self.env)
+
+    def reissue(self, **overrides):
+        return subprocess.run(
+            ["bash", "-ec", workflow_step("Reissue the exact tag from a verified run-owned draft")],
+            cwd=self.root, env={**self.env, **overrides}, capture_output=True, text=True,
+        )
+
+    def test_replaces_the_release_with_the_same_tag_only_after_download(self):
+        result = self.reissue()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ref(), self.replacement)
+        self.assertEqual(self.events(), ["create-draft", "upload", "download", "delete-prior", "publish"])
+        self.assertEqual([release["tag_name"] for release in self.state()["releases"]], [TAG])
+
+    def test_wrong_prior_sha_refuses_without_mutation(self):
+        result = self.reissue(REISSUE_FROM=self.raced)
+        self.assertIn("tag changed", result.stderr)
+        self.assertEqual(self.ref(), self.previous)
+        self.assertEqual(self.events(), [])
+
+    def test_non_descendant_fails_before_creating_a_draft(self):
+        self.state_file.write_text(json.dumps({**self.state(), "comparison": "diverged"}))
+        result = self.reissue()
+        self.assertIn("must descend", result.stderr)
+        self.assertEqual(self.ref(), self.previous)
+        self.assertEqual(self.events(), [])
+
+    def test_corrupt_download_preserves_tag_and_published_release(self):
+        self.fault("corrupt")
+        result = self.reissue()
+        self.assertIn("assets differ", result.stderr)
+        self.assertEqual(self.ref(), self.previous)
+        self.assertNotIn("delete-prior", self.events())
+
+    def test_atomic_ref_lease_refuses_a_racing_tag_move(self):
+        self.fault("race")
+        result = self.reissue()
+        self.assertIn("stale info", result.stderr)
+        self.assertEqual(self.ref(), self.raced)
+        self.assertNotIn("delete-prior", self.events())
+
+    def test_failed_publication_resumes_only_from_this_runs_verified_draft(self):
+        self.fault("publish")
+        result = self.reissue()
+        self.assertIn("injected publish failure", result.stderr)
+        self.assertEqual(self.ref(), self.replacement)
+        self.assertEqual(self.events()[-1], "delete-prior")
+        self.assertIn("only resume", self.reissue(GITHUB_RUN_ID="101").stderr)
+        self.fault(None)
+        result = self.reissue()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events().count("upload"), 1)
+        self.assertEqual(self.events()[-1], "publish")
+
+    def test_exact_tag_inputs_are_explicit_and_exclusive_with_revision(self):
+        step = workflow_step("Compute immutable release coordinates")
+        for changes in ({}, {"REVISION": "1"}, {"REISSUE_FROM": ""}, {"REISSUE_TAG": ""},
+                        {"REISSUE_FROM": self.replacement}):
+            with self.subTest(changes=changes):
+                result = subprocess.run(
+                    ["bash", "-ec", step],
+                    env={**self.env, "REVISION": "", "REISSUE_TAG": TAG, **changes},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, not changes, result.stderr)
+        self.assertIn(f"version={TAG}", (self.root / "output").read_text().splitlines())
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["fixture-gh"]:
+    simulate_github(sys.argv[2:])
