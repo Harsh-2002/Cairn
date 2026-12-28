@@ -165,7 +165,10 @@ enum Command {
         cmd: cli_remote::ShareCmd,
     },
     /// Serve Model Context Protocol tools over standard input and output.
-    Mcp,
+    Mcp {
+        #[command(flatten)]
+        opts: cli_remote::RemoteOpts,
+    },
     /// Call any supported S3 operation using a path-style HTTP request.
     S3 {
         #[command(flatten)]
@@ -275,7 +278,7 @@ fn main() -> ExitCode {
         Command::Share { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Share { cmd });
         }
-        Command::Mcp => return cli_remote::run_mcp(),
+        Command::Mcp { opts } => return cli_remote::run(&opts, cli_remote::RemoteCommand::Mcp),
         Command::S3 { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::S3(cmd));
         }
@@ -434,7 +437,7 @@ fn main() -> ExitCode {
         | Command::Replication { .. }
         | Command::Object { .. }
         | Command::Share { .. }
-        | Command::Mcp
+        | Command::Mcp { .. }
         | Command::S3 { .. }
         | Command::Api { .. }
         | Command::Import { .. }
