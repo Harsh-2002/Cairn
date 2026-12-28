@@ -361,3 +361,42 @@ COMPOSE
   fi
 done
 printf '%s\n' 'installer verification regression tests: PASS'
+
+# Client mode uses OS/CPU-specific release assets and never reaches the root/service paths.
+for target in Linux:x86_64:cairn-linux-amd64 Linux:aarch64:cairn-linux-arm64 \
+  Darwin:x86_64:cairn-cli-darwin-amd64 Darwin:arm64:cairn-cli-darwin-arm64; do
+  os=${target%%:*}
+  platform=${target#*:}
+  arch=${platform%%:*}
+  asset=${platform#*:}
+  client_dir="$TEST_ROOT/client-$os-$arch"
+  mkdir "$client_dir"
+  for result in old success; do
+    if REPO_DIR="$REPO_DIR" CLIENT_DIR="$client_dir" TEST_OS="$os" TEST_ARCH="$arch" \
+      TEST_ASSET="$asset" RESULT="$result" INSTALLER_SOURCE_ONLY=1 sh -c '
+      . "$REPO_DIR/install.sh"
+      uname() { case "$1" in -s) printf "%s" "$TEST_OS" ;; -m) printf "%s" "$TEST_ARCH" ;; esac; }
+      require_root() { exit 98; }
+      choose_target() { exit 99; }
+      download_binary() {
+        [ "$1" = v2026.12.28 ] && [ "$2" = "$TEST_ASSET" ] || exit 97
+        response=0
+        [ "$RESULT" = success ] || response=1
+        printf "#!/bin/sh\nexit %s\n" "$response" > "$3"
+        chmod +x "$3"
+      }
+      run_installer --cli --bin-dir "$CLIENT_DIR" --version v2026.12.28
+    ' > "$client_dir/log" 2>&1; then
+      [ "$result" = success ] || fail "CLI installer accepted a release without MCP"
+      [ -x "$client_dir/cairn" ] || fail "CLI installer did not install the client"
+    else
+      [ "$result" = old ] || { cat "$client_dir/log"; fail "CLI installation failed"; }
+      [ ! -e "$client_dir/cairn" ] || fail "CLI installer installed an incompatible binary"
+    fi
+  done
+done
+if sh "$REPO_DIR/install.sh" --cli --docker >"$TEST_ROOT/cli-conflict.log" 2>&1; then
+  fail "CLI installer accepted an incompatible server option"
+fi
+grep -Fq 'only for server installs' "$TEST_ROOT/cli-conflict.log" || fail "missing CLI option error"
+printf '%s\n' 'client installer regression tests: PASS'

@@ -97,9 +97,9 @@ jobs:
           fi
 
   binaries:
-    name: static binary (${{ matrix.arch }})
+    name: release binary (${{ matrix.arch }})
     needs: verify-ci
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
@@ -107,9 +107,29 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+            asset: cairn-linux-amd64
           - arch: arm64
+            runner: ubuntu-24.04
             target: aarch64-unknown-linux-musl
+            asset: cairn-linux-arm64
+          - arch: darwin-amd64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: cairn-cli-darwin-amd64
+          - arch: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            asset: cairn-cli-darwin-arm64
+          - arch: windows-amd64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: cairn-cli-windows-amd64.exe
+          - arch: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: cairn-cli-windows-arm64.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -117,10 +137,13 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           targets: ${{ matrix.target }}
+          build-web: ${{ runner.os == 'Linux' && 'true' || 'false' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: runner.os == 'Linux'
         with:
           python-version: "3.13.18"
       - name: Install checksum-pinned Zig
+        if: runner.os == 'Linux'
         env:
           ZIG_WHEEL_URL: https://files.pythonhosted.org/packages/3e/ed/7b79023aa27ceb5d461ecf761181e7c33c57bbc1a6256a39535d1c7083d2/ziglang-0.16.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
           ZIG_WHEEL_SHA256: 9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b
@@ -131,30 +154,47 @@ jobs:
           printf '%s  %s\n' "$ZIG_WHEEL_SHA256" "$wheel" | sha256sum -c -
           python -m pip install --no-deps --no-index "$wheel"
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        if: runner.os == 'Linux'
         with:
           tool: cargo-zigbuild@0.23.0
           checksum: true
           fallback: none
       - name: Cross-compile the static release binary
+        if: runner.os == 'Linux'
         env:
           CAIRN_RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: cargo zigbuild --locked --release --bin cairn --target "$TARGET"
-      - name: Stage and bind the binary to this run
+      - name: Build the native client
+        if: runner.os != 'Linux'
+        shell: bash
         env:
-          ARCH: ${{ matrix.arch }}
+          CAIRN_RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release -p cairn-client --target "$TARGET"
+      - name: Stage and bind the binary to this run
+        shell: bash
+        env:
+          file_name: ${{ matrix.asset }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.verify-ci.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          file_name="cairn-linux-${ARCH}"
-          cp "target/${TARGET}/release/cairn" "dist/${file_name}"
-          file "dist/${file_name}" | grep -qiE "statically linked|static-pie linked" \
-            || { echo "::error::${file_name} is not statically linked"; exit 1; }
+          case "$TARGET" in
+            *-musl)
+              cp "target/${TARGET}/release/cairn" "dist/${file_name}"
+              file "dist/${file_name}" | grep -qiE "statically linked|static-pie linked" \
+                || { echo "::error::${file_name} is not statically linked"; exit 1; }
+              ;;
+            *-apple-darwin) cp "target/${TARGET}/release/cairn-cli" "dist/${file_name}" ;;
+            *-msvc) cp "target/${TARGET}/release/cairn-cli.exe" "dist/${file_name}" ;;
+            *) exit 1 ;;
+          esac
           (
             cd dist
-            sha256sum "$file_name" > "${file_name}.sha256"
+            if command -v sha256sum >/dev/null; then sha256sum "$file_name"
+            else shasum -a 256 "$file_name"; fi > "${file_name}.sha256"
             printf 'commit %s\nversion %s\ntarget %s\n' \
               "$GITHUB_SHA" "$VERSION" "$TARGET" > "${file_name}.metadata"
             jq -n \
@@ -178,7 +218,9 @@ jobs:
                     cairn: {
                       recipe: $recipe,
                       parameters: {target: $target, version: $version},
-                      details: {rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"}
+                      details: (if ($target | endswith("-musl"))
+                        then {rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"}
+                        else {rust: "1.101.0"} end)
                     }
                   },
                   resolvedDependencies: [{uri: $source, digest: {gitCommit: $sha}}]
@@ -189,15 +231,18 @@ jobs:
                 }
               }' > "${file_name}.provenance.json"
           )
-      - name: Verify the baked-in version
-        if: matrix.arch == 'amd64'
+      - name: Verify the baked-in version and client entry point
+        if: matrix.arch != 'arm64'
+        shell: bash
         env:
+          ASSET: ${{ matrix.asset }}
           WANT: ${{ needs.verify-ci.outputs.version }}
         run: |
           set -euo pipefail
-          got="$(./dist/cairn-linux-amd64 --version | awk '{print $NF}')"
+          got="$(./dist/"$ASSET" --version | tr -d '\r' | awk '{print $NF}')"
           [ "$got" = "$WANT" ] \
             || { echo "::error::baked-in version '$got' != release tag '$WANT'"; exit 1; }
+          ./dist/"$ASSET" mcp --help >/dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cairn-binary-${{ matrix.arch }}
@@ -225,8 +270,7 @@ jobs:
           VERSION: ${{ needs.verify-ci.outputs.version }}
         run: |
           set -euo pipefail
-          while read -r arch target; do
-            file_name="cairn-linux-${arch}"
+          while read -r _ target file_name; do
             (cd rel && sha256sum -c "${file_name}.sha256")
             test "$(sed -n '1p' "rel/${file_name}.metadata")" = "commit ${GITHUB_SHA}"
             test "$(sed -n '2p' "rel/${file_name}.metadata")" = "version ${VERSION}"
@@ -251,9 +295,11 @@ jobs:
               and (.buildDefinition.internalParameters.cairn | keys == ["details", "parameters", "recipe"])
               and .buildDefinition.internalParameters.cairn.recipe == $recipe
               and .buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}
-              and .buildDefinition.internalParameters.cairn.details == {
-                rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"
-              }
+               and .buildDefinition.internalParameters.cairn.details == (
+                 if ($target | endswith("-musl"))
+                 then {rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"}
+                 else {rust: "1.101.0"} end
+               )
               and .buildDefinition.resolvedDependencies == [
                 {uri: $source, digest: {gitCommit: $sha}}
               ]
@@ -271,8 +317,12 @@ jobs:
               )
             ' "rel/${file_name}.provenance.json" >/dev/null
           done <<'TARGETS'
-          amd64 x86_64-unknown-linux-musl
-          arm64 aarch64-unknown-linux-musl
+          amd64 x86_64-unknown-linux-musl cairn-linux-amd64
+          arm64 aarch64-unknown-linux-musl cairn-linux-arm64
+          darwin-amd64 x86_64-apple-darwin cairn-cli-darwin-amd64
+          darwin-arm64 aarch64-apple-darwin cairn-cli-darwin-arm64
+          windows-amd64 x86_64-pc-windows-msvc cairn-cli-windows-amd64.exe
+          windows-arm64 aarch64-pc-windows-msvc cairn-cli-windows-arm64.exe
           TARGETS
       - name: Generate the exact-version dependency SBOM
         run: |
@@ -292,10 +342,16 @@ jobs:
           printf '%s\n' "$VERSION" > rel/RELEASE-VERSION
           (
             cd rel
-            sha256sum cairn-linux-amd64 cairn-linux-arm64 > SHA256SUMS
+            sha256sum cairn-linux-amd64 cairn-linux-arm64 \
+              cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
+              cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe > SHA256SUMS
             sha256sum \
               cairn-linux-amd64 cairn-linux-arm64 SHA256SUMS cairn-sbom.spdx.json \
               cairn-linux-amd64.provenance.json cairn-linux-arm64.provenance.json \
+              cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
+              cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe \
+              cairn-cli-darwin-amd64.provenance.json cairn-cli-darwin-arm64.provenance.json \
+              cairn-cli-windows-amd64.exe.provenance.json cairn-cli-windows-arm64.exe.provenance.json \
               RELEASE-COMMIT RELEASE-VERSION > RELEASE-MANIFEST.sha256
           )
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -308,6 +364,14 @@ jobs:
             rel/cairn-sbom.spdx.json
             rel/cairn-linux-amd64.provenance.json
             rel/cairn-linux-arm64.provenance.json
+            rel/cairn-cli-darwin-amd64
+            rel/cairn-cli-darwin-amd64.provenance.json
+            rel/cairn-cli-darwin-arm64
+            rel/cairn-cli-darwin-arm64.provenance.json
+            rel/cairn-cli-windows-amd64.exe
+            rel/cairn-cli-windows-amd64.exe.provenance.json
+            rel/cairn-cli-windows-arm64.exe
+            rel/cairn-cli-windows-arm64.exe.provenance.json
             rel/RELEASE-COMMIT
             rel/RELEASE-VERSION
             rel/RELEASE-MANIFEST.sha256
@@ -693,8 +757,7 @@ jobs:
           VERSION: ${{ needs.verify-ci.outputs.version }}
         run: |
           set -euo pipefail
-          while read -r arch target; do
-            file_name="cairn-linux-${arch}"
+          while read -r arch target file_name; do
             source_dir="built/cairn-binary-${arch}"
             (cd "$source_dir" && sha256sum -c "${file_name}.sha256")
             test "$(sed -n '1p' "${source_dir}/${file_name}.metadata")" = "commit ${GITHUB_SHA}"
@@ -720,9 +783,11 @@ jobs:
               and (.buildDefinition.internalParameters.cairn | keys == ["details", "parameters", "recipe"])
               and .buildDefinition.internalParameters.cairn.recipe == $recipe
               and .buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}
-              and .buildDefinition.internalParameters.cairn.details == {
-                rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"
-              }
+               and .buildDefinition.internalParameters.cairn.details == (
+                 if ($target | endswith("-musl"))
+                 then {rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"}
+                 else {rust: "1.101.0"} end
+               )
               and .buildDefinition.resolvedDependencies == [
                 {uri: $source, digest: {gitCommit: $sha}}
               ]
@@ -743,13 +808,19 @@ jobs:
             cmp -- "${source_dir}/${file_name}.provenance.json" \
               "rel/${file_name}.provenance.json"
           done <<'TARGETS'
-          amd64 x86_64-unknown-linux-musl
-          arm64 aarch64-unknown-linux-musl
+          amd64 x86_64-unknown-linux-musl cairn-linux-amd64
+          arm64 aarch64-unknown-linux-musl cairn-linux-arm64
+          darwin-amd64 x86_64-apple-darwin cairn-cli-darwin-amd64
+          darwin-arm64 aarch64-apple-darwin cairn-cli-darwin-arm64
+          windows-amd64 x86_64-pc-windows-msvc cairn-cli-windows-amd64.exe
+          windows-arm64 aarch64-pc-windows-msvc cairn-cli-windows-arm64.exe
           TARGETS
 
           (
             cd rel
             sha256sum cairn-linux-amd64 cairn-linux-arm64 \
+              cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
+              cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe \
               > "${RUNNER_TEMP}/expected-SHA256SUMS"
             cmp -- "${RUNNER_TEMP}/expected-SHA256SUMS" SHA256SUMS
             sha256sum -c SHA256SUMS
@@ -825,19 +896,40 @@ jobs:
           subject-path: rel/cairn-linux-arm64
           predicate-type: https://slsa.dev/provenance/v1
           predicate-path: rel/cairn-linux-arm64.provenance.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: rel/cairn-cli-darwin-amd64
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: rel/cairn-cli-darwin-amd64.provenance.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: rel/cairn-cli-darwin-arm64
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: rel/cairn-cli-darwin-arm64.provenance.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: rel/cairn-cli-windows-amd64.exe
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: rel/cairn-cli-windows-amd64.exe.provenance.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: rel/cairn-cli-windows-arm64.exe
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: rel/cairn-cli-windows-arm64.exe.provenance.json
       - name: Sign the release subjects
         run: |
           set -euo pipefail
           cd rel
-          for file in cairn-linux-amd64 cairn-linux-arm64 SHA256SUMS; do
+          subjects=(cairn-linux-amd64 cairn-linux-arm64 \
+            cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
+            cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe)
+          for file in "${subjects[@]}" SHA256SUMS; do
             "${RUNNER_TEMP}/cosign" sign-blob --yes --bundle "${file}.cosign.bundle" "$file"
           done
           sha256sum \
-            cairn-linux-amd64 cairn-linux-arm64 SHA256SUMS cairn-sbom.spdx.json \
-            cairn-linux-amd64.provenance.json cairn-linux-arm64.provenance.json \
-            cairn-image.provenance.json \
-            cairn-linux-amd64.cosign.bundle cairn-linux-arm64.cosign.bundle \
-            SHA256SUMS.cosign.bundle IMAGE-DIGEST RELEASE-COMMIT RELEASE-VERSION \
+            "${subjects[@]}" "${subjects[@]/%/.provenance.json}" "${subjects[@]/%/.cosign.bundle}" \
+            SHA256SUMS SHA256SUMS.cosign.bundle cairn-sbom.spdx.json cairn-image.provenance.json \
+            IMAGE-DIGEST RELEASE-COMMIT RELEASE-VERSION \
             > PUBLISH-MANIFEST.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -853,6 +945,18 @@ jobs:
             rel/cairn-image.provenance.json
             rel/cairn-linux-amd64.cosign.bundle
             rel/cairn-linux-arm64.cosign.bundle
+            rel/cairn-cli-darwin-amd64
+            rel/cairn-cli-darwin-amd64.provenance.json
+            rel/cairn-cli-darwin-amd64.cosign.bundle
+            rel/cairn-cli-darwin-arm64
+            rel/cairn-cli-darwin-arm64.provenance.json
+            rel/cairn-cli-darwin-arm64.cosign.bundle
+            rel/cairn-cli-windows-amd64.exe
+            rel/cairn-cli-windows-amd64.exe.provenance.json
+            rel/cairn-cli-windows-amd64.exe.cosign.bundle
+            rel/cairn-cli-windows-arm64.exe
+            rel/cairn-cli-windows-arm64.exe.provenance.json
+            rel/cairn-cli-windows-arm64.exe.cosign.bundle
             rel/SHA256SUMS.cosign.bundle
             rel/RELEASE-COMMIT
             rel/RELEASE-VERSION
@@ -883,8 +987,7 @@ jobs:
           test "$(cat rel/IMAGE-DIGEST)" = "$STAGED_DIGEST"
           printf '%s\n' "$STAGED_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'
           (cd rel && sha256sum -c PUBLISH-MANIFEST.sha256)
-          while read -r arch target; do
-            file_name="cairn-linux-${arch}"
+          while read -r _ target file_name; do
             jq -e \
               --arg build_type "https://actions.github.io/buildtypes/workflow/v1" \
               --arg repository "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
@@ -905,9 +1008,11 @@ jobs:
               and (.buildDefinition.internalParameters.cairn | keys == ["details", "parameters", "recipe"])
               and .buildDefinition.internalParameters.cairn.recipe == $recipe
               and .buildDefinition.internalParameters.cairn.parameters == {target: $target, version: $version}
-              and .buildDefinition.internalParameters.cairn.details == {
-                rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"
-              }
+               and .buildDefinition.internalParameters.cairn.details == (
+                 if ($target | endswith("-musl"))
+                 then {rust: "1.101.0", zig: "0.16.0", cargoZigbuild: "0.23.0"}
+                 else {rust: "1.101.0"} end
+               )
               and .buildDefinition.resolvedDependencies == [
                 {uri: $source, digest: {gitCommit: $sha}}
               ]
@@ -925,8 +1030,12 @@ jobs:
               )
             ' "rel/${file_name}.provenance.json" >/dev/null
           done <<'TARGETS'
-          amd64 x86_64-unknown-linux-musl
-          arm64 aarch64-unknown-linux-musl
+          amd64 x86_64-unknown-linux-musl cairn-linux-amd64
+          arm64 aarch64-unknown-linux-musl cairn-linux-arm64
+          darwin-amd64 x86_64-apple-darwin cairn-cli-darwin-amd64
+          darwin-arm64 aarch64-apple-darwin cairn-cli-darwin-arm64
+          windows-amd64 x86_64-pc-windows-msvc cairn-cli-windows-amd64.exe
+          windows-arm64 aarch64-pc-windows-msvc cairn-cli-windows-arm64.exe
           TARGETS
           amd64_sha="$(sha256sum rel/cairn-linux-amd64 | awk '{print $1}')"
           arm64_sha="$(sha256sum rel/cairn-linux-arm64 | awk '{print $1}')"
@@ -1083,6 +1192,18 @@ jobs:
           RELEASE-VERSION
           SHA256SUMS
           SHA256SUMS.cosign.bundle
+          cairn-cli-darwin-amd64
+          cairn-cli-darwin-amd64.cosign.bundle
+          cairn-cli-darwin-amd64.provenance.json
+          cairn-cli-darwin-arm64
+          cairn-cli-darwin-arm64.cosign.bundle
+          cairn-cli-darwin-arm64.provenance.json
+          cairn-cli-windows-amd64.exe
+          cairn-cli-windows-amd64.exe.cosign.bundle
+          cairn-cli-windows-amd64.exe.provenance.json
+          cairn-cli-windows-arm64.exe
+          cairn-cli-windows-arm64.exe.cosign.bundle
+          cairn-cli-windows-arm64.exe.provenance.json
           cairn-image.provenance.json
           cairn-linux-amd64
           cairn-linux-amd64.cosign.bundle
@@ -1185,15 +1306,20 @@ jobs:
           export LC_ALL=C
           REPO="$REPOSITORY"
           GH="${RUNNER_TEMP}/gh_${GH_VERSION}_linux_amd64/bin/gh"
+          client_assets=()
+          for file in cairn-cli-darwin-amd64 cairn-cli-darwin-arm64 \
+            cairn-cli-windows-amd64.exe cairn-cli-windows-arm64.exe; do
+            client_assets+=("rel/$file" "rel/$file.cosign.bundle" "rel/$file.provenance.json")
+          done
           "$GH" release create "$TAG" --repo "$REPO" --target "$GITHUB_SHA" \
             --title "$TAG" --draft \
-            --notes "Calendar-versioned release \`$TAG\` (vYYYY.MM.DD[.revision]). Static linux binaries (amd64 + arm64) are attached below. The signed immutable multi-arch container subject is \`$IMAGE@$DIGEST\`; after this workflow completes, \`$IMAGE:$TAG\` and \`$IMAGE:latest\` resolve to that same digest. Binaries and checksums are cosign-keyless-signed (\`*.cosign.bundle\`), an SPDX dependency SBOM is attached, and both the binaries and image carry SLSA build-provenance attestations — see SECURITY.md for verification." \
+            --notes "Calendar-versioned release \`$TAG\` (vYYYY.MM.DD[.revision]). The static Linux binaries serve as either node or CLI (amd64 + arm64, including Alpine). The native macOS and Windows binaries (amd64 + arm64) contain the CLI and stdio MCP server; they connect to a running Cairn node. See the README for setup. The signed immutable multi-arch container subject is \`$IMAGE@$DIGEST\`; after this workflow completes, \`$IMAGE:$TAG\` and \`$IMAGE:latest\` resolve to that same digest. Binaries and checksums are cosign-keyless-signed (\`*.cosign.bundle\`), an SPDX dependency SBOM is attached, and both the binaries and image carry SLSA build-provenance attestations — see SECURITY.md for verification." \
             rel/cairn-linux-amd64 rel/cairn-linux-arm64 rel/SHA256SUMS \
             rel/cairn-sbom.spdx.json rel/IMAGE-DIGEST rel/PUBLISH-MANIFEST.sha256 \
             rel/cairn-linux-amd64.provenance.json rel/cairn-linux-arm64.provenance.json \
             rel/cairn-image.provenance.json rel/RELEASE-COMMIT rel/RELEASE-VERSION \
             rel/cairn-linux-amd64.cosign.bundle rel/cairn-linux-arm64.cosign.bundle \
-            rel/SHA256SUMS.cosign.bundle
+            rel/SHA256SUMS.cosign.bundle "${client_assets[@]}"
           "$GH" release view "$TAG" --repo "$REPO" --json isDraft,assets --jq '
             .isDraft
             and ([.assets[].name] | sort) == ([
@@ -1203,6 +1329,18 @@ jobs:
               "RELEASE-VERSION",
               "SHA256SUMS",
               "SHA256SUMS.cosign.bundle",
+              "cairn-cli-darwin-amd64",
+              "cairn-cli-darwin-amd64.cosign.bundle",
+              "cairn-cli-darwin-amd64.provenance.json",
+              "cairn-cli-darwin-arm64",
+              "cairn-cli-darwin-arm64.cosign.bundle",
+              "cairn-cli-darwin-arm64.provenance.json",
+              "cairn-cli-windows-amd64.exe",
+              "cairn-cli-windows-amd64.exe.cosign.bundle",
+              "cairn-cli-windows-amd64.exe.provenance.json",
+              "cairn-cli-windows-arm64.exe",
+              "cairn-cli-windows-arm64.exe.cosign.bundle",
+              "cairn-cli-windows-arm64.exe.provenance.json",
               "cairn-image.provenance.json",
               "cairn-linux-amd64",
               "cairn-linux-amd64.cosign.bundle",

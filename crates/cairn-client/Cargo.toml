@@ -1,0 +1,38 @@
+[package]
+name = "cairn-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The portable Cairn command-line client and stdio MCP server."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cairn-cli"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+cairn-auth.workspace = true
+cairn-types.workspace = true
+cairn-xml.workspace = true
+clap.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-io"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "io-std", "io-util"] }
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }

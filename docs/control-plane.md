@@ -164,8 +164,9 @@ The command-line interface is the terminal-first way to operate Cairn and is a f
 
 As an API client the CLI offers commands mirroring the management API: creating, listing, and removing buckets and force-emptying them; reading any bucket configuration aspect through `config get`, and writing the bucket policy through `config set` taking the document from a file so it can live in version control; managing users and rotating credentials; browsing and listing objects; uploading, downloading, and removing objects; and configuring replication targets, and viewing, retrying, and resyncing (backfilling existing objects into) replication — `replication resync <bucket> [--force] [--all-versions]` and `replication target add`. OIDC settings are managed with `cairn oidc status`, `cairn oidc set` (remote-admin `PUT`: enabled/display-name/issuer/client-id/scopes/group-claim/allowed-groups, with the client secret read from `--client-secret-file <path>` or `-` for stdin, never printed, and revision handled automatically unless supplied), and `cairn oidc test [--issuer URL]`; JSON output never includes the secret, and environment-managed 409s and revision conflicts are reported distinctly. It is configured by flags or the corresponding `CAIRN_*` environment variables giving the endpoint, access key, and secret key, and it can emit either human-readable output for interactive use or structured output for scripting, so it composes into automation.
 
-The CLI is the same `cairn` executable in client-only use. It needs no server on the local
-machine. Run `cairn --help`, or append `--help` to a command group. For routine object workflows:
+The Linux node executable includes the client commands. Standalone macOS and Windows binaries link
+the same client code and omit node-local commands. The client only needs network access to a
+running node. Run `cairn --help`, or append `--help` to a command group. For routine object workflows:
 
 ```sh
 cairn bucket ls

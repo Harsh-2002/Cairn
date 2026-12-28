@@ -457,6 +457,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cairn-auth",
+ "cairn-types",
+ "cairn-xml",
+ "clap",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "cairn-control"
 version = "0.1.0"
 dependencies = [
@@ -673,6 +697,7 @@ dependencies = [
  "cairn-auth",
  "cairn-authz",
  "cairn-blob",
+ "cairn-client",
  "cairn-control",
  "cairn-crypto",
  "cairn-import",
@@ -701,7 +726,6 @@ dependencies = [
  "md-5",
  "metrics",
  "metrics-exporter-prometheus",
- "rmcp",
  "rusqlite",
  "rustls",
  "rustls-pemfile",

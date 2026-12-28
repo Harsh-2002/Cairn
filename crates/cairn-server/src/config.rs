@@ -1466,20 +1466,7 @@ pub enum ConfigError {
 
 /// Retired configuration keys are errors, never silently ignored aliases.
 pub(crate) fn reject_retired_environment() -> Result<(), ConfigError> {
-    for (old, new) in [
-        ("CAIRN_LISTEN_ADDR", "CAIRN_API_ADDR"),
-        ("CAIRN_WEB_ADDR", "CAIRN_CONSOLE_ADDR"),
-        ("CAIRN_PUBLIC_BASE_URL", "CAIRN_API_PUBLIC_URL"),
-        ("CAIRN_ENDPOINT", "CAIRN_API_ENDPOINT"),
-        ("CAIRN_S3_ENDPOINT", "CAIRN_API_ENDPOINT"),
-    ] {
-        if std::env::var_os(old).is_some() {
-            return Err(ConfigError::Invalid(format!(
-                "{old} has been removed; use {new}"
-            )));
-        }
-    }
-    Ok(())
+    cairn_client::reject_retired_environment().map_err(ConfigError::Invalid)
 }
 
 #[cfg(test)]

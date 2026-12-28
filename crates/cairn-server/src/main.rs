@@ -18,7 +18,7 @@
 mod adapter;
 mod background;
 mod baseline;
-mod cli_remote;
+use cairn_client as cli_remote;
 mod config;
 mod download;
 mod endpoints;
@@ -61,7 +61,7 @@ use std::sync::Arc;
 /// The user-facing version, baked in at build time (`build.rs::emit_version` → `$OUT_DIR/version.txt`):
 /// the calendar release (`vYYYY.MM.DD`) for a release build, or `x.y.z-dev+gSHA` for a local build.
 /// Surfaced by `cairn --version` and by `SystemInfo` (`GET /system`, the console footer).
-pub(crate) const CAIRN_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version.txt"));
+pub(crate) use cairn_client::CAIRN_VERSION;
 
 /// Cairn — a production-grade, S3-compatible object storage server. Set `CAIRN_*`
 /// environment variables to configure node startup.
@@ -148,7 +148,7 @@ enum Command {
         #[command(flatten)]
         opts: cli_remote::RemoteOpts,
         #[command(subcommand)]
-        cmd: cli_remote::ReplicationCmd,
+        cmd: ServerReplicationCmd,
     },
     /// Object operations over a running server's S3 data plane (same Bearer token).
     Object {
@@ -171,14 +171,14 @@ enum Command {
         #[command(flatten)]
         opts: cli_remote::RemoteOpts,
         #[command(subcommand)]
-        cmd: cli_remote::wire::RequestCommand,
+        cmd: cli_remote::RequestCommand,
     },
     /// Call the native Cairn management API.
     Api {
         #[command(flatten)]
         opts: cli_remote::RemoteOpts,
         #[command(subcommand)]
-        cmd: cli_remote::wire::RequestCommand,
+        cmd: cli_remote::RequestCommand,
     },
     /// Import buckets + objects from another S3-compatible store into a running server.
     Import {
@@ -204,6 +204,44 @@ enum Command {
     },
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum ServerReplicationCmd {
+    /// NODE-LOCAL: report object versions that are encrypted AND terminally replicated, i.e. the
+    /// suspect population left by the pre-release-X SSE replication defect (`docs/replication.md`
+    /// 20.1, `docs/operations.md` 8.7).
+    ///
+    /// Unlike every other `replication` subcommand this reads the local data dir directly (it needs
+    /// the durable version-row ledger, which no API exposes), so it honours `CAIRN_*` config and
+    /// ignores the connection flags. `GET /replication/failed` is NOT a substitute: the outbox is
+    /// pruned at `CAIRN_REPLICATION_RETENTION_SECS` (default 24 h) and shows only recent failures.
+    Audit {
+        /// REQUIRED cutoff: only versions created STRICTLY BEFORE this are suspect. RFC-3339
+        /// (`2026-07-23T10:00:00Z`) or whole epoch seconds (`1753264800`).
+        ///
+        /// Set it to the moment this node was upgraded past the SSE replication defect. Only
+        /// versions written by the pre-fix binary can be damaged; a version encrypted and replicated
+        /// *after* the fix is equally encrypted and equally `completed`, and is healthy. Without the
+        /// cutoff the count includes those too and can never reach zero, which makes it useless as
+        /// a repair-progress signal. Defaults to `CAIRN_REPLICATION_AUDIT_BEFORE` if that is set.
+        #[arg(long)]
+        before: Option<String>,
+        /// Restrict the audit to one source bucket.
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Emit the full report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// EXPENSIVE: additionally GET every suspect replica from its destination and compare it
+        /// byte-for-byte against the source plaintext. This is a full transfer of the suspect set,
+        /// in both directions of the link. It is the only conclusive check — a corrupt replica has
+        /// exactly the right size, and the ETag differs even for a correct one.
+        #[arg(long)]
+        verify: bool,
+    },
+    #[command(flatten)]
+    Remote(cli_remote::ReplicationCmd),
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve);
@@ -225,9 +263,10 @@ fn main() -> ExitCode {
         // `CAIRN_REPLICATION_RETENTION_SECS` and would answer "all clear" for an incident that
         // predates the window. It falls through to `Config::load()` below; every other replication
         // subcommand is a thin remote client.
-        Command::Replication { opts, cmd }
-            if !matches!(cmd, cli_remote::ReplicationCmd::Audit { .. }) =>
-        {
+        Command::Replication {
+            opts,
+            cmd: ServerReplicationCmd::Remote(cmd),
+        } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Replication { cmd });
         }
         Command::Object { opts, cmd } => {
@@ -236,7 +275,7 @@ fn main() -> ExitCode {
         Command::Share { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Share { cmd });
         }
-        Command::Mcp => return cli_remote::mcp::run(),
+        Command::Mcp => return cli_remote::run_mcp(),
         Command::S3 { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::S3(cmd));
         }
@@ -246,13 +285,8 @@ fn main() -> ExitCode {
         Command::Import { opts, cmd } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Import { cmd });
         }
-        Command::Oidc {
-            mut opts,
-            output,
-            cmd,
-        } => {
-            opts.json |= output.is_some();
-            return cli_remote::run(&opts, cli_remote::RemoteCommand::Oidc { cmd });
+        Command::Oidc { opts, output, cmd } => {
+            return cli_remote::run(&opts, cli_remote::RemoteCommand::Oidc { output, cmd });
         }
         Command::Overview { opts } => {
             return cli_remote::run(&opts, cli_remote::RemoteCommand::Overview);
@@ -375,7 +409,7 @@ fn main() -> ExitCode {
         // The one node-local replication subcommand (see the dispatch guard above).
         Command::Replication {
             cmd:
-                cli_remote::ReplicationCmd::Audit {
+                ServerReplicationCmd::Audit {
                     before,
                     bucket,
                     json,

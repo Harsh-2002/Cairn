@@ -139,12 +139,14 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         web-artifact: web-dist
-    - run: cargo build --locked --bin cairn
+    - run: cargo build --locked --bin cairn --bin cairn-cli
     - run: strip target/debug/cairn
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: cairn-bin
-        path: target/debug/cairn
+        path: |
+          target/debug/cairn
+          target/debug/cairn-cli
         retention-days: 1
         if-no-files-found: error
     if: ${{ inputs.profile == 'full' }}
@@ -295,9 +297,42 @@ jobs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: 3.13.18
-    - run: chmod +x target/debug/cairn
+    - run: chmod +x target/debug/cairn target/debug/cairn-cli
     - name: Exercise CLI commands, MCP stdio and direct S3 transfers
+      run: BIN=target/debug/cairn CLI_BIN=target/debug/cairn-cli python3 conformance/mcp.py
+    - name: Check the Linux node binary's bundled CLI
       run: BIN=target/debug/cairn python3 conformance/mcp.py
+    if: ${{ inputs.profile == 'full' }}
+  cli-native:
+    name: native CLI and MCP (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: macos-15-intel
+          target: x86_64-apple-darwin
+        - runner: macos-15
+          target: aarch64-apple-darwin
+        - runner: windows-2025
+          target: x86_64-pc-windows-msvc
+        - runner: windows-11-arm
+          target: aarch64-pc-windows-msvc
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.revision }}
+        persist-credentials: false
+    - uses: ./.github/actions/setup
+      with:
+        build-web: 'false'
+        targets: ${{ matrix.target }}
+    - name: Test the standalone client on this OS and CPU
+      shell: bash
+      env:
+        TARGET: ${{ matrix.target }}
+      run: cargo test --locked -p cairn-client --target "$TARGET"
     if: ${{ inputs.profile == 'full' }}
   routing:
     name: routing fall-through guard
@@ -1303,6 +1338,7 @@ jobs:
     - test-all-features
     - conformance
     - cli-mcp
+    - cli-native
     - routing
     - listing
     - multipart

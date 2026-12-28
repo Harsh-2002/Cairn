@@ -703,10 +703,26 @@ for job in (
     if job in blocks and "uses: actions/attest@" in blocks[job][1]:
         fail(RELEASE, blocks[job][0], "attestation authority is isolated to signing jobs")
 
-if release.count("uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6") != 3:
-    fail(RELEASE, 1, "expected three full-commit-pinned SLSA attestation steps")
-if release.count("predicate-type: https://slsa.dev/provenance/v1") != 3:
+binary_subjects = (
+    "cairn-linux-amd64", "cairn-linux-arm64",
+    "cairn-cli-darwin-amd64", "cairn-cli-darwin-arm64",
+    "cairn-cli-windows-amd64.exe", "cairn-cli-windows-arm64.exe",
+)
+attestation_count = len(binary_subjects) + 1  # the immutable image is attested separately
+if release.count("uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6") != attestation_count:
+    fail(RELEASE, 1, "expected one full-commit-pinned SLSA attestation per release subject")
+if release.count("predicate-type: https://slsa.dev/provenance/v1") != attestation_count:
     fail(RELEASE, 1, "every attestation must consume an unprivileged-build SLSA v1 predicate")
+if "sign-assets" in blocks:
+    job_line, sign_block = blocks["sign-assets"]
+    actual = re.findall(
+        r"subject-path: rel/(\S+)\n\s+predicate-type: https://slsa.dev/provenance/v1"
+        r"\n\s+predicate-path: rel/(\S+)",
+        sign_block,
+    )
+    expected = [(subject, f"{subject}.provenance.json") for subject in binary_subjects]
+    if sorted(actual) != sorted(expected):
+        fail(RELEASE, job_line, "each binary attestation must use its own exact-build predicate")
 for required_handoff in (
     "cairn-linux-amd64.provenance.json",
     "cairn-linux-arm64.provenance.json",

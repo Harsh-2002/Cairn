@@ -14,6 +14,7 @@ authors = ["The Cairn authors"]
 [workspace.dependencies]
 # --- internal crates (path deps filled in by each member) ---
 cairn-types = { path = "crates/cairn-types" }
+cairn-client = { path = "crates/cairn-client" }
 cairn-meta = { path = "crates/cairn-meta" }
 cairn-meta-async = { path = "crates/cairn-meta-async" }
 cairn-blob = { path = "crates/cairn-blob" }

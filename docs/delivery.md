@@ -126,7 +126,11 @@ consumer checks this envelope and the complete Cairn claims before mutation. Reg
 execute both actual JQ producers and all eight consumers against valid and altered predicates;
 the installer reads the verified release version from `internalParameters.cairn.parameters`.
 
-The standalone installer consumes that evidence before changing an installation. Host binaries require
+The standalone installer consumes that evidence before changing an installation. The release
+ships static Linux node/CLI binaries and native macOS/Windows CLI-only binaries, each for x86-64
+and ARM64. The latter link `cairn-client` without any server storage, console, or listener code.
+Every binary is covered by the same signed manifest and has its own signature and provenance.
+Host and client binaries require
 both a signed `SHA256SUMS` manifest with one exact selected filename and a valid binary signature.
 Container installs require `IMAGE-DIGEST`, its keyless signature, and SLSA provenance binding the
 immutable image to the requested release version and resolved source commit. Certificate identity
@@ -136,7 +140,13 @@ older releases. Compose updates preserve other settings and replace only the ide
 service image with the verified digest. See [`../SECURITY.md`](../SECURITY.md) for bootstrap trust
 assumptions and [`operations.md`](./operations.md) for prerequisites.
 
-The user-facing version is **baked into the binary at build time** and is the single string reported by both `cairn --version` and `GET /system` (hence the console footer). The invariant is that this string equals the release it ships in: the release workflow computes the `vYYYY.MM.DD` value **once** and threads it into both the binaries — as the `CAIRN_RELEASE_VERSION` build variable, which `crates/cairn-server/build.rs` writes to an `OUT_DIR` file that the binary `include_str!`s into the `CAIRN_VERSION` constant — and the git tag, so the two can never disagree and there is no date-rollover race between the two jobs. A local build sets no such variable and instead reports `x.y.z-dev+g<short-sha>`, so a development binary is never mistaken for a release. The version is delivered through a build-output file rather than a `cargo::rustc-env` variable on purpose: a `CAIRN_`-prefixed `rustc-env` also lands in the runtime environment of `cargo run` and `cargo test`, where the server's strict `CAIRN_*` configuration parser (`deny_unknown_fields`, ARCH 28) would reject it as an unknown key. A `tests/version.rs` integration test drives the real binary and asserts the reported version is a qualified release-or-dev string and never the bare crate version — the regression guard for this contract. **Cutting a release therefore includes one verification step: confirm `cairn --version` on a downloaded release asset equals the published tag.**
+The release workflow computes the CalVer once for the Git tag and all binaries.
+`crates/cairn-client/build.rs` writes `CAIRN_RELEASE_VERSION` to a build-output file; the client and
+the Linux node use that same constant for `--version`, MCP discovery, and node `GET /system`.
+A development build reports `x.y.z-dev+g<short-sha>` (or `x.y.z-dev` outside Git). The build-output
+file keeps the build version out of the server's strict runtime configuration. Release builds verify
+the baked-in version on runnable artifacts before signing. The operator should confirm `cairn
+--version` on a downloaded binary matches the published tag.
 
 
 ### 31.7 CI validation and result reuse

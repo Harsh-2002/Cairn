@@ -17,7 +17,7 @@ use serde::Serialize;
 use super::{ClientConfig, HttpClient, file_body, full_body, request_builder};
 
 #[derive(Debug, Subcommand)]
-pub(crate) enum RequestCommand {
+pub enum RequestCommand {
     /// Send an HTTP request and stream the response body.
     Request {
         /// HTTP method: GET, HEAD, PUT, POST, PATCH, DELETE or OPTIONS.

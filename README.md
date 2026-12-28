@@ -36,6 +36,8 @@ Asynchronous bucket replication provides copies on other hosts.
 
 ## Install
 
+### Host a Cairn server
+
 Requires Linux 5.6+ on x86_64 or aarch64 with `openat2` support and a local filesystem that
 supports durable file and directory synchronization. XFS is recommended; btrfs also supports
 reflink completion, and ext4 works through the streaming-copy path. Docker uses the host's kernel.
@@ -49,6 +51,34 @@ curl -fsSL https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh | 
 
 See the [operations guide](docs/operations.md) for deployment details and
 [release verification](SECURITY.md#verifying-release-artifacts) for signatures, checksums and provenance.
+
+### Install the CLI and MCP client
+
+Connect to a running Cairn node from **Linux (including Alpine), macOS, or Windows**, on x86-64
+or ARM64. The client runs natively and can launch `cairn mcp` for an agent host. The installers use
+the same signed GitHub Release as the server and install into your user directory.
+
+**Linux and macOS**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install.sh \
+  | sh -s -- --cli
+```
+
+**Windows (PowerShell 7+)**
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/Harsh-2002/Cairn/main/install-cli.ps1 -OutFile install-cli.ps1
+.\install-cli.ps1
+```
+
+Add the printed install directory to your `PATH`. Set `CAIRN_API_ENDPOINT` to your node's API
+origin, load `CAIRN_ACCESS_KEY` and `CAIRN_SECRET_KEY` from your secret manager, and run
+`cairn bucket ls`. See the [CLI and MCP setup guide](docs/operations.md#connect-with-the-cli-or-an-mcp-host)
+for source builds, Docker, credentials, and transfer examples.
+
+The new client installers target the first release that includes these commands. Release
+`v2026.11.16` does not include the new CLI or MCP, so use a source build until a new release is published.
 
 ## Try it locally with Docker
 

@@ -45,10 +45,12 @@ is, how it is maintained, and the commitments that make it safe to build on.
 
 ## Releases & verification
 
-Releases publish two artifacts, both reproducible from the released commit:
+Releases publish binaries and a container image from the same released commit:
 
 - **Static binaries** (`linux/amd64`, `linux/arm64`, musl, fully static) attached to the
   [GitHub Release](https://github.com/Harsh-2002/Cairn/releases), with a `SHA256SUMS` manifest.
+- **Native CLI and stdio MCP binaries** (macOS and Windows, x86-64 and ARM64) attached to
+  the same release and covered by the same signed manifest. Linux uses the static binaries above.
 - A **multi-arch container image** on **GHCR** (a registry the project controls):
   `ghcr.io/harsh-2002/cairn:latest`, built from those exact binaries on a distroless, non-root base.
 
