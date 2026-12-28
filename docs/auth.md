@@ -73,8 +73,8 @@ that would erase explicit Denies.
 
 ### 14.8 Single sign-on (external OIDC)
 
-The web console can delegate administrator sign-in to one external OpenID Connect provider (Pocket
-ID is the reference local provider); this is a relying party layered beside the S3 authentication
+The web console can delegate administrator sign-in to one OpenID Connect provider using standard
+discovery. This is a relying party layered beside the S3 authentication
 chain, not a second way to authenticate S3 requests. OIDC browser start/callback/status routes exist
 only on the console listener; OIDC tokens are never accepted as Bearer or SigV4 credentials. Local
 access-key sign-in remains the break-glass path and is unaffected when OIDC is disabled or the
@@ -95,15 +95,26 @@ without redirect inputs. Discovery, JWKS, token-exchange, and discovery-test req
 in time and size, reject redirects, and dial only through the `cairn-net` guarded connector; issuer
 and endpoint URLs require HTTPS except explicit loopback HTTP for local development, discovery's
 issuer must equal the configured issuer exactly, and the authorization endpoint may not pre-bind
-OIDC request parameters. Token exchange uses `client_secret_basic` plus the PKCE verifier and the
-stored exact redirect URI.
+OIDC request parameters. Token exchange uses the PKCE verifier and the stored exact redirect URI.
+It uses `client_secret_basic` when advertised or when the supported-methods field is absent. If
+discovery advertises `client_secret_post` but not Basic, it uses form-body authentication instead.
+The chosen method is bound to the sealed transaction; a failed exchange is not retried with a
+different method.
+
+`CAIRN_PRIVATE_OIDC_ISSUER` can trust an exact HTTPS issuer URL (including a realm path). This
+admits RFC1918 IPv4 and IPv6 ULA addresses for that issuer's OIDC requests at its own HTTPS
+origin only. Certificate validation and other address restrictions remain in force; discovered
+endpoints on different origins use the regular guarded transport. The setting does not enable
+sign-in or change where provider settings are managed.
 
 The ID token must carry a supported asymmetric signature from the provider JWKS (RSA or EC JWS
 algorithms advertised by discovery; `none`, HMAC, unknown or ambiguous keys fail closed), exact
 issuer, audience containing the client id with `azp == client_id` when required, valid `exp`/`nbf`
 within bounded clock skew and `iat` not before the transaction, and the exact transaction nonce. The
 configured group claim must be an array of strings intersecting the configured non-empty
-`allowed_groups`; missing, malformed, or unmatched groups deny sign-in. Identity is keyed only by
+`allowed_groups`; missing, malformed, or unmatched groups deny sign-in. `openid` is the required
+scope. Providers that emit the claim independently of scopes do not need the `groups` scope.
+Identity is keyed only by
 `(issuer, subject)`: an existing link resolves to its account only when that user is an active
 administrator; an unlinked subject atomically provisions a new active administrator account with a
 random unusable Bearer credential and disabled/unused SigV4 credentials. Email and display name

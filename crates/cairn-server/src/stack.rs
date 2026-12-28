@@ -713,8 +713,15 @@ pub async fn build(
         cairn_control::UpdateStatus::default(),
     ));
     let environment_oidc = cfg.oidc_environment().map_err(|error| error.to_string())?;
-    let oidc = crate::oidc::Runtime::new(cfg.allow_internal_endpoints, environment_oidc.is_some())
-        .ok_or_else(|| "could not initialize OIDC session entropy".to_owned())?;
+    let private_oidc_issuer = cfg
+        .private_oidc_issuer()
+        .map_err(|error| error.to_string())?;
+    let oidc = crate::oidc::Runtime::new(
+        cfg.allow_internal_endpoints,
+        environment_oidc.is_some(),
+        private_oidc_issuer,
+    )
+    .ok_or_else(|| "could not initialize OIDC session entropy".to_owned())?;
     let environment_oidc = if let Some(settings) = environment_oidc {
         let client_secret_sealed = cfg
             .oidc_client_secret

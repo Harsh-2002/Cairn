@@ -24,6 +24,6 @@
 mod ssrf;
 
 pub use ssrf::{
-    GuardConfig, GuardedHttpConnector, GuardedResolver, SsrfError, guarded_http_connector,
-    ip_is_internal, validate_endpoint,
+    GuardConfig, GuardedHttpConnector, GuardedResolver, PrivateHttpsOrigin, SsrfError,
+    guarded_http_connector, ip_is_internal, validate_endpoint,
 };

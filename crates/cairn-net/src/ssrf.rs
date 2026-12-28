@@ -30,6 +30,68 @@ impl GuardConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AddressPolicy {
+    Standard(GuardConfig),
+    PrivateLan,
+}
+
+impl AddressPolicy {
+    fn blocks(self, ip: IpAddr) -> bool {
+        match self {
+            Self::Standard(cfg) => ip_is_internal(ip, &cfg),
+            Self::PrivateLan => {
+                // Admit only native RFC1918/ULA addresses in addition to public addresses.
+                // Loopback, metadata, link-local and transition-address rules still apply.
+                let private_lan = match ip {
+                    IpAddr::V4(ip) => ip.is_private(),
+                    IpAddr::V6(ip) => v6_in(ip, 0xfc00_u128 << 112, 7),
+                };
+                !private_lan && ip_is_internal(ip, &GuardConfig::default())
+            }
+        }
+    }
+}
+
+/// An operator-trusted HTTPS origin used by a privately hosted integration.
+#[derive(Debug, Clone)]
+pub struct PrivateHttpsOrigin {
+    host: String,
+    port: u16,
+}
+
+impl PrivateHttpsOrigin {
+    /// Extract the HTTPS origin, ignoring the URL path. Credentials and invalid ports are refused.
+    #[must_use]
+    pub fn from_uri(uri: &Uri) -> Option<Self> {
+        let authority = uri.authority()?;
+        let host = authority.host();
+        if uri.scheme_str() != Some("https")
+            || host.is_empty()
+            || authority.as_str().contains(['@', '%'])
+            || blocked_literal(uri, AddressPolicy::PrivateLan).is_some()
+        {
+            return None;
+        }
+        let port = if authority.as_str() == host {
+            443
+        } else {
+            authority.port_u16().filter(|port| *port != 0)?
+        };
+        Some(Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    /// Check scheme, host and effective port, without consulting DNS.
+    #[must_use]
+    pub fn contains(&self, uri: &Uri) -> bool {
+        Self::from_uri(uri)
+            .is_some_and(|origin| origin.host == self.host && origin.port == self.port)
+    }
+}
+
 /// Whether `ip` is an address Cairn refuses to dial (loopback, private, link-local, ULA,
 /// unspecified, multicast, reserved/benchmarking IPv4, site-local, Teredo, documentation, and
 /// IPv4-mapped/compatible/NAT64/6to4 forms of those). Returns `false` for
@@ -139,16 +201,20 @@ fn v6_in(ip: Ipv6Addr, net: u128, prefix: u32) -> bool {
 #[derive(Debug, Clone)]
 pub struct GuardedResolver {
     inner: GaiResolver,
-    cfg: GuardConfig,
+    policy: AddressPolicy,
 }
 
 impl GuardedResolver {
     /// Wrap a fresh [`GaiResolver`] with the given policy.
     #[must_use]
     pub fn new(cfg: GuardConfig) -> Self {
+        Self::with_policy(AddressPolicy::Standard(cfg))
+    }
+
+    fn with_policy(policy: AddressPolicy) -> Self {
         Self {
             inner: GaiResolver::new(),
-            cfg,
+            policy,
         }
     }
 }
@@ -163,18 +229,18 @@ impl Service<Name> for GuardedResolver {
     }
 
     fn call(&mut self, name: Name) -> Self::Future {
-        let cfg = self.cfg;
+        let policy = self.policy;
         let host = name.as_str().to_owned();
         let lookup = Service::call(&mut self.inner, name);
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = lookup.await?.collect();
             for addr in &addrs {
-                if ip_is_internal(addr.ip(), &cfg) {
+                if policy.blocks(addr.ip()) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
                             "refused outbound connection to {host}: resolves to blocked internal \
-                             address {} (set CAIRN_ALLOW_INTERNAL_ENDPOINTS=true to allow)",
+                             address {}",
                             addr.ip()
                         ),
                     ));
@@ -196,17 +262,34 @@ impl Service<Name> for GuardedResolver {
 #[derive(Debug, Clone)]
 pub struct GuardedHttpConnector {
     inner: HttpConnector<GuardedResolver>,
-    cfg: GuardConfig,
+    policy: AddressPolicy,
+    private_origin: Option<PrivateHttpsOrigin>,
 }
 
 impl GuardedHttpConnector {
     /// Build a connector using the same policy for literal-host and DNS-result checks.
     #[must_use]
     pub fn new(cfg: GuardConfig) -> Self {
-        let mut inner = HttpConnector::new_with_resolver(GuardedResolver::new(cfg));
+        Self::with_policy(AddressPolicy::Standard(cfg), None)
+    }
+
+    /// Allow RFC1918/ULA dials only for the given HTTPS origin, without a shared bypass.
+    ///
+    /// The caller must wrap this connector with ordinary HTTPS certificate validation.
+    #[must_use]
+    pub fn for_private_https_origin(origin: PrivateHttpsOrigin) -> Self {
+        Self::with_policy(AddressPolicy::PrivateLan, Some(origin))
+    }
+
+    fn with_policy(policy: AddressPolicy, private_origin: Option<PrivateHttpsOrigin>) -> Self {
+        let mut inner = HttpConnector::new_with_resolver(GuardedResolver::with_policy(policy));
         // The rustls wrapper handles TLS on top of this connector.
         inner.enforce_http(false);
-        Self { inner, cfg }
+        Self {
+            inner,
+            policy,
+            private_origin,
+        }
     }
 
     /// Set the TCP connection deadline enforced by the underlying Hyper connector.
@@ -228,14 +311,23 @@ impl Service<Uri> for GuardedHttpConnector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        if let Some((host, ip)) = blocked_literal(&uri, &self.cfg) {
+        if self
+            .private_origin
+            .as_ref()
+            .is_some_and(|origin| !origin.contains(&uri))
+        {
+            return Box::pin(async {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "outbound connection is outside the trusted HTTPS origin",
+                ))
+            });
+        }
+        if let Some((host, ip)) = blocked_literal(&uri, self.policy) {
             return Box::pin(async move {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refused outbound connection to {host}: blocked internal address {ip} \
-                         (set CAIRN_ALLOW_INTERNAL_ENDPOINTS=true to allow)"
-                    ),
+                    format!("refused outbound connection to {host}: blocked internal address {ip}"),
                 ))
             });
         }
@@ -273,7 +365,7 @@ pub fn validate_endpoint(endpoint: &str, cfg: &GuardConfig) -> Result<(), SsrfEr
     let Ok(uri) = endpoint.parse::<http::Uri>() else {
         return Ok(());
     };
-    if let Some((host, ip)) = blocked_literal(&uri, cfg) {
+    if let Some((host, ip)) = blocked_literal(&uri, AddressPolicy::Standard(*cfg)) {
         return Err(SsrfError::Blocked { host, ip });
     }
     Ok(())
@@ -282,10 +374,7 @@ pub fn validate_endpoint(endpoint: &str, cfg: &GuardConfig) -> Result<(), SsrfEr
 /// Return the blocked literal host and parsed address, or `None` for a hostname/public literal.
 /// Both validate-time feedback and the connect-time wrapper use this helper, so the two checks
 /// cannot drift.
-fn blocked_literal(uri: &Uri, cfg: &GuardConfig) -> Option<(String, IpAddr)> {
-    if cfg.allow_internal {
-        return None;
-    }
+fn blocked_literal(uri: &Uri, policy: AddressPolicy) -> Option<(String, IpAddr)> {
     let raw_host = uri.host()?;
     // `Uri::host()` keeps the brackets on an IPv6 literal (`[::1]`); strip them before parsing.
     let host = raw_host
@@ -293,7 +382,7 @@ fn blocked_literal(uri: &Uri, cfg: &GuardConfig) -> Option<(String, IpAddr)> {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(raw_host);
     let ip = host.parse::<IpAddr>().ok()?;
-    ip_is_internal(ip, cfg).then(|| (host.to_owned(), ip))
+    policy.blocks(ip).then(|| (host.to_owned(), ip))
 }
 
 /// A validate-time SSRF rejection.
@@ -473,6 +562,45 @@ mod tests {
                 error.to_string().contains("blocked internal address"),
                 "{endpoint}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn private_https_origin_makes_only_rfc1918_and_ula_address_exceptions() {
+        for addr in ["10.1.3.7", "172.16.0.3", "192.168.1.5", "fd12::5"] {
+            let addr = addr.parse().unwrap();
+            assert!(AddressPolicy::Standard(enforce()).blocks(addr));
+            assert!(!AddressPolicy::PrivateLan.blocks(addr));
+        }
+        for addr in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(
+                AddressPolicy::PrivateLan.blocks(addr.parse().unwrap()),
+                "{addr}"
+            );
+        }
+        let origin =
+            PrivateHttpsOrigin::from_uri(&"https://Id.Example/realm/cairn".parse().unwrap())
+                .expect("an HTTPS issuer can supply an origin");
+        assert!(origin.contains(&"https://id.example:443/token".parse().unwrap()));
+        for endpoint in [
+            "https://id.example:8443/token",
+            "http://id.example/token",
+            "https://other.example/token",
+        ] {
+            let mut connector = GuardedHttpConnector::for_private_https_origin(origin.clone());
+            let future = Service::call(&mut connector, endpoint.parse().unwrap());
+            let mut future = std::pin::pin!(future);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let Poll::Ready(result) = Future::poll(future.as_mut(), &mut cx) else {
+                panic!("{endpoint} was delegated instead of being rejected synchronously");
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
     }
 }
