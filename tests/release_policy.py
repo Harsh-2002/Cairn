@@ -832,7 +832,7 @@ if "publish-release" in blocks:
                 job_line,
                 "release assets must be uploaded and verified as a draft before publication",
             )
-        published_check = publish_block.index(".draft == false")
+        published_check = publish_block.index(".draft == false\n            and .prerelease == false")
         published_tag_check = publish_block.index(
             'verify_exact_tag "$tag_json"',
             published_check,

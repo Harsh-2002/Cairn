@@ -177,23 +177,21 @@ class CalverTests(unittest.TestCase):
                                              'test', left, right], capture_output=True)
                     self.assertEqual(result.returncode, 0 if i < j else 1, (left, right))
 
-    def test_coordinate_revision_accepts_only_positive_integers(self):
+    def test_ordinary_coordinates_do_not_offer_a_revision_suffix(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        self.assertNotIn("inputs.revision", workflow)
+        self.assertNotIn("      revision:\n", workflow)
         block = workflow.split('          version="$(date -u +v%Y.%m.%d)"', 1)[1]
         block = block.split('          echo "image=', 1)[0]
         import os
         import tempfile
-        for revision in ['', '1', '10', '0', '01', '-1', '1.2', '1\n2', '$(false)']:
-            with tempfile.NamedTemporaryFile() as output:
-                result = subprocess.run(['bash', '-c', 'set -euo pipefail\nversion=v2026.09.10\n' + block],
-                                        env={**os.environ, 'REVISION': revision, 'REISSUE_TAG': '',
-                                             'REISSUE_FROM': '', 'GITHUB_OUTPUT': output.name},
-                                        capture_output=True)
-                valid = revision in ['', '1', '10']
-                self.assertEqual(result.returncode == 0, valid, revision)
-                if valid:
-                    self.assertEqual(Path(output.name).read_text().strip(),
-                                     'version=v2026.09.10' + ('.' + revision if revision else ''))
+        with tempfile.NamedTemporaryFile() as output:
+            result = subprocess.run(['bash', '-c', 'set -euo pipefail\nversion=v2026.09.10\n' + block],
+                                    env={**os.environ, 'REISSUE_TAG': '', 'REISSUE_FROM': '',
+                                         'RESTORE_FROM_TAG': '', 'RESTORE_FROM_SHA': '',
+                                         'GITHUB_OUTPUT': output.name}, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(output.name).read_text().strip(), 'version=v2026.09.10')
 
 if __name__ == '__main__':
     unittest.main()

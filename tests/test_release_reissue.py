@@ -44,13 +44,21 @@ def simulate_github(args):
             log.write(f"{name}\n")
 
     if args[0] == "api":
-        if args[1] == "--paginate":
+        if args[1] == "--paginate" and "/git/matching-refs/" in args[2]:
+            refs = git("--git-dir", repo, "for-each-ref", "--format=%(refname)", "refs/tags")
+            print(refs)
+            return
+        elif args[1] == "--paginate":
             response = [[release for release in releases
                          if operation != "draft-list-lags" or not release["draft"]]]
         elif "/compare/" in args[1]:
-            response = {"status": state.get("comparison", "ahead")}
+            base = args[1].split("/")[-1].split("...")[0]
+            response = {"status": state.get("comparison", "ahead"),
+                        "merge_base_commit": {"sha": state.get("merge_base", base)}}
         elif "/git/ref/tags/" in args[1]:
-            response = {"ref": TAG_REF, "object": {"type": "commit", "sha": ref_sha()}}
+            ref = f"refs/tags/{args[1].split('/')[-1]}"
+            response = {"ref": ref, "object": {"type": "commit",
+                                                "sha": git("--git-dir", repo, "rev-parse", ref)}}
         elif args[1:3] == ["--method", "POST"]:
             fields = dict(field.split("=", 1) for field in args[5::2])
             assert fields["draft"] == "true" and fields["make_latest"] == "false"
@@ -238,18 +246,63 @@ class ReissueTests(unittest.TestCase):
         self.assertEqual(self.events().count("upload"), 1)
         self.assertEqual(self.events()[-1], "publish")
 
-    def test_exact_tag_inputs_are_explicit_and_exclusive_with_revision(self):
+    def test_reissue_and_restore_inputs_select_only_date_tags(self):
         step = workflow_step("Compute immutable release coordinates")
-        for changes in ({}, {"REVISION": "1"}, {"REISSUE_FROM": ""}, {"REISSUE_TAG": ""},
-                        {"REISSUE_FROM": self.replacement}):
+        inputs = {"REISSUE_TAG": TAG, "REISSUE_FROM": self.previous,
+                  "RESTORE_FROM_TAG": "", "RESTORE_FROM_SHA": ""}
+        restore = {"REISSUE_TAG": "", "REISSUE_FROM": "",
+                   "RESTORE_FROM_TAG": f"{TAG}.1", "RESTORE_FROM_SHA": self.previous}
+        for changes, succeeds in [
+            ({}, True), (restore, True),
+            ({"REISSUE_FROM": ""}, False), ({"REISSUE_TAG": ""}, False),
+            ({"REISSUE_TAG": f"{TAG}.1"}, False), ({"REISSUE_FROM": self.replacement}, False),
+            ({"RESTORE_FROM_TAG": f"{TAG}.1", "RESTORE_FROM_SHA": self.previous}, False),
+            ({**restore, "RESTORE_FROM_TAG": TAG}, False),
+            ({**restore, "RESTORE_FROM_SHA": ""}, False),
+        ]:
             with self.subTest(changes=changes):
                 result = subprocess.run(
                     ["bash", "-ec", step],
-                    env={**self.env, "REVISION": "", "REISSUE_TAG": TAG, **changes},
+                    env={**self.env, **inputs, **changes},
                     capture_output=True, text=True,
                 )
-                self.assertEqual(result.returncode == 0, not changes, result.stderr)
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
         self.assertIn(f"version={TAG}", (self.root / "output").read_text().splitlines())
+
+    def test_restore_accepts_only_the_verified_suffixed_predecessor(self):
+        successor = f"{TAG}.1"
+        git("--git-dir", self.remote, "update-ref", f"refs/tags/{successor}", self.previous)
+        old_release = {**self.state()["releases"][0], "tag_name": successor}
+        step = workflow_step("Check release state and recover ordinary exact-commit drafts")
+        guard = step.split('refuse_newer_calver "$releases_json"\n', 1)[0]
+        guard += 'refuse_newer_calver "$releases_json"\n'
+        for releases, expected_sha, comparison, succeeds in [
+            ([old_release], self.previous, "ahead", True),
+            ([old_release], self.raced, "ahead", False),
+            ([old_release], self.previous, "diverged", False),
+            ([{**old_release, "immutable": True}], self.previous, "ahead", False),
+            ([], self.previous, "ahead", False),
+            ([old_release, {**old_release, "tag_name": f"{TAG}.2"}], self.previous, "ahead", False),
+        ]:
+            with self.subTest(releases=releases, expected_sha=expected_sha, comparison=comparison):
+                self.state_file.write_text(json.dumps({"releases": releases, "comparison": comparison}))
+                result = subprocess.run(
+                    ["bash", "-ec", guard], cwd=self.root,
+                    env={**self.env, "REISSUE_FROM": "", "RESTORE_FROM_TAG": successor,
+                         "RESTORE_FROM_SHA": expected_sha},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+        self.state_file.write_text(json.dumps({"releases": [old_release]}))
+        git("--git-dir", self.remote, "update-ref", f"refs/tags/{TAG}.2", self.previous)
+        result = subprocess.run(
+            ["bash", "-ec", guard], cwd=self.root,
+            env={**self.env, "REISSUE_FROM": "", "RESTORE_FROM_TAG": successor,
+                 "RESTORE_FROM_SHA": self.previous},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"newer CalVer tag {TAG}.2 exists", result.stderr)
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["fixture-gh"]:
