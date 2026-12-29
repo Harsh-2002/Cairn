@@ -33,6 +33,7 @@ import {
 } from "@/components/primitives/dialog";
 import { bytes } from "@/lib/format";
 import { renderMarkdown } from "@/lib/markdown";
+import { OFFICE_MAX_BYTES, officePreview } from "@/lib/office-preview";
 import {
   basename,
   parseDelimited,
@@ -42,7 +43,7 @@ import {
   type PreviewKind,
   TEXT_MAX_BYTES,
 } from "@/lib/preview";
-import { getObjectText, objectExpiry, previewUrl, type TextSlice } from "@/lib/s3";
+import { getObjectPreviewBytes, getObjectText, objectExpiry, previewUrl, type TextSlice } from "@/lib/s3";
 import { cn } from "@/lib/utils";
 
 export interface PreviewItem {
@@ -68,6 +69,7 @@ const KIND_LABEL: Record<PreviewKind, string> = {
   video: "Video",
   audio: "Audio",
   pdf: "PDF",
+  office: "Office document",
   markdown: "Markdown",
   json: "JSON",
   csv: "CSV",
@@ -389,13 +391,14 @@ function Stage({
     case "video":
       return <VideoStage bucket={bucket} item={item} onDownload={onDownload} />;
     case "audio":
-      return <AudioStage bucket={bucket} item={item} />;
+      return <AudioStage bucket={bucket} item={item} onDownload={onDownload} />;
     case "pdf":
       return <PdfStage bucket={bucket} item={item} onDownload={onDownload} />;
     case "text":
     case "json":
     case "csv":
     case "markdown":
+    case "office":
       return <TextStage bucket={bucket} item={item} kind={kind} onDownload={onDownload} />;
     default:
       return (
@@ -580,16 +583,20 @@ function VideoStage({
   );
 }
 
-function AudioStage({ bucket, item }: { bucket: string; item: PreviewItem }) {
+function AudioStage({ bucket, item, onDownload }: {
+  bucket: string; item: PreviewItem; onDownload: () => void;
+}) {
+  const [rejectedUrl, setRejectedUrl] = useState<string | null>(null);
   const preview = usePreviewUrl(bucket, item, {
     mime: previewMimeOf(item.key),
   });
-  if (preview.failed) {
+  if (preview.failed || (preview.url !== null && preview.url === rejectedUrl)) {
     return (
       <StageMessage
         icon={<TriangleAlert className="size-10" />}
         title="This audio can't be played here"
         detail={bytes(item.size)}
+        onDownload={onDownload}
       />
     );
   }
@@ -608,6 +615,7 @@ function AudioStage({ bucket, item }: { bucket: string; item: PreviewItem }) {
         controls
         preload="metadata"
         src={preview.url}
+        onError={() => setRejectedUrl(preview.url)}
         className="w-full max-w-md"
       >
         <track kind="captions" />
@@ -648,6 +656,16 @@ function PdfStage({
       />
     );
   }
+  if (navigator.pdfViewerEnabled === false) {
+    return (
+      <StageMessage
+        icon={<FileIcon className="size-10" />}
+        title="This browser can’t preview PDFs"
+        detail="Download the PDF to open it."
+        onDownload={onDownload}
+      />
+    );
+  }
   if (!preview.url) {
     return <Loader2 className="m-auto size-6 animate-spin text-muted-foreground" />;
   }
@@ -666,6 +684,7 @@ function PdfStage({
     <iframe
       title={`PDF preview: ${basename(item.key)}`}
       src={preview.url}
+      referrerPolicy="no-referrer"
       className="h-full w-full border-0 bg-white"
     />
   );
@@ -692,10 +711,19 @@ function TextStage({
     let cancelled = false;
     setSlice(null);
     setError(null);
-    getObjectText(bucket, item.key, {
-      versionId: item.versionId,
-      maxBytes: TEXT_MAX_BYTES,
-    })
+    const controller = new AbortController();
+    if (kind === "office" && item.size > OFFICE_MAX_BYTES) {
+      setError(`Files over ${bytes(OFFICE_MAX_BYTES)} must be downloaded.`);
+      return;
+    }
+    const load = kind === "office"
+      ? getObjectPreviewBytes(bucket, item.key, OFFICE_MAX_BYTES, {
+          versionId: item.versionId, signal: controller.signal,
+        }).then(async (data) => ({
+          text: await officePreview(data, item.key), truncated: false, totalBytes: data.byteLength,
+        }))
+      : getObjectText(bucket, item.key, { versionId: item.versionId, maxBytes: TEXT_MAX_BYTES });
+    load
       .then((s) => {
         if (!cancelled) setSlice(s);
       })
@@ -704,8 +732,9 @@ function TextStage({
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [bucket, item.key, item.versionId]);
+  }, [bucket, item.key, item.versionId, item.size, kind]);
 
   if (error) {
     return (
@@ -723,12 +752,14 @@ function TextStage({
 
   return (
     <div className="flex h-full w-full flex-col">
-      {(slice.truncated || kind === "markdown") && (
+      {(slice.truncated || kind === "markdown" || kind === "office") && (
         <div className="flex shrink-0 items-center justify-between gap-3 border-b bg-muted/40 px-4 py-1.5 text-xs text-muted-foreground">
           <span>
             {slice.truncated
               ? `Showing the first ${bytes(TEXT_MAX_BYTES)} — download for the full file.`
-              : "Rendered Markdown"}
+              : kind === "office"
+                ? "Text preview. Download for the original formatting and full document."
+                : "Rendered Markdown"}
           </span>
           {kind === "markdown" && (
             <button
@@ -751,7 +782,9 @@ function TextStage({
         aria-label={basename(item.key)}
         data-preview-scroll
       >
-        {showMarkdownRendered ? (
+        {kind === "office" && !slice.text.trim() ? (
+          <StageMessage icon={<FileIcon className="size-10 w-10" />} title="No text to preview" onDownload={onDownload} />
+        ) : showMarkdownRendered ? (
           <div className="mx-auto max-w-[76ch] px-6 py-6">{renderMarkdown(slice.text)}</div>
         ) : kind === "csv" ? (
           <CsvTable text={slice.text} tab={/\.tsv$/i.test(item.key)} />

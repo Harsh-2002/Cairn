@@ -222,6 +222,25 @@ async function selectLabeled(label, option) {
   await clickText('[role="option"]', option);
   await waitFor('!document.querySelector(\'[role="listbox"]\')', "selection menu closed");
 }
+function fixturePdf() {
+  const stream = "BT /F1 14 Tf 40 80 Td (Cairn PDF preview) Tj ET";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 120] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return `${offset}`.padStart(10, "0") + " 00000 n \n";
+  });
+  return `${pdf}xref\n0 6\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
+}
+// One DEFLATE-compressed word/document.xml part containing a synthetic paragraph.
+const officeFixture = "UEsDBBQAAAAIANSSnF0roa5+fgAAAKYAAAARAAAAd29yZC9kb2N1bWVudC54bWxFzkEOwiAQBdCrkB7AaVy4IMjGA3gGhKElKcxkQNHbW+rCzfuZ/PxkTNeB/DNjaeqdt1J1v05ra6wBql8xu3oixrJ3kSS7tp+yQCcJLOSx1lSWvMF5ni+QXSqTNV0/KHxG8kAGzd5ckqLuMSaPigVfCbuB0QzlkA9/a/h/Zr9QSwECFAMUAAAACADUkpxdK6Gufn4AAACmAAAAEQAAAAAAAAAAAAAAgAEAAAAAd29yZC9kb2N1bWVudC54bWxQSwUGAAAAAAEAAQA/AAAArQAAAAAA";
 
 let viewportWidth = 1440;
 let bucketName;
@@ -327,7 +346,7 @@ try {
   await command("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   // Exercise the console's Blob download path, including the shared bulk helper and CORS exposure.
   const metadataFilename = "stored résumé.pdf";
-  const metadataBytes = "%PDF-1.4 stored metadata bytes";
+  const metadataBytes = fixturePdf();
   const metadataPut = await request("POST", `/buckets/${bucketName}/objects/presign`, {
     key: "metadata.pdf", method: "PUT", expires_in_secs: 300,
   });
@@ -345,8 +364,36 @@ try {
     if ((await readFile(join(profileDir, metadataFilename), "utf8")) !== metadataBytes) throw new Error("Console changed stored object bytes");
     await rm(join(profileDir, metadataFilename));
   }
+  const officePut = await request("POST", `/buckets/${bucketName}/objects/presign`, {
+    key: "fixture.docx", method: "PUT", expires_in_secs: 300, origin: new URL(baseUrl).origin,
+  });
+  const officeStatus = await evaluate(`fetch(${JSON.stringify(officePut.url)}, {
+    method: "PUT", credentials: "omit", body: Uint8Array.from(atob(${JSON.stringify(officeFixture)}), c => c.charCodeAt(0))
+  }).then(r => r.status)`);
+  if (officeStatus !== 200) throw new Error(`Office fixture upload failed: ${officeStatus}`);
   await inspectRoute({ path: `/buckets/${bucketName}/browser`, heading: bucketName, title: bucketName });
+  await clickText("button", "fixture.docx");
+  await waitFor(`document.querySelector('[role="dialog"] code')?.textContent === "Cairn Office preview"`, "Office text preview");
+  await clickElement(`document.querySelector('[role="dialog"] button[aria-label="Close preview"]')`);
   await waitFor(`!!document.querySelector('button[aria-label="Actions for metadata.pdf"]')`, "metadata object");
+  await clickText("button", "metadata.pdf");
+  await waitFor(`!!document.querySelector('iframe[title="PDF preview: metadata.pdf"]')`, "PDF preview iframe");
+  const pdfUrl = await evaluate(`document.querySelector('iframe[title="PDF preview: metadata.pdf"]').src`);
+  const pdf = await fetch(pdfUrl, { headers: { Range: "bytes=0-4" } });
+  if (pdf.status !== 206 || (await pdf.text()) !== "%PDF-"
+    || pdf.headers.get("cross-origin-embedder-policy") !== "credentialless"
+    || pdf.headers.get("content-security-policy") !== `frame-ancestors ${new URL(baseUrl).origin}`) {
+    throw new Error("The signed PDF response did not opt into its console frame");
+  }
+  const frameDeadline = Date.now() + 8000;
+  for (;;) {
+    const { frameTree } = await command("Page.getFrameTree");
+    if (frameTree.childFrames?.some(({ frame }) => frame.url === pdfUrl && !frame.unreachableUrl)) break;
+    if (Date.now() > frameDeadline) throw new Error("The browser did not navigate to the PDF preview");
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  await clickElement(`document.querySelector('[role="dialog"] button[aria-label="Close preview"]')`);
+  process.stdout.write("Office text preview and cross-origin PDF iframe passed\n");
   await clickElement(`document.querySelector('button[aria-label="Actions for metadata.pdf"]')`);
   await clickText('[role="menuitem"]', "Download");
   await verifyMetadataDownload();

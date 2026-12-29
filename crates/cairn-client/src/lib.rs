@@ -17,7 +17,7 @@
 //! client decoupled and avoids widening another crate's surface.
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -1353,6 +1353,56 @@ async fn bucket_ttl(
 // User commands
 // ---------------------------------------------------------------------------------------
 
+/// Newly issued credentials are returned once as command output. Keep that output on stdout
+/// and never include the HTTP body, decode details, or write error in a diagnostic.
+async fn issue_user_credentials<T: for<'de> Deserialize<'de>>(
+    client: &HttpClient,
+    cfg: &ClientConfig,
+    subpath: &str,
+    body: Option<Bytes>,
+    render: impl FnOnce(&mut std::io::StdoutLock<'_>, T) -> std::io::Result<()>,
+) -> Result<(), String> {
+    const WRITE_FAILED: &str = "could not write issued credentials to stdout";
+    let response = api_request(client, cfg, Method::POST, subpath, body)
+        .await
+        .map_err(|_| "credential request failed".to_owned())?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!(
+            "credential request failed (HTTP {})",
+            response.status
+        ));
+    }
+    let credentials = serde_json::from_slice(&response.body)
+        .map_err(|_| "malformed credential response".to_owned())?;
+    let mut output = std::io::stdout().lock();
+    if cfg.json {
+        // Preserve the management response's JSON fields for existing automation.
+        let value: serde_json::Value = serde_json::from_slice(&response.body)
+            .map_err(|_| "malformed credential response".to_owned())?;
+        serde_json::to_writer_pretty(&mut output, &value).map_err(|_| WRITE_FAILED.to_owned())?;
+        output
+            .write_all(b"\n")
+            .map_err(|_| WRITE_FAILED.to_owned())?;
+    } else {
+        render(&mut output, credentials).map_err(|_| WRITE_FAILED.to_owned())?;
+    }
+    output.flush().map_err(|_| WRITE_FAILED.to_owned())
+}
+
+fn write_bearer_credentials(
+    output: &mut impl Write,
+    access_key: &str,
+    secret: &cairn_types::SecretString,
+) -> std::io::Result<()> {
+    writeln!(output, "  Bearer access key:  {access_key}")?;
+    writeln!(output, "  Bearer secret:      {}", secret.expose_secret())?;
+    writeln!(
+        output,
+        "  Bearer token:       {access_key}.{}",
+        secret.expose_secret()
+    )
+}
+
 async fn user(client: &HttpClient, cfg: &ClientConfig, cmd: UserCmd) -> Result<(), String> {
     match cmd {
         UserCmd::Ls => {
@@ -1386,60 +1436,52 @@ async fn user(client: &HttpClient, cfg: &ClientConfig, cmd: UserCmd) -> Result<(
             if let Some(b) = replication_policy_bucket {
                 body["replication_policy_bucket"] = serde_json::Value::String(b);
             }
-            let resp = api_send(
+            issue_user_credentials(
                 client,
                 cfg,
-                Method::POST,
                 "/users",
                 Some(Bytes::from(body.to_string())),
+                |output, created: CreateUserResp| {
+                    writeln!(
+                        output,
+                        "Created user {}. Save these credentials now — shown only once.\n",
+                        created.id
+                    )?;
+                    write_bearer_credentials(
+                        output,
+                        &created.bearer_access_key_id,
+                        &created.bearer_secret,
+                    )?;
+                    writeln!(output, "  S3 access key id:   {}", created.s3_access_key_id)?;
+                    writeln!(
+                        output,
+                        "  S3 secret key:      {}",
+                        created.s3_secret_key.expose_secret()
+                    )
+                },
             )
-            .await?;
-            if cfg.json {
-                print_json_body(&resp.body);
-            } else {
-                let created: CreateUserResp = decode(&resp)?;
-                println!(
-                    "Created user {}. Save these credentials now — shown only once.\n",
-                    created.id
-                );
-                println!("  Bearer access key:  {}", created.bearer_access_key_id);
-                println!(
-                    "  Bearer secret:      {}",
-                    created.bearer_secret.expose_secret()
-                );
-                println!(
-                    "  Bearer token:       {}.{}",
-                    created.bearer_access_key_id,
-                    created.bearer_secret.expose_secret()
-                );
-                println!("  S3 access key id:   {}", created.s3_access_key_id);
-                println!(
-                    "  S3 secret key:      {}",
-                    created.s3_secret_key.expose_secret()
-                );
-            }
-            Ok(())
+            .await
         }
         UserCmd::Rotate { id } => {
             let subpath = format!("/users/{}/rotate-credentials", pct_encode_segment(&id));
-            let resp = api_send(client, cfg, Method::POST, &subpath, None).await?;
-            if cfg.json {
-                print_json_body(&resp.body);
-            } else {
-                let rotated: RotateCredentialsResp = decode(&resp)?;
-                println!("Rotated. The new Bearer secret is shown only once.\n");
-                println!("  Bearer access key:  {}", rotated.bearer_access_key_id);
-                println!(
-                    "  Bearer secret:      {}",
-                    rotated.bearer_secret.expose_secret()
-                );
-                println!(
-                    "  Bearer token:       {}.{}",
-                    rotated.bearer_access_key_id,
-                    rotated.bearer_secret.expose_secret()
-                );
-            }
-            Ok(())
+            issue_user_credentials(
+                client,
+                cfg,
+                &subpath,
+                None,
+                |output, rotated: RotateCredentialsResp| {
+                    writeln!(
+                        output,
+                        "Rotated. The new Bearer secret is shown only once.\n"
+                    )?;
+                    write_bearer_credentials(
+                        output,
+                        &rotated.bearer_access_key_id,
+                        &rotated.bearer_secret,
+                    )
+                },
+            )
+            .await
         }
         UserCmd::Quota { id, value } => {
             let quota_bytes = parse_quota(&value)?;

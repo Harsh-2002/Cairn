@@ -70,10 +70,11 @@ waits two seconds after SIGTERM before falling back to SIGKILL with a second two
   SDK/CLI fallback message; never normalize, retarget, or proxy them through the control origin.
 - **Object bytes are never rendered as active content in the console origin.** `object-preview.tsx`
   renders only through inert paths (media elements; a PDF frame whose URL forces
-  `response-content-type=application/pdf`, which `nosniff` then pins; text fetched and rendered as
-  text — never `innerHTML`, never a same-origin navigation to the object). A stored `text/html` or
+  `response-content-type=application/pdf`, which `nosniff` then pins; text and bounded Office XML
+  rendered as text — never `innerHTML`, never a same-origin navigation to the object). A stored `text/html` or
   `image/svg+xml` object would otherwise be stored XSS. Do not add a `sandbox` to the PDF frame: it
-  breaks the built-in viewer, which is script-driven.
+  breaks the built-in viewer, which is script-driven. The API response opts into compatible COEP
+  only for authorized inline PDF previews and permits framing only by the signed console origin.
 - **Hash routing on purpose** (`createHashRouter`). The server serves the SPA shell only at `/` and
   concrete embedded assets; management and forced-download shares have explicit server routes, and all other console paths fail closed. Don't switch to
   a browser router without defining an explicit, non-S3 server route family.

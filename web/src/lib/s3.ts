@@ -310,6 +310,33 @@ export async function objectExpiry(
   return res.headers.get("x-amz-meta-object-expires");
 }
 
+export async function getObjectPreviewBytes(
+  bucket: string,
+  key: string,
+  maxBytes: number,
+  opts: { versionId?: string; signal?: AbortSignal } = {},
+): Promise<ArrayBuffer> {
+  const q = opts.versionId ? `?versionId=${encodeURIComponent(opts.versionId)}` : "";
+  const res = await dataFetch(objectPath(bucket, key) + q, { signal: opts.signal });
+  if (!res.ok) throw await s3Error(res, "load preview");
+  if (!res.body) throw new Error("Preview body is unavailable.");
+  const reader = res.body.getReader();
+  const output = new Uint8Array(maxBytes);
+  let offset = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return output.buffer.slice(0, offset);
+      if (offset + value.length > maxBytes) throw new Error("This file is too large to preview.");
+      output.set(value, offset);
+      offset += value.length;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export async function getObjectText(
   bucket: string,
   key: string,

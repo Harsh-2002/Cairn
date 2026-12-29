@@ -135,11 +135,11 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset: cairn-linux-arm64
           - arch: darwin-amd64
-            runner: macos-15-intel
+            runner: macos-26-intel
             target: x86_64-apple-darwin
             asset: cairn-cli-darwin-amd64
           - arch: darwin-arm64
-            runner: macos-15
+            runner: macos-26
             target: aarch64-apple-darwin
             asset: cairn-cli-darwin-arm64
           - arch: windows-amd64
