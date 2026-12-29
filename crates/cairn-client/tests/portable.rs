@@ -9,8 +9,13 @@ fn credential_command(command: &str, json: bool, status: &str, body: &str) -> Ou
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let child = Command::new(CLI)
-        .env_clear()
+    let mut child = Command::new(CLI)
+        // Keep the native runtime environment while isolating the fixture's Cairn settings.
+        .env_remove("CAIRN_LISTEN_ADDR")
+        .env_remove("CAIRN_WEB_ADDR")
+        .env_remove("CAIRN_PUBLIC_BASE_URL")
+        .env_remove("CAIRN_ENDPOINT")
+        .env_remove("CAIRN_S3_ENDPOINT")
         .env("CAIRN_API_ENDPOINT", endpoint)
         .env("CAIRN_ACCESS_KEY", "fixture-admin")
         .env("CAIRN_SECRET_KEY", "fixture-admin-credential")
@@ -28,9 +33,17 @@ fn credential_command(command: &str, json: bool, status: &str, body: &str) -> Ou
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "CLI exited before connecting: user {command} (json: {json})"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => panic!("CLI did not connect to the local fixture: {error}"),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("CLI did not connect: user {command} (json: {json}): {error}");
+            }
         }
     };
     stream.set_nonblocking(false).unwrap();
