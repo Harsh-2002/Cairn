@@ -420,6 +420,11 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `goal_tls.py --bin target/debug/cairn` — certificate rotation during an active transfer,
   interrupted handshake, aborted download and AES fallback on a `fast-io` build. Use
   `--require-ktls` on a qualified kernel to prevent fallback counting as engagement.
+- `goal_cold.py` — manual Linux page-cache screen with four private fixtures. Set `TMPDIR`
+  to a disk-backed directory. Every timed request needs zero resident bytes from `fincore`.
+- `goal_writes.py` — manual same-revision release builds, default vs `cairn-blob/io-uring`
+  alone. Check the payload budget with `--dry-run` before launching the five-pair matrix.
+  Both manual drivers acquire the host performance lock internally.
 
 ## Notes
 - `storage_lab/` is the bounded storage-evolution laboratory: standalone Rust workspace + Python

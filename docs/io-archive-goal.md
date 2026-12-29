@@ -38,7 +38,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | `da1ac12` | Acceptance criteria recorded. Confirmed the official RustFS 1.1.0 GNU and Warp 1.8.2 executable digests against [the previous campaign](benchmarks.md#19-paired-warp-comparison-vs-rustfs-110). | Start remote-only recovery drills and prepare a fresh comparison; do not reuse old scores as candidate results. |
 | Remote-only fixture | `python3 -B conformance/archive_restore.py --bin target/debug/cairn` passed lost-ack recovery, full remote verification, physical file replacement, loss of the index row, failed readbacks, temporary restore, expiry, second restore, deletion and disconnected snapshot restore. | The 1.07 s second restore used a loopback fixture and one-second scan interval. It is not a provider latency estimate. |
 | `6f430a3` | [RDMA primary sources and test matrix](rdma-research.md). Both development host and Slate: `/sys/class/infiniband` had zero devices. | Research complete; reopen the hardware trial when a matching client and fabric are available. |
-| Recovery review | A second-restore race produced `409 OperationAborted` after re-eviction. Removed the redundant post-exchange receipt write. Replayed the drill after deleting the transition rule: GET stayed blocked through expiry; the second restore passed, with exactly one quota charge after index rebuild and zero after deletion. | Keep the expired deadline as the retry fence. Require single-shard FULL SQLite and a final receipt CAS before exchange. |
+| Recovery review | A second-restore race produced `409 OperationAborted` after re-eviction. Removed the redundant post-exchange receipt write. Replayed the drill after deleting the transition rule: GET stayed blocked through expiry; the second restore passed, with exactly one quota charge after index rebuild and zero after deletion. | `74bcc0c` supersedes the old deadline fence with a distinct `Expired` claim. Require single-shard FULL SQLite and a final receipt CAS before exchange. |
 | Harness qualification | 13 offline tests for `goal_compare.py` and `goal_reads.py` passed. A five-second transport screen delivered all 40 scheduled 1 MiB GETs in each of seven arms, but six arms had fewer than 20 CPU ticks. | Use longer scored windows. Do not quote the five-second screen as a speedup. |
 | `cd5fb13` | Isolated drills passed S3 lifecycle, objects, versioning, archive, backup, authorization, Object Lock, multipart, encryption, checksums, console session, shares and CLI/MCP. The upgrade drill from the `59d1fd4` source build verified lock preservation, incompatible-reader refusal and rollback. Three SIGKILL rounds recovered 456 + 455 + 451 acknowledged PUTs and multipart layouts. | This is process-kill evidence, not power-loss evidence. No production data was migrated. |
 | `cd5fb13` release build | SHA-256 `35796c64355dbe87367b7480c7cfb281550649acd708cb13c9f49deeda48ca05`. Repeated the cold-only and rollback drills. A disposable 24 MiB tmpfs with 64 KiB left could not fit the 256 KiB restore. After two healthy remote responses the identical stub, pending receipt and GET denial survived; freeing space restored exact bytes on retry. | A separate 180.8 s development-build mixed soak completed 28,003 operations with no errors, 177 healthy probes and all three abandoned uploads reclaimed. Not a long-duration production soak. |
@@ -49,6 +49,13 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | Linux compatibility | Both `fast-io` musl debug ELFs were static with zero dynamic dependencies. x86-64 passed the pooled and HTTP/2 checks. ARM64 under a full emulated Linux 6.1 kernel served a signed 1 MiB PUT, GET and byte range, with two actual sendfile completions. | The userspace-only emulator could not implement `openat2`; the full guest exercised it without bypassing the storage guard. This is not ARM hardware performance. |
 | TLS failure injection | All seven tests in `ktls::tests` passed with the Debian 6.1 software TLS modules loaded inside a private guest. The partial-install test configured TX, forced RX failure and received no HTTP bytes. Guest counters: `TlsTxSw=13`, `TlsRxSw=12`. | The feature remains gated to eligible connections. |
 | Small-object latency | [Development-host guard](benchmarks.md#211-small-get-latency-guard-on-the-development-host): 100/s missed two control slots. At 50/s both arms verified 10,000 requests; 4 KiB p99 was 6.632 / 3.980 ms. | One qualified local pair; the cloud small-object guard remains unqualified. |
+| Archive integration review | Found a stale renewal race and a collision between legacy payload bytes and the stub marker. The SQLite Writer regression passed both expiry/renewal orderings and a second restore after the new `Expired` claim. | Recheck restart and snapshot semantics with both fixes before acceptance. |
+| Archive fault drill | [Restart and capacity evidence](benchmarks.md#22-archive-recovery-and-space): the full inode with a pending receipt remained gated, SIGKILL after expiry claim preserved the old reader, and the second restore returned exact bytes in 1.13 s after restart. | One synthetic version. Production backlog, cost and concurrent configuration changes remain unqualified. |
+| Archive review fixes | 16 sidecar-rebuild and 10 archive-filtered tests passed. Legacy raw multipart files matching either marker or a complete stub require matching indexed identity, length and encoding. SQLite rejected publication after a replication, target, Object Lock or TTL change. | Retain the fail-closed behavior for unresolved stubs. |
+| Static release-profile builds | Rust 1.101, Zig 0.16.0 and cargo-zigbuild 0.23.0, default features: both musl ELFs had no dynamic dependencies. x86-64 passed the original archive/backup drill. ARM64 under QEMU Linux 6.1 passed startup, signed PUT and exact full/range GETs. | [Build identities](benchmarks.md#221-linux-build-identities) predate the archive review fixes; these are portability checks. |
+| `f010730` ring qualification | [96 arms](benchmarks.md#23-local-write-qualification), 20,160 objects verified. Median 1 MiB throughput −3.9% c1, +14.3% c16. A real 256 KiB kernel batch stopped at a 128 KiB file limit; retries and publication failed closed. | Reject adoption: both medians missed +20%, protected metrics regressed and A/A was noisy. |
+| Cold GET screen | [384 verified GETs](benchmarks.md#24-page-cache-cold-gets), 160 sendfile completions, zero resident bytes required before each sample. | Median latency −0.3% vs 12.5% control variation. No cold improvement established. |
+| Exchange barriers | Eight interruption/retry cases passed across both directions. On XFS the 128 KiB restore had 135,168 bytes staged and a 4,096-byte old stub at the file-sync barrier. | Per-object space only; no provider price or fleet backlog estimate. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
@@ -70,10 +77,10 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 
 - [x] Keep blocking I/O as the default. Bound ring buffers and ownership, preserve sync order,
   handle unavailable rings before serving, and keep multipart reflink eligibility.
-- [ ] Measure 4 KiB, 1 MiB and 8 MiB writes, serial and concurrent, plus multipart upload
+- [x] Measure 4 KiB, 1 MiB and 8 MiB writes, serial and concurrent, plus multipart upload
   **and completion**. Match buffer placement, batching and durability. Check denied rings,
   disk full, short writes, cancellations, process death and recovery.
-- [ ] Adopt only with ≥20% median 1 MiB throughput improvement across five interleaved pairs,
+- [ ] **Rejected for this implementation.** Adopt only with ≥20% median 1 MiB throughput improvement across five interleaved pairs,
   no protected performance/resource regression >10%, and no integrity, fairness or durability
   regression. Do not remove a barrier to meet the target.
 
@@ -84,7 +91,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [ ] Keep unsupported protocols, ciphers and hosts on rustls before handoff. Fault-inject
   partial handoff, aborts, slow clients and reload under load. Never continue in cleartext.
 - [x] Measure direct and proxy connections separately. Keep missed-rate arms visible.
-- [ ] Test both Linux server architectures
+- [x] Test both Linux server architectures
   and static release builds. Separate software record offload, file-to-socket transfer and
   proven NIC offload. A skipped positive test is not evidence of engagement.
 

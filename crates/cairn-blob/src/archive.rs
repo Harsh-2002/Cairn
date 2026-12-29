@@ -531,6 +531,14 @@ mod tests {
 
     #[tokio::test]
     async fn archive_retries_interrupted_barriers_without_replacing_twice() {
+        for restore in [false, true] {
+            retry_interrupted_exchange(restore).await;
+        }
+    }
+
+    async fn retry_interrupted_exchange(restore: bool) {
+        use std::os::unix::fs::MetadataExt;
+
         let order = [
             Barrier::FileSynced,
             Barrier::Renamed,
@@ -539,18 +547,34 @@ mod tests {
         ];
         for (index, interrupted) in order.into_iter().enumerate() {
             let fixture = Fixture::new().await;
+            if restore {
+                assert!(fixture.exchange(None).await.unwrap());
+            }
+            let original = fs::read(fixture.path()).unwrap();
+            let payload = restore.then_some(fixture.payload.as_ref());
             let mut observed = Vec::new();
             let result = exchange(
                 fixture.root.path(),
                 &fixture.bucket,
                 &fixture.row,
-                None,
+                payload,
                 |step| {
                     observed.push(step);
                     if step == Barrier::FileSynced {
-                        assert_eq!(fs::read(fixture.path()).unwrap(), fixture.full);
+                        assert_eq!(fs::read(fixture.path()).unwrap(), original);
                         let staged = fs::read(fixture.scratch()).unwrap();
-                        assert!(ArchiveStub::decode(&staged).unwrap().is_some());
+                        if restore {
+                            assert_eq!(staged, fixture.full);
+                        } else {
+                            assert!(ArchiveStub::decode(&staged).unwrap().is_some());
+                        }
+                        if index == 0 {
+                            eprintln!(
+                                "restore={restore} before rename: source={} staged={} allocated bytes",
+                                fs::metadata(fixture.path()).unwrap().blocks() * 512,
+                                fs::metadata(fixture.scratch()).unwrap().blocks() * 512,
+                            );
+                        }
                     } else {
                         assert!(!fixture.scratch().exists());
                     }
@@ -562,13 +586,13 @@ mod tests {
             );
             assert!(result.is_err());
             assert_eq!(observed, order[..=index]);
-            assert_eq!(fixture.is_stub().await.unwrap(), index > 0);
+            assert_eq!(fixture.is_stub().await.unwrap(), restore != (index > 0));
             let mut retry = Vec::new();
             let replaced = exchange(
                 fixture.root.path(),
                 &fixture.bucket,
                 &fixture.row,
-                None,
+                payload,
                 |step| {
                     retry.push(step);
                     Ok(())
@@ -577,7 +601,10 @@ mod tests {
             .unwrap();
             assert_eq!(replaced, index == 0);
             assert_eq!(retry, if index == 0 { &order[..] } else { &order[2..] });
-            assert!(fixture.is_stub().await.unwrap());
+            assert_eq!(fixture.is_stub().await.unwrap(), !restore);
+            if restore {
+                assert_eq!(fs::read(fixture.path()).unwrap(), fixture.full);
+            }
             assert!(!fixture.scratch().exists());
         }
     }

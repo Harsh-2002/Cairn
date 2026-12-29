@@ -2153,3 +2153,110 @@ on this host cannot repair the unmatched cloud result or establish capacity at 1
 The evidence file SHA-256 values in table order are
 `3475326dca490dbd3a140de68ce06e68a9fd4ebeae94273127169cc893f423be` and
 `94f123d3da34889e69f278b0c58a67c97304c99c1ed3997349a3c74dd4f783a6`.
+
+## 22. Archive recovery and space
+
+`python3 -B conformance/archive_restore.py --bin target/debug/cairn` on local XFS
+used one synthetic 262,144-byte version, a private HTTPS fixture, a one-second
+lifecycle interval and a debug executable with SHA-256
+`3f81a53325e540a53598d7b914f304b74d7c83c8f1f78a0fbab9ee1774bf5c30`.
+The file shrank from 263,057 to 1,216 bytes. Allocation reported by `st_blocks`
+fell from 786,432 to 4,096 bytes. This includes filesystem preallocation and
+does not measure free space across the node. Quota stayed at the logical size.
+One replacement file coexists with the old inode during the exchange; a retained
+reader can delay reclamation. For this restore the two file lengths total
+264,273 bytes, excluding SQLite, filesystem overhead, backups and provider storage.
+
+The fixture recreated the state after the file rename but before the Writer's
+`Ready` commit. A corrupt retry kept GET denied even with a full local inode.
+After validated replay, a shared reader lock prevented the next eviction. The
+test observed the `Expired` claim in SQLite, killed the process with SIGKILL and
+read the old bytes from the retained descriptor. A changed destination was
+rejected. With the original destination and a rotated secret, the node reclaimed
+the expired copy and a new restore took 1.13 s from POST to verified GET.
+The fixture tests target binding, not provider authentication.
+
+Across the whole fault drill, including deliberate failures, retransfers and
+backup, the endpoint retained one version and saw two HEADs and 15 pinned GETs
+with 3,670,015 bytes of response bodies. This is not a healthy-path cost estimate.
+For planning, price PUT/HEAD/GET requests, retained version byte-months (including
+orphans), retrieval and network egress per readback, restore and export, and local
+staging and backup space separately. One pending version recovered; fleet backlog,
+multi-object peak space and provider bills are still unknown.
+
+The separate `archive_retries_interrupted_barriers_without_replacing_twice`
+test interrupted both restore and eviction after file sync, rename, destination
+directory sync and staging directory sync. All eight retries preserved exact
+contents and avoided a second replacement after rename. With a 128 KiB payload
+on XFS, allocation at the file-sync barrier was 135,168 bytes for the source and
+4,096 for staging during eviction, reversed during restore. The measured
+two-inode peak was 139,264 bytes, excluding directories and database files.
+
+### 22.1 Linux build identities
+
+These are unsigned compatibility builds of the pre-review candidate, not release assets.
+Both default-feature `--release` builds and both `fast-io` debug builds were statically
+linked with zero `NEEDED` entries. The ARM64 guest booted a Debian 6.1 ARM64 kernel;
+user-mode emulation alone could not satisfy the `openat2` storage requirement.
+
+| Linux musl | Features and profile | SHA-256 |
+|---|---|---|
+| x86-64 | Default, release | `2232b1f95518d309b81483f35bc5c1071b4261193ec72c267a88745cc8fd2ea6` |
+| ARM64 | Default, release | `8da316ff9725f4e8693603dc6d40479933b9afeb28c915b8a6f43e2f29a07b17` |
+| x86-64 | `fast-io`, debug | `ff3f915b2a943f04b6f133f151802c1b77aab8caba4fae1e8a7960b239ab031d` |
+| ARM64 | `fast-io`, debug | `a38604dbc06a72aff6f345745227ca645aa904abe707167397e4a5caad2858f4` |
+
+## 23. Local write qualification
+
+**Reject default enablement.** `conformance/goal_writes.py --profile qualification
+--pairs 5` compared two release-profile builds of `f010730` on XFS. Only the
+candidate enabled `cairn-blob/io-uring`; neither enabled `fast-io`. Each arm
+used fresh storage, one warm-up object, two runtime workers, one SQLite shard,
+FULL metadata sync and zero group-commit linger. Ring descriptors were checked
+before and after scoring. All 96 arms passed, with 20,160 scored objects and
+4,907,335,680 bytes verified by subsequent GETs. No operation errors occurred.
+
+Each row starts with a baseline/baseline control and then five alternating pairs.
+Values are ratios: second/first for A/A, ring/blocking for all A/B columns.
+Throughput above 1 is faster; cycle p50 above 1 is slower.
+
+| PUT workload | A/A throughput | A/B throughput, all pairs | Median throughput | Median cycle p50 |
+|---|---:|---|---:|---:|
+| 4 KiB c1 | 1.143 | 1.005, 0.968, 1.055, 0.974, 0.893 | 0.974 | 0.992 |
+| 4 KiB c16 | 0.921 | 0.894, 1.175, 0.873, 1.101, 1.063 | 1.063 | 1.011 |
+| 1 MiB c1 | 1.750 | 0.630, 0.296, 0.961, 0.970, 1.008 | 0.961 | 1.031 |
+| 1 MiB c16 | 1.122 | 1.623, 0.758, 1.143, 0.636, 1.207 | 1.143 | 1.039 |
+| 8 MiB c1 | 1.240 | 1.044, 1.553, 1.078, 1.306, 1.299 | 1.299 | 0.787 |
+| 8 MiB c16 | 0.930 | 0.630, 1.218, 0.752, 0.863, 1.122 | 0.863 | 0.827 |
+| Multipart c1 | 0.705 | 0.637, 1.046, 1.273, 1.011, 0.823 | 1.011 | 0.987 |
+| Multipart c16 | 0.701 | 0.831, 1.434, 0.881, 1.088, 0.990 | 0.990 | 1.010 |
+
+Multipart used a 5 MiB part and a 1 MiB tail. Median paired p50 ratios for part
+upload and completion respectively were 1.002 and 1.050 at c1, 0.751 and 1.136
+at c16. The 1 MiB medians missed 1.20; 8 MiB concurrent throughput and multipart
+completion latency also crossed the 10% regression limit. A/A varied substantially
+on this shared six-CPU host (one-minute load at arm start 3.26–11.99, concurrent
+builds). These measurements cannot attribute a speedup or slowdown to the ring.
+The largest observed server high-water mark was 47,886,336 bytes. Only 36 of 40
+pairs met the CPU resolution floor, and no arm had enough samples for p99.
+
+[Per-arm counts, latencies, CPU, RSS, I/O and ratios](performance-evidence/2026-12/writes-full-2026-12-30.json)
+SHA-256: `ca850ccbc8829eb72a9ead9e141cea74df4094a6420fbf3673aeb686336e907f`.
+
+## 24. Page-cache-cold GETs
+
+`conformance/goal_cold.py` on the same development host compared `59d1fd4`
+and `6f430a3` at c1. The first two single-inode runs stopped on residual
+pages and are excluded. Rotating four 8 MiB objects allowed a bounded wait
+outside each timed GET. Every timed request required zero resident bytes from
+`fincore` after per-file eviction; 12 retries were needed. No global cache flush
+was used. Device caches were uncontrolled.
+
+All 384 timed GETs verified the full digest on a reused connection; all 160
+experimental GETs used sendfile. The A/A median latency ratio was 1.125.
+Experimental/control median latency ratios were 0.989, 1.002, 1.052, 0.983
+and 0.997. The median difference (−0.3%) was smaller than control variation.
+No cold-read gain or tail-latency claim. CPU ticks include the eviction waits.
+
+[Samples, retries and excluded arms](performance-evidence/2026-12/cold-8m-2026-12-30.json)
+SHA-256: `06485fdf84efe2f6ba652990b3693affcf21179c98f27b5f27a03a80afed4287`.

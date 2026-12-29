@@ -1,4 +1,4 @@
-"""Page-cache-cold c1 GET diagnostic, limited to one disposable private fixture.
+"""Page-cache-cold c1 GET diagnostic, limited to four disposable private objects.
 
 No global cache settings are touched. This does not evict device/controller caches.
 """
@@ -23,12 +23,19 @@ def cold_fixture(path):
     with path.open("rb") as blob:
         info = os.fstat(blob.fileno())
         probe.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "not a private fixture")
-        os.posix_fadvise(blob.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-        resident = subprocess.check_output(
-            ["fincore", "--bytes", "--noheadings", "--output", "RES", str(path)],
-            text=True, timeout=5,
-        )
-        probe.require(int(resident.strip()) == 0, "fixture pages still resident; no cold result")
+        # A completed read can still have pages referenced by the network stack.
+        # Bound the wait outside the timer; never time a partially resident GET.
+        for attempt in range(9):
+            if attempt:
+                time.sleep(0.01 * 2 ** (attempt - 1))
+            os.posix_fadvise(blob.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            resident = subprocess.check_output(
+                ["fincore", "--bytes", "--noheadings", "--output", "RES", str(path)],
+                text=True, timeout=5,
+            )
+            if int(resident.strip()) == 0:
+                return attempt
+        raise RuntimeError(f"{resident.strip()} fixture bytes still resident; no cold result")
 
 
 def run_arm(args, binary, name, pair, payload, digest):
@@ -36,29 +43,39 @@ def run_arm(args, binary, name, pair, payload, digest):
               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "load_before": os.getloadavg(), "kernel": os.uname().release}
     with probe.running_node(binary, args.port, "cold-fixture", probe.READ_FLOOR) as node:
+        paths = {}
+        bucket = node.fixture_data / "cold-fixture"
         with probe.PooledConnection(args.port) as conn:
             node.request(conn, "PUT", "", 200)
-            node.request(conn, "PUT", "object", 200, body=payload)
-        files = list((node.fixture_data / "cold-fixture").glob("?" * 32))
-        probe.require(len(files) == 1 and not files[0].is_symlink(), "unexpected storage layout")
-        path = files[0]
+            # Do not immediately invalidate the inode used by the last transfer.
+            for index in range(4):
+                key = f"object-{index}"
+                node.request(conn, "PUT", key, 200, body=payload)
+                added = set(bucket.glob("?" * 32)).difference(paths.values())
+                probe.require(len(added) == 1, "unexpected storage layout")
+                path = added.pop()
+                probe.require(not path.is_symlink(), "unexpected fixture link")
+                paths[key] = path
         with probe.PooledConnection(args.port) as conn:
-            def fetch():
-                node.request(conn, "GET", "object", 200, size=len(payload), digest=digest)
-            fetch()
+            def fetch(key):
+                node.request(conn, "GET", key, 200, size=len(payload), digest=digest)
+            fetch("object-3")
             before = node.measure()
             samples = []
+            retries = []
             start_ticks = probe.process_ticks(node.process.pid)
-            for _ in range(args.count):
-                cold_fixture(path)
+            for index in range(args.count):
+                key = f"object-{index % len(paths)}"
+                retries.append(cold_fixture(paths[key]))
                 start = time.monotonic_ns()
-                fetch()
+                fetch(key)
                 samples.append(time.monotonic_ns() - start)
             ticks = probe.process_ticks(node.process.pid) - start_ticks
             probe.require(conn.opened == 1, "unexpected reconnect")
         delta = node.reconcile(before, Counter({("GET", 200): args.count}))
         sent = probe.sendfile_delta(delta, args.count, exact=args.count if name == "fast" else 0)
-        record.update(verified=args.count, sendfile=sent, latency_ns=samples,
+        record.update(verified=args.count, sendfile=sent, latency_ns=samples, eviction_retries=retries,
+                      objects=len(paths),
                       median_ms=statistics.median(samples)/1e6,
                       cpu_ticks=ticks, hz=os.sysconf("SC_CLK_TCK"), load_after=os.getloadavg())
     return record

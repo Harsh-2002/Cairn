@@ -658,6 +658,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_kernel_write_never_publishes_a_partial_batch() {
+        // Restrict only the re-executed test, before its ring threads exist. Ignoring
+        // SIGXFSZ lets the retry beyond the limit return EFBIG instead of killing it.
+        const CHILD: &str = "CAIRN_TEST_URING_SHORT_WRITE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("bash")
+                .args([
+                    "-ec",
+                    "trap '' XFSZ; ulimit -f 128; exec \"$@\"",
+                    "short-write",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .arg("short_kernel_write_never_publishes_a_partial_batch")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "short-write subprocess failed: {status}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("staging");
+        let destination = root.path().join("published");
+        let mut writer = UringStaging::create(
+            AnchoredPath::fixture(&path),
+            crate::owned_file::test_lease(),
+        )
+        .await
+        .unwrap();
+        assert!(writer.write_all(&vec![0x39; WRITE_BATCH]).await.is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 128 * 1024);
+        assert!(writer.write_all(b"retry").await.is_err());
+        assert!(
+            writer
+                .commit(AnchoredPath::fixture(&destination), false)
+                .await
+                .is_err()
+        );
+        assert!(!destination.exists());
+    }
+
+    #[tokio::test]
     async fn tail_enospc_returns_out_of_space_without_sending_sync() {
         let (mut writer, mut commands) = staging_pipe();
         writer.write_all(b"tail").await.unwrap();
