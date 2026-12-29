@@ -2218,6 +2218,8 @@ pending after restart. From clearing the fault to the last byte-verified S3 GET,
 drain took 1.134 s with 16 more pinned remote reads. The trial transferred 16 MiB
 of remote GET bodies for 4 MiB retained. The provider was loopback HTTPS and the
 scan interval was one second. The result does not extrapolate to a remote outage.
+The same drill on local XFS drained in 1.379 s with identical version and
+readback counts using the executable identified in §22.
 
 ## 23. Local write qualification
 
@@ -2333,3 +2335,40 @@ a fresh root and a 45-second control timeout for both engines, outside scoring.
 includes run order, windows, counts, latency, CPU sampling coverage, memory,
 throttling, driver and binary hashes. SHA-256:
 `0fc1a69473c6f9077bddbb313b25efa26227de40b67cdc7020a9efc1a36a451e`.
+
+## 26. Mixed connection and latency guard
+
+**Reject the plaintext reconnect policy as a default.** The pooled GET-only
+CPU result in §21 did not carry over to a client alternating reads and writes.
+The baseline reused its warm connection. The experimental client needed 20,000
+new connections per 10,000 cycles, matching the 20,000 server-reported closures
+after PUT and HEAD. Both GET sizes exceeded the 5% p99 regression limit in
+both run orders. The comparison measures the whole build, not an isolated
+causal estimate of reconnect cost.
+
+`conformance/goal_mixed.py` used one closed-loop HTTP/1.1 client on the local
+development host. Each cycle overwrote a 4 KiB object with alternating bytes,
+read it back, sent HEAD for a 1 MiB object and downloaded it. All requests
+were signed. The driver checked lengths, digests and server request counts,
+and identified 10,000 sendfile completions per experimental arm. Across two
+1,000-cycle baseline controls and four 10,000-cycle scored arms, all 84,000
+GETs verified. This stresses transitions between methods; it is separate
+from the concurrent 45/30/15/10 Warp mix in §25.
+
+| Metric | Pair 1: baseline / fast | Pair 2: baseline / fast |
+|---|---:|---:|
+| Throughput (ops/s) | 146.46 / 145.17 | 141.86 / 135.75 |
+| Server CPU (s) | 33.88 / 30.93 | 33.02 / 31.17 |
+| PUT 4 KiB p99 (ms) | 115.531 / 81.280 | 93.653 / 108.459 |
+| GET 4 KiB p99 (ms) | 2.501 / 2.679 | 1.425 / 2.019 |
+| HEAD p99 (ms) | 2.023 / 1.870 | 1.006 / 1.246 |
+| GET 1 MiB p99 (ms) | 7.892 / 8.677 | 5.152 / 5.617 |
+
+Pair 2 ran fast first. Baseline controls varied from 106.30 to 147.88 ops/s,
+so do not infer a precise throughput delta. The measured GET p99 regressions
+were +7.1% and +41.7% for 4 KiB, +9.9% and +9.0% for 1 MiB. No adoption
+without a design that preserves pooling across mixed methods and passes the
+latency guard without losing eligible GETs.
+
+[Per-arm latency, CPU, memory and connection evidence](performance-evidence/2026-12/mixed-guard-2026-12-30.jsonl)
+SHA-256: `b1f3a7fbebc86be30cc0f20a1fe1df123a37b1b8c001f28f96e8be3b8c98a444`.

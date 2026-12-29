@@ -23,7 +23,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 
 | Order | Workstream | Proven | Open decision |
 |---|---|---|---|
-| 1 | Pooled plaintext sendfile | [Matched-rate follow-up](benchmarks.md#21-fixed-rate-http-and-https-reads): direct CPU/GiB −46.0% over five pairs; proxy −17.9% over four valid pairs. [Cold latency](benchmarks.md#24-page-cache-cold-gets) within control variation. | One proxy pair and the cloud 4 KiB guards missed rate. The local 50/s small-read result cannot qualify cloud p99. |
+| 1 | Pooled plaintext sendfile | [Matched-rate follow-up](benchmarks.md#21-fixed-rate-http-and-https-reads): direct CPU/GiB −46.0% over five pairs; proxy −17.9% over four valid pairs. [Cold latency](benchmarks.md#24-page-cache-cold-gets) within control variation. | Reject default promotion. [Mixed GET p99](benchmarks.md#26-mixed-connection-and-latency-guard) regressed in both run orders and both sizes. One proxy pair and the cloud 4 KiB guards missed rate. |
 | 2 | Bounded io_uring staging | Slate 1 MiB serial throughput +5.9%, c16 −12.0%. [Five local pairs](benchmarks.md#23-local-write-qualification): −3.9% and +14.3%, noisy controls. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization before testing a different implementation. |
 | 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux, including forced RX failure. TLS 1.3 key updates stay in rustls. Both static targets passed portability checks. | Measure handshake cost separately. No cipher downgrade. |
 | 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. Native sendfile CPU/GiB −14.4%; streaming alone +13.4% vs rustls. | Below the 15% CPU gate. Device offload is unverified. |
@@ -61,6 +61,8 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | Pending restore recovery | [16 versions](benchmarks.md#222-retry-backlog-after-process-death) remained gated through two bad responses each and SIGKILL. All returned exact distinct bytes after restart in 1.134 s. | Synthetic local backlog only. |
 | `cd5fb13` vs RustFS 1.1.0 | [All ten workloads](benchmarks.md#25-cairn-cd5fb13-vs-rustfs-110) led in both orders. All 40 arms passed, 27,234 requests, zero reported operation errors, matching canaries and strict RustFS bucket readbacks. | Default-feature candidate, not the subsequent review commit. No qualified p99 or power-loss equivalence claim. |
 | Slate TLS listener | `goal_tls.py --require-ktls` passed rotation during a live file transfer, interrupted handshake, mid-transfer reset, healthy pooled recovery and AES fallback. The test TLS module was removed; all four monitored services were active. | Software TLS only. No evidence of NIC offload. |
+| Mixed guard | [84,000 verified GETs](benchmarks.md#26-mixed-connection-and-latency-guard). Per scored arm, 20,000 non-GET closes forced 20,000 new sockets. The 1 MiB GET p99 regressed 9.9% and 9.0%. | No promotion. A new design must preserve mixed pooling without sacrificing engagement. |
+| Benchmark tables | Recomputed all 20 means from unrounded scores and matched both three-column, ten-row tables. Website staging commit `7f810e5` passed check, build and dependency audit in an isolated Node 26.13.0 VM. | Publish the website after its methodology link is available on main. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
@@ -74,7 +76,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [x] Exercise GET-first, HEAD/PUT before GET, mixed operations, conditional and partial reads,
   `partNumber`, overwrites during sends, disconnects, shutdown, HTTP/2, proxy pooling and TLS.
   Check authorization, framing, fallback and byte equality at the client.
-- [ ] Require ≥15% lower total server-side CPU/GiB at matched throughput or ≥10% higher
+- [ ] **Rejected for this implementation.** Require ≥15% lower total server-side CPU/GiB at matched throughput or ≥10% higher
   sustained throughput at equal CPU. Include proxy CPU where applicable. Reject regressions
   in low-concurrency, mixed and upload workloads or a >5% p99 increase.
 
