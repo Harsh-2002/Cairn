@@ -1,7 +1,134 @@
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const CLI: &str = env!("CARGO_BIN_EXE_cairn-cli");
+
+fn credential_command(command: &str, json: bool, status: &str, body: &str) -> Output {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let child = Command::new(CLI)
+        .env_clear()
+        .env("CAIRN_API_ENDPOINT", endpoint)
+        .env("CAIRN_ACCESS_KEY", "fixture-admin")
+        .env("CAIRN_SECRET_KEY", "fixture-admin-credential")
+        .args(["user", command, "fixture-user"])
+        .args(if json { &["--json"][..] } else { &[] })
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("CLI did not connect to the local fixture: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    let path = if command == "create" {
+        "/api/v1/users"
+    } else {
+        "/api/v1/users/fixture-user/rotate-credentials"
+    };
+    assert!(request.starts_with(&format!("POST {path} HTTP/1.1")));
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((_, length)) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
+            content_length = length.trim().parse().unwrap();
+        }
+    }
+    let mut request_body = vec![0; content_length];
+    reader.read_exact(&mut request_body).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(stream);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn issued_credentials_are_stdout_only_and_error_bodies_never_escape() {
+    let bearer = "issued-bearer-fixture";
+    let s3 = "issued-s3-fixture";
+    let reflected = "private-diagnostic-fixture";
+    for command in ["create", "rotate"] {
+        for json in [false, true] {
+            let mut response = serde_json::json!({
+                "bearer_access_key_id": "member-fixture",
+                "bearer_secret": bearer,
+            });
+            if command == "create" {
+                response["id"] = "fixture-user".into();
+                response["s3_access_key_id"] = "s3-fixture".into();
+                response["s3_secret_key"] = s3.into();
+            }
+            let output = credential_command(command, json, "200 OK", &response.to_string());
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            if json {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                    response
+                );
+            } else {
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert!(stdout.contains(&format!("member-fixture.{bearer}")));
+                assert_eq!(stdout.contains(s3), command == "create");
+            }
+
+            for (status, body, expected) in [
+                (
+                    "502 Bad Gateway",
+                    format!(r#"{{"error":"{reflected}","request_id":"{bearer}"}}"#),
+                    "credential request failed (HTTP 502)\n",
+                ),
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"bearer_access_key_id":"member","bearer_secret":["{reflected}"]}}"#
+                    ),
+                    "malformed credential response\n",
+                ),
+            ] {
+                let output = credential_command(command, json, status, &body);
+                assert!(!output.status.success());
+                assert!(output.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8(output.stderr)
+                        .unwrap()
+                        .replace("\r\n", "\n"),
+                    expected
+                );
+            }
+        }
+    }
+}
 
 #[test]
 fn standalone_binary_has_no_node_local_commands() {
