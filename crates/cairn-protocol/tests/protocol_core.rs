@@ -18,6 +18,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod archive_restore;
+
 /// Real Writer admission and a bounded retained recovery consumer, like the server runtime.
 async fn storage_runtime(
     meta: Arc<dyn MetadataStore>,
@@ -353,6 +355,13 @@ async fn harness() -> Harness {
 }
 
 async fn harness_with_authz(authz: Arc<dyn cairn_types::traits::AuthorizationEngine>) -> Harness {
+    harness_with_clock(authz, Arc::new(cairn_types::testing::TestClock::default())).await
+}
+
+async fn harness_with_clock(
+    authz: Arc<dyn cairn_types::traits::AuthorizationEngine>,
+    clock: Arc<dyn Clock>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let meta: Arc<dyn MetadataStore> = Arc::new(cairn_meta::open_in_memory().unwrap());
     let blob: Arc<dyn BlobStore> = Arc::new(
@@ -360,7 +369,6 @@ async fn harness_with_authz(authz: Arc<dyn cairn_types::traits::AuthorizationEng
             .await
             .unwrap(),
     );
-    let clock = Arc::new(cairn_types::testing::TestClock::default());
     let crypto: Arc<dyn cairn_types::traits::Crypto> =
         Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into()));
     let (runtime, recovery_slots) = storage_runtime_with_slots(meta.clone(), blob.clone()).await;

@@ -122,9 +122,15 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOutco
                     initial_state,
                     replication,
                 } => {
+                    let projected = if *relaxed {
+                        crate::archive::recover(driver, plan.bucket_incarnation_id.as_ref(), row)
+                            .await?
+                    } else {
+                        None
+                    };
                     put_version(
                         driver,
-                        row,
+                        projected.as_ref().unwrap_or(row),
                         precondition,
                         initial_state,
                         replication,
@@ -310,6 +316,7 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
         Mutation::Storage { bucket, operation } => {
             crate::storage::apply(driver, bucket, operation).await
         }
+        Mutation::SetArchive(update) => crate::archive::set(driver, update).await,
         Mutation::ListStorageIntents { generation, limit } => {
             crate::storage::recover(driver, generation, *limit).await
         }

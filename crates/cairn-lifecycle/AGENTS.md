@@ -46,11 +46,10 @@ expired-object-delete-marker removal, and abort-incomplete-multipart.
   only after `Deleted`. `DeleteNotApplied` is an expected skip: the current-version marker guard,
   immutable row-id/timestamp predicate, or sole-marker guard lost a concurrent race, so no
   metadata/outbox changed and no expiration counter advances.
-- **Transition is rejected at write time**, not silently stored. A `PutBucketLifecycleConfiguration`
-  carrying a `<Transition>` is refused with `NotImplemented` in `cairn-protocol` (`service.rs`,
-  search `Action::Transition`). The variant is still *parsed* — so the write path can detect/reject
-  and the scanner tolerates any pre-existing stored config — but the scanner does **no** data
-  movement and does not count it (cold-tier transition, ARCH 19.5, is unimplemented).
+- **Transition eligibility** is evaluated by `transition_due` for the server's archive worker.
+  Each rule may have one current-object `GLACIER` transition, with exactly one `Days` or `Date`.
+  Other storage classes, noncurrent transitions and tag filters on transition rules are unsupported.
+  Due expiration takes precedence; tag-filtered expiration still uses the object's tags.
 - **Bounded enumeration only.** Page through `list_current` / `list_versions` (`PAGE_LIMIT = 1000`)
   and each bucket's `list_multipart_uploads` (`SESSION_BATCH`, using the full key/upload-id tuple
   cursor). Never take one global first-N MPU window: another bucket or a hot key can otherwise

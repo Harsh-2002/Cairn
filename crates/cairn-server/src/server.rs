@@ -270,9 +270,9 @@ pub async fn serve(
     // The result gates the per-connection path: if kTLS is unavailable we never attempt the
     // offload and every TLS connection takes the unchanged userspace path. With the feature off
     // this is always `false` and the probe is a no-op.
-    let ktls_ready = tls_rx.is_some() && ktls_available();
+    let ktls_ready = tls_rx.is_some() && ktls_available().await;
     if ktls_ready {
-        tracing::info!("kTLS offload available; TLS connections will use kernel record crypto");
+        tracing::info!("kTLS available for eligible API connections");
     }
 
     // Migrations and startup reconciliation already ran while building the stack; ready now.
@@ -558,20 +558,8 @@ async fn drain_connections(
 /// the original path: handshake over the raw [`tokio::net::TcpStream`] and serve the userspace
 /// [`tokio_rustls`] `TlsStream`. Nothing changes.
 ///
-/// With `fast-io` ON on Linux and `ktls_ready` true, the socket is wrapped in [`ktls::CorkStream`]
-/// before the handshake (the cork lets `ktls` drain rustls cleanly at a record boundary), and after
-/// the handshake [`ktls::config_ktls_server`] extracts the negotiated traffic secrets from rustls
-/// and installs them on the socket via `setsockopt(TLS_TX/TLS_RX)`. The kernel then performs the
-/// symmetric record crypto and hyper serves over the resulting [`ktls::KtlsStream`] unchanged — the
-/// win is CPU offload, the bytes on the wire are identical.
-///
-/// The always-on fallback is a *startup* decision: `ktls_ready` is the result of a one-time probe
-/// (`ktls_available`). If the kernel cannot offload TLS at all, `ktls_ready` is false and every
-/// connection takes the unchanged userspace path, so correctness and durability/crash semantics are
-/// never affected — only where the crypto runs. A per-connection offload failure (rare, e.g. a
-/// cipher the kernel build does not support) is logged; because `config_ktls_server` consumes the
-/// stream while draining it, that one connection is dropped and the client retries, rather than
-/// risking a half-drained userspace continuation.
+/// A successful startup probe only permits an attempt. The negotiated connection must
+/// independently qualify before extraction; after extraction a failure is terminal.
 async fn serve_tls(
     stream: tokio::net::TcpStream,
     cfg: Arc<rustls::ServerConfig>,
@@ -620,30 +608,30 @@ async fn serve_tls(
         }
     }
 
-    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-
     #[cfg(all(feature = "fast-io", target_os = "linux"))]
-    if ktls_ready {
-        let corked = ktls::CorkStream::new(stream);
-        match acceptor.accept(corked).await {
-            Ok(tls) => match ktls::config_ktls_server(tls).await {
-                Ok(ktls_stream) => {
-                    metrics::counter!("cairn_ktls_offload_total", "result" => "ok").increment(1);
-                    tracing::debug!(%peer, "kTLS offload engaged");
-                    serve_io(ktls_stream, state, peer, true, role, conn_shutdown, false).await;
-                }
-                Err(e) => {
-                    metrics::counter!("cairn_ktls_offload_total", "result" => "error").increment(1);
-                    tracing::debug!(%peer, error = %e, "kTLS offload failed mid-connection");
-                }
-            },
-            Err(e) => tracing::debug!(error = %e, "TLS handshake failed"),
+    if ktls_ready && role.is_api() {
+        match tokio::time::timeout(state.header_read_timeout, crate::ktls::accept(stream, cfg))
+            .await
+        {
+            Ok(Ok(crate::ktls::Accepted::Kernel(io))) => {
+                metrics::counter!("cairn_ktls_offload_total", "result" => "ok").increment(1);
+                serve_fast(io, state, peer, conn_shutdown).await;
+            }
+            Ok(Ok(crate::ktls::Accepted::Userspace(io))) => {
+                metrics::counter!("cairn_ktls_offload_total", "result" => "fallback").increment(1);
+                serve_io(io, state, peer, true, role, conn_shutdown, false).await;
+            }
+            Ok(Err(_)) | Err(_) => {
+                metrics::counter!("cairn_ktls_offload_total", "result" => "error").increment(1);
+                tracing::debug!(%peer, "TLS handshake or kernel handoff failed");
+            }
         }
         return;
     }
 
     // Userspace path (feature off, non-Linux, or kTLS unavailable): the original behaviour.
     let _ = ktls_ready;
+    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
     match acceptor.accept(stream).await {
         Ok(tls) => serve_io(tls, state, peer, true, role, conn_shutdown, false).await,
         Err(e) => tracing::debug!(error = %e, "TLS handshake failed"),
@@ -757,16 +745,11 @@ fn is_safe_host(h: &str) -> bool {
 
 /// One-time probe of whether the kernel can offload TLS record crypto (feature `fast-io`, Linux).
 ///
-/// kTLS needs the `tls` kernel ULP (upper-layer protocol). We test for it the cheapest correct way:
-/// open a throwaway TCP socket and try `setsockopt(SOL_TCP, TCP_ULP, "tls")`. Success means the
-/// machinery is present and the per-connection offload can be attempted; any failure (module not
-/// loaded, container without the capability, older kernel) means we never try and every connection
-/// uses the userspace path. The socket is closed immediately. With the feature off this is a
-/// compile-time `false`.
-fn ktls_available() -> bool {
+/// Check both directions on a connected socket before accepting traffic.
+async fn ktls_available() -> bool {
     #[cfg(all(feature = "fast-io", target_os = "linux"))]
     {
-        crate::sendfile::probe_tcp_ulp_tls()
+        crate::ktls::probe().await
     }
     #[cfg(not(all(feature = "fast-io", target_os = "linux")))]
     {
@@ -774,11 +757,7 @@ fn ktls_available() -> bool {
     }
 }
 
-/// Serve one accepted connection (plaintext or TLS) with graceful shutdown.
-/// Serve a plaintext (non-TLS) connection. With `fast-io` on Linux, the first request is offered to
-/// the `sendfile` fast path ([`crate::fast_get`]): a qualifying object GET is served file→socket with
-/// no userspace copy and the connection closes; anything else is replayed to hyper unchanged. With
-/// `fast-io` off (the default) this is exactly the original path — hyper serves the raw socket.
+/// Only the API listener can enter the file transfer loop.
 async fn serve_plaintext(
     stream: tokio::net::TcpStream,
     state: Arc<AppState>,
@@ -790,29 +769,53 @@ async fn serve_plaintext(
     // assets at paths that must be matched before S3 routing, so it always goes straight to hyper.
     #[cfg(all(feature = "fast-io", target_os = "linux"))]
     if role.is_api() {
-        let mut fast_shutdown = conn_shutdown.clone();
-        match crate::fast_get::try_sendfile_get(
-            stream,
-            state.stack.as_ref(),
-            peer,
-            &state.trusted_proxies,
-            state.request_metrics_enabled,
-            state.fastio_min_bytes,
-            &mut fast_shutdown,
-        )
-        .await
-        {
-            crate::fast_get::Fast::Handled => {}
-            crate::fast_get::Fast::Fallback {
-                stream,
-                close_after,
-            } => {
-                serve_io(stream, state, peer, false, role, conn_shutdown, close_after).await;
-            }
-        }
+        serve_fast(stream, state, peer, conn_shutdown).await;
         return;
     }
     serve_io(stream, state, peer, false, role, conn_shutdown, false).await;
+}
+
+#[cfg(all(feature = "fast-io", target_os = "linux"))]
+async fn serve_fast<S: crate::fast_get::FileTransport>(
+    stream: S,
+    state: Arc<AppState>,
+    peer: std::net::SocketAddr,
+    conn_shutdown: watch::Receiver<bool>,
+) {
+    let mut fast_shutdown = conn_shutdown.clone();
+    match crate::fast_get::try_sendfile_get(
+        stream,
+        crate::fast_get::FastGet {
+            stack: &state.stack,
+            trusted_proxies: &state.trusted_proxies,
+            request_metrics_enabled: state.request_metrics_enabled,
+            min_bytes: state.fastio_min_bytes,
+            requests: &state.budgets.general,
+            request_timeout: state.request_timeout,
+            header_timeout: state.header_read_timeout,
+        },
+        peer,
+        &mut fast_shutdown,
+    )
+    .await
+    {
+        crate::fast_get::Fast::Handled => {}
+        crate::fast_get::Fast::Fallback {
+            stream,
+            close_after,
+        } => {
+            serve_io(
+                stream,
+                state,
+                peer,
+                S::SECURE,
+                ListenerRole::Api,
+                conn_shutdown,
+                close_after,
+            )
+            .await;
+        }
+    }
 }
 
 async fn serve_io<S>(
@@ -1645,13 +1648,8 @@ async fn wait_for_signal() {
 // The infra endpoints and S3 dispatch are exercised by the live smoke test and the
 // cairn-protocol real-stack integration tests.
 
-/// End-to-end coverage of the `fast-io` kTLS path. These run only with the feature on and on Linux
-/// (the only platform where kTLS exists). They prove the exact serving logic of [`serve_tls`] —
-/// cork-wrap, handshake, attempt the kernel offload, serve hyper on whatever stream results —
-/// produces a correct HTTP/1.1 response over a real TLS connection, whether the host kernel engages
-/// kTLS or the offload is unavailable and we fall back to userspace TLS. A real client driving a
-/// real handshake against the actual rustls config (with secret extraction enabled) is the
-/// strongest portable check available without standing up the whole stack.
+/// Real TLS handshake and HTTP response tests. The dedicated kTLS tests and conformance driver
+/// separately require positive offload on supported hosts.
 #[cfg(all(test, feature = "fast-io", target_os = "linux"))]
 mod fast_io_tests {
     use super::*;
@@ -1710,25 +1708,34 @@ mod fast_io_tests {
         cfg: Arc<rustls::ServerConfig>,
         ktls_ready: bool,
     ) -> bool {
-        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
         let svc = hyper::service::service_fn(|_req: Request<Incoming>| async {
             Ok::<_, std::convert::Infallible>(Response::new(full_body(Bytes::from_static(b"ok"))))
         });
         if ktls_ready {
-            let corked = ktls::CorkStream::new(stream);
-            let tls = acceptor.accept(corked).await.expect("server handshake");
-            match ktls::config_ktls_server(tls).await {
-                Ok(ks) => {
+            match crate::ktls::accept(stream, cfg)
+                .await
+                .expect("TLS handshake")
+            {
+                crate::ktls::Accepted::Kernel(ks) => {
                     let io = TokioIo::new(ks);
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, svc)
                         .await;
                     return true;
                 }
-                Err(_) => return false, // offload failed mid-connection; nothing to serve
+                crate::ktls::Accepted::Userspace(tls) => {
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await
+                        .unwrap();
+                    return false;
+                }
             }
         }
-        let tls = acceptor.accept(stream).await.expect("server handshake");
+        let tls = tokio_rustls::TlsAcceptor::from(cfg)
+            .accept(stream)
+            .await
+            .expect("server handshake");
         let io = TokioIo::new(tls);
         let _ = hyper::server::conn::http1::Builder::new()
             .serve_connection(io, svc)
@@ -1798,15 +1805,12 @@ mod fast_io_tests {
         roundtrip(false).await;
     }
 
-    /// The kTLS path (offload requested) serves a correct TLS response. If the host kernel supports
-    /// the `tls` ULP the kernel does the crypto; if not, `serve_one` reports no offload but the
-    /// handshake/response still succeed via the cork-wrapped stream. Either way the client sees a
-    /// correct `200 ok`, proving the offload attempt never corrupts the connection.
+    /// A successful probe still permits the client to negotiate ordinary userspace TLS.
     #[tokio::test]
     async fn tls_get_healthz_with_ktls_offload_attempt() {
         // Only meaningful when the kernel advertises the ULP; otherwise the offload attempt would
         // consume the stream on failure (matching production), so gate on the probe.
-        if !super::ktls_available() {
+        if !super::ktls_available().await {
             eprintln!(
                 "kernel kTLS unavailable; skipping offload roundtrip (fallback test covers correctness)"
             );

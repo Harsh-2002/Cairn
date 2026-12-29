@@ -3,6 +3,7 @@
 //! submission order, versioning/delete-marker bookkeeping, and bounded listing — without the
 //! group-commit machinery (mutations apply atomically under one lock).
 
+use crate::archive::{ArchiveState, ArchiveUpdate};
 use crate::auth::Role;
 use crate::authz::PublicAccessBlock;
 use crate::bucket::{
@@ -11,7 +12,8 @@ use crate::bucket::{
 };
 use crate::error::MetaError;
 use crate::id::{
-    BucketName, MultipartClaimToken, ObjectKey, StoragePath, UploadId, UserId, VersionId,
+    BucketIncarnationId, BucketName, MultipartClaimToken, ObjectKey, StoragePath, UploadId, UserId,
+    VersionId,
 };
 use crate::meta::{
     ActivityEntry, BucketCounts, BucketRequestCount, ClaimOutcome, ClaimReleaseOutcome,
@@ -27,7 +29,7 @@ use crate::meta::{
 };
 use crate::object::{
     ETag, ExplicitObjectLockIntent, GovernanceBypass, ObjectLockMode, ObjectLockState,
-    ObjectRetention, ObjectVersionRow,
+    ObjectRetention, ObjectVersionRow, StorageClass,
 };
 use crate::time::Timestamp;
 use crate::traits::{MetadataStore, ReconcileOracle};
@@ -41,6 +43,25 @@ mod replication_upload;
 mod storage;
 
 type VKey = (String, String, String); // (bucket, key, version_id)
+
+#[derive(Clone)]
+struct ArchiveReceipt {
+    path: StoragePath,
+    size_logical: u64,
+    internal_sha256: Option<String>,
+    internal_blake3: Option<String>,
+    locator: String,
+    class: StorageClass,
+}
+
+impl ArchiveReceipt {
+    fn matches_source(&self, row: &ObjectVersionRow) -> bool {
+        row.storage_path.as_ref() == Some(&self.path)
+            && row.size_logical == self.size_logical
+            && row.internal_sha256 == self.internal_sha256
+            && row.internal_blake3 == self.internal_blake3
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +86,7 @@ struct State {
     config: HashMap<(String, ConfigAspect), ConfigDoc>,
     account_bpa: PublicAccessBlock,
     versions: BTreeMap<VKey, ObjectVersionRow>,
+    archive_receipts: HashMap<(BucketIncarnationId, VKey, String), ArchiveReceipt>,
     tags: HashMap<VKey, Vec<(String, String)>>,
     locks: HashMap<VKey, ObjectLockState>,
     /// Test-only representation of a structurally corrupt side row. The SQL backends can contain
@@ -104,6 +126,116 @@ struct State {
 }
 
 impl State {
+    fn set_archive(&mut self, update: &ArchiveUpdate) -> Result<MutationOutcome, MetaError> {
+        let class = update.validate()?;
+        let not_applied = MutationOutcome::StorageUpdated { applied: false };
+        let bucket_name = update.bucket.as_str();
+        let Some(bucket) = self.buckets.get(bucket_name) else {
+            return Ok(not_applied);
+        };
+        if bucket.incarnation_id != update.incarnation
+            || bucket.versioning == VersioningState::Unversioned
+        {
+            return Ok(not_applied);
+        }
+        let version_key = (
+            bucket_name.to_owned(),
+            update.key.as_str().to_owned(),
+            update.version_id.as_str().to_owned(),
+        );
+        let Some(row) = self.versions.get_mut(&version_key) else {
+            return Ok(not_applied);
+        };
+        let Some(path) = &row.storage_path else {
+            return Ok(not_applied);
+        };
+        if row.id != update.row_id || row.is_delete_marker || row.cold_locator != update.expected {
+            return Ok(not_applied);
+        }
+        if let Some(lifecycle) = &update.lifecycle {
+            if row.storage_class != StorageClass::Standard
+                || bucket.versioning != VersioningState::Enabled
+                || !row.is_latest
+                || row.expire_at.is_some()
+                || row.replication_status.is_some()
+                || row.replicated_at.is_some()
+                || self
+                    .config
+                    .get(&(bucket_name.to_owned(), ConfigAspect::Lifecycle))
+                    .is_none_or(|doc| doc.0 != *lifecycle)
+                || [
+                    ConfigAspect::ObjectLock,
+                    ConfigAspect::Replication,
+                    ConfigAspect::ReplicationTargets,
+                ]
+                .into_iter()
+                .any(|aspect| self.config.contains_key(&(bucket_name.to_owned(), aspect)))
+                || self.locks.contains_key(&version_key)
+                || self.invalid_lock_rows.contains(&version_key)
+                || self.outbox.iter().any(|entry| {
+                    entry.bucket == update.bucket
+                        && entry.key == update.key
+                        && entry.version_id == update.version_id
+                })
+            {
+                return Ok(not_applied);
+            }
+        } else if row.storage_class != StorageClass::ColdTier {
+            return Ok(not_applied);
+        }
+        let identity = (
+            update.incarnation.clone(),
+            version_key,
+            update.row_id.clone(),
+        );
+        let receipt = self.archive_receipts.get(&identity);
+        if receipt.map(|receipt| &receipt.locator) != update.expected.as_ref() {
+            return Ok(not_applied);
+        }
+        if receipt.is_some_and(|receipt| !receipt.matches_source(row)) {
+            return Err(MetaError::Integrity);
+        }
+        self.archive_receipts.insert(
+            identity,
+            ArchiveReceipt {
+                path: path.clone(),
+                size_logical: row.size_logical,
+                internal_sha256: row.internal_sha256.clone(),
+                internal_blake3: row.internal_blake3.clone(),
+                locator: update.next.clone(),
+                class,
+            },
+        );
+        row.storage_class = class;
+        row.cold_locator = Some(update.next.clone());
+        Ok(MutationOutcome::StorageUpdated { applied: true })
+    }
+
+    fn recover_archive(
+        &mut self,
+        incarnation: &BucketIncarnationId,
+        row: &ObjectVersionRow,
+    ) -> Result<(), MetaError> {
+        if row.storage_path.is_none() || row.is_delete_marker || row.version_id.is_null() {
+            return Ok(());
+        }
+        let key = Self::version_key(row);
+        let Some(receipt) =
+            self.archive_receipts
+                .get(&(incarnation.clone(), key.clone(), row.id.clone()))
+        else {
+            return Ok(());
+        };
+        if !receipt.matches_source(row) {
+            return Err(MetaError::Integrity);
+        }
+        let projected = self.versions.get_mut(&key).ok_or(MetaError::Integrity)?;
+        projected.storage_class = receipt.class;
+        projected.cold_locator = Some(receipt.locator.clone());
+        ArchiveState::from_row(projected)?;
+        Ok(())
+    }
+
     fn revoke_oidc_user(&mut self, id: &UserId) {
         self.oidc_sessions.retain(|_, (user, _)| user != id);
     }
@@ -2762,8 +2894,7 @@ impl State {
                 index_spool,
                 activity,
                 webhooks,
-                // The double keeps full checks: its tests do not exercise the relaxed fold.
-                relaxed: _,
+                relaxed,
             } => {
                 plan.validate_object_publication(operation.as_ref())?;
                 if !storage::object_publication_allowed(st, plan)? {
@@ -2771,6 +2902,13 @@ impl State {
                 }
                 let outcome = Self::apply_inner(st, operation.as_ref())?;
                 if matches!(&outcome, MutationOutcome::Put { .. }) {
+                    // The double retains full put checks but replays receipts for startup rebuilds.
+                    if *relaxed
+                        && let Some(incarnation) = &plan.bucket_incarnation_id
+                        && let Mutation::PutObjectVersion { row, .. } = operation.as_ref()
+                    {
+                        st.recover_archive(incarnation, row)?;
+                    }
                     let mut journal = st.storage.clone();
                     storage::resolve_paths(st, &mut journal, plan, *index_spool)?;
                     st.storage = journal;
@@ -2923,6 +3061,7 @@ impl State {
                 storage::prepare_restore(st, generation.clone())
             }
             Mutation::Storage { bucket, operation } => storage::apply(st, bucket, operation),
+            Mutation::SetArchive(update) => st.set_archive(update),
             Mutation::ListStorageIntents { generation, limit } => {
                 storage::recover(st, generation, *limit)
             }

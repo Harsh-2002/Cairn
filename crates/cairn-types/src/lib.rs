@@ -9,6 +9,7 @@
 use bytes::Bytes;
 use std::pin::Pin;
 
+pub mod archive;
 pub mod auth;
 pub mod authz;
 pub mod blob;

@@ -28,7 +28,8 @@ mod timefmt;
 
 pub use parse::{
     CorsRule, ServerSideEncryptionRule, parse_access_control_policy, parse_complete_multipart,
-    parse_cors_configuration, parse_delete, parse_server_side_encryption_configuration,
+    parse_cors_configuration, parse_delete, parse_restore_request,
+    parse_server_side_encryption_configuration,
 };
 pub use parse::{
     ListedVersion, ListedVersions, parse_list_all_my_buckets, parse_list_object_versions,
@@ -176,7 +177,8 @@ fn etag_leaf(w: &mut Writer<Cursor<Vec<u8>>>, name: &str, etag: &ETag) {
 }
 
 /// Render a [`StorageClass`] to its S3 token.
-fn storage_class_str(sc: StorageClass) -> &'static str {
+#[must_use]
+pub fn storage_class_str(sc: StorageClass) -> &'static str {
     match sc {
         StorageClass::Standard => "STANDARD",
         StorageClass::ColdTier => "GLACIER",

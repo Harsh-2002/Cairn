@@ -24,20 +24,16 @@ meta-async = ["dep:cairn-meta-async"]
 
 # EXPERIMENTAL, Linux-only zero-copy I/O fast path (off by default; ARCH 7.x perf path).
 #
-# Layer (a) kTLS offload: after the rustls handshake the resulting TLS socket is handed to the
-# kernel TLS (kTLS) machinery via the `ktls` crate so the kernel performs the symmetric record
-# crypto, offloading it from the userspace rustls path. hyper keeps serving on top of the kTLS
-# socket unchanged (it still implements AsyncRead/AsyncWrite); the win is CPU. If kTLS setup
-# fails for any reason the connection transparently falls back to the normal userspace TlsStream.
+# Layer (a) kTLS offload: preflight the kernel's TLS 1.2 ChaCha20-Poly1305 support before
+# accepting traffic. Eligible rustls connections hand off record I/O to the kernel; all others
+# stay on rustls. A live handoff failure after consuming rustls closes the connection.
 #
-# Layer (b) sendfile(2) fast path: a self-contained, tested wrapper around the `sendfile(2)`
-# syscall that copies a blob file fd straight to the socket fd. This is LIVE for plaintext HTTP/1.1
-# object GETs (see `src/fast_get.rs`): an uncompressed, unencrypted object (full or one sub-range) is
-# served file->socket with no userspace copy. The kTLS (HTTPS) takeover is the only deferred arm.
-# Enabling the feature never changes the always-on portable streamed path for any non-eligible request.
+# Layer (b) sendfile(2) fast path: eligible HTTP/1.1 object GETs can send an uncompressed,
+# unencrypted object's file span straight to a compatible socket (see `src/fast_get.rs`).
+# Other requests use the portable streamed path.
 #
 # With the feature OFF the optional deps are not compiled and nothing changes.
-fast-io = ["dep:ktls", "dep:libc"]
+fast-io = ["dep:libc", "dep:nix", "dep:socket2"]
 
 [[bin]]
 name = "cairn"
@@ -45,15 +41,6 @@ path = "src/main.rs"
 
 [dependencies]
 fail = { workspace = true, optional = true }
-# Optional, enabled only by `fast-io`. `ktls` drives the kernel-TLS offload; `libc` provides the
-# raw `sendfile(2)` syscall for the live plaintext GET fast path. Both are effective on Linux only;
-# the source gates every use behind `#[cfg(all(feature = "fast-io", target_os = "linux"))]`, so the
-# feature is a harmless no-op if ever built on a non-Linux target. NOTE: `ktls` does NOT compile for
-# `aarch64-unknown-linux-musl` (a glibc-vs-musl `cmsghdr`/`msghdr` layout mismatch), so `fast-io` is
-# effectively glibc-Linux-only. The shipped release binaries are default-features (no `fast-io`), so
-# releases (static musl, incl. arm64) are unaffected; build `fast-io` for `*-linux-gnu` to test it.
-ktls = { version = "6", optional = true, default-features = false, features = ["aws_lc_rs", "tls12"] }
-libc = { version = "0.2", optional = true }
 cairn-types.workspace = true
 cairn-client.workspace = true
 cairn-protocol.workspace = true
@@ -112,6 +99,13 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `libc` supplies the Linux ABI types and the existing sendfile syscall. `nix` and `socket2`
+# provide safe socket configuration and TLS control-record I/O.
+libc = { version = "0.2", optional = true }
+nix = { version = "0.29", optional = true, default-features = false, features = ["socket", "uio"] }
+socket2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

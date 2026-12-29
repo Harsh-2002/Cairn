@@ -173,7 +173,10 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   write is CAS-protected and invalidates the raw-store-bypassed cache entry; a read/open/CAS failure
   leaves that stream incomplete.
   `sse.rs` — the console SSE pulse channel + ticket mint. `tls.rs` — TLS load + SIGHUP reload.
-- `fast_get.rs` / `sendfile.rs` — the plaintext `sendfile(2)` GET fast path; **`#[cfg(all(feature =
+- `archive.rs` — optional version-pinned S3 archive and restore work in the existing lifecycle loop.
+  Use the guarded transport, verify the entire pinned version, and check the exact Writer receipt.
+  Keep the local file intact; the offline snapshot verifies it before detaching archive state.
+- `fast_get.rs` / `sendfile.rs` / `ktls.rs` — plaintext and qualified kTLS `sendfile(2)` GETs; **`#[cfg(all(feature =
   "fast-io", target_os = "linux"))]` only** (modules absent otherwise). Its blocking socket work
   must go through `interruptible_blocking_socket`: the async owner keeps a duplicate fd, shutdowns
   it on the shared stop signal, and awaits the blocking handle. A raw/dropped `spawn_blocking`
@@ -219,7 +222,7 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   suppress those passes. Failed or cancelled claims remain durable.
 - Two features change the link/build, not behaviour: `meta-async` links the libSQL/Turso backends
   (and triggers a `-z muldefs` workaround in `build.rs` for the dual-bundled-SQLite collision);
-  `fast-io` is glibc-Linux-only (`ktls` won't build for aarch64-musl). The **shipped static-musl
+  `fast-io` is experimental Linux-only. The **shipped static-musl
   release is default-features** — neither is on.
 - Config tests use figment's `Jail` (serialized, hermetic env). A restricted sandbox can't bind
   listen sockets — run live/e2e with the sandbox disabled.

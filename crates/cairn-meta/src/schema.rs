@@ -1208,6 +1208,27 @@ FROM rewrap_progress WHERE stream IN (
 HAVING COUNT(*) = 6 AND MIN(done_active_id) > 0;
 "#,
     },
+    Migration {
+        version: 50,
+        name: "durable archive placement receipts",
+        sql: r#"
+-- Control-plane authority. No foreign key to the rebuildable object index.
+CREATE TABLE archive_receipts (
+    bucket_name    TEXT NOT NULL,
+    incarnation_id TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    version_id     TEXT NOT NULL,
+    row_id         TEXT NOT NULL,
+    storage_path   TEXT NOT NULL,
+    size_logical   INTEGER NOT NULL,
+    internal_sha256 TEXT,
+    internal_blake3 TEXT,
+    cold_locator   TEXT NOT NULL,
+    storage_class  TEXT NOT NULL CHECK (storage_class IN ('standard', 'cold_tier')),
+    PRIMARY KEY (bucket_name, incarnation_id, key, version_id, row_id)
+);
+"#,
+    },
 ];
 
 /// Highest schema version understood by this build.

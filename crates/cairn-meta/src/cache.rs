@@ -534,6 +534,7 @@ impl CachedMetadataStore {
             // (the user-identity mutations below are handled for the auth cache by
             // `note_user_mutation`, which bumps the shared auth epoch).
             Mutation::PutObjectVersion { .. }
+            | Mutation::SetArchive(_)
             | Mutation::ResolveObjectWrite { .. }
             | Mutation::CreateDeleteMarker { .. }
             | Mutation::DeleteVersion { .. }

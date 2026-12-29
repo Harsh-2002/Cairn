@@ -1,15 +1,14 @@
-//! Plaintext HTTP/1.1 `sendfile` fast path for object GETs (`fast-io`, Linux only).
+//! HTTP/1.1 `sendfile` fast path for object GETs (`fast-io`, Linux only).
 //!
-//! On a plaintext connection, [`try_sendfile_get`] runs a small Cairn-owned HTTP/1.1 keep-alive
+//! On plaintext or a successfully installed kTLS transport, [`try_sendfile_get`] runs a keep-alive
 //! loop. Per request it CONSUMES the request head and, for a clean `GET` of an uncompressed,
 //! unencrypted object — the full object OR a single byte-range — it writes the response head and
 //! then the body with one `sendfile(2)` (file → socket, no userspace copy) and KEEPS the connection
 //! alive for the next request. So a pooled client (boto3/warp) is served entirely on the zero-copy
 //! path, not just its first request.
 //!
-//! EVERYTHING else — a non-GET, a conditional GET, a request with a body, a compressed/encrypted
-//! object, a multi-range or unsatisfiable range, a body below the size floor, an upgrade, a
-//! malformed/oversize head, or anything it is unsure about — is handed to hyper via [`Rewind`],
+//! A successful small, encoded or below-floor GET uses the already resolved portable stream.
+//! Other requests (including conditionals, upgrades and ambiguous heads) go to hyper via [`Rewind`],
 //! which replays the bytes already consumed so hyper serves the request exactly as the client sent
 //! it. Once a connection hands off, hyper owns it for the rest of its life.
 //!
@@ -24,20 +23,47 @@ use crate::stack::AppStack;
 use cairn_protocol::{S3Body, S3Request};
 use cairn_types::auth::{AuthOutcome, ClientSource, RequestView};
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+
+/// Only these transports can send a file over the underlying descriptor. A rustls stream
+/// must never implement this trait: writing its TCP descriptor would bypass TLS.
+pub(crate) trait FileTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    const SECURE: bool;
+    fn socket(&self) -> &TcpStream;
+}
+
+impl FileTransport for TcpStream {
+    const SECURE: bool = false;
+    fn socket(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl FileTransport for crate::ktls::KtlsIo {
+    const SECURE: bool = true;
+    fn socket(&self) -> &TcpStream {
+        self.tcp()
+    }
+}
 
 /// Cap on the request head we will read before giving up and falling back to hyper.
 const MAX_HEAD: usize = 16 * 1024;
 
-/// Per-request deadline for reading a complete request head before giving up (audit #12). Bounds a
-/// slow or stalled (slow-loris) head, and — between keep-alive requests on the same connection — acts
-/// as the idle timeout: a connection that sends no next request within this window is closed.
-const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Use the same admission pool and request/head deadlines as the normal listener.
+pub(crate) struct FastGet<'a> {
+    pub stack: &'a AppStack,
+    pub trusted_proxies: &'a TrustedProxies,
+    pub request_metrics_enabled: bool,
+    pub min_bytes: u64,
+    pub requests: &'a tokio::sync::Semaphore,
+    pub request_timeout: Duration,
+    pub header_timeout: Duration,
+}
 
 /// How long the blocking sender waits to drain the client's bytes during an orderly close before
 /// giving up, so a stalled peer cannot pin the blocking thread (audit #23).
@@ -47,18 +73,21 @@ const FAST_LINGER: Duration = Duration::from_secs(2);
 /// actively closes a duplicate socket and joins the blocking sender.
 const FAST_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The plaintext `sendfile` takeover is only wired on the S3/data listener.
+/// The `sendfile` takeover is only wired on the S3/data listener.
 const FAST_PATH_LISTENER_ROLE: ListenerRole = ListenerRole::Api;
 
 /// The result of the fast-path connection loop.
-pub enum Fast {
+pub enum Fast<S> {
     /// The connection was fully served (one or more `sendfile` GETs) and is now closed.
     Handled,
     /// A request the fast path cannot serve was encountered; hand the connection to hyper with the
     /// already-consumed bytes replayed first (see [`Rewind`]). `close_after` asks hyper to close the
     /// socket after that response so a client that reconnects starts its next request (often a GET)
     /// on a fresh connection the fast path can serve.
-    Fallback { stream: Rewind, close_after: bool },
+    Fallback {
+        stream: Rewind<S>,
+        close_after: bool,
+    },
 }
 
 /// A connection handed back to hyper after the fast-path loop consumed (read) some bytes from it. It
@@ -66,14 +95,14 @@ pub enum Fast {
 /// read past that request — before reading from the live socket, so hyper sees the byte stream
 /// exactly as the client sent it. Writes go straight to the socket. The fast path only ever consumes
 /// COMPLETE bodyless GET heads itself, so the prefix is always a clean request boundary for hyper.
-pub struct Rewind {
+pub struct Rewind<S> {
     prefix: Vec<u8>,
     pos: usize,
-    inner: TcpStream,
+    inner: S,
 }
 
-impl Rewind {
-    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+impl<S> Rewind<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
         Self {
             prefix,
             pos: 0,
@@ -82,7 +111,7 @@ impl Rewind {
     }
 }
 
-impl AsyncRead for Rewind {
+impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -99,7 +128,7 @@ impl AsyncRead for Rewind {
     }
 }
 
-impl AsyncWrite for Rewind {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -118,7 +147,7 @@ impl AsyncWrite for Rewind {
 /// Hand the connection to hyper, replaying the bytes already consumed (`consumed`) so hyper sees the
 /// request from its start. Records *why* the fast path declined so the engage-vs-fallback ratio (and
 /// its reasons) stay observable; `reason` is a fixed, low-cardinality label, never request-derived.
-fn fallback(stream: TcpStream, consumed: Vec<u8>, reason: &'static str) -> Fast {
+fn fallback<S>(stream: S, consumed: Vec<u8>, reason: &'static str) -> Fast<S> {
     metrics::counter!("cairn_sendfile_fallback_total", "reason" => reason).increment(1);
     Fast::Fallback {
         stream: Rewind::new(consumed, stream),
@@ -128,7 +157,7 @@ fn fallback(stream: TcpStream, consumed: Vec<u8>, reason: &'static str) -> Fast 
 
 /// Cede a non-GET connection to hyper but close it after the response. The client reconnects for
 /// its next request; a GET then starts on a fresh socket and can be served with sendfile.
-fn fallback_close(stream: TcpStream, consumed: Vec<u8>, reason: &'static str) -> Fast {
+fn fallback_close<S>(stream: S, consumed: Vec<u8>, reason: &'static str) -> Fast<S> {
     metrics::counter!("cairn_sendfile_fallback_total", "reason" => reason).increment(1);
     metrics::counter!("cairn_sendfile_ceded_close_total").increment(1);
     Fast::Fallback {
@@ -139,6 +168,18 @@ fn fallback_close(stream: TcpStream, consumed: Vec<u8>, reason: &'static str) ->
 
 type BlockingSocketJoin<T> = Result<std::io::Result<T>, tokio::task::JoinError>;
 
+/// If the supervisor aborts the connection future while a blocking write is outstanding,
+/// dropping a JoinHandle alone does not stop it. Interrupt the socket on that path too.
+struct InterruptOnDrop(Option<std::net::TcpStream>);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        if let Some(socket) = self.0.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 fn shutdown_visible(shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
 }
@@ -146,8 +187,7 @@ fn shutdown_visible(shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
 /// Run socket-owning blocking work without allowing its closure to detach on shutdown.
 ///
 /// A duplicate fd remains on the async side. Shutdown on that duplicate wakes a blocked
-/// write/sendfile on the shared socket, after which the blocking handle is always awaited. On a
-/// normal keep-alive completion the closure returns the original socket to its caller.
+/// write/sendfile on the shared socket. The transport is reusable only after the job succeeds.
 async fn interruptible_blocking_socket<T, F>(
     stream: std::net::TcpStream,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
@@ -171,17 +211,21 @@ where
         Ok(interrupt) => interrupt,
         Err(error) => return (Ok(Err(error)), false),
     };
+    let mut interrupt = InterruptOnDrop(Some(interrupt));
     let mut task = tokio::task::spawn_blocking(move || operation(stream));
     tokio::select! {
         biased;
         changed = shutdown.changed() => {
             let _ = changed;
-            let _ = interrupt.shutdown(std::net::Shutdown::Both);
+            drop(interrupt);
             // Aborting `spawn_blocking` does not stop a running closure. Join after interrupting
             // the socket so the HTTP supervisor cannot report completion while it still runs.
             (task.await, true)
         }
-        result = &mut task => (result, false),
+        result = &mut task => {
+            interrupt.0 = None;
+            (result, false)
+        },
     }
 }
 
@@ -204,7 +248,7 @@ struct Head {
 /// sendfile'd), request bodies, and protocol upgrades are not eligible. Object/transport/at-rest
 /// eligibility (uncompressed, unencrypted, plaintext, HTTP/1.1) is enforced elsewhere: the body type
 /// (`S3Body::ZeroCopy` is only produced for an uncompressed+unencrypted object — full or single
-/// range), the plaintext-only call site, and the HTTP/1.1-only [`parse_head`].
+/// range), the qualified transport, and the HTTP/1.1-only [`parse_head`].
 fn head_eligible(head: &Head) -> bool {
     let has = |n: &str| head.headers.iter().any(|(k, _)| k == n);
     head.is_get
@@ -285,7 +329,11 @@ fn parse_head(bytes: &[u8]) -> Option<Head> {
     let mut rl = lines.next()?.split(' ');
     let method = rl.next()?;
     let target = rl.next()?.to_owned();
-    if !rl.next()?.starts_with("HTTP/1.1") {
+    if rl.next()? != "HTTP/1.1" || rl.next().is_some() || !target.starts_with('/') {
+        return None;
+    }
+    let uri = target.parse::<http::Uri>().ok()?;
+    if uri.path_and_query()?.as_str() != target || bytes.len() > MAX_HEAD {
         return None;
     }
     let mut headers = Vec::new();
@@ -294,8 +342,16 @@ fn parse_head(bytes: &[u8]) -> Option<Head> {
             break;
         }
         let (k, v) = line.split_once(':')?;
-        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+        if headers.len() >= 100 {
+            return None;
+        }
+        // Never normalize whitespace before ':' or accept an obs-fold that hyper would reject.
+        let name = http::HeaderName::from_bytes(k.as_bytes()).ok()?;
+        let value = v.trim_matches([' ', '\t']);
+        http::HeaderValue::from_bytes(value.as_bytes()).ok()?;
+        headers.push((name.as_str().to_owned(), value.to_owned()));
     }
+    crate::adapter::request_authority(&uri, &headers)?;
     Some(Head {
         target,
         headers,
@@ -317,7 +373,7 @@ enum HeadOutcome {
 /// complete HTTP head terminator is seen, the size cap is hit, or the peer closes. Unlike the old
 /// peek, this CONSUMES the bytes, so after a keep-alive response the connection is positioned at the
 /// next request. Bytes read past the head stay in `buf` for the caller to carry or replay.
-async fn read_head(stream: &mut TcpStream, buf: &mut Vec<u8>) -> HeadOutcome {
+async fn read_head(stream: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> HeadOutcome {
     if let Some(e) = head_end(buf) {
         return HeadOutcome::Complete(e); // a pipelined head already sits in the carried bytes
     }
@@ -339,19 +395,49 @@ async fn read_head(stream: &mut TcpStream, buf: &mut Vec<u8>) -> HeadOutcome {
     }
 }
 
-/// Run the plaintext `sendfile` keep-alive loop on a connection. See the module docs. Serves eligible
+/// A resolved portable body is consumed exactly once. A short, overlong or failed body makes
+/// the connection unusable: no next head can be written after a framing error.
+async fn stream_exact(
+    socket: &mut (impl AsyncWrite + Unpin),
+    head: &[u8],
+    mut body: cairn_types::BlobStream,
+    mut remaining: u64,
+) -> std::io::Result<()> {
+    use futures_util::StreamExt;
+    use std::io::{Error, ErrorKind};
+    tokio::time::timeout(FAST_WRITE_TIMEOUT, socket.write_all(head)).await??;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(Error::other)?;
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        tokio::time::timeout(FAST_WRITE_TIMEOUT, socket.write_all(&chunk)).await??;
+    }
+    if remaining != 0 {
+        return Err(Error::from(ErrorKind::UnexpectedEof));
+    }
+    Ok(())
+}
+
+/// Run the `sendfile` keep-alive loop on a connection. See the module docs. Serves eligible
 /// GETs back-to-back via `sendfile`; the first request it cannot serve (or a clean close) ends the
 /// loop — either returning [`Fast::Handled`] (closed) or [`Fast::Fallback`] (handed to hyper, with
 /// the bytes already consumed replayed).
-pub async fn try_sendfile_get(
-    mut stream: TcpStream,
-    stack: &AppStack,
+pub(crate) async fn try_sendfile_get<S: FileTransport>(
+    mut stream: S,
+    config: FastGet<'_>,
     peer: SocketAddr,
-    trusted_proxies: &TrustedProxies,
-    request_metrics_enabled: bool,
-    min_bytes: u64,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
-) -> Fast {
+) -> Fast<S> {
+    let FastGet {
+        stack,
+        trusted_proxies,
+        request_metrics_enabled,
+        min_bytes,
+        requests,
+        request_timeout,
+        header_timeout,
+    } = config;
     // Bytes read past one request's head (a pipelined next request) are carried into the next
     // iteration. The fast path only ever fully consumes bodyless GET heads, so `carry` is always a
     // clean request boundary.
@@ -360,10 +446,9 @@ pub async fn try_sendfile_get(
         if shutdown_visible(shutdown) {
             return Fast::Handled;
         }
-        let start = std::time::Instant::now();
         let mut buf = std::mem::take(&mut carry);
 
-        // 1) Read a complete request head (consuming), bounded by HEAD_TIMEOUT — which also serves as
+        // Read a complete request head, bounded by the listener deadline — which also serves as
         //    the keep-alive idle timeout between requests on a reused connection.
         let head = tokio::select! {
             biased;
@@ -371,16 +456,16 @@ pub async fn try_sendfile_get(
                 let _ = changed;
                 return Fast::Handled;
             }
-            head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream, &mut buf)) => head,
+            head = tokio::time::timeout(header_timeout, read_head(&mut stream, &mut buf)) => head,
         };
         let head_len = match head {
             Ok(HeadOutcome::Complete(e)) => e,
             // A clean close (or idle timeout) with nothing buffered: we are done with this connection.
             Ok(HeadOutcome::Eof) if buf.is_empty() => return Fast::Handled,
-            Err(_) if buf.is_empty() => return Fast::Handled,
-            // A partial/oversize head, a read error, or a timeout with bytes already read: replay what
+            Err(_) => return Fast::Handled,
+            // A partial/oversize head or a read error: replay what
             // we have to hyper, which renders the proper error or frames the request correctly.
-            Ok(HeadOutcome::Eof) | Ok(HeadOutcome::Incomplete) | Err(_) => {
+            Ok(HeadOutcome::Eof) | Ok(HeadOutcome::Incomplete) => {
                 return fallback(stream, buf, "head");
             }
         };
@@ -394,7 +479,7 @@ pub async fn try_sendfile_get(
             // cede this socket to hyper for its entire life. Closing it lets the client reconnect;
             // the next GET starts on a fresh connection that the sendfile loop can serve. GETs that
             // are ineligible for other reasons (conditionals, Origin, upgrade) stay on hyper.
-            return if head.is_get {
+            return if head.is_get || S::SECURE {
                 fallback(stream, buf, "ineligible")
             } else {
                 fallback_close(stream, buf, "method")
@@ -438,70 +523,85 @@ pub async fn try_sendfile_get(
             return fallback(stream, buf, "source_provenance");
         };
 
-        // Authenticate through the same chain as the normal path; defer any auth error to hyper so it
-        // renders the proper S3 error envelope.
-        let principal = {
-            let view = RequestView {
-                method: "GET",
-                path: &path,
-                query: &query,
-                headers: &head.headers,
-                host: &host,
-                source,
-                secure_transport: false,
-            };
-            match stack.auth.authenticate(&view).await {
-                AuthOutcome::Authenticated(p) => Some(p),
-                AuthOutcome::NotApplicable => None,
-                AuthOutcome::Denied(_) => return fallback(stream, buf, "denied"),
-            }
+        let Ok(permit) = requests.try_acquire() else {
+            // The normal listener owns the overload response (and its HTML/XML negotiation).
+            return fallback(stream, buf, "admission");
         };
-        if shutdown_visible(shutdown) {
-            return Fast::Handled;
-        }
-
+        let start = std::time::Instant::now();
         let request_id = uuid::Uuid::new_v4().simple().to_string();
-        let s3req = S3Request {
-            method: hyper::Method::GET,
-            bucket,
-            key,
-            query: crate::adapter::parse_query(&query),
-            headers: head.headers.clone(),
-            principal,
-            source,
-            secure: false,
-            request_id: request_id.clone(),
-        };
+        let resolve = async {
+            // Authenticate through the same chain as the normal path; defer any auth error to hyper so it
+            // renders the proper S3 error envelope.
+            let principal = {
+                let view = RequestView {
+                    method: "GET",
+                    path: &path,
+                    query: &query,
+                    headers: &head.headers,
+                    host: &host,
+                    source,
+                    secure_transport: S::SECURE,
+                };
+                match stack.auth.authenticate(&view).await {
+                    AuthOutcome::Authenticated(p) => Some(p),
+                    AuthOutcome::NotApplicable => None,
+                    AuthOutcome::Denied(_) => return None,
+                }
+            };
+            let s3req = S3Request {
+                method: hyper::Method::GET,
+                bucket,
+                key,
+                query: crate::adapter::parse_query(&query),
+                headers: head.headers.clone(),
+                principal,
+                source,
+                secure: S::SECURE,
+                request_id: request_id.clone(),
+            };
 
-        // Authorize + resolve through the normal service. Only a zero-copy-eligible body is
-        // fast-pathed; anything else (an error, a compressed/encrypted object, a multi-range) replays
-        // to hyper.
-        let empty: cairn_types::BodyStream = Box::pin(futures_util::stream::empty());
-        let resp = stack.s3.handle(s3req, empty).await;
+            // Resolve once, including small or transformed reads that use the portable body.
+            let empty: cairn_types::BodyStream = Box::pin(futures_util::stream::empty());
+            Some(stack.s3.handle(s3req, empty).await)
+        };
+        let resp = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Fast::Handled,
+            result = tokio::time::timeout(request_timeout, resolve) => match result {
+                Ok(Some(resp)) => resp,
+                Ok(None) => return fallback(stream, buf, "denied"),
+                Err(_) => {
+                    let body = "RequestTimeout";
+                    let response = format!("HTTP/1.1 503 Service Unavailable\r\nx-amz-request-id: {request_id}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = tokio::time::timeout(FAST_WRITE_TIMEOUT, stream.write_all(response.as_bytes())).await;
+                    record_request_metrics(stack, request_metrics_enabled, &path, &query, http::StatusCode::SERVICE_UNAVAILABLE, body.len() as u64, start.elapsed());
+                    return Fast::Handled;
+                }
+            },
+        };
+        drop(permit);
         if shutdown_visible(shutdown) {
             return Fast::Handled;
         }
         let status = resp.status;
-        let S3Body::ZeroCopy {
-            zero_copy, length, ..
-        } = resp.body
-        else {
-            return fallback(stream, buf, "not_zerocopy");
+        let (length, portable, file) = match resp.body {
+            S3Body::ZeroCopy {
+                length,
+                stream,
+                zero_copy,
+            } => (length, stream, (length >= min_bytes).then_some(zero_copy)),
+            S3Body::Stream { length, stream } => (length, stream, None),
+            _ => return fallback(stream, buf, "not_zerocopy"),
         };
-
-        // Size floor (`CAIRN_FASTIO_MIN_BYTES`): below it, a GET is cheaper on the normal streamed
-        // path. `min_bytes == 0` disables the floor.
-        if length < min_bytes {
-            return fallback(stream, buf, "below_floor");
-        }
 
         // Keep the connection alive unless the client asked to close (HTTP/1.1 defaults to
         // keep-alive, and `parse_head` already requires HTTP/1.1). The response carries an exact
         // content-length, so the client frames the body without chunking and can reuse the socket.
-        let keep_alive = !head
-            .headers
-            .iter()
-            .any(|(k, v)| k == "connection" && v.eq_ignore_ascii_case("close"));
+        let keep_alive = !head.headers.iter().any(|(k, v)| {
+            k == "connection"
+                && v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        });
         // Bytes read past this (bodyless) GET head are the start of the next pipelined request; carry
         // them to the next iteration when we keep the connection alive.
         let leftover = buf[head_len..].to_vec();
@@ -513,20 +613,47 @@ pub async fn try_sendfile_get(
             return fallback(stream, buf, "invalid_header");
         }
         let out = format_head(status, &resp.headers, &request_id, &path, keep_alive);
+        let Some(zero_copy) = file else {
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Fast::Handled,
+                result = stream_exact(&mut stream, out.as_bytes(), portable, length) => result,
+            };
+            metrics::counter!("cairn_fastio_stream_get_total", "result" => if result.is_ok() { "ok" } else { "error" }).increment(1);
+            record_request_metrics(
+                stack,
+                request_metrics_enabled,
+                &path,
+                &query,
+                status,
+                length,
+                start.elapsed(),
+            );
+            if result.is_err() {
+                return Fast::Handled;
+            }
+            if !keep_alive {
+                finish_connection(&mut stream).await;
+                return Fast::Handled;
+            }
+            carry = leftover;
+            continue;
+        };
 
-        // Write the head + `sendfile` on a blocking thread (the socket must be blocking for
-        // `sendfile`). On keep-alive, return the socket — switched back to non-blocking — so the loop
-        // can re-register it with tokio and read the next request; on close, do the orderly
-        // half-close + drain here so the final close is a FIN, not a body-truncating RST.
-        let std_stream = match stream.into_std() {
-            Ok(s) => s,
+        // The connection task exclusively owns the async transport and does not poll it while
+        // the duplicate descriptor is blocking. kTLS remains installed on the shared socket.
+        let std_stream = match stream.socket().as_fd().try_clone_to_owned() {
+            Ok(fd) => std::net::TcpStream::from(fd),
             Err(_) => return Fast::Handled,
         };
         let (blocking, interrupted) = interruptible_blocking_socket(
             std_stream,
             shutdown,
-            move |std_stream| -> std::io::Result<Option<std::net::TcpStream>> {
-                use std::io::{Read, Write};
+            move |std_stream| -> std::io::Result<()> {
+                // The lazy stream owns the blob read permit. Keep it through the actual
+                // blocking transfer, even if the connection task is cancelled.
+                let _read_guard = portable;
+                use std::io::Write;
                 std_stream.set_nonblocking(false)?;
                 std_stream.set_write_timeout(Some(FAST_WRITE_TIMEOUT))?;
                 let mut s = std_stream;
@@ -538,38 +665,20 @@ pub async fn try_sendfile_get(
                     length,
                 )?;
                 s.flush()?;
-                if keep_alive {
-                    s.set_nonblocking(true)?;
-                    Ok(Some(s))
-                } else {
-                    // Orderly close (audit #23): half-close (FIN), then drain any pending client
-                    // bytes under a bounded timeout so the final close is a FIN rather than a RST that
-                    // could discard the response still in flight.
-                    let _ = s.shutdown(std::net::Shutdown::Write);
-                    s.set_read_timeout(Some(FAST_LINGER))?;
-                    let mut scratch = [0u8; 2048];
-                    loop {
-                        match s.read(&mut scratch) {
-                            Ok(0) => break,
-                            Ok(_) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    Ok(None)
-                }
+                s.set_nonblocking(true)
             },
         )
         .await;
 
-        let (reused, operation_ok) = match blocking {
-            Ok(Ok(reused)) => (reused, true),
+        let operation_ok = match blocking {
+            Ok(Ok(())) => true,
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "sendfile fast path failed mid-write");
-                (None, false)
+                false
             }
             Err(e) => {
                 tracing::debug!(error = %e, "sendfile blocking task panicked");
-                (None, false)
+                false
             }
         };
         let ok = operation_ok && !interrupted;
@@ -582,7 +691,7 @@ pub async fn try_sendfile_get(
             } else {
                 "error"
             },
-            "transport" => "plain",
+            "transport" => if S::SECURE { "ktls" } else { "plain" },
         )
         .increment(1);
         // Parity with `server::handle` (ARCH 26): the fast path bypasses that middleware, so emit the
@@ -597,19 +706,27 @@ pub async fn try_sendfile_get(
             start.elapsed(),
         );
 
-        match reused {
-            Some(s) if ok => match TcpStream::from_std(s) {
-                // Keep-alive: serve the next request on the same connection (with any pipelined bytes).
-                Ok(ns) => {
-                    stream = ns;
-                    carry = leftover;
-                }
-                Err(_) => return Fast::Handled,
-            },
-            // Closed (the client asked, the transfer errored, or we could not re-register the socket).
-            _ => return Fast::Handled,
+        if !ok {
+            return Fast::Handled;
         }
+        if !keep_alive {
+            finish_connection(&mut stream).await;
+            return Fast::Handled;
+        }
+        carry = leftover;
     }
+}
+
+/// Shutdown belongs to the original transport, including TLS close_notify. Limit the whole
+/// drain, not each incoming byte: a peer cannot indefinitely extend a completed transfer.
+async fn finish_connection(stream: &mut impl FileTransport) {
+    let _ = tokio::time::timeout(FAST_LINGER, async {
+        stream.shutdown().await?;
+        let mut scratch = [0u8; 2048];
+        while stream.read(&mut scratch).await? != 0 {}
+        std::io::Result::Ok(())
+    })
+    .await;
 }
 
 /// Emit the per-request metrics + usage-analytics ingestion a fast-pathed GET would otherwise miss by
@@ -756,6 +873,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forced_connection_abort_also_wakes_the_blocking_job() {
+        use std::io::Read;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (_stop, mut shutdown) = tokio::sync::watch::channel(false);
+        let (begun, started) = tokio::sync::oneshot::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            interruptible_blocking_socket(
+                server.into_std().unwrap(),
+                &mut shutdown,
+                move |mut socket| {
+                    socket.set_nonblocking(false)?;
+                    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+                    let _ = begun.send(());
+                    let n = socket.read(&mut [0u8; 1])?;
+                    let _ = finished.send(n);
+                    Ok(())
+                },
+            )
+            .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), done)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn shutdown_interrupts_and_joins_a_stalled_blocking_socket_writer() {
         use std::io::Write;
 
@@ -859,6 +1014,42 @@ mod tests {
         assert!(parse_head(b"GET /b/k HTTP/1.0\r\nHost: h\r\n\r\n").is_none());
         // Garbage / truncated request lines.
         assert!(parse_head(b"not a request\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn ambiguous_or_malformed_heads_never_reach_object_dispatch() {
+        for raw in [
+            "GET /b/k HTTP/1.1extra\r\nHost: example\r\n\r\n",
+            "GET /b/k HTTP/1.1 other\r\nHost: example\r\n\r\n",
+            "GET /b/k HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "GET /b/k HTTP/1.1\r\nHost : a\r\n\r\n",
+            "GET /b/k HTTP/1.1\r\nHost: a\r\n Bogus: b\r\n\r\n",
+            "GET /b/k HTTP/1.1\r\nHost: a\r\nX-Test: x\0y\r\n\r\n",
+            "GET /b/k HTTP/1.1\r\nRange: bytes=1-2\r\n\r\n",
+            "GET http://a/b/k HTTP/1.1\r\nHost: a\r\n\r\n",
+        ] {
+            assert!(parse_head(raw.as_bytes()).is_none(), "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn portable_response_enforces_framing_before_reusing_the_socket() {
+        use bytes::Bytes;
+        use std::io::ErrorKind;
+        for (length, expected, written) in [
+            (4, None, "headabcd"),
+            (5, Some(ErrorKind::UnexpectedEof), "headabcd"),
+            (3, Some(ErrorKind::InvalidData), "headab"),
+        ] {
+            let body = futures_util::stream::iter([
+                Ok(Bytes::from_static(b"ab")),
+                Ok(Bytes::from_static(b"cd")),
+            ]);
+            let mut output = Vec::new();
+            let result = stream_exact(&mut output, b"head", Box::pin(body), length).await;
+            assert_eq!(result.err().map(|err| err.kind()), expected);
+            assert_eq!(output, written.as_bytes());
+        }
     }
 
     #[test]

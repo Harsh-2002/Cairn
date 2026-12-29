@@ -37,7 +37,7 @@ metadata commit is **the single linearization point of control-plane and multipa
   quiescence resolution, bounded intent recovery and leased cleanup. Validate the normalized
   path/upload/reservation index against each persisted plan; mirror SQL and typed outcomes across
   both metadata crates and the in-memory double.
-- `schema.rs` — migrations: **append-only**, monotonic `version` (latest is 49 — multipart SSE
+- `schema.rs` — migrations: **append-only**, monotonic `version` (latest is 50 — multipart SSE
   columns: `multipart_uploads.sse_requested` v15, `.encrypt_parts` + `multipart_parts.part_dek` v21,
   `.sse_kms_requested`/`sse_kms_key_id`/`sse_bucket_key_enabled` v22; `object_versions.replicated_at`
   + `idx_outbox_bucket_key` v23; bounded import scheduling/history/retention indexes v24; hash-only
@@ -51,7 +51,7 @@ metadata commit is **the single linearization point of control-plane and multipa
   `import_jobs.run_token` claim fence, and `multipart_uploads (bucket_name,status,key,id)` index
   v46; replication/webhook outbox predecessor and claim-order indexes v47; immutable unique bucket
   `incarnation_id` with unique backfill for existing rows v48; OIDC provider config (sealed client
-  secret), identity links, and hashed console sessions v49); never edit an applied migration, never
+  secret), identity links, and hashed console sessions v49; archive receipts v50); never edit an applied migration, never
   reorder — add a new one.
 - `model.rs` — SQL row ↔ domain-type conversions; complex fields (compression, ACL, checksums,
   user-metadata) are JSON columns. `engine_err` maps constraint violations → `MetaError::Conflict`.
@@ -187,3 +187,9 @@ Schema v49 adds account-global OIDC console sign-in tables (`oidc_config`, `oidc
 that atomically revoke all OIDC sessions, sealed client-secret re-wrap preserving the singleton
 revision, atomic first-login administrator provisioning/identity linking by `(issuer, subject)`, and
 hashed opaque session lookup joined against active administrators.
+
+Schema v50 adds `archive_receipts`, scoped to the bucket incarnation, key, version and immutable
+row ID. The Writer updates it in the same savepoint as the placement projection, and a relaxed
+startup rebuild replays it only for the exact source path, logical size and integrity baselines.
+The offline SQLite restore validates the live projection and detaches receipts after the caller
+has verified the local payloads in the backup. The receipt never authorizes eviction on its own.

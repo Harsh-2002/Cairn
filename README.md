@@ -175,12 +175,12 @@ Both servers used the same workloads over local loopback. These results apply to
 configurations and do not establish equivalent power-loss durability.
 [Benchmark setup, latency, and limits](docs/benchmarks.md#19-paired-warp-comparison-vs-rustfs-110).
 
-Optional io_uring writes, plaintext sendfile and kTLS encryption offload are experimental and
+Optional io_uring writes and sendfile over plaintext or eligible kTLS connections are experimental and
 disabled in standard builds; see
 [the I/O reference](docs/data-plane.md#76-the-read-data-path-and-zero-copy).
 
-[Planned work](docs/delivery.md#32-phased-implementation-roadmap) includes external KMS integration,
-remote cold-tier transition/restore and zero-copy HTTPS reads.
+The experimental [archive workflow](docs/s3-api.md#195-transition-to-a-remote-cold-tier) verifies a remote
+copy and supports explicit restore. It retains the local payload, so it does not yet free disk space.
 
 ## Stability
 

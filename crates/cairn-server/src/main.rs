@@ -8,7 +8,7 @@
 
 // The default (and every non-`fast-io`) build keeps the strongest posture: `forbid(unsafe_code)`
 // makes it impossible to introduce `unsafe` anywhere in the crate. The experimental, Linux-only
-// `fast-io` performance path needs a few raw syscalls (kTLS setsockopt probe, `sendfile(2)`), so
+// `fast-io` performance path needs the raw sendfile(2) syscall, so
 // under that feature we relax to `deny(unsafe_code)` — still rejecting every `unsafe` block by
 // default, but allowing the individually reviewed, SAFETY-commented blocks in `sendfile.rs` to
 // opt in with `#[allow(unsafe_code)]`. `forbid` cannot be locally overridden; `deny` can.
@@ -16,6 +16,7 @@
 #![cfg_attr(feature = "fast-io", deny(unsafe_code))]
 
 mod adapter;
+mod archive;
 mod background;
 mod baseline;
 use cairn_client as cli_remote;
@@ -39,13 +40,15 @@ mod sidecar_backfill;
 mod sidecar_rebuild;
 mod sse;
 mod sts;
-// Linux-only zero-copy syscall helpers for the `fast-io` perf path (kTLS probe + sendfile(2)).
+// Linux-only file transfer syscall boundary for the `fast-io` path.
 // Gated to the feature *and* Linux so it is absent (and cannot warn) in every other build.
 #[cfg(all(feature = "fast-io", target_os = "linux"))]
 mod sendfile;
-// The plaintext HTTP/1.1 sendfile fast path for object GETs; same gate as `sendfile`.
+// The HTTP/1.1 sendfile fast path for object GETs; same gate as `sendfile`.
 #[cfg(all(feature = "fast-io", target_os = "linux"))]
 mod fast_get;
+#[cfg(all(feature = "fast-io", target_os = "linux"))]
+mod ktls;
 mod stack;
 #[cfg(test)]
 mod storage_recovery_tests;
@@ -1383,6 +1386,9 @@ fn verify_snapshot_blob_references(
             ));
         }
         checked = checked.saturating_add(1);
+    }
+    if schema_version(database)? >= 50 {
+        archive::verify_snapshot(&conn, blob_root)?;
     }
     Ok(checked)
 }

@@ -122,9 +122,36 @@ A lifecycle rule can specify that incomplete multipart uploads be aborted a numb
 
 ### 19.5 Transition to a remote cold tier
 
-> **Implementation status (deferred).** As of this revision the lifecycle engine parses and validates `Transition` actions but performs no data movement — it is a documented no-op, tracked as future work alongside the io_uring blob engine in Section 32, Phase 15. The design below is the intended shape; the remote-backed blob-store implementation it relies on is not yet built. All other lifecycle actions (current and noncurrent expiration, expired-delete-marker removal, incomplete-multipart abort) are implemented.
+**Experimental, off by default.** Configure one dedicated, versioned, immediately readable S3
+bucket with `CAIRN_ARCHIVE_TARGET` (ARCH 28). The `GLACIER` class describes access through
+Cairn, not the provider's physical storage class. Cairn retains the original local file and
+charges logical quota once. This phase does not reclaim local disk or delete remote versions.
+Plan for both copies and the cost of full verification reads.
 
-Transition moves an object's bytes off the local disk to a configured remote S3-compatible destination after the object has aged, trading read latency for lower local storage cost, which is how an operator keeps a long tail of rarely-accessed data without consuming local capacity. When an object transitions, Cairn streams its bytes to the remote destination through the same S3-client facility that replication uses, records on the object version that it now lives in the cold tier together with the remote locator, and reclaims the local blob; the object's metadata, size, ETag, and identity are unchanged, so to a client the object still exists with the same attributes. A read of a transitioned object is served by Cairn fetching the bytes from the remote destination and streaming them to the client transparently, so the client continues to get the object from Cairn without knowing it now originates remotely; this is why the blob-store interface admits a remote-backed implementation, and the cold tier is realised as such an implementation selected for transitioned objects. The cost of this transparency is that reads of cold objects carry the remote's latency and the operator's egress considerations, which the documentation makes explicit, and v1 treats transition as effectively one-way with reads served from the cold tier rather than implementing an explicit restore-to-local workflow, which is noted as a future refinement. Because compressed blobs are self-describing, a transitioned compressed object remains readable from the cold tier by the same decompression path.
+The source must have versioning enabled and no replication or Object Lock configuration.
+The scanner considers current, named, non-TTL, single-part plaintext versions with an internal
+BLAKE3 digest, up to 16 MiB. Compressed, encrypted, replicated and older unsupported versions
+stay local. The destination bucket name is excluded. An enabled `Transition` specifies
+`StorageClass=GLACIER` and exactly one of `Days` or UTC-midnight `Date`. Prefix and size
+filters apply; the 128 KiB minimum applies unless a size filter overrides it. Tag-filtered
+transitions and noncurrent transitions are unsupported. Expiration runs first.
+
+The Writer reserves an opaque key before the conditional upload. After a lost acknowledgement,
+HEAD can recover the remote version at the same key. A full, exact-version GET must match
+the source length and digest before the Writer changes the storage class. A failed check
+leaves the version hot. An endpoint, region or destination bucket change cannot redirect
+an existing receipt. Neither the remote payload nor the locator contains source credentials.
+
+HEAD and LIST remain local. Archived GET, ranged GET and copy-source reads return
+`403 InvalidObjectState` until restored. `POST ?restore` (optional `versionId`) requires
+`s3:RestoreObject`, positive `Days` and Standard retrieval. Admission returns `202`; a
+duplicate pending request returns `409 RestoreAlreadyInProgress`. On a lifecycle pass Cairn
+fetches the pinned remote version and verifies it against the digest and retained local file.
+Only then does it make the local copy readable. Failed verification remains pending for retry.
+HEAD reports `x-amz-restore` with `ongoing-request="true"` or `"false"` and an expiry date.
+Renewal returns `200`. The expiry is the next UTC midnight after adding the requested days
+to completion or renewal. Expiry revokes access without modifying the version, ETag or class.
+Monitor `cairn_archive_operations_total` and `cairn_archive_verified_bytes_total`.
 
 ### 19.6 Per-object TTL extension
 

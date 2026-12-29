@@ -25,7 +25,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   redeem + expiry rejection. **web console listener ON** (mints the second user via the management API).
 - `lifecycle.sh` (+`.py`) — lifecycle scanner **enforcement** (`CAIRN_LIFECYCLE_INTERVAL_SECS=1`):
   an expiration rule actually removes a matching object (polled, no sleep) and leaves a non-match,
-  per-bucket scoping, a Disabled rule no-ops, a storage-class transition is rejected not ignored.
+  per-bucket scoping, a Disabled rule no-ops, a transition without a configured archive is rejected.
+- `archive_restore.py --bin target/debug/cairn` — isolated TLS archive, lost acknowledgement,
+  corrupt readback, explicit restore and disconnected backup recovery.
 - `checksums.sh` (+`.py`) — modern-SDK flexible-checksum round-trip (ARCH 21.1): PUT/GET/HEAD echo the
   stored `x-amz-checksum-<algo>` (+ `x-amz-checksum-type`) so default-on SDKs validate the transfer;
   CRC32/SHA256 always, CRC32C/CRC64NVME when `botocore[crt]` is installed; Range never echoes.
@@ -404,12 +406,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `warp_escalate.sh` — ramp warp concurrency to the single-writer ceiling; alive + zero errors.
 - `blob_limits.sh` (+`.py`) — out-of-space 507 on a small tmpfs, huge object, many objects paginated.
 - `load_profile.sh` (+`.py`) — throughput methodology, **NOT a gate**; see `../docs/benchmarks.md`.
-- `sendfile_keepalive.sh` — `fast-io` keep-alive engagement (pure curl): N GETs over ONE keep-alive
-  conn must all engage zero-copy (`cairn_sendfile_get_total{result=ok}` += N). SKIPs on non-`fast-io`.
-  **Scope caveat:** curl's first request on the connection is an eligible GET, so the loop keeps it —
-  the best case. A pooled SDK's first request is a prepare PUT, which surrenders the connection to
-  hyper permanently; `warp get` measures **0%** engagement even with this test green. A pass proves
-  no regression, not that a real client benefits (`docs/benchmarks.md` §"Engagement").
+- `sendfile_keepalive.sh` — Python 3 pooled HTTP/1.1 and native HTTPS checks for a Linux `fast-io`
+  build. Verify response bytes, TCP reuse, non-GET reconnects and per-transport counters. Set
+  `REQUIRE_KTLS=1` on a capable host to require actual encrypted file transfers.
 - `sendfile_bench.sh` — `fast-io` plaintext sendfile A/B (CPU/GiB + engage rate); **NOT a gate.**
 
 ## Notes

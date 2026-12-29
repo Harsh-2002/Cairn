@@ -85,6 +85,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+mod archive;
+
 /// The S3 service name in the SigV4 credential scope.
 const SERVICE: &str = "s3";
 /// The loop-prevention metadata key (sent as `x-amz-meta-cairn-replica`).

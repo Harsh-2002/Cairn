@@ -40,6 +40,8 @@ pub struct AppStack {
     pub control: cairn_control::ControlService,
     /// Guarded provider client and console OIDC login admission state.
     pub oidc: crate::oidc::Runtime,
+    /// Optional remote archive runtime.
+    pub archive: Option<crate::archive::Archive>,
     /// The acknowledged-write overlay shared with the S3 service. Console operations that page or
     /// delete object rows drain it first, so they never act on a view the index has not caught up
     /// with.
@@ -534,6 +536,8 @@ pub async fn build(
     cfg: &Config,
     node_lock: Arc<crate::node_lock::NodeLock>,
 ) -> Result<AppStack, String> {
+    let use_uring = LocalBlobStore::preflight_io_uring(cfg.uring_threads)
+        .map_err(|error| format!("select staging writer: {error}"))?;
     if cfg.replication_allow_plaintext_sse_over_http {
         // Loud, operator-visible warning: replication ships the DECRYPTED body, so this permits
         // data the client asked us to encrypt to cross an unauthenticated, unencrypted link.
@@ -627,6 +631,7 @@ pub async fn build(
     )
     .await
     .map_err(|e| format!("open blob store: {e}"))?
+    .with_io_uring(use_uring)
     .with_io_pool_size(cfg.blob_io_pool_size)
     .with_read_io_pool_size(cfg.blob_io_read_pool_size);
 
@@ -675,6 +680,7 @@ pub async fn build(
     let multipart_claim_recovery = Arc::new(
         crate::multipart_claim_recovery::MultipartClaimRecoveryQueue::new(cfg.concurrency_limit),
     );
+    let archive = crate::archive::Archive::open(cfg)?;
     // Ordinary object acknowledgements fold their index row asynchronously; reads and every key
     // mutation drain this bounded overlay first. The control plane shares it so console operations
     // that page or delete object rows see the same view.
@@ -691,6 +697,7 @@ pub async fn build(
     )
     .with_encrypt_at_rest(cfg.encrypt_at_rest)
     .with_multipart_limits(cfg.multipart_limits())
+    .with_archive_target(archive.as_ref().map(|a| a.target.clone()))
     .with_key_provider(Arc::new(cairn_protocol::LocalRingProvider::new(
         crypto.clone(),
         cfg.parse_kms_key_ids(),
@@ -853,6 +860,7 @@ pub async fn build(
         s3,
         control,
         oidc,
+        archive,
         overlay: Some(overlay),
         update_status,
         auth,

@@ -1016,6 +1016,27 @@ CREATE INDEX idx_oidc_sessions_user ON oidc_sessions(user_id);
 CREATE INDEX idx_oidc_sessions_expiry ON oidc_sessions(expires_at);
 "#,
     },
+    Migration {
+        version: 47,
+        name: "durable archive placement receipts",
+        sql: r#"
+-- Control-plane authority. No foreign key to the rebuildable object index.
+CREATE TABLE archive_receipts (
+    bucket_name    TEXT NOT NULL,
+    incarnation_id TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    version_id     TEXT NOT NULL,
+    row_id         TEXT NOT NULL,
+    storage_path   TEXT NOT NULL,
+    size_logical   INTEGER NOT NULL,
+    internal_sha256 TEXT,
+    internal_blake3 TEXT,
+    cold_locator   TEXT NOT NULL,
+    storage_class  TEXT NOT NULL CHECK (storage_class IN ('standard', 'cold_tier')),
+    PRIMARY KEY (bucket_name, incarnation_id, key, version_id, row_id)
+);
+"#,
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.

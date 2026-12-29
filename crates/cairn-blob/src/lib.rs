@@ -228,8 +228,8 @@ impl LocalBlobStore {
     ///
     /// When built with the `io-uring` feature, the durable single-object staging write path
     /// (create tmp → write → fsync → rename → fsync dir) runs on the io_uring executor by
-    /// default; without the feature it uses retained blocking file jobs. Use [`Self::with_io_uring`] to
-    /// override the choice explicitly (e.g. to compare backends in a benchmark).
+    /// default; without the feature it uses retained blocking file jobs. Servers can call
+    /// [`Self::preflight_io_uring`] and pass its selection to [`Self::with_io_uring`].
     ///
     /// # Errors
     /// Returns a [`BlobError`] if the staging directory cannot be created.
@@ -509,10 +509,25 @@ impl LocalBlobStore {
         self
     }
 
-    /// Override whether the io_uring staging write path is used. Has effect only when the
-    /// `io-uring` feature is compiled in; without it the store always uses `tokio::fs` and this
-    /// returns the store unchanged. Primarily for benchmarks and tests that want to exercise a
-    /// specific backend deterministically.
+    /// Initialize the process-wide experimental writer before accepting work. A build without
+    /// `io-uring` or a host that denies or cannot set up the ring selects retained blocking I/O.
+    ///
+    /// # Errors
+    /// Returns a [`BlobError`] for executor startup failures other than unavailable ring support.
+    pub fn preflight_io_uring(threads: std::num::NonZeroUsize) -> Result<bool, BlobError> {
+        #[cfg(feature = "io-uring")]
+        {
+            uring::preflight(threads)
+        }
+        #[cfg(not(feature = "io-uring"))]
+        {
+            let _ = threads;
+            Ok(false)
+        }
+    }
+
+    /// Override the staging writer selection. Without the `io-uring` feature this is a no-op.
+    /// Multipart completion always uses retained blocking I/O for reflink placement.
     #[must_use]
     pub fn with_io_uring(mut self, enabled: bool) -> Self {
         self.use_uring = enabled && cfg!(feature = "io-uring");
@@ -1874,9 +1889,10 @@ impl BlobStore for LocalBlobStore {
         validate_stage_len(&opts, Some(assembled_len))?;
         let paths = AdmittedPaths::open(&self.data_root, permit).await?;
         let storage_path = paths.storage_path.clone();
+        // Keep the assembly sink on the backend that admits leased reflink operations.
         let mut sink = Staging::create(
             paths.staging.clone(),
-            self.use_uring,
+            false,
             Some(assembled_len),
             paths.lease.try_child()?,
         )
@@ -1910,11 +1926,9 @@ impl BlobStore for LocalBlobStore {
         // files, so a reflink-capable filesystem can share their extents instead of rewriting the
         // assembled bytes. A 4 KiB probe decides support before writing anything; when it fails,
         // the streaming pipeline below runs unchanged. Once supported, unaligned ranges and
-        // refused clones are copied. The io_uring backend does not expose its descriptor, so it
-        // keeps the streaming pipeline.
+        // refused clones are copied.
         #[cfg(unix)]
-        let reflink_placement =
-            !self.use_uring && reflink_assembly::eligible(parts, block_pol.is_some());
+        let reflink_placement = reflink_assembly::eligible(parts, block_pol.is_some());
         #[cfg(not(unix))]
         let reflink_placement = false;
 

@@ -70,6 +70,92 @@ fn row(
 }
 
 #[tokio::test]
+async fn archive_writer_parity() {
+    use cairn_types::archive::{ArchiveState, RestoreState};
+    use cairn_types::testing::InMemoryMetadataStore;
+
+    let (libsql, sqlite) = both().await;
+    let turso = cairn_meta_async::open_turso_in_memory().await.unwrap();
+    let memory = InMemoryMetadataStore::default();
+    for store in [&sqlite as &dyn MetadataStore, &libsql, &turso, &memory] {
+        let fixture = store.begin_fixture().await.unwrap();
+        let bucket = bucket("archive", VersioningState::Enabled);
+        let lifecycle = "<LifecycleConfiguration/>".to_owned();
+        store
+            .submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        store
+            .submit(Mutation::SetBucketConfig {
+                bucket: bucket.name.clone(),
+                aspect: ConfigAspect::Lifecycle,
+                doc: Some(ConfigDoc(lifecycle.clone())),
+            })
+            .await
+            .unwrap();
+        let original = row(
+            &bucket.name,
+            "object",
+            VersionId::from_string("v1".to_owned()),
+            "etag",
+            12,
+        );
+        store
+            .submit_fixture(&fixture, put(original.clone(), Precondition::default()))
+            .await
+            .unwrap();
+        let read = || store.get_version(&bucket.name, &original.key, &original.version_id);
+        let mut state = ArchiveState {
+            target: "remote".to_owned(),
+            remote_key: format!("cairn-archive/v1/{}", "a".repeat(32)),
+            remote_version: None,
+            restore: RestoreState::None,
+        };
+        let start = state
+            .update(&bucket, &original, Some(lifecycle.clone()))
+            .unwrap();
+        assert!(matches!(
+            store.submit(start.clone()).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        assert!(matches!(
+            store.submit(start).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: false }
+        ));
+        let staged = read().await.unwrap().unwrap();
+        assert_eq!(staged.storage_class, StorageClass::Standard);
+        assert_eq!(
+            ArchiveState::from_row(&staged).unwrap().as_ref(),
+            Some(&state)
+        );
+        state.remote_version = Some("verified-version".to_owned());
+        let finish = state.update(&bucket, &staged, Some(lifecycle)).unwrap();
+        assert!(matches!(
+            store.submit(finish).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let archived = read().await.unwrap().unwrap();
+        assert_eq!(archived.storage_class, StorageClass::ColdTier);
+        state.restore = RestoreState::Pending { days: 2 };
+        let restore = state.update(&bucket, &archived, None).unwrap();
+        assert!(matches!(
+            store.submit(restore.clone()).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        assert!(matches!(
+            store.submit(restore).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: false }
+        ));
+        let restored = read().await.unwrap().unwrap();
+        assert_eq!(restored.storage_class, StorageClass::ColdTier);
+        assert_eq!(ArchiveState::from_row(&restored).unwrap(), Some(state));
+        assert_eq!(restored.storage_path, original.storage_path);
+        assert_eq!(restored.updated_at, original.updated_at);
+        assert_eq!(restored.size_logical, original.size_logical);
+    }
+}
+
+#[tokio::test]
 async fn writer_owned_object_lock_parity() {
     let (a, b) = both().await;
     for s in [&a as &dyn MetadataStore, &b as &dyn MetadataStore] {

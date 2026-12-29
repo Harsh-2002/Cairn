@@ -1216,7 +1216,7 @@ fn session_cookie_token(headers: &[(String, String)]) -> Option<String> {
 /// Hyper exposes HTTP/2 `:authority` through [`http::Uri::authority`], while HTTP/1 origin-form
 /// requests use `Host`. A duplicate Host or disagreement between the two representations is
 /// ambiguous and therefore unusable for routing, signing, or an Origin security decision.
-fn request_authority(uri: &http::Uri, headers: &[(String, String)]) -> Option<String> {
+pub(crate) fn request_authority(uri: &http::Uri, headers: &[(String, String)]) -> Option<String> {
     let mut hosts = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("host"))

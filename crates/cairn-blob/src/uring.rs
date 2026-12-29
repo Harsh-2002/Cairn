@@ -6,8 +6,9 @@
 //! threads, each running a `tokio_uring` runtime — and dispatch the durable staging file ops to
 //! it, bridging results back to the async caller over a oneshot channel. The caller's runtime
 //! keeps consuming the request body and doing compression/encryption/hashing exactly as before;
-//! data writes and file syncs run on the io_uring threads. Namespace operations use leased
-//! synchronous syscalls with anchored descriptors; cleanup is exclusively journal-owned.
+//! data writes and file syncs run on the io_uring threads. A reusable owned buffer coalesces
+//! small writes. Namespace operations use leased synchronous syscalls with anchored descriptors;
+//! cleanup is exclusively journal-owned.
 //!
 //! The durable-commit ordering is preserved byte-for-byte with the `tokio::fs` path: write the
 //! payload, **fsync the file**, **rename** it into the bucket directory, then **fsync that
@@ -18,9 +19,15 @@ use crate::namespace::AnchoredPath;
 use crate::owned_file::FileOwner;
 use cairn_types::{error::BlobError, storage::io::StorageIoLease};
 use std::future::Future;
+use std::io;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::OnceLock;
-use tokio::sync::oneshot;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+const WRITE_BATCH: usize = 256 * 1024;
+/// At most 16 MiB of owned write buffers across the process, including queued and cancelled work.
+const STAGING_SLOTS: usize = 64;
 
 /// Map a `std::io::Error` from an io_uring op into a [`BlobError`], preserving the `OutOfSpace`
 /// classification the rest of the crate relies on (ENOSPC == raw errno 28).
@@ -42,7 +49,8 @@ type Job = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 /// runtime threads. The process holds a single lazily-started executor (see [`executor`]).
 #[derive(Clone)]
 pub(crate) struct UringExecutor {
-    tx: tokio::sync::mpsc::UnboundedSender<Job>,
+    tx: mpsc::UnboundedSender<Job>,
+    staging_slots: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for UringExecutor {
@@ -51,41 +59,88 @@ impl std::fmt::Debug for UringExecutor {
     }
 }
 
+enum StartupError {
+    Unavailable(io::Error),
+    Failed(io::Error),
+}
+
+impl StartupError {
+    fn runtime(error: io::Error) -> Self {
+        use rustix::io::Errno;
+        match error.raw_os_error().map(Errno::from_raw_os_error) {
+            Some(Errno::PERM | Errno::ACCESS | Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => {
+                Self::Unavailable(error)
+            }
+            _ => Self::Failed(error),
+        }
+    }
+
+    fn to_blob_error(&self) -> BlobError {
+        let (Self::Unavailable(error) | Self::Failed(error)) = self;
+        BlobError::Io(format!("initialize io_uring executor: {error}"))
+    }
+}
+
 impl UringExecutor {
     /// Start the executor: spawn `threads` OS threads, each running a `tokio_uring` runtime that
     /// drains the shared job queue and runs each job as a local task. The number of threads is
     /// kept small (it is I/O, not CPU, bound); one thread is sufficient for correctness, more add
     /// submission-side parallelism for many concurrent staging commits.
-    fn start(threads: usize) -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-        let rx = std::sync::Arc::new(tokio::sync::Mutex::new(rx));
-        for i in 0..threads.max(1) {
-            let rx = rx.clone();
-            std::thread::Builder::new()
-                .name(format!("cairn-uring-{i}"))
-                .spawn(move || {
-                    tokio_uring::start(async move {
-                        loop {
-                            // Lock only to dequeue one job, then release so sibling threads can
-                            // pull the next one while this job's io_uring ops are in flight.
-                            let job = {
-                                let mut guard = rx.lock().await;
-                                guard.recv().await
-                            };
-                            match job {
-                                Some(job) => {
-                                    // Run each commit as a local task so multiple in-flight
-                                    // commits on this thread overlap their io_uring submissions.
-                                    tokio_uring::spawn(job());
-                                }
-                                None => break, // all senders dropped: shut the runtime down
+    fn start(
+        threads: NonZeroUsize,
+        create_runtime: fn() -> io::Result<tokio_uring::Runtime>,
+    ) -> Result<Self, StartupError> {
+        // Every production job holds a staging slot until it ends, bounding the queue as well as
+        // the detached jobs already running.
+        let (tx, rx) = mpsc::unbounded_channel::<Job>();
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let mut workers = Vec::new();
+        let started = (|| {
+            for i in 0..threads.get() {
+                let rx = rx.clone();
+                let (ready, wait) = std::sync::mpsc::sync_channel(1);
+                let worker = std::thread::Builder::new()
+                    .name(format!("cairn-uring-{i}"))
+                    .spawn(move || {
+                        let runtime = match create_runtime() {
+                            Ok(runtime) => runtime,
+                            Err(error) => {
+                                let _ = ready.send(Err(StartupError::runtime(error)));
+                                return;
                             }
+                        };
+                        if ready.send(Ok(())).is_err() {
+                            return;
                         }
-                    });
-                })
-                .expect("spawn io_uring executor thread");
+                        runtime.block_on(async move {
+                            loop {
+                                // Release the receiver lock before spawning so sibling threads
+                                // can dequeue while this thread's writes are in flight.
+                                let job = rx.lock().await.recv().await;
+                                let Some(job) = job else { break };
+                                tokio_uring::spawn(job());
+                            }
+                        });
+                    })
+                    .map_err(StartupError::Failed)?;
+                workers.push(worker);
+                wait.recv().map_err(|_| {
+                    StartupError::Failed(io::Error::other("io_uring worker stopped during startup"))
+                })??;
+            }
+            Ok(())
+        })();
+        if let Err(error) = started {
+            drop(tx);
+            for worker in workers {
+                let _ = worker.join();
+            }
+            return Err(error);
         }
-        Self { tx }
+        Ok(Self {
+            tx,
+            staging_slots: Arc::new(Semaphore::new(STAGING_SLOTS)),
+        })
     }
 
     /// Spawn a long-lived future-producing closure onto an executor thread *without* awaiting its
@@ -109,46 +164,57 @@ impl UringExecutor {
 /// The process-wide io_uring executor, started on first use. A single shared executor avoids
 /// spawning a fresh runtime per `LocalBlobStore` (which clones freely), and its threads live for
 /// the process lifetime — appropriate for a long-running server data plane.
-static EXECUTOR: OnceLock<UringExecutor> = OnceLock::new();
+static EXECUTOR: OnceLock<Result<UringExecutor, StartupError>> = OnceLock::new();
 
-/// Number of io_uring executor threads. One is correct; a small fixed count gives submission
-/// parallelism for concurrent commits without oversubscribing. Overridable for tests/tuning via
-/// `CAIRN_URING_THREADS`.
-fn executor_threads() -> usize {
-    std::env::var("CAIRN_URING_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(1)
+fn initialize(threads: NonZeroUsize) -> &'static Result<UringExecutor, StartupError> {
+    EXECUTOR.get_or_init(|| {
+        UringExecutor::start(threads, || {
+            tokio_uring::Runtime::new(&tokio_uring::builder())
+        })
+    })
 }
 
-pub(crate) fn executor() -> &'static UringExecutor {
-    EXECUTOR.get_or_init(|| UringExecutor::start(executor_threads()))
+pub(crate) fn preflight(threads: NonZeroUsize) -> Result<bool, BlobError> {
+    select_writer(initialize(threads))
 }
 
-/// A staging file being written through io_uring. Created on an executor thread; bytes are
-/// streamed to it; finally committed (fsync → rename → dir-fsync) or aborted (unlink) — all on the
-/// executor.
-///
-/// The transform that produces the physical bytes (consuming the body, compress/encrypt/hash)
-/// stays on the caller's multi-threaded runtime, where the body lives. The `tokio_uring::fs::File`
-/// is *not* held on the caller side; it is owned for its whole life by one long-lived task on the
-/// io_uring executor ([`writer_task`]). This type is the caller-side front end: it sends chunk /
-/// commit / abort / fsync commands to that task over a channel and awaits the result of each, so a
-/// write error (e.g. ENOSPC) surfaces at exactly the point it would on the `tokio::fs` path. The
-/// executor task appends each chunk at a running offset, keeping the on-disk layout identical to a
-/// sequential `BufWriter`.
+fn select_writer(started: &Result<UringExecutor, StartupError>) -> Result<bool, BlobError> {
+    match started {
+        Ok(_) => Ok(true),
+        Err(StartupError::Unavailable(error)) => {
+            tracing::warn!(%error, "io_uring unavailable at startup; using the blocking staging writer");
+            Ok(false)
+        }
+        Err(error) => Err(error.to_blob_error()),
+    }
+}
+
+fn executor() -> Result<&'static UringExecutor, BlobError> {
+    initialize(NonZeroUsize::MIN)
+        .as_ref()
+        .map_err(StartupError::to_blob_error)
+}
+
+type BatchResult = (Result<(), BlobError>, Vec<u8>);
+
+/// Buffers transformed bytes on the caller's runtime and hands a full batch to the detached
+/// ring writer. A partial batch is flushed before sync; abort leaves the provisional name
+/// to journal recovery.
 pub(crate) struct UringStaging {
-    /// Sends chunks (and the terminal commit/abort command) to the executor-side writer task.
-    cmd_tx: tokio::sync::mpsc::Sender<WriteCmd>,
+    /// `None` after handing off a batch until a successful acknowledgement restores the buffer.
+    /// A cancelled or failed flush cannot be followed by another write or publication.
+    buffer: Option<Vec<u8>>,
+    cmd_tx: mpsc::Sender<WriteCmd>,
     owner: FileOwner,
     /// Receives the result of the terminal command (commit/abort/fsync) so the caller can confirm
     /// the writer task wound down.
     final_rx: Option<oneshot::Receiver<Result<(), BlobError>>>,
+    // Both the caller and worker hold this permit while either can retain the allocated buffer.
+    _slot: Arc<OwnedSemaphorePermit>,
 }
 
 enum WriteCmd {
-    Chunk(Vec<u8>, oneshot::Sender<Result<(), BlobError>>),
+    Batch(Vec<u8>, oneshot::Sender<BatchResult>),
     Commit(AnchoredPath, bool, oneshot::Sender<Result<(), BlobError>>),
     FsyncInPlace(oneshot::Sender<Result<(), BlobError>>),
     Sync(oneshot::Sender<Result<(), BlobError>>),
@@ -164,43 +230,85 @@ impl UringStaging {
         staging: AnchoredPath,
         lease: StorageIoLease,
     ) -> Result<Self, BlobError> {
+        Self::create_on(executor()?, staging, lease).await
+    }
+
+    async fn create_on(
+        executor: &UringExecutor,
+        staging: AnchoredPath,
+        lease: StorageIoLease,
+    ) -> Result<Self, BlobError> {
+        let slot = executor
+            .staging_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| BlobError::Io("io_uring staging admission closed".into()))?;
         let path = staging.clone();
         let operation = lease.try_child()?;
-        let owner = tokio::task::spawn_blocking(move || {
+        let (owner, slot) = tokio::task::spawn_blocking(move || {
             let _operation = operation;
-            Ok::<_, BlobError>(FileOwner::new(path.create_new().map_err(io_err)?, lease))
+            let owner = FileOwner::new(path.create_new().map_err(io_err)?, lease);
+            Ok::<_, BlobError>((owner, slot))
         })
         .await
         .map_err(|error| BlobError::Io(error.to_string()))??;
+        let slot = Arc::new(slot);
+        let worker_slot = slot.clone();
         let worker_owner = owner.child().map_err(io_err)?;
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
         let (ready_tx, ready_rx) = oneshot::channel();
         let (final_tx, final_rx) = oneshot::channel();
-        executor().spawn_detached(move || async move {
+        executor.spawn_detached(move || async move {
+            let _slot = worker_slot;
             writer_task(staging, worker_owner, cmd_rx, ready_tx, final_tx).await;
         })?;
         ready_rx
             .await
             .map_err(|_| BlobError::Io("io_uring staging task ended early".into()))??;
         Ok(Self {
+            buffer: Some(Vec::new()),
             cmd_tx,
             owner,
             final_rx: Some(final_rx),
+            _slot: slot,
         })
     }
 
-    pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), BlobError> {
-        for bytes in bytes.chunks(256 * 1024) {
-            let _operation = self.owner.child().map_err(io_err)?;
-            let (reply, result) = oneshot::channel();
-            self.cmd_tx
-                .send(WriteCmd::Chunk(bytes.to_vec(), reply))
-                .await
-                .map_err(|_| BlobError::Io("io_uring staging writer stopped".into()))?;
-            result
-                .await
-                .map_err(|_| BlobError::Io("io_uring write acknowledgement lost".into()))??;
+    pub(crate) async fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), BlobError> {
+        while !bytes.is_empty() {
+            let buffer = self.buffer.as_mut().ok_or_else(interrupted_write)?;
+            if buffer.capacity() == 0 {
+                buffer.reserve_exact(WRITE_BATCH);
+            }
+            let used = bytes.len().min(WRITE_BATCH - buffer.len());
+            buffer.extend_from_slice(&bytes[..used]);
+            bytes = &bytes[used..];
+            if buffer.len() == WRITE_BATCH {
+                self.flush().await?;
+            }
         }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), BlobError> {
+        let buffer = self.buffer.take().ok_or_else(interrupted_write)?;
+        if buffer.is_empty() {
+            self.buffer = Some(buffer);
+            return Ok(());
+        }
+        let _operation = self.owner.child().map_err(io_err)?;
+        let (reply, result) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCmd::Batch(buffer, reply))
+            .await
+            .map_err(|_| BlobError::Io("io_uring staging writer stopped".into()))?;
+        let (result, mut buffer) = result
+            .await
+            .map_err(|_| BlobError::Io("io_uring write acknowledgement lost".into()))?;
+        result?;
+        buffer.clear();
+        self.buffer = Some(buffer);
         Ok(())
     }
 
@@ -209,6 +317,7 @@ impl UringStaging {
         destination: AnchoredPath,
         replace: bool,
     ) -> Result<(), BlobError> {
+        self.flush().await?;
         let _operation = self.owner.child().map_err(io_err)?;
         let (reply, result) = oneshot::channel();
         self.cmd_tx
@@ -222,6 +331,7 @@ impl UringStaging {
     }
 
     pub(crate) async fn fsync_in_place(mut self) -> Result<(), BlobError> {
+        self.flush().await?;
         let _operation = self.owner.child().map_err(io_err)?;
         let (reply, result) = oneshot::channel();
         self.cmd_tx
@@ -236,6 +346,7 @@ impl UringStaging {
 
     /// fsync without closing or renaming, so another file's commit can run concurrently.
     pub(crate) async fn sync_retained(&mut self) -> Result<(), BlobError> {
+        self.flush().await?;
         let _operation = self.owner.child().map_err(io_err)?;
         let (reply, result) = oneshot::channel();
         self.cmd_tx
@@ -283,6 +394,10 @@ impl UringStaging {
     }
 }
 
+fn interrupted_write() -> BlobError {
+    BlobError::Io("io_uring staging write failed or was interrupted".into())
+}
+
 /// This detached task drives every submitted operation to completion even after the request's
 /// channel closes. The original locked descriptor and its node lifetime remain in `owner`.
 async fn writer_task(
@@ -303,13 +418,16 @@ async fn writer_task(
     let mut offset = 0;
     while let Some(command) = commands.recv().await {
         match command {
-            WriteCmd::Chunk(bytes, reply) => {
+            WriteCmd::Batch(bytes, reply) => {
                 let len = bytes.len() as u64;
-                let (result, _bytes) = file.write_all_at(bytes, offset).await;
-                if result.is_ok() {
-                    offset += len;
+                let (result, bytes) = file.write_all_at(bytes, offset).await;
+                let failed = result.is_err();
+                let _ = reply.send((result.map_err(io_err), bytes));
+                if failed {
+                    // A partial write may already be on disk. Never sync or rename this file.
+                    break;
                 }
-                let _ = reply.send(result.map_err(io_err));
+                offset += len;
             }
             WriteCmd::Commit(destination, replace, reply) => {
                 let synced = file.sync_data().await.map_err(io_err);
@@ -350,7 +468,11 @@ async fn writer_task(
             }
             WriteCmd::Sync(reply) => {
                 let result = file.sync_data().await.map_err(io_err);
+                let failed = result.is_err();
                 let _ = reply.send(result);
+                if failed {
+                    break;
+                }
             }
             WriteCmd::Rename(destination, reply) => {
                 let closed = file.close().await.map_err(io_err);
@@ -420,6 +542,137 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Wake, Waker};
+
+    fn staging_pipe() -> (UringStaging, mpsc::Receiver<WriteCmd>) {
+        let (cmd_tx, receiver) = mpsc::channel(1);
+        let owner = FileOwner::new(
+            tempfile::tempfile().unwrap(),
+            crate::owned_file::test_lease(),
+        );
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        (
+            UringStaging {
+                buffer: Some(Vec::new()),
+                cmd_tx,
+                owner,
+                final_rx: None,
+                _slot: Arc::new(slot),
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn denied_ring_selects_blocking_writer_but_resource_failure_is_fatal() {
+        use rustix::io::Errno;
+        let denied = UringExecutor::start(NonZeroUsize::MIN, || Err(Errno::PERM.into()));
+        assert!(!select_writer(&denied).unwrap());
+        let exhausted = UringExecutor::start(NonZeroUsize::MIN, || Err(Errno::NOMEM.into()));
+        assert!(select_writer(&exhausted).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_leaves_a_queued_job_holding_its_slot_and_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("staged");
+        let staging = AnchoredPath::fixture(&source);
+        let (mut watch, lease) = StorageIoWatch::new(
+            StorageToken::generate(),
+            StorageToken::generate(),
+            Arc::new(()),
+        );
+        let (tx, mut jobs) = mpsc::unbounded_channel();
+        let slots = Arc::new(Semaphore::new(1));
+        let executor = UringExecutor {
+            tx,
+            staging_slots: slots.clone(),
+        };
+        let create =
+            tokio::spawn(async move { UringStaging::create_on(&executor, staging, lease).await });
+        let job = jobs.recv().await.unwrap();
+        create.abort();
+        assert!(matches!(create.await, Err(error) if error.is_cancelled()));
+
+        assert!(slots.try_acquire().is_err());
+        assert!(watch.quiescent().now_or_never().is_none());
+        let file = crate::open_readonly_nofollow(&source).unwrap();
+        assert!(crate::try_lock_exclusive(&file).is_err());
+
+        drop(job);
+        assert!(slots.try_acquire().is_ok());
+        assert!(watch.quiescent().now_or_never().is_some());
+        crate::try_lock_exclusive(&file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn coalesces_small_writes_and_syncs_only_after_the_reused_tail_buffer() {
+        let (mut writer, mut commands) = staging_pipe();
+        writer.write_all(b"prefix").await.unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let remaining = vec![17; WRITE_BATCH - 6 + 11];
+        let produce = async {
+            writer.write_all(&remaining).await.unwrap();
+            writer.write_all(b"trailer").await.unwrap();
+            writer.fsync_in_place().await.unwrap();
+        };
+        let consume = async {
+            let WriteCmd::Batch(full, reply) = commands.recv().await.unwrap() else {
+                panic!("expected a full batch");
+            };
+            assert_eq!(full.len(), WRITE_BATCH);
+            assert_eq!(&full[..6], b"prefix");
+            assert_eq!(&full[6..], &remaining[..WRITE_BATCH - 6]);
+            let allocation = full.as_ptr();
+            reply.send((Ok(()), full)).unwrap();
+            let WriteCmd::Batch(tail, reply) = commands.recv().await.unwrap() else {
+                panic!("expected the buffered tail before sync");
+            };
+            assert_eq!(tail.as_ptr(), allocation);
+            assert_eq!(&tail[..11], &[17; 11]);
+            assert_eq!(&tail[11..], b"trailer");
+            reply.send((Ok(()), tail)).unwrap();
+            let WriteCmd::FsyncInPlace(reply) = commands.recv().await.unwrap() else {
+                panic!("expected a sync after the tail acknowledgement");
+            };
+            reply.send(Ok(())).unwrap();
+        };
+        tokio::join!(produce, consume);
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_cannot_be_synced_or_retried() {
+        let (mut writer, mut commands) = staging_pipe();
+        let payload = vec![17; WRITE_BATCH];
+        assert!(writer.write_all(&payload).now_or_never().is_none());
+        let WriteCmd::Batch(batch, reply) = commands.try_recv().unwrap() else {
+            panic!("expected the outstanding batch");
+        };
+        assert_eq!(batch, payload);
+        assert!(writer.write_all(b"retry").await.is_err());
+        assert!(writer.fsync_in_place().await.is_err());
+        assert!(reply.send((Ok(()), batch)).is_err());
+        assert!(commands.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tail_enospc_returns_out_of_space_without_sending_sync() {
+        let (mut writer, mut commands) = staging_pipe();
+        writer.write_all(b"tail").await.unwrap();
+        let consume = async {
+            let WriteCmd::Batch(bytes, reply) = commands.recv().await.unwrap() else {
+                panic!("expected a buffered tail");
+            };
+            reply
+                .send((Err(io_err(rustix::io::Errno::NOSPC.into())), bytes))
+                .unwrap();
+            assert!(commands.recv().await.is_none());
+        };
+        let (result, ()) = tokio::join!(writer.fsync_in_place(), consume);
+        assert!(matches!(result, Err(BlobError::OutOfSpace)));
+    }
 
     #[tokio::test]
     async fn terminal_acknowledgements_release_file_and_directory_fences_before_waking() {
@@ -499,6 +752,7 @@ mod tests {
                     .is_pending()
             );
             executor()
+                .unwrap()
                 .spawn_detached(move || async move {
                     writer_task(staging, owner, receiver, ready, done).await;
                     ended.send(()).unwrap();

@@ -3,6 +3,63 @@
 //! returns `Err` rather than panicking.
 
 use super::*;
+
+#[test]
+fn restore_request_accepts_days_and_standard_tier_only() {
+    use cairn_types::Error;
+
+    for (xml, days) in [
+        ("<RestoreRequest><Days>1</Days></RestoreRequest>", 1),
+        (
+            r#"<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Days>3<![CDATA[6]]>&#53;00</Days>
+                <GlacierJobParameters><Tier>Standard</Tier></GlacierJobParameters>
+            </RestoreRequest>"#,
+            36_500,
+        ),
+        (
+            "<RestoreRequest><Tier>Standard</Tier><Days>2</Days></RestoreRequest>",
+            2,
+        ),
+    ] {
+        assert_eq!(parse_restore_request(xml.as_bytes()).unwrap(), days);
+    }
+    for xml in [
+        "<RestoreRequest></RestoreRequest>",
+        "<RestoreRequest><Days>1</Days><Days>2</Days></RestoreRequest>",
+        "<RestoreRequest><Days>1.5</Days></RestoreRequest>",
+        "<RestoreRequest><Days><Other>1</Other></Days></RestoreRequest>",
+        "<RestoreRequest><Days>2</Days>",
+        "<RestoreRequest><Days>2</Days><GlacierJobParameters/></RestoreRequest>",
+        "<RestoreRequest><Days>2</Days><Tier/></RestoreRequest>",
+        "<RestoreRequest><Days>2</Days><GlacierJobParameters><Tier>Standard</Tier></GlacierJobParameters>\
+         <Tier>Standard</Tier></RestoreRequest>",
+    ] {
+        assert!(
+            matches!(
+                parse_restore_request(xml.as_bytes()),
+                Err(Error::MalformedXml)
+            ),
+            "{xml}"
+        );
+    }
+    for xml in [
+        "<RestoreRequest><Days>0</Days></RestoreRequest>",
+        "<RestoreRequest><Days>36501</Days></RestoreRequest>",
+        "<RestoreRequest><Days>100000000000000000000000</Days></RestoreRequest>",
+        "<RestoreRequest><Days>1</Days><Tier>Bulk</Tier></RestoreRequest>",
+        "<RestoreRequest><Days>1</Days><GlacierJobParameters><Tier>Expedited</Tier></GlacierJobParameters>\
+         </RestoreRequest>",
+    ] {
+        assert!(
+            matches!(
+                parse_restore_request(xml.as_bytes()),
+                Err(Error::InvalidArgument(_))
+            ),
+            "{xml}"
+        );
+    }
+}
 use crate::parse::{
     CorsRule, parse_access_control_policy, parse_complete_multipart, parse_cors_configuration,
     parse_delete, parse_ownership_controls, parse_public_access_block_configuration, parse_tagging,

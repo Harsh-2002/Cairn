@@ -254,7 +254,7 @@ Build in this order. Each phase lists its deliverable and the acceptance criteri
 
 **Phase 8, tagging and CORS.** Object and bucket tagging with limits and their use in lifecycle filters and policy conditions, and per-bucket CORS with preflight and actual-request handling. Accepts when the SDK tagging and CORS conformance passes and tag-conditioned policy and tag-filtered lifecycle behave correctly.
 
-**Phase 9, lifecycle.** The implemented lifecycle surface includes configuration, the scanner engine, expiration under versioning, noncurrent-version expiration, delete-marker removal and incomplete-upload abort. These actions must apply correctly under a controllable clock and respect versioning. Remote cold-tier transition and restore remain deferred to Phase 15; the S3 API rejects transition rules as not implemented rather than silently accepting them (ARCH 19).
+**Phase 9, lifecycle.** The implemented lifecycle surface includes configuration, the scanner engine, expiration under versioning, noncurrent-version expiration, delete-marker removal and incomplete-upload abort. These actions must apply correctly under a controllable clock and respect versioning. The experimental archive workflow requires an explicitly configured destination (ARCH 19.5).
 
 **Phase 10, bucket replication.** The replication configuration, the durable outbox, the worker pool and the sink, retry and backoff, loop prevention, status tracking, and the metrics, requiring versioning on the source. Accepts when replication between two instances converges, retry and backoff behave under a failing sink, loops are prevented, and lag and failures are observable.
 
@@ -267,8 +267,8 @@ Build in this order. Each phase lists its deliverable and the acceptance criteri
 **Phase 14, conformance, benchmarks, and documentation.** The cross-client conformance suite and the community conformance suite green for the supported surface in continuous integration, the benchmarks with published numbers and the characterised write ceiling, and the operator documentation derived from the configuration and operations sections. Accepts when the clients and the suite pass in continuous integration, the benchmark numbers are recorded, and backup and restore including the repair mode are exercised end to end. This phase is the production release gate.
 
 **Phase 15, remaining work.** External KMS integration with distinct per-key material,
-lifecycle transition to a remote cold tier with an explicit restore workflow, zero-copy HTTPS
-reads using sendfile over kTLS, and the protective version-deletion control remain future work.
+physical eviction of verified archive payloads, qualification of the optional I/O paths for
+standard builds, and the protective version-deletion control remain future work.
 Their API, configuration and compatibility requirements must be specified before implementation.
 
 ---
@@ -281,7 +281,7 @@ Their API, configuration and compatibility requirements must be specified before
 | Runtime | Tokio by default, with an optional experimental io_uring staging-write backend. | Keep the established default; evaluate the alternative against workload-specific measurements. |
 | Metadata concurrency | One serialized, group-committing writer task plus a pool of read-only WAL connections. | Matches SQLite's real model, eliminates write contention, scales reads, and raises small-write throughput via batching. |
 | Durability sequence | Stage, fsync the file, rename, fsync the directory, validate, commit metadata, then reclaim. | Crash consistency; a committed row never references a non-durable blob, fixing the reference design's missing directory fsync. |
-| Read path | Buffered streaming by default; experimental plaintext sendfile and kTLS record encryption behind a feature. Zero-copy HTTPS is deferred. | Production read performance for large objects while keeping a portable default and isolating platform-specific unsafe code. |
+| Read path | Buffered streaming by default; experimental file transfers over plaintext and qualified kTLS sockets. | Measure large-object CPU cost separately from handshake, disk and proxy costs. |
 | Storage model | Preserve the reference model: opaque-identifier blobs, metadata as source of truth, temp-then-rename, reconciliation, signed public reads. | The model is correct and is what makes versioning and the rest accrete in metadata rather than on disk. |
 | Object authority | A plaintext object is one file with an inline metadata trailer; compressed/encrypted objects keep a sidecar; SQLite is a rebuildable index for objects. | Removes the second file and the publication barrier without weakening the ACK. |
 | Multipart part reads | A completed multipart object records its ordered part number/size layout on the version row, so `GET`/`HEAD ?partNumber` serves the selected part without retaining staging blobs. | S3-compatible partial downloads survive part-row retirement at completion. |
@@ -410,7 +410,7 @@ re-wrap/retirement stream, and sessions store only domain-separated SHA-256 toke
 | expires | text | Nullable; the standard S3 system-metadata header echoed back on get and head. |
 | storage_path | text | Nullable for delete markers; the opaque blob path otherwise. |
 | compression | text | Not null; the algorithm and block size, or a marker that the blob is uncompressed. |
-| cold_locator | text | Nullable; the remote locator when the version has been transitioned to the cold tier. |
+| cold_locator | text | Nullable archive upload reservation or verified placement and restore state. `archive_receipts` mirrors the exact version binding (SQLite v50, libSQL/Turso v47). |
 | sse_descriptor | text | Nullable; JSON containing the SSE data-encryption key sealed under the master key, the advertised mode and optional aws:kms labels, and the metadata-backed encrypted-blob format marker. Current writes set `blob_format_version: 3`; an absent marker denotes a legacy v2 blob. Null means the object data is unencrypted. |
 | storage_class | text | Not null; standard, or the cold tier after transition. |
 | owner_id | text | Not null; the version's owner under the ownership mode. |
@@ -565,6 +565,7 @@ The indexes that carry the load are the unique index over bucket, key, and versi
 | GetObjectAcl, PutObjectAcl | Yes | Where ownership keeps ACLs in force. |
 | GetObjectTagging, PutObjectTagging, DeleteObjectTagging | Yes | |
 | GetObjectAttributes | Yes | |
+| RestoreObject | Experimental | Version-specific Standard retrieval from the configured archive (ARCH 19.5). |
 | Presigned GET and PUT | Yes | SigV4 query form. |
 | Persistent public-read URL | Yes | Cairn capability extension: API delivery permits inline or attachment; console delivery always forces a binary download (ARCH 22). |
 | STS AssumeRole, GetSessionToken | Yes | AWS-STS `Action=` form POST on the S3 data-plane root, minting temporary session credentials sealed under the master key. GetSessionToken inherits the caller's effective access; AssumeRole records RoleArn/RoleSessionName for audit only, and an inline session Policy is admin-only. On by default; disabled with `CAIRN_STS_ENABLED=false`. |
@@ -575,6 +576,9 @@ The indexes that carry the load are the unique index over bucket, key, and versi
 | Requester pays, website and accelerate and analytics and inventory and metrics configurations | No | Out of scope; requests are answered as not implemented. |
 
 ### 34.4 Supported policy action catalogue
+
+`s3:RestoreObject` controls initiation and renewal of temporary retrieval for an archived version.
+The restored bytes still require the usual object-read authorization.
 
 Each policy action names an operation or family that a statement can allow or deny. The catalogue maps the supported actions to the operations they govern: the object-read actions govern getting objects, their versions, their ACLs, their tags, and their attributes; the object-write actions govern putting objects, their ACLs, and their tags, and deleting objects and their versions and tags; the bucket-listing action governs listing a bucket's objects and versions and multipart uploads; the bucket-read and bucket-write configuration actions govern getting and putting each bucket configuration aspect, namely policy, ACL, CORS, lifecycle, replication, tagging, versioning, ownership, public-access-block, object-lock configuration, and default-encryption configuration (`s3:GetEncryptionConfiguration` / `s3:PutEncryptionConfiguration`); the multipart actions govern initiating, uploading, listing, completing, and aborting uploads; the object-lock actions govern reading and setting a version's retention and legal hold, with a distinct bypass action gating the removal of a GOVERNANCE-mode retention; and the bucket-existence actions govern creating, deleting, and heading buckets. The wildcard and prefix-wildcard forms expand over this catalogue so that a policy can grant a family of actions. The exact action names follow the storage-service action namespace, and the catalogue is the authoritative list of which names Cairn recognises; an unrecognised action in a statement simply never matches.
 

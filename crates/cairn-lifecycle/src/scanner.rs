@@ -14,8 +14,7 @@
 //! make an enumeration-time decision a no-op when a new current version arrives, or when a sole
 //! delete marker gains another version, before the mutation commits.
 //!
-//! Transition to a remote cold tier (ARCH 19.5) is a documented NO-OP placeholder in v1: the
-//! scanner recognizes the action but performs no data movement and does not count it.
+//! The server's archive worker handles `GLACIER` transitions (ARCH 19.5) after this scanner.
 
 use crate::config::{Action, Expiration, Filter, LifecycleRule};
 use cairn_types::{BlobStore, MetaError};

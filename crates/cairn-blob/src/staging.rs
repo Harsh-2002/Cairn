@@ -126,10 +126,9 @@ impl Staging {
     /// Run one retained blocking operation against the staging file's descriptor.
     ///
     /// Plaintext reflink placement needs the destination descriptor so the filesystem can share
-    /// part extents into it. Only the default `tokio` backend exposes one; the io_uring backend and
-    /// a writer with a queued physical write are rejected, so the caller falls back to the
-    /// streaming pipeline. The operation owns a child lease through actual completion, exactly
-    /// like every other queued blocking file job.
+    /// part extents into it. Assembly uses the default backend, and placement requires that its
+    /// sink have no buffered or pending writes. The operation owns a child lease through actual
+    /// completion, exactly like every other queued blocking file job.
     pub(crate) async fn run_file_op<T, F>(&self, operation: F) -> Result<T, BlobError>
     where
         T: Send + 'static,

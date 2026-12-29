@@ -117,14 +117,21 @@ pub fn apply(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
                     precondition,
                     initial_state,
                     replication,
-                } => put_version(
-                    conn,
-                    row,
-                    precondition,
-                    initial_state,
-                    replication,
-                    !*relaxed,
-                )?,
+                } => {
+                    let projected = if *relaxed {
+                        crate::archive::recover(conn, plan.bucket_incarnation_id.as_ref(), row)?
+                    } else {
+                        None
+                    };
+                    put_version(
+                        conn,
+                        projected.as_ref().unwrap_or(row),
+                        precondition,
+                        initial_state,
+                        replication,
+                        !*relaxed,
+                    )?
+                }
                 other => apply_inner(conn, other)?,
             };
             if matches!(&outcome, MutationOutcome::Put { .. }) {
@@ -263,6 +270,7 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
             crate::storage::prepare_restore(conn, generation)
         }
         Mutation::Storage { bucket, operation } => crate::storage::apply(conn, bucket, operation),
+        Mutation::SetArchive(update) => crate::archive::set(conn, update),
         Mutation::ListStorageIntents { generation, limit } => {
             crate::storage::recover(conn, generation, *limit)
         }
@@ -3909,6 +3917,277 @@ mod tests {
                 Err(e)
             }
         }
+    }
+
+    #[test]
+    fn archive_cas_and_rebuild_use_the_exact_version_incarnation_and_source() {
+        use cairn_types::archive::{ArchiveState, ArchiveUpdate, RestoreState};
+        use cairn_types::blob::IndexSpoolState;
+
+        let conn = conn_with_schema();
+        seed_bucket(&conn, "archive", None);
+        let mut row = obj_row("archive", "key", "v1", 12);
+        row.internal_blake3 = Some("b".repeat(64));
+        let incarnation = cairn_types::BucketIncarnationId::from_string(
+            conn.query_row(
+                "SELECT incarnation_id FROM buckets WHERE name='archive'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+        );
+        let put_first = put(&conn, row.clone());
+        apply_in_savepoint(&conn, put_first).unwrap();
+
+        let lifecycle = "<LifecycleConfiguration/>";
+        conn.execute(
+            "INSERT INTO bucket_config VALUES ('archive','lifecycle',?1)",
+            [lifecycle],
+        )
+        .unwrap();
+        let mut archive = ArchiveState {
+            target: "remote".to_owned(),
+            remote_key: format!("cairn-archive/v1/{}", "a".repeat(32)),
+            remote_version: None,
+            restore: RestoreState::None,
+        };
+        let mut transition = ArchiveUpdate {
+            bucket: row.bucket.clone(),
+            incarnation: incarnation.clone(),
+            key: row.key.clone(),
+            version_id: row.version_id.clone(),
+            row_id: row.id.clone(),
+            expected: None,
+            next: serde_json::to_string(&archive).unwrap(),
+            lifecycle: Some("<changed/>".to_owned()),
+        };
+        let submit = |update: &ArchiveUpdate| match apply_in_savepoint(
+            &conn,
+            Mutation::SetArchive(Box::new(update.clone())),
+        )
+        .unwrap()
+        {
+            MutationOutcome::StorageUpdated { applied } => applied,
+            unexpected => panic!("unexpected archive outcome {unexpected:?}"),
+        };
+        assert!(!submit(&transition), "changed lifecycle must fence start");
+        transition.lifecycle = Some(lifecycle.to_owned());
+        let mut wrong_row = transition.clone();
+        wrong_row.row_id = "superseded-row".to_owned();
+        assert!(!submit(&wrong_row), "version id alone cannot own placement");
+        let mut wrong_bucket = transition.clone();
+        wrong_bucket.incarnation = cairn_types::BucketIncarnationId::generate();
+        assert!(
+            !submit(&wrong_bucket),
+            "bucket name alone cannot own placement"
+        );
+
+        assert!(submit(&transition));
+        assert!(!submit(&transition), "only one reservation owns the upload");
+        transition.expected = Some(transition.next.clone());
+        archive.remote_version = Some("verified-version".to_owned());
+        transition.next = serde_json::to_string(&archive).unwrap();
+        conn.execute(
+            "INSERT INTO bucket_config VALUES ('archive','replication','{}')",
+            [],
+        )
+        .unwrap();
+        assert!(!submit(&transition), "new replication config fences finish");
+        conn.execute("DELETE FROM bucket_config WHERE aspect='replication'", [])
+            .unwrap();
+        assert!(submit(&transition));
+        assert_counters_match_scan(&conn);
+
+        let next = put(&conn, obj_row("archive", "key", "v2", 20));
+        apply_in_savepoint(&conn, next).unwrap();
+        conn.execute("DELETE FROM bucket_config WHERE aspect='lifecycle'", [])
+            .unwrap();
+        conn.execute("UPDATE buckets SET versioning_state='suspended'", [])
+            .unwrap();
+        archive.restore = RestoreState::Pending { days: 1 };
+        let request = ArchiveUpdate {
+            lifecycle: None,
+            expected: Some(transition.next.clone()),
+            next: serde_json::to_string(&archive).unwrap(),
+            ..transition
+        };
+        assert!(submit(&request), "historical version remains restorable");
+        archive.restore = RestoreState::Ready {
+            until: Timestamp(86_400_000),
+        };
+        let mut finish = ArchiveUpdate {
+            expected: Some(
+                serde_json::to_string(&ArchiveState {
+                    restore: RestoreState::Pending { days: 2 },
+                    ..archive.clone()
+                })
+                .unwrap(),
+            ),
+            next: serde_json::to_string(&archive).unwrap(),
+            ..request.clone()
+        };
+        assert!(
+            !submit(&finish),
+            "finish cannot use a different pending restore locator"
+        );
+        finish.expected = Some(request.next.clone());
+        assert!(submit(&finish));
+        assert!(
+            !submit(&request),
+            "stale restore cannot reset a newer receipt"
+        );
+        assert_counters_match_scan(&conn);
+
+        // Model a missing index row and its roll-ups without creating normal delete cleanup debt.
+        conn.execute("DELETE FROM object_versions WHERE version_id='v1'", [])
+            .unwrap();
+        adjust_stats(&conn, row.bucket.as_str(), &row.owner_id.0, -1, -12, -12).unwrap();
+        row.is_latest = false;
+        let mut plan = publication_fixture(&conn).object_plan(&row).unwrap();
+        plan.bucket_incarnation_id = Some(incarnation);
+        plan.bucket_owner = Some(row.owner_id.clone());
+        plan.bucket_created_at = Some(Timestamp(0));
+        let rebuild = |plan: cairn_types::storage::StorageWritePlan, row: ObjectVersionRow| {
+            apply_in_savepoint(
+                &conn,
+                Mutation::PublishObjectWrite {
+                    plan: Box::new(plan),
+                    operation: Box::new(Mutation::PutObjectVersion {
+                        row: Box::new(row),
+                        precondition: Precondition::default(),
+                        initial_state: InitialObjectState::default(),
+                        replication: Vec::new(),
+                    }),
+                    index_spool: IndexSpoolState::NeverCreated,
+                    activity: None,
+                    webhooks: Vec::new(),
+                    relaxed: true,
+                },
+            )
+        };
+        let mut mismatched_record = row.clone();
+        mismatched_record.internal_blake3 = Some("c".repeat(64));
+        assert!(matches!(
+            rebuild(plan.clone(), mismatched_record),
+            Err(MetaError::Integrity)
+        ));
+        assert!(matches!(
+            rebuild(plan, row.clone()).unwrap(),
+            MutationOutcome::Put { .. }
+        ));
+        let placement: (String, String, String, i64, i64) = conn
+            .query_row(
+                "SELECT cold_locator, storage_class, storage_path, is_latest, updated_at
+                 FROM object_versions WHERE version_id='v1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            placement,
+            (
+                finish.next,
+                "cold_tier".to_owned(),
+                row.storage_path.as_ref().unwrap().as_str().to_owned(),
+                0,
+                row.updated_at.0
+            )
+        );
+        assert_counters_match_scan(&conn);
+
+        assert!(
+            crate::archive::recover(&conn, Some(&wrong_bucket.incarnation), &row)
+                .unwrap()
+                .is_none(),
+            "a rebuilt record must never inherit a different incarnation's receipt"
+        );
+    }
+
+    #[test]
+    fn offline_restore_validates_and_detaches_archive_receipts() {
+        use cairn_types::archive::{ArchiveState, ArchiveUpdate, RestoreState};
+
+        let conn = conn_with_schema();
+        seed_bucket(&conn, "archive", None);
+        let incarnation = cairn_types::BucketIncarnationId::from_string(
+            conn.query_row("SELECT incarnation_id FROM buckets", [], |row| row.get(0))
+                .unwrap(),
+        );
+        let lifecycle = "<LifecycleConfiguration/>".to_owned();
+        conn.execute(
+            "INSERT INTO bucket_config VALUES ('archive','lifecycle',?1)",
+            [&lifecycle],
+        )
+        .unwrap();
+        for (key, verified, id) in [("uploading", false, "a"), ("archived", true, "b")] {
+            let row = obj_row("archive", key, "v1", 12);
+            let publication = put(&conn, row.clone());
+            apply_in_savepoint(&conn, publication).unwrap();
+            let mut placement = ArchiveState {
+                target: "remote".to_owned(),
+                remote_key: format!("cairn-archive/v1/{}", id.repeat(32)),
+                remote_version: None,
+                restore: RestoreState::None,
+            };
+            let mut update = ArchiveUpdate {
+                bucket: row.bucket,
+                incarnation: incarnation.clone(),
+                key: row.key,
+                version_id: row.version_id,
+                row_id: row.id,
+                expected: None,
+                next: serde_json::to_string(&placement).unwrap(),
+                lifecycle: Some(lifecycle.clone()),
+            };
+            assert!(matches!(
+                apply_in_savepoint(&conn, Mutation::SetArchive(Box::new(update.clone()))).unwrap(),
+                MutationOutcome::StorageUpdated { applied: true }
+            ));
+            if verified {
+                placement.remote_version = Some("verified-version".to_owned());
+                update.expected = Some(update.next);
+                update.next = serde_json::to_string(&placement).unwrap();
+                assert!(matches!(
+                    apply_in_savepoint(&conn, Mutation::SetArchive(Box::new(update))).unwrap(),
+                    MutationOutcome::StorageUpdated { applied: true }
+                ));
+            }
+        }
+        let restore = Mutation::PrepareStorageRestore {
+            generation: StorageToken::generate(),
+        };
+        conn.execute(
+            "UPDATE archive_receipts SET size_logical=13 WHERE key='archived'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_in_savepoint(&conn, restore.clone()),
+            Err(MetaError::Integrity)
+        ));
+        conn.execute(
+            "UPDATE archive_receipts SET size_logical=12 WHERE key='archived'",
+            [],
+        )
+        .unwrap();
+        // The failed prepare kept the old generation and both projections; the same request works
+        // after repairing the staged receipt.
+        assert!(matches!(
+            apply_in_savepoint(&conn, restore).unwrap(),
+            MutationOutcome::Ack
+        ));
+        let (receipts, local): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM archive_receipts),
+                        (SELECT COUNT(*) FROM object_versions WHERE storage_class='standard'
+                         AND cold_locator IS NULL AND storage_path IS NOT NULL
+                         AND size_logical=12 AND updated_at=1)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((receipts, local), (0, 2));
+        assert_counters_match_scan(&conn);
     }
 
     /// The maintained roll-up counters (Phase 2.1) must agree exactly with a fresh full scan of

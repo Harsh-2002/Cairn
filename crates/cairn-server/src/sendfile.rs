@@ -1,18 +1,8 @@
 //! Linux-only raw-syscall helpers for the experimental `fast-io` performance path.
 //!
 //! This module is compiled only under `#[cfg(all(feature = "fast-io", target_os = "linux"))]`. It
-//! holds two things:
-//!
-//! 1. [`probe_tcp_ulp_tls`] — the one-time capability probe the server uses to decide whether the
-//!    kernel can offload TLS record crypto (kTLS). This gates the whole kTLS path so that, when the
-//!    kernel cannot offload, every connection falls back to the unchanged userspace TLS path.
-//!
-//! 2. [`sendfile_all`] — a complete, tested wrapper around the `sendfile(2)` syscall that copies a
-//!    byte range from a file fd straight to a socket fd inside the kernel, never bouncing the bytes
-//!    through userspace. This is layer (b) of the feature, and it is **live**: [`crate::fast_get`]
-//!    calls it to serve a plaintext HTTP/1.1 GET of an uncompressed, unencrypted object (a full
-//!    object or one resolved sub-range) directly from the page cache. The kTLS (HTTPS) takeover is
-//!    not yet wired; see `docs/data-plane.md` 7.6.
+//! copies a validated file span to a plaintext or kernel-TLS socket. TLS negotiation and
+//! record handling belong to the transport, never to this file-transfer helper.
 //!
 //! ## On `unsafe`
 //!
@@ -25,48 +15,10 @@
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 
-/// Probe whether the kernel exposes the `tls` upper-layer protocol (ULP) that kTLS needs.
-///
-/// We open a throwaway blocking TCP socket and attempt `setsockopt(SOL_TCP, TCP_ULP, "tls")`. We do
-/// not need a connected socket for the kernel to reject an absent ULP with `ENOENT`; a present ULP
-/// returns success (the socket is unconnected, so this only arms the ULP and is immediately torn
-/// down). The fd is always closed before returning. A `false` result means the server never
-/// attempts the kTLS offload and serves every TLS connection in userspace.
-pub fn probe_tcp_ulp_tls() -> bool {
-    // SAFETY: `socket(2)` takes three integer arguments and returns a new fd or -1; it reads no
-    // memory we pass in. We check the return value before using it.
-    #[allow(unsafe_code)]
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return false;
-    }
-    // Owns the probe fd so it is closed on every path (including the early returns below).
-    let guard = FdGuard(fd);
-    let name = b"tls\0";
-    // SAFETY: `setsockopt(2)` reads `optlen` bytes starting at `optval`. We pass a pointer into the
-    // local `name` buffer and an `optlen` of 3 (the bytes "tls", excluding the NUL), which is fully
-    // inside that buffer. The fd is valid (checked above) and owned by `guard`. The kernel does not
-    // retain the pointer past the call.
-    #[allow(unsafe_code)]
-    let rc = unsafe {
-        libc::setsockopt(
-            guard.0,
-            libc::IPPROTO_TCP,
-            libc::TCP_ULP,
-            name.as_ptr().cast(),
-            3,
-        )
-    };
-    rc == 0
-}
-
 /// Copy exactly `len` bytes from `src` (a seekable file) at `offset` to `dst` (a socket) using
 /// `sendfile(2)`, looping over short transfers and retrying interrupted calls.
 ///
-/// On success the file's read offset for `src` is advanced by `len` (sendfile updates the offset
-/// in-kernel when the `offset` argument is null; here we pass an explicit offset so the file
-/// position is *not* used, matching how a blob read with an explicit range behaves). The kernel
-/// streams the bytes directly from the page cache to the socket buffer without a userspace copy.
+/// The explicit offset keeps the file's shared read position unchanged.
 ///
 /// This is synchronous/blocking and is intended to run on a blocking executor thread, exactly like
 /// the existing portable blob read does its file work via `spawn_blocking`.
@@ -77,7 +29,14 @@ pub fn probe_tcp_ulp_tls() -> bool {
 pub fn sendfile_all(dst: RawFd, src: RawFd, offset: u64, len: u64) -> io::Result<u64> {
     let mut sent: u64 = 0;
     // `sendfile` mutates the offset through this pointer as it makes progress.
-    let mut off: libc::off_t = offset as libc::off_t;
+    if offset
+        .checked_add(len)
+        .and_then(|n| libc::off_t::try_from(n).ok())
+        .is_none()
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut off = offset as libc::off_t;
     while sent < len {
         let remaining = len - sent;
         // A single sendfile call is capped at 0x7fff_f000 by the kernel; clamp to be explicit.
@@ -127,27 +86,6 @@ pub fn sendfile_all_handles<D: AsRawFd, S: AsRawFd>(
     sendfile_all(dst.as_raw_fd(), src.as_raw_fd(), offset, len)
 }
 
-/// An RAII guard that closes a raw fd on drop, so the probe never leaks a descriptor.
-struct FdGuard(RawFd);
-
-impl Drop for FdGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is an fd this guard exclusively owns (created just before the guard and
-        // never duplicated or closed elsewhere); closing it exactly once on drop is correct. We
-        // ignore the result because there is nothing actionable to do with a close error here.
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::close(self.0);
-        }
-    }
-}
-
-// The plaintext HTTP/1.1 GET takeover that uses [`sendfile_all`] is LIVE in [`crate::fast_get`]: the
-// `S3Body::ZeroCopy` hint carries the blob fd + offset/len from `cairn-blob` through `cairn-protocol`
-// to the server, which writes the response head and `sendfile`s the body. The remaining, unbuilt arm
-// is the kTLS (HTTPS) takeover — sendfile into a kernel-TLS socket so the kernel encrypts the bytes
-// inline — which is intentionally deferred and tracked in `docs/data-plane.md` 7.6.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,13 +128,14 @@ mod tests {
         );
     }
 
-    /// The kTLS capability probe runs without panicking and returns a bool. We do not assert its
-    /// value: whether the kernel `tls` ULP is present depends on the host/CI kernel, and the server
-    /// is explicitly designed to work either way (the probe only *gates* the offload). This guards
-    /// against the probe itself faulting (bad setsockopt args, fd leak path, etc.).
     #[test]
-    fn ulp_probe_is_total() {
-        let _ = probe_tcp_ulp_tls();
+    fn unrepresentable_file_range_is_rejected_before_io() {
+        for offset in [u64::MAX, libc::off_t::MAX as u64] {
+            assert_eq!(
+                sendfile_all(-1, -1, offset, 1).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     /// Create a connected UNIX stream socket pair, returning (read_half, write_half) as owned

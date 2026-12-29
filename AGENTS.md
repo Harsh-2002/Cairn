@@ -138,7 +138,7 @@ above remain the source of truth.
   `cairn-meta/src/shard.rs` — both `ShardedMetadataStore::submit`'s routing match and
   `mutation_bucket` (both now exhaustive, so the compiler forces this). Schema changes are
   **append-only** migrations in `cairn-meta/src/schema.rs` (never edit an applied migration; latest
-  is v49 — v21 per-part multipart DEKs, v22 multipart KMS intent, v23
+  is v50 — v21 per-part multipart DEKs, v22 multipart KMS intent, v23
   `object_versions.replicated_at` + the outbox `(bucket_name, key)` index, v24 bounded import
   scheduling/history/retention indexes, v25 hash-only one-time object-share capabilities, v26
   bounded multipart staging reservations, cleanup debt, and O(1) quota/cardinality counters, v27
@@ -166,12 +166,13 @@ above remain the source of truth.
   and v47 added the shared replication/webhook outbox predecessor and claim-order indexes
   (`idx_outbox_predecessor`, `idx_outbox_claim_due`, `idx_events_outbox_claim_due`), and v48 added
   the immutable bucket incarnation id (`buckets.incarnation_id`, a unique 32-hex UUID backfilled
-  for existing rows and minted fresh at every create), and v49 adds the OIDC config, identity-link
-  and console-session tables (`oidc_config`, `oidc_identities`, `oidc_sessions`, ARCH 14.8). The
+  for existing rows and minted fresh at every create), v49 adds the OIDC config, identity-link
+  and console-session tables (`oidc_config`, `oidc_identities`, `oidc_sessions`, ARCH 14.8), and
+  v50 adds version-bound `archive_receipts` (ARCH 19.5). The
   libSQL backend cannot enable `WITHOUT ROWID` (experimental in its engine), so it keeps the rowid
-  layout and its schema stops at v46 (its v28 `latest_cover` still serves current lookups; v43 adds
+  layout and its schema stops at v47 (its v28 `latest_cover` still serves current lookups; v43 adds
   the sharded quota projection, import run fencing and multipart index, v44 adds the outbox indexes,
-  v45 adds the bucket incarnation id, and v46 adds the OIDC tables); the semantic contract is
+  v45 adds the bucket incarnation id, v46 adds the OIDC tables and v47 adds archive receipts); the semantic contract is
   identical and only the default SQLite backend takes the clustered layout.
 - **Crypto fails closed.** A missing/wrong key or tampered envelope must return an error — never
   plaintext, zeros, or partial data. Server-side encryption (SSE-S3, transparent at-rest via

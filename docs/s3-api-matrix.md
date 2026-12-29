@@ -14,7 +14,8 @@ authorizes.
 | GetBucketPolicy / PutBucketPolicy / DeleteBucketPolicy | ✅ | Validated by the policy engine. |
 | GetBucketCors / PutBucketCors / DeleteBucketCors | ✅ | Per-bucket config (validated). |
 | GetBucketTagging / PutBucketTagging / DeleteBucketTagging | ✅ | |
-| GetBucketLifecycleConfiguration / Put / Delete | ✅ | Expiration, noncurrent expiration, abort-incomplete, delete-marker removal. **Storage-class transition/tiering is not supported**: a Put containing a `Transition` rule is rejected (`NotImplemented`) rather than silently no-op'd. |
+| GetBucketLifecycleConfiguration / Put / Delete | ✅ | Expiration, noncurrent expiration, abort-incomplete, delete-marker removal. `GLACIER` transition requires an archive target and an eligible versioned bucket. |
+| RestoreObject | Experimental | Standard retrieval, named versions and renewal. [Restrictions and retained local safety copy](s3-api.md#195-transition-to-a-remote-cold-tier). |
 | Object TTL extension | ✅ | Opt-in per bucket (`PUT /api/v1/buckets/{name}/object-ttl`). `X-Amz-Meta-Object-Expires` accepts a headed duration (`+2h`) or RFC3339; exact read/listing hiding, asynchronous reclamation, versioned delete-marker semantics, per-object Object Lock exclusion. Off by default; no default TTL. |
 | GetBucketReplication / Put / Delete | ✅ | Enqueue-on-write + worker drains the outbox to a configured remote via a real SigV4-signing sink (verified node→node); one or more named targets (`CAIRN_REPLICATION_TARGETS`) with per-rule destinations. |
 | ListObjectsV2 / ListObjects (v1) | ✅ | Prefix, delimiter, pagination (opaque tokens), start-after / marker. |

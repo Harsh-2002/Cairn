@@ -2731,7 +2731,7 @@ async fn lifecycle_loop(
             }
         };
         let mut configs = Vec::new();
-        for b in buckets {
+        for b in &buckets {
             if *shutdown.borrow() {
                 return;
             }
@@ -2742,10 +2742,10 @@ async fn lifecycle_loop(
                 && let Ok(rules) = cairn_lifecycle::parse_lifecycle(doc.0.as_bytes())
                 && !rules.is_empty()
             {
-                configs.push(BucketLifecycle::new(b.name, rules));
+                configs.push(BucketLifecycle::new(b.name.clone(), rules));
             }
         }
-        if configs.is_empty() {
+        if configs.is_empty() && stack.archive.is_none() {
             continue;
         }
         if *shutdown.borrow() {
@@ -2757,6 +2757,15 @@ async fn lifecycle_loop(
         {
             Ok(report) => tracing::info!(?report, "lifecycle scan complete"),
             Err(e) => tracing::warn!(error = %e, "lifecycle scan failed"),
+        }
+        // Expiration wins over transition. A pending restore must still run if the
+        // lifecycle rule has since been removed.
+        if let Some(archive) = &stack.archive {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                () = archive.run(&stack, &buckets, &clock) => {}
+            }
         }
     }
 }

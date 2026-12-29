@@ -102,11 +102,7 @@ pub enum Action {
     },
     /// Remove a delete marker once it is the only remaining version of its key.
     ExpiredObjectDeleteMarker,
-    /// Transition the object to a remote cold tier. **Not supported**: a
-    /// `PutBucketLifecycleConfiguration` containing a Transition rule is rejected at write time with
-    /// `NotImplemented` (Cairn does not tier data, so silently storing a no-op would mislead). This
-    /// variant is still parsed so the write path can detect-and-reject it and so the scanner tolerates
-    /// any pre-existing stored config (it performs no movement).
+    /// Transition a current object to the `GLACIER` storage class.
     Transition(Transition),
 }
 
@@ -154,14 +150,54 @@ pub fn earliest_expiration<'a>(
 }
 
 const SECS_PER_DAY: i64 = 86_400;
+const MILLIS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
+const DEFAULT_TRANSITION_MIN_SIZE: u64 = 128 * 1024;
 
-/// The threshold for a cold-tier transition (parsed but not acted on in v1).
+/// The threshold for a current-object transition to `GLACIER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
-    /// Transition `days` days after creation.
+    /// Transition after `days` days from last modification, rounded up to UTC midnight.
     Days(u32),
     /// Transition on or after this absolute time (seconds since the Unix epoch).
     Date(i64),
+}
+
+/// Whether a current object matches a due `GLACIER` transition and has no due expiration.
+///
+/// An explicit size bound replaces the inclusive 128 KiB default minimum for its rule;
+/// explicit bounds themselves remain exclusive. Tags are used for expiration precedence.
+/// Tag-filtered transitions cannot be validated by the writer and are ineligible here.
+#[must_use]
+pub fn transition_due(
+    rules: &[LifecycleRule],
+    key: &str,
+    size: u64,
+    tags: &[(String, String)],
+    last_modified: Timestamp,
+    now: Timestamp,
+) -> bool {
+    let rounded_creation_day = last_modified.as_millis().div_euclid(MILLIS_PER_DAY)
+        + i64::from(last_modified.as_millis().rem_euclid(MILLIS_PER_DAY) != 0);
+    let today = now.as_millis().div_euclid(MILLIS_PER_DAY);
+    let due_transition = rules.iter().any(|rule| {
+        let filter = &rule.filter;
+        rule.enabled
+            && filter.tags.is_empty()
+            && (size >= DEFAULT_TRANSITION_MIN_SIZE
+                || filter.object_size_greater_than.is_some()
+                || filter.object_size_less_than.is_some())
+            && filter.matches(key, size, tags)
+            && rule.actions.iter().any(|action| match action {
+                Action::Transition(Transition::Days(days)) => {
+                    today >= rounded_creation_day + i64::from(*days)
+                }
+                Action::Transition(Transition::Date(date)) => now.as_secs() >= *date,
+                _ => false,
+            })
+    });
+    due_transition
+        && earliest_expiration(rules, key, size, tags, last_modified)
+            .is_none_or(|(expires, _)| now < expires)
 }
 
 /// Parse an S3 `<LifecycleConfiguration>` body into a list of [`LifecycleRule`]s.
@@ -170,10 +206,13 @@ pub enum Transition {
 /// of `Enabled` or `Disabled` sets [`LifecycleRule::enabled`]; any other status value is
 /// malformed. Numeric fields (`Days`, `ObjectSizeGreaterThan`, etc.) must parse to their type.
 /// `<Date>` is accepted as either an RFC 3339 / ISO-8601 instant or whole epoch seconds.
+/// A transition's date must be UTC midnight.
 ///
 /// # Errors
 /// Returns [`Error::MalformedXml`] if the body is not well-formed XML, a numeric field does not
-/// parse, a `<Status>` is unrecognized, or a `<Date>` cannot be interpreted.
+/// parse, a `<Status>` is unrecognized, a `<Date>` cannot be interpreted, or a transition is
+/// missing or repeats a field. Returns [`Error::NotImplemented`] for noncurrent transitions,
+/// transition storage classes other than `GLACIER`, or tag-filtered transitions.
 pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
     let mut rules: Vec<LifecycleRule> = Vec::new();
 
@@ -188,8 +227,11 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
     // Scratch fields for the rule currently being assembled.
     let mut expiration_days: Option<u32> = None;
     let mut expiration_date: Option<i64> = None;
-    let mut transition_days: Option<u32> = None;
-    let mut transition_date: Option<i64> = None;
+    let mut transition: Option<Transition> = None;
+    let mut transition_class: Option<String> = None;
+    let mut transition_field_text: Option<String> = None;
+    let mut min_size_fields = 0;
+    let mut max_size_fields = 0;
     let mut noncurrent_days: Option<u32> = None;
     let mut noncurrent_keep: Option<u32> = None;
     let mut abort_days: Option<u32> = None;
@@ -202,14 +244,37 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
     drive(body, |ev| {
         match ev {
             Sax::Open(name) => {
+                if name == b"NoncurrentVersionTransition" {
+                    return Err(Error::NotImplemented);
+                }
+                if name == b"Transition"
+                    && (!in_rule
+                        || stack.len() != 2
+                        || stack[0] != b"LifecycleConfiguration"
+                        || stack[1] != b"Rule"
+                        || transition.is_some())
+                {
+                    return Err(malformed());
+                }
+                if stack.get(2).is_some_and(|field| field == b"Transition")
+                    && (stack.len() != 3
+                        || !matches!(name.as_slice(), b"Days" | b"Date" | b"StorageClass"))
+                {
+                    return Err(malformed());
+                }
                 match name.as_slice() {
                     b"Rule" => {
+                        if in_rule && transition.is_some() {
+                            return Err(malformed());
+                        }
                         in_rule = true;
                         rule = LifecycleRule::default();
                         expiration_days = None;
                         expiration_date = None;
-                        transition_days = None;
-                        transition_date = None;
+                        transition = None;
+                        transition_class = None;
+                        min_size_fields = 0;
+                        max_size_fields = 0;
                         noncurrent_days = None;
                         noncurrent_keep = None;
                         abort_days = None;
@@ -219,6 +284,8 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
                         tag_key = None;
                         tag_value = None;
                     }
+                    b"ObjectSizeGreaterThan" => min_size_fields += 1,
+                    b"ObjectSizeLessThan" => max_size_fields += 1,
                     _ => {}
                 }
                 stack.push(name);
@@ -231,7 +298,12 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
                     return Ok(());
                 };
                 let parent = stack.get(stack.len().wrapping_sub(2)).map(Vec::as_slice);
+                if parent == Some(b"Transition") {
+                    transition_field_text = Some(text.into_owned());
+                    return Ok(());
+                }
                 match field.as_slice() {
+                    b"Transition" => return Err(malformed()),
                     b"ID" => rule.id = text.trim().to_owned(),
                     b"Status" => {
                         rule.enabled = match text.trim() {
@@ -259,7 +331,6 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
                         let n = text.trim().parse::<u32>().map_err(|_| malformed())?;
                         match parent {
                             Some(b"Expiration") => expiration_days = Some(n),
-                            Some(b"Transition") => transition_days = Some(n),
                             Some(b"NoncurrentVersionExpiration") => noncurrent_days = Some(n),
                             _ => {}
                         }
@@ -277,12 +348,7 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
                         abort_days = Some(text.trim().parse::<u32>().map_err(|_| malformed())?);
                     }
                     b"Date" => {
-                        let d = parse_date(text.trim()).ok_or_else(malformed)?;
-                        match parent {
-                            Some(b"Transition") => transition_date = Some(d),
-                            // `<Date>` directly under `<Expiration>` (or as a bare leaf).
-                            _ => expiration_date = Some(d),
-                        }
+                        expiration_date = Some(parse_date(text.trim()).ok_or_else(malformed)?);
                     }
                     b"ExpiredObjectDeleteMarker" => {
                         has_expired_marker = text.trim().eq_ignore_ascii_case("true");
@@ -296,7 +362,34 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
                 if !in_rule {
                     return Ok(());
                 }
+                if stack.last().is_some_and(|field| field == b"Transition") {
+                    let text = transition_field_text.take().ok_or_else(malformed)?;
+                    match name.as_slice() {
+                        b"StorageClass" if transition_class.is_none() => {
+                            transition_class = Some(text);
+                        }
+                        b"Days" if transition.is_none() => {
+                            if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                                return Err(malformed());
+                            }
+                            transition =
+                                Some(Transition::Days(text.parse().map_err(|_| malformed())?));
+                        }
+                        b"Date" if transition.is_none() => {
+                            transition = Some(Transition::Date(
+                                parse_transition_date(&text).ok_or_else(malformed)?,
+                            ));
+                        }
+                        _ => return Err(malformed()),
+                    }
+                    return Ok(());
+                }
                 match name.as_slice() {
+                    b"Transition" => {
+                        if transition.is_none() || transition_class.is_none() {
+                            return Err(malformed());
+                        }
+                    }
                     b"Tag" => {
                         if let (Some(k), Some(v)) = (tag_key.take(), tag_value.take()) {
                             rule.filter.tags.push((k, v));
@@ -327,12 +420,24 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
                         if has_expired_marker {
                             rule.actions.push(Action::ExpiredObjectDeleteMarker);
                         }
-                        if let Some(days) = transition_days {
-                            rule.actions
-                                .push(Action::Transition(Transition::Days(days)));
-                        } else if let Some(date) = transition_date {
-                            rule.actions
-                                .push(Action::Transition(Transition::Date(date)));
+                        if let Some(transition) = transition {
+                            if min_size_fields
+                                != usize::from(rule.filter.object_size_greater_than.is_some())
+                                || max_size_fields
+                                    != usize::from(rule.filter.object_size_less_than.is_some())
+                                || matches!(
+                                    (rule.filter.object_size_greater_than, rule.filter.object_size_less_than),
+                                    (Some(min), Some(max)) if min >= max
+                                )
+                            {
+                                return Err(malformed());
+                            }
+                            if transition_class.as_deref() != Some("GLACIER")
+                                || !rule.filter.tags.is_empty()
+                            {
+                                return Err(Error::NotImplemented);
+                            }
+                            rule.actions.push(Action::Transition(transition));
                         }
                         rules.push(std::mem::take(&mut rule));
                         in_rule = false;
@@ -345,6 +450,55 @@ pub fn parse_lifecycle(body: &[u8]) -> Result<Vec<LifecycleRule>, Error> {
     })?;
 
     Ok(rules)
+}
+
+/// A transition date must denote UTC midnight without discarding any fractional seconds.
+fn parse_transition_date(text: &str) -> Option<i64> {
+    if let Ok(seconds) = text.parse::<i64>() {
+        return (seconds.rem_euclid(SECS_PER_DAY) == 0).then_some(seconds);
+    }
+    let date = text.get(..10)?;
+    let mut fields = date.split('-');
+    let year = fields.next()?;
+    let month = fields.next()?;
+    let day = fields.next()?;
+    if fields.next().is_some()
+        || year.len() != 4
+        || month.len() != 2
+        || day.len() != 2
+        || ![year, month, day]
+            .into_iter()
+            .all(|field| field.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year: i64 = year.parse().ok()?;
+    let month: i64 = month.parse().ok()?;
+    let day: i64 = day.parse().ok()?;
+    let last_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) {
+        return None;
+    }
+    let time = text.get(10..)?;
+    let zone = time
+        .strip_prefix("T00:00:00")
+        .or_else(|| time.strip_prefix("t00:00:00"))?;
+    let zone = if let Some(fraction) = zone.strip_prefix('.') {
+        let tz = fraction.trim_start_matches('0');
+        if tz.len() == fraction.len() {
+            return None;
+        }
+        tz
+    } else {
+        zone
+    };
+    matches!(zone, "Z" | "z" | "+00:00").then(|| days_from_civil(year, month, day) * SECS_PER_DAY)
 }
 
 /// Parse a `<Date>` value as either RFC-3339 / ISO-8601 (`2026-01-01T00:00:00Z`) or whole

@@ -81,6 +81,7 @@ pub fn begin(db: &DB, generation: &StorageToken) -> R<MutationOutcome> {
 }
 
 pub fn prepare_restore(db: &DB, generation: &StorageToken) -> R<MutationOutcome> {
+    crate::archive::validate_journal(db)?;
     if x(
         db,
         "UPDATE storage_recovery_state SET generation=?1,coverage_state='incomplete',coverage_identity=NULL,baseline_completed_at=NULL,legacy_release_authorized=0 WHERE singleton=1 AND generation IS NOT ?1",
@@ -96,6 +97,7 @@ pub fn prepare_restore(db: &DB, generation: &StorageToken) -> R<MutationOutcome>
         "UPDATE storage_cleanups SET claim_token=NULL,claim_generation=NULL,lease_until=NULL",
         vec![],
     )?;
+    crate::archive::detach(db)?;
     Ok(MutationOutcome::Ack)
 }
 

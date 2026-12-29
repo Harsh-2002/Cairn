@@ -6,8 +6,8 @@
 //! shared corpus, and assert only that they return (Ok or Err) without unwinding.
 
 use cairn_xml::{
-    parse_complete_multipart, parse_cors_configuration, parse_delete, parse_tagging,
-    parse_versioning_configuration,
+    parse_complete_multipart, parse_cors_configuration, parse_delete, parse_restore_request,
+    parse_tagging, parse_versioning_configuration,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -19,4 +19,5 @@ fuzz_target!(|body: &[u8]| {
     let _ = parse_tagging(body);
     let _ = parse_versioning_configuration(body);
     let _ = parse_cors_configuration(body);
+    let _ = parse_restore_request(body);
 });

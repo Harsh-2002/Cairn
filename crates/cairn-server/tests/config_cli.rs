@@ -11,6 +11,9 @@ fn invalid_environment_values_are_not_printed_by_validate_config() {
         ),
         ("CAIRN_API_ADDR", "pasted-secret-DO-NOT-LOG"),
         ("CAIRN_LISTEN_ADDR", "pasted-secret-DO-NOT-LOG"),
+        ("CAIRN_URING_THREADS", "pasted-secret-DO-NOT-LOG"),
+        ("CAIRN_URING_THREADS", "0"),
+        ("CAIRN_URING_THREADS", "65"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_cairn"))
             .arg("validate-config")

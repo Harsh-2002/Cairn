@@ -430,29 +430,19 @@ board win would require batching submissions and removing the per-chunk bridge h
 
 The plaintext HTTP/1.1 object-GET fast path (`crates/cairn-server/src/fast_get.rs`) serves a
 committed, **uncompressed, unencrypted** object — the full object or a single byte-range — directly
-from the page cache to the socket with a single `sendfile(2)`, bypassing hyper's userspace body copy.
+from the page cache to the socket with `sendfile(2)`, bypassing hyper's userspace body copy.
 Any ineligible request (compressed/encrypted at rest, HTTP/2, TLS, conditional, multi-range, or a
 body below `CAIRN_FASTIO_MIN_BYTES`) falls back to the unchanged streamed path byte-for-byte. The win
 is **server CPU per GiB sent**, not latency, so the measurement is an A/B of CPU-seconds/GiB at equal
 throughput.
 
 The fast path is a small Cairn-owned **HTTP/1.1 keep-alive loop** on the plaintext data-plane
-listener: per connection it serves each eligible large GET with one `sendfile(2)` and keeps the
-connection open for the next request, handing the connection to hyper (with the already-read bytes
-replayed) when it hits a request it cannot serve. **That hand-off is permanent for that connection.**
-So the loop engages on every eligible GET of a connection *it still owns* — but a connection whose
-**first** request is not an eligible GET is lost to hyper for its whole lifetime, and every later GET
-on it bypasses the fast path. The size floor (`CAIRN_FASTIO_MIN_BYTES`, default 256 KiB) still keeps
-small objects on the streamed path, where the per-request `sendfile` setup would outweigh the
-zero-copy saving.
+listener. It sends eligible large GETs from the file and streams already-resolved small,
+transformed and below-floor bodies without a second dispatch. Other requests hand the connection
+to hyper; non-GETs request closure after the response, whereas an ineligible GET can leave the
+socket with hyper. Measure connection churn as well as read CPU before enabling this path.
 
-**This is the load-bearing limitation, and it is why the fast path is still off by default.** A
-pooled S3 client (warp, boto3, aws-sdk) opens a few connections, and the first request on each is a
-bucket-create, a prepare PUT or a HEAD — never a large GET. Every one of those connections is handed
-to hyper at request one and then reused for the entire GET phase, so the fast path serves nothing.
-See the measurements below.
-
-### Engagement: measured, and still 0% under a pooled client
+### Pooled client history
 
 The original design **peeked only the first request** of a fresh TCP connection, then force-closed or
 handed the socket to hyper. Measured on x86_64 and a real aarch64 Pi (kernel 7.0) under
@@ -468,37 +458,27 @@ handed the socket to hyper. Measured on x86_64 and a real aarch64 Pi (kernel 7.0
 The keep-alive rewrite (`8265689`) lets the loop serve **every** eligible GET on a connection it still
 owns — the 100% row, which `conformance/sendfile_keepalive.sh` gates deterministically. **It did not
 change the pooled-client outcome.** Re-measured 2026-07 with the keep-alive loop and
-`CAIRN_FASTIO_MIN_BYTES=0`, `warp get` still engages **0%**: the counters show only
+`CAIRN_FASTIO_MIN_BYTES=0`, `warp get` still engaged **0%**: the counters showed only
 `cairn_sendfile_fallback_total{reason="not_object"}=3` and `{reason="ineligible"}=3` — six connections,
 each handed to hyper on its *first* request (bucket-create, prepare PUT), then reused for the whole
 GET phase. `cairn_sendfile_get_total` never appears at all.
 
-So the two tests measure genuinely different things, and only one of them resembles a real client:
-`curl` issues an eligible GET as the connection's first request, which the loop keeps; a pooled SDK
-never does. **The `sendfile` fast path therefore delivers no measurable benefit to any pooled S3
-client today**, which is why it remains off by default and is not shipped in the release binaries.
+[PR #140](https://github.com/Harsh-2002/Cairn/pull/140) subsequently closed ceded non-GET
+connections after the response and recorded 7,630 sendfile GETs in a local Warp check. In that
+1 MiB experiment CPU/op fell from 6.4 to 4.8 ms. There is no eligible-GET denominator for the
+7,630 count. Neither that result nor the GET-first 20/20 check measures current mixed-workload
+coverage, reconnect cost behind a proxy or HTTPS offload.
 
-A CPU-per-GiB A/B is *undefined* while engagement is 0% — there is nothing on the fast path to
-measure. (`sendfile_bench.sh` correctly reports "insufficient data for a ratio".) Closing this gap
-requires keeping a connection in the loop *after* an ineligible request — i.e. replaying to hyper for
-one request and taking the connection back — which is a substantially larger change than the current
-loop and is **not** planned.
-
-> **Build note:** `fast-io` is **glibc-Linux-only**. The `ktls` dependency does not cross-compile to
-> `aarch64-unknown-linux-musl` (a `cmsghdr`/`msghdr` struct-layout mismatch), so build the fast-io
-> path for `aarch64-unknown-linux-gnu` (or x86_64). The shipped release binaries are default-features
-> (no `fast-io`), so this does not affect releases. On a kernel where the kTLS ULP probe fails (seen on
-> kernel 7.0), TLS connections use userspace rustls. A per-connection offload failure after a
-> successful probe closes that connection; it cannot safely resume the consumed rustls stream.
-> kTLS record encryption is implemented, but it does not make this plaintext sendfile benchmark
-> a measurement of zero-copy HTTPS.
+> **Build note:** the July run used the former `ktls` dependency. Use GNU Linux for comparison
+> with that run. The shipped static release does not enable `fast-io`. See
+> [ARCH 7.6](data-plane.md#76-the-read-data-path-and-zero-copy) for current TLS eligibility.
 
 ### How to run
 
-`conformance/sendfile_bench.sh` drives a GET-heavy `warp` load, samples the server process's CPU
-time (utime+stime from `/proc/<pid>/stat`) and the new sendfile counters from `/metrics` across the
-GET phase, and reports CPU/GiB plus the **engage rate** (zero-copy GETs vs fall-backs). Build both
-arms and run the A/B:
+`conformance/sendfile_bench.sh` drives signed, pooled HTTP/1.1 reads, verifies each response,
+samples the server process's CPU time (utime+stime from `/proc/<pid>/stat`) and reconciles
+`/metrics` with the client's successful GETs. The workload contains only eligible file spans.
+Build both arms and run the A/B:
 
 ```sh
 cargo build --release --features fast-io --bin cairn && cp target/release/cairn /tmp/cairn-fastio
@@ -509,16 +489,18 @@ BIN=/tmp/cairn-fastio BASELINE_BIN=/tmp/cairn-base OBJ_SIZE=64MiB DURATION=30s \
 
 ### What it measures / caveats
 
-- **`cairn_sendfile_get_total{result,transport}`** — zero-copy GETs served (ok/error, `transport=plain`).
-- **`cairn_sendfile_fallback_total{reason}`** — why the fast path declined (`head`, `parse`,
-  `ineligible`, `not_object`, `denied`, `not_zerocopy`, `below_floor`) — the engage-rate denominator.
+- **`cairn_sendfile_get_total{result,transport}`** — file transfers (`ok`, `error`, `shutdown`).
+- **`cairn_fastio_stream_get_total{result}`** — portable streams served inside the GET loop.
+- **`cairn_sendfile_fallback_total{reason}`** — connection handoffs, not the engage-rate
+  denominator. A ceded connection can carry many more requests.
 - The objects must be **uncompressed at rest** to engage; the harness uses incompressible random
   bodies, but if the bucket has compression enabled the engage rate is ~0 and the report says so.
 - A trustworthy absolute number needs real hardware; on a small/shared box the **A/B ratio** and the
   engage rate are the durable signals. The CPU window brackets only the GET phase (objects are
   pre-staged outside it), so PUT/compression cost does not contaminate the read measurement.
-- This path is **plaintext only**; zero-copy over HTTPS needs the unimplemented sendfile-to-kTLS integration, so
-  benchmark over `http://`, not `https://`.
+- This A/B is **plaintext only**. `REQUIRE_KTLS=1 BIN=target/debug/cairn bash conformance/sendfile_keepalive.sh`
+  separately checks direct HTTPS engagement on a capable Linux kernel; a fallback is not a pass
+  for that positive case.
 
 ## Maintained visible counts: bounded query comparison (2026-09-08)
 
@@ -2050,3 +2032,66 @@ for Cairn and 194.8 MiB for RustFS; these are process samples, excluding filesys
 followed fixture upload, so they include filesystem cache effects. The comparison does not
 establish production network or TLS throughput, sustained capacity, or equivalent power-loss
 durability. In particular, batch DELETE compares the tested implementations and settings.
+
+## 20. Pooled read screen and TLS qualification (2026-12-30)
+
+This is a short engineering screen, not the ten-workload scoreboard. The control was `59d1fd4`
+with default features. The development candidate enabled `fast-io,cairn-blob/io-uring`.
+Both were x86-64 GNU release builds using Rust 1.99.1. Only GETs were scored. This is a
+combined-path comparison; it cannot isolate the contribution of any single patch.
+
+On the same shared-core `e2-micro` as §19, Linux `6.12.122+deb13-cloud-amd64`, a private
+network namespace held the client, server and optional Caddy 2.11.4 proxy. The shared cgroup
+limit was 90% of one CPU and 240 MiB memory. The host benchmark lock was held. Each arm
+created a fresh bucket and one deterministic 1 MiB payload, warmed it with eight GETs and
+then used one signed HTTP/1.1 connection for four seconds. The driver checked every payload
+digest and reconciled client completions against S3 counters. Five pairs alternated order,
+starting with the control. The recorded one-minute load ranged from 0.18 to 1.52.
+
+| Case | Eligible candidate GETs served by sendfile | Throughput change | CPU seconds/GiB change |
+|---|---:|---:|---:|
+| Direct HTTP | 2,290 / 2,290 | +13.1% | −53.0% (server) |
+| TLS 1.3 to Caddy, HTTP to Cairn | 216 / 216 | +6.8% | −30.6% (server + proxy) |
+
+Changes are medians of the five candidate/control ratios. Direct throughput ratios were
+1.071, 1.142, 1.119, 1.446 and 1.131. **The proxy result is inconclusive:** combined CPU
+ratios were 0.834, 0.541, 2.047, 0.694 and 0.462. Short windows, CPU tick granularity,
+client hashing and shared-core throttling limit attribution. No p99, saturation, cold-disk
+or production-network claim is made.
+
+In a separate direct TLS check, `REQUIRE_KTLS=1` verified full and single-range sendfile
+bodies on one negotiated TLS 1.2 ChaCha20-Poly1305 connection. Kernel `TlsTxSw` and `TlsRxSw`
+each increased by three (including the two probe endpoints); both device counters stayed at
+zero. TLS 1.3 used rustls. The mixed plaintext fixture reached 10/10 eligible GETs including
+two ranges, with six non-GET closes across two clients. This demonstrates software kTLS and
+file-to-socket correctness, not hardware zero-copy or a native HTTPS performance gain.
+
+[Per-arm results](performance-evidence/2026-12/pooled-reads-2026-12-30.jsonl).
+SHA-256: control `8b29d4a94ba235926604f3d4e26e46f21ab533a597938401d15fd5b89996cfa6`,
+candidate `392cfb69305ebd10266b6077f33389b5f79cffed95c4a7bf1662a2e96250b280`,
+results `0384d5c41786b2303379116601de4f5a927f568e1d938c2b3d1a66d21796e1c3`.
+
+### 20.1 Staging writer screen
+
+On the same constrained VM, compare a `fast-io` build with blocking staging to the combined
+candidate above. Both use the same connection policy. The control includes later unrelated
+integration edits, so this is an exploratory comparison, not an isolated kernel-cost estimate.
+The driver confirmed zero versus one open io_uring descriptor in the server after warm-up.
+Each arm used a fresh bucket, one warm-up PUT, then unique signed 1 MiB PUTs followed by
+untimed byte-verified reads of **every** object. Five alternating pairs per shape, 400 verified
+objects in all. One-minute host load ranged from 0.14 to 2.64.
+
+| Shape | Blocking / ring median MiB/s | Ring vs blocking, paired median |
+|---|---:|---:|
+| Serial, 8 objects per arm | 26.96 / 28.30 | +5.9% |
+| 16 workers, 32 objects per arm | 32.82 / 29.63 | −12.0% |
+
+Throughput ratios: serial 1.059, 0.980, 1.085, 1.050, 1.095; concurrent 0.880, 1.163,
+0.928, 0.868, 0.781. Client median latency changed by −5.5% and +17.8%, respectively,
+using the median of paired ratios. Samples are insufficient for p99. This fails the adoption
+threshold; keep blocking staging the default. Do not extrapolate from the earlier NVMe
+staging-only probes to end-to-end uploads on a fractional CPU and persistent disk.
+
+[Per-arm results](performance-evidence/2026-12/ring-staging-2026-12-30.jsonl).
+SHA-256: blocking `3aa794164881458a1d09679645371cd8d196aebeb9e4dd7c02f920fda127f6dc`,
+results `1c4b98ce22511d78a2e5dacf46dc15e03a2180ad5414cef0f445ce43009ea8da`.

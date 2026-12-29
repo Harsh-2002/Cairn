@@ -19,9 +19,8 @@
 //!   (ARCH 19.4).
 //!
 //! # Cold-tier transition
-//! Transition of objects to a remote cold tier (ARCH 19.5) is parsed but treated as a
-//! documented **NO-OP placeholder** in v1: the scanner recognizes the action and performs no
-//! data movement. The fully-implementable expiration/abort actions above are the focus.
+//! [`transition_due`] evaluates eligibility for current-object `GLACIER` transitions (ARCH 19.5).
+//! The server's archive worker applies transitions after the regular lifecycle scanner runs.
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +29,7 @@ mod scanner;
 
 pub use config::{
     Action, Expiration, Filter, LifecycleRule, Transition, earliest_expiration, parse_lifecycle,
+    transition_due,
 };
 pub use scanner::{BucketLifecycle, LifecycleReport, LifecycleScanner};
 

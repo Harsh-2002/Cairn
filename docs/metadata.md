@@ -200,6 +200,12 @@ provisioning inserts the user and identity link atomically; session lookups requ
 row whose user is an active administrator. The three tables live on the account-global shard and
 are mirrored through the cache/shard wrappers and in-memory double.
 
+Migration v50 (SQLite; v47 in libSQL/Turso) adds `archive_receipts` on the bucket shard.
+The Writer compares the bucket incarnation, key, version, row identity and prior locator in
+one transaction. Transition additionally checks the lifecycle document and source eligibility.
+The receipt survives loss of the rebuildable object row. Rebuild accepts a match only for the
+original generation, storage path, size and digests. See [ARCH 19.5](s3-api.md#195-transition-to-a-remote-cold-tier).
+
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current
 generation, exact persisted intent and normalized ownership index, and the cancellation flag.
 An absent, stale or cancelled owner returns `StoragePublicationNotApplied`. Direct physical

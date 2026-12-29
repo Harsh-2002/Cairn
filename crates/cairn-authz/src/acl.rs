@@ -165,6 +165,7 @@ fn is_object_write(action: Action) -> bool {
             | Action::DeleteObjectVersion
             | Action::PutObjectTagging
             | Action::DeleteObjectTagging
+            | Action::RestoreObject
             | Action::PutObjectRetention
             | Action::PutObjectLegalHold
             | Action::AbortMultipartUpload

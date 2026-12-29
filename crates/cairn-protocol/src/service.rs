@@ -14,6 +14,7 @@ use crate::storage_write::{PreparedStorageWrite, StorageWriteGuard, StorageWrite
 use base64::Engine;
 use cairn_types::SecretKey32;
 use cairn_types::WriteFence;
+use cairn_types::archive::{ArchiveState, RestoreState, restore_expiry};
 use cairn_types::auth::{AuthMethod, Principal, RequesterClass, Role};
 use cairn_types::authz::{
     Acl, Action, AuthzInput, Decision, Grant, Grantee, OwnershipMode, Permission,
@@ -89,6 +90,8 @@ pub struct S3Service {
     put_timings: Arc<PutTimings>,
     /// Acknowledged object writes whose index fold is still pending.
     overlay: Option<Arc<Overlay>>,
+    /// Identity of the qualified archive destination accepted for transitions and restores.
+    archive_target: Option<String>,
     /// In-process bucket/user write fence shared with the management plane so overlay-fast
     /// acknowledgements cannot race bucket delete/recreate or quota changes (STO-04).
     fence: Arc<WriteFence>,
@@ -132,8 +135,16 @@ impl S3Service {
             storage_runtime: None,
             put_timings: Arc::new(PutTimings::default()),
             overlay: None,
+            archive_target: None,
             fence: Arc::new(WriteFence::new()),
         }
+    }
+
+    /// Enable archive transitions and restore requests for the named archive destination.
+    #[must_use]
+    pub fn with_archive_target(mut self, target: Option<String>) -> Self {
+        self.archive_target = target;
+        self
     }
 
     /// Set the SSE-KMS [`KeyProvider`] (ARCH 27): resolves a KMS key id to its DEK-sealing crypto and
@@ -721,6 +732,11 @@ impl S3Service {
         }
         if missing_replica_cleanup {
             return Err(Error::NoSuchUpload);
+        }
+        if action == Action::RestoreObject {
+            return self
+                .restore_object(&req, body, &bucket, &object_snapshot)
+                .await;
         }
         match req.method {
             // A copy-source part is UploadPartCopy: stage a ranged copy of the source object as a
@@ -1618,6 +1634,8 @@ impl S3Service {
             ReadTarget::DeleteMarker(resp) => return Ok(resp),
         };
         self.ensure_object_visible(req, &row)?;
+        let now = self.clock.now();
+        let archive = readable_archive(&row, now)?;
         if let Some(resp) = conditional_short_circuit(req, &row) {
             return Ok(resp.with_header("x-amz-request-id", &req.request_id));
         }
@@ -1680,6 +1698,7 @@ impl S3Service {
             body,
         };
         resp = object_headers(resp, &row).with_header("content-length", logical_len.to_string());
+        resp = archive_headers(resp, archive.as_ref(), now);
         // Response-header overrides (ARCH 21.2): the `response-*` query params override the
         // corresponding response headers for this GET, applied after `object_headers` so they win.
         resp = apply_response_overrides(resp, req);
@@ -1731,6 +1750,7 @@ impl S3Service {
             ReadTarget::DeleteMarker(resp) => return Ok(resp),
         };
         self.ensure_object_visible(req, &row)?;
+        let archive = ArchiveState::from_row(&row)?;
         // A malformed stored SSE descriptor must fail closed on HEAD too, not read as "no SSE"
         // (PR-12); GET/Copy already fail closed when opening the stored cipher.
         if let Some(descriptor) = row.sse_descriptor.as_deref() {
@@ -1749,6 +1769,7 @@ impl S3Service {
         let mut resp = object_headers(S3Response::status(status), &row)
             .with_header("content-length", length.to_string())
             .with_header("x-amz-request-id", &req.request_id);
+        resp = archive_headers(resp, archive.as_ref(), self.clock.now());
         if let Some(part) = part {
             resp = resp.with_header("x-amz-mp-parts-count", part.count.to_string());
             if part.length > 0 {
@@ -1795,6 +1816,101 @@ impl S3Service {
             resp
         };
         Ok(resp)
+    }
+
+    async fn restore_object(
+        &self,
+        req: &S3Request,
+        body: cairn_types::BodyStream,
+        bucket: &Bucket,
+        snapshot: &AuthorizedObjectSnapshot,
+    ) -> Result<S3Response> {
+        const MAX_RESTORE_XML_BYTES: usize = 16 * 1024;
+
+        let target = self
+            .archive_target
+            .as_deref()
+            .ok_or(Error::NotImplemented)?;
+        let days = cairn_xml::parse_restore_request(
+            &drain_verified_body(req, body, MAX_RESTORE_XML_BYTES).await?,
+        )?;
+        let key = req.key.as_ref().expect("key present");
+        let version = req
+            .query("versionId")
+            .map(|v| VersionId::from_string(v.to_owned()));
+        let named = version.is_some();
+        let row = match authorized_snapshot_row(snapshot, named)? {
+            Some(row) => row.clone(),
+            None => self
+                .lookup_version(bucket, key, version.as_ref())
+                .await?
+                .ok_or(if named {
+                    Error::NoSuchVersion
+                } else {
+                    Error::NoSuchKey
+                })?,
+        };
+        if row.is_delete_marker {
+            return Ok(if named {
+                method_not_allowed_marker(req, &row)
+            } else {
+                not_found_marker(req, &row)
+            });
+        }
+        self.ensure_object_visible(req, &row)?;
+        let mut archive = ArchiveState::from_row(&row)?
+            .filter(|state| state.target == target && state.remote_version.is_some())
+            .ok_or(Error::InvalidObjectState)?;
+        let now = self.clock.now();
+        let status = match archive.restore {
+            RestoreState::Pending { .. } => return Err(Error::RestoreAlreadyInProgress),
+            RestoreState::Ready { until } if now < until => {
+                archive.restore = RestoreState::Ready {
+                    until: restore_expiry(now, days)?,
+                };
+                StatusCode::OK
+            }
+            RestoreState::Ready { .. } | RestoreState::None => {
+                archive.restore = RestoreState::Pending { days };
+                StatusCode::ACCEPTED
+            }
+        };
+        match self
+            .meta
+            .submit(archive.update(bucket, &row, None)?)
+            .await?
+        {
+            MutationOutcome::StorageUpdated { applied: true } => {
+                Ok(S3Response::status(status).with_header("x-amz-request-id", &req.request_id))
+            }
+            MutationOutcome::StorageUpdated { applied: false } => {
+                // A worker or another request may have changed the restore receipt. Never
+                // retarget to a new current version or claim a renewal we did not commit.
+                if self
+                    .meta
+                    .get_bucket(&bucket.name)
+                    .await?
+                    .is_some_and(|current| current.incarnation_id == bucket.incarnation_id)
+                    && let Some(current) = self
+                        .meta
+                        .get_version(&bucket.name, key, &row.version_id)
+                        .await?
+                    && current.id == row.id
+                    && !self.object_is_expired(&current)
+                    && let Some(state) = ArchiveState::from_row(&current)?
+                    && state.target == target
+                    && state.remote_key == archive.remote_key
+                    && state.remote_version == archive.remote_version
+                    && matches!(state.restore, RestoreState::Pending { .. })
+                {
+                    return Err(Error::RestoreAlreadyInProgress);
+                }
+                Err(Error::OperationAborted)
+            }
+            _ => Err(Error::Internal(
+                "unexpected archive update outcome".to_owned(),
+            )),
+        }
     }
 
     async fn delete_object(
@@ -2642,6 +2758,7 @@ impl S3Service {
         if src_row.is_delete_marker {
             return Err(Error::NoSuchKey);
         }
+        readable_archive(&src_row, self.clock.now())?;
         check_copy_source_conditions(req, &src_row)?;
         if self.object_is_expired(&src_row) {
             return Err(if src_versioned {
@@ -3801,6 +3918,7 @@ impl S3Service {
         if src_row.is_delete_marker {
             return Err(Error::NoSuchKey);
         }
+        readable_archive(&src_row, self.clock.now())?;
         // Evaluate any x-amz-copy-source-if-* preconditions against the source version (21.6).
         check_copy_source_conditions(req, &src_row)?;
         if self.object_is_expired(&src_row) {
@@ -4832,15 +4950,28 @@ impl S3Service {
                 cairn_xml::validate_tags(&tags, cairn_xml::MAX_TAGS_BUCKET)?;
             }
             ConfigAspect::Lifecycle => {
-                // Validate the configuration on write (well-formed rules), and REJECT storage-class
-                // transitions/tiering: Cairn does not move object data to a cold tier, so silently
-                // accepting a `Transition` rule would mislead an operator expecting cost savings.
-                // Fail loudly with NotImplemented instead of storing a no-op (release fix 0.3).
                 let rules = cairn_lifecycle::parse_lifecycle(&doc)?;
                 if rules
                     .iter()
                     .flat_map(|r| r.actions.iter())
                     .any(|a| matches!(a, cairn_lifecycle::Action::Transition(_)))
+                    && (self.archive_target.is_none()
+                        || bucket.versioning != VersioningState::Enabled
+                        || self
+                            .meta
+                            .get_bucket_config(&bucket.name, ConfigAspect::Replication)
+                            .await?
+                            .is_some()
+                        || self
+                            .meta
+                            .get_bucket_config(&bucket.name, ConfigAspect::ReplicationTargets)
+                            .await?
+                            .is_some()
+                        || self
+                            .meta
+                            .get_bucket_config(&bucket.name, ConfigAspect::ObjectLock)
+                            .await?
+                            .is_some())
                 {
                     return Err(Error::NotImplemented);
                 }
@@ -6865,6 +6996,7 @@ const UNHANDLED_BUCKET_SUBRESOURCES: &[&str] = &[
     "publicAccessBlock",
     "replication",
     "requestPayment",
+    "restore",
     "tagging",
     "uploads",
     "versioning",
@@ -7185,6 +7317,7 @@ fn action_uses_version_selector(action: Action) -> bool {
             | Action::GetObjectLegalHold
             | Action::PutObjectLegalHold
             | Action::GetObjectAttributes
+            | Action::RestoreObject
     )
 }
 
@@ -7192,6 +7325,43 @@ fn object_action(req: &S3Request) -> Result<Action> {
     use Action::*;
     let q = |s: &str| req.has_query(s);
     let versioned = req.query("versionId").is_some();
+    if q("restore") && req.method != Method::HEAD {
+        // The restore selector cannot ride another write or reclassify a multipart session.
+        if req.method != Method::POST {
+            return Err(Error::NotImplemented);
+        }
+        if UNHANDLED_OBJECT_SUBRESOURCES
+            .iter()
+            .filter(|&&name| name != "restore")
+            .copied()
+            .chain(["tagging", "partNumber"])
+            .any(q)
+            || req.header("x-amz-copy-source").is_some()
+        {
+            return Err(Error::InvalidRequest(
+                "restore cannot be combined with another object operation".to_owned(),
+            ));
+        }
+        if req.query("versionId") == Some("")
+            || req
+                .query
+                .iter()
+                .filter(|(name, _)| name == "versionId")
+                .count()
+                > 1
+            || req
+                .query
+                .iter()
+                .filter(|(name, _)| name == "restore")
+                .count()
+                > 1
+        {
+            return Err(Error::InvalidArgument(
+                "ambiguous restore selector".to_owned(),
+            ));
+        }
+        return Ok(RestoreObject);
+    }
     Ok(match req.method {
         // SECURITY (authorize-vs-dispatch parity): `object_op` dispatches a copy-source PUT
         // (`copy_object` / `upload_part_copy`) and a multipart part PUT (`upload_part`) AHEAD of the
@@ -7792,6 +7962,37 @@ fn object_headers(resp: S3Response, row: &ObjectVersionRow) -> S3Response {
         resp = resp.with_header(&format!("x-amz-meta-{k}"), v.clone());
     }
     resp
+}
+
+fn readable_archive(row: &ObjectVersionRow, now: Timestamp) -> Result<Option<ArchiveState>> {
+    let archive = ArchiveState::from_row(row)?;
+    if archive.as_ref().is_some_and(|state| !state.readable(now)) {
+        return Err(Error::InvalidObjectState);
+    }
+    Ok(archive)
+}
+
+fn archive_headers(resp: S3Response, archive: Option<&ArchiveState>, now: Timestamp) -> S3Response {
+    let Some(archive) = archive.filter(|state| state.remote_version.is_some()) else {
+        return resp;
+    };
+    let resp = resp.with_header(
+        "x-amz-storage-class",
+        cairn_xml::storage_class_str(StorageClass::ColdTier),
+    );
+    match archive.restore {
+        RestoreState::Pending { .. } => {
+            resp.with_header("x-amz-restore", "ongoing-request=\"true\"")
+        }
+        RestoreState::Ready { until } if now < until => resp.with_header(
+            "x-amz-restore",
+            format!(
+                "ongoing-request=\"false\", expiry-date=\"{}\"",
+                http_date(until)
+            ),
+        ),
+        RestoreState::Ready { .. } | RestoreState::None => resp,
+    }
 }
 
 const RESPONSE_OVERRIDES: &[(&str, &str)] = &[

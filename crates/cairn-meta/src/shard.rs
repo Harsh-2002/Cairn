@@ -741,6 +741,7 @@ impl MetadataStore for ShardedMetadataStore {
 
             // --- per-bucket object/config mutations: route by the target bucket ---
             Mutation::PutObjectVersion { .. }
+            | Mutation::SetArchive(_)
             | Mutation::ResolveObjectWrite { .. }
             | Mutation::CreateDeleteMarker { .. }
             | Mutation::DeleteVersion { .. }
@@ -1538,6 +1539,7 @@ fn mutation_bucket(m: &Mutation) -> Option<String> {
             bucket.as_str()
         }
         Mutation::PutObjectVersion { row, .. } => row.bucket.as_str(),
+        Mutation::SetArchive(update) => update.bucket.as_str(),
         Mutation::ResolveObjectWrite { bucket, .. } => bucket.as_str(),
         Mutation::CreateDeleteMarker { bucket, .. } => bucket.as_str(),
         Mutation::DeleteVersion { bucket, .. } => bucket.as_str(),

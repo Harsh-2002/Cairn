@@ -240,6 +240,9 @@ pub struct Config {
     /// so a flood of slow readers can exhaust this pool — keeping it distinct means they starve only
     /// other reads, never writes (audit 2026-07). Default 64.
     pub blob_io_read_pool_size: usize,
+    /// Number of experimental io_uring executor threads (`CAIRN_URING_THREADS`). Must be
+    /// positive; defaults to one. Ignored by builds without the `io-uring` blob feature.
+    pub uring_threads: std::num::NonZeroUsize,
     /// Tokio runtime worker (compute) threads (`CAIRN_RUNTIME_WORKER_THREADS`, ARCH 30). `0` lets
     /// the runtime pick the CPU count (the default). Set it to pin compute parallelism explicitly.
     pub runtime_worker_threads: usize,
@@ -270,6 +273,8 @@ pub struct Config {
     /// target used for any source bucket that does not match a named target. Each element is a
     /// [`ReplicationTarget`]; parsed with `serde_json` on load.
     pub replication_targets: Option<SecretString>,
+    /// Optional archive destination (`CAIRN_ARCHIVE_TARGET`), supplied as strict target JSON.
+    pub archive_target: Option<SecretString>,
     /// How many due outbox entries one replication drain pass claims at once
     /// (`CAIRN_REPLICATION_BATCH_SIZE`).
     pub replication_batch_size: u32,
@@ -540,6 +545,7 @@ impl Default for Config {
             auth_cache_ttl_secs: 30,
             blob_io_pool_size: 64,
             blob_io_read_pool_size: 64,
+            uring_threads: std::num::NonZeroUsize::MIN,
             runtime_worker_threads: 0,
             runtime_max_blocking_threads: 0,
             replication_endpoint: None,
@@ -549,6 +555,7 @@ impl Default for Config {
             replication_region: None,
             replication_interval_secs: 30,
             replication_targets: None,
+            archive_target: None,
             replication_batch_size: 64,
             replication_worker_concurrency: 4,
             replication_buffer_budget_bytes:
@@ -747,6 +754,7 @@ impl Config {
             ("CAIRN_OIDC_GROUP_CLAIM", "oidc_group_claim"),
             ("CAIRN_OIDC_ALLOWED_GROUPS", "oidc_allowed_groups"),
             ("CAIRN_PRIVATE_OIDC_ISSUER", "private_oidc_issuer"),
+            ("CAIRN_ARCHIVE_TARGET", "archive_target"),
         ] {
             match std::env::var(env) {
                 Ok(value) => figment = figment.merge(Serialized::default(field, value)),
@@ -920,6 +928,14 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.oidc_environment()?;
         self.private_oidc_issuer()?;
+        crate::archive::settings(self)?;
+        // The experimental executor has 64 staging slots process-wide. Extra reactors
+        // cannot service additional files and would waste locked kernel memory.
+        if self.uring_threads.get() > 64 {
+            return Err(ConfigError::Invalid(
+                "CAIRN_URING_THREADS must be in 1..=64".into(),
+            ));
+        }
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid("data_dir must not be empty".into()));
         }

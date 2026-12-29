@@ -33,6 +33,7 @@ pub enum Action {
     PutObjectTagging,
     DeleteObjectTagging,
     GetObjectAttributes,
+    RestoreObject,
     // object lock / retention (WORM)
     GetObjectRetention,
     PutObjectRetention,
@@ -97,6 +98,7 @@ impl Action {
             PutObjectTagging => "s3:PutObjectTagging",
             DeleteObjectTagging => "s3:DeleteObjectTagging",
             GetObjectAttributes => "s3:GetObjectAttributes",
+            RestoreObject => "s3:RestoreObject",
             GetObjectRetention => "s3:GetObjectRetention",
             PutObjectRetention => "s3:PutObjectRetention",
             GetObjectLegalHold => "s3:GetObjectLegalHold",

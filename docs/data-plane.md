@@ -91,25 +91,28 @@ The optional `fast-io` feature supplies two distinct optimizations on supported 
 
 - **Plaintext sendfile:** an HTTP/1.1 loop transfers eligible uncompressed, unencrypted object files
   directly to the socket, including a single resolved range. It keeps the connection for subsequent
-  eligible GETs. An ineligible request is replayed to hyper, which owns that connection for the rest
-  of its lifetime. Clients whose pooled connections begin with a PUT or bucket operation therefore
-  bypass sendfile on later GETs. The recorded `warp` workload had 0% engagement even with the
-  keep-alive loop; this is not a measurement of kTLS.
-- **kTLS record encryption:** after a rustls handshake, `serve_tls` can install negotiated traffic
-  keys on a kernel-TLS socket and serve hyper over it. The application still streams response bytes
-  through userspace; this offloads TLS record encryption but does not provide file-to-socket HTTPS
-  transfers. A failed startup capability probe keeps all connections on rustls. If an attempted
-  per-connection handoff fails, that connection closes because the consumed stream cannot safely
-  resume in rustls.
+  eligible GETs. Small, transformed and below-floor reads stream the already-authorized object
+  on the same connection. Both paths share the ordinary request budget and deadlines. Ambiguous
+  requests and conditional GETs are handed to hyper. A non-GET handoff closes after that response
+  so a pooled client can reconnect into the fast path. The July zero-engagement result predates
+  this change; see [the later pooled measurement](benchmarks.md#pooled-client-history).
+- **kTLS and HTTPS file transfer:** probe both directions on connected sockets. Only a normally
+  negotiated TLS 1.2 ChaCha20-Poly1305 API connection using HTTP/1.1 is eligible. The TLS
+  configuration does not lower its version or change cipher preference. TLS 1.3 (including key
+  updates), HTTP/2, console and unsupported cases remain on rustls. A failure after secret
+  extraction terminates that connection. A successful handoff uses the same file-span loop as
+  plaintext, with secure request context and TLS-aware closure. A non-GET handoff on TLS keeps
+  hyper's ordinary keep-alive policy to avoid extra handshakes.
 
-**Zero-copy HTTPS reads are not implemented.** The sendfile request loop is wired only to plaintext
-connections, not to the kTLS stream. Kernel encryption support alone does not connect these paths.
+This avoids moving eligible file payloads through a userspace TLS buffer. Software kTLS may
+still copy and encrypt on the host CPU. It does not establish NIC offload or device zero-copy.
+When a proxy terminates TLS, only the connection directly to Cairn can use Cairn's fast path.
 
 Both optimizations are experimental, disabled by default and absent from standard release builds.
-The optional dependency has a documented arm64-musl compatibility limitation; use glibc Linux builds
-for `fast-io` evaluation. See [the benchmark record](benchmarks.md#sendfile-fast-path---features-fast-io-experimental-linux-only)
+See [the benchmark record](benchmarks.md#sendfile-fast-path---features-fast-io-experimental-linux-only)
 for workload-specific engagement and CPU measurements. A passing TLS fallback test does not prove
-kernel offload engaged; inspect `cairn_ktls_offload_total{result="ok"}` on a supported host.
+kernel offload engaged; require both `cairn_ktls_offload_total{result="ok"}` and
+`cairn_sendfile_get_total{result="ok",transport="ktls"}` for a direct HTTPS file transfer.
 
 ### 7.7 Network front end and TLS
 

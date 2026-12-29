@@ -108,9 +108,13 @@ pub enum Mutation {
     /// establish a fresh generation, invalidate copied coverage and cleanup claims, and preserve
     /// every authoritative row, old intent, cleanup debt and multipart charge. Reusing the current
     /// generation is an error. The caller owns the exclusive node lock and the staged database.
+    /// The offline SQLite restore caller has verified the local payload of every archived version;
+    /// the Writer detaches those archive projections and receipts from the restored image.
     PrepareStorageRestore {
         generation: crate::storage::StorageToken,
     },
+    /// Compare and swap a version's archive placement and its durable recovery receipt.
+    SetArchive(Box<crate::archive::ArchiveUpdate>),
     /// Per-bucket physical admission, cancellation and cleanup. Routing survives bucket deletion.
     Storage {
         bucket: BucketName,
@@ -1034,7 +1038,7 @@ pub enum MutationOutcome {
     },
     /// Publication lost its exact intent, generation or cancellation fence.
     StoragePublicationNotApplied,
-    /// Exact physical-ownership mutation applied or lost its owner/generation.
+    /// Exact physical-ownership or archive-projection mutation applied or lost its fence.
     StorageUpdated {
         applied: bool,
     },

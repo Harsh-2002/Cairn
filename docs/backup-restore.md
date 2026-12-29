@@ -63,6 +63,12 @@ targets and their credentials; restoring database rows does not recreate that ex
 
 ## Restore
 
+For an experimental archive, the offline snapshot includes each retained local payload and its
+placement receipt. Backup and restore verify the inline metadata, identity, length and BLAKE3
+digest. A fresh restore detaches remote placement and returns these versions to `STANDARD`.
+This lets the restored node read its own bytes without contacting or controlling the original
+archive. Reconfigure the archive target only when the restored lifecycle rules should run.
+
 Restore only a directory produced by `cairn backup`, with the server stopped and the original
 master-key material available:
 

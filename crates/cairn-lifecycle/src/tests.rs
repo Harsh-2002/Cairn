@@ -3,8 +3,8 @@
 //! doubles with a [`TestClock`] so all age and date math is reproducible.
 
 use crate::{
-    Action, BucketLifecycle, Expiration, Filter, LifecycleRule, LifecycleScanner,
-    earliest_expiration, parse_lifecycle,
+    Action, BucketLifecycle, Expiration, Filter, LifecycleRule, LifecycleScanner, Transition,
+    earliest_expiration, parse_lifecycle, transition_due,
 };
 use cairn_types::storage::{
     StorageToken, StorageWriteTarget, object_data_path_for_metadata, object_metadata_path,
@@ -1860,6 +1860,268 @@ fn parse_lifecycle_rejects_malformed_xml() {
     assert!(parse_lifecycle(bad_status).is_err());
     // Invalid UTF-8.
     assert!(parse_lifecycle(&[0xff, 0xfe, 0x00]).is_err());
+}
+
+fn transition_config(rule: &str) -> Result<Vec<LifecycleRule>, cairn_types::Error> {
+    parse_lifecycle(
+        format!(
+            "<LifecycleConfiguration><Rule><Status>Enabled</Status>{rule}</Rule></LifecycleConfiguration>"
+        )
+        .as_bytes(),
+    )
+}
+
+#[test]
+fn parse_glacier_transition_preserves_other_actions() {
+    let rules = transition_config(
+        "<Expiration><Days>30</Days></Expiration>\
+         <Transition><StorageClass>GLACIER</StorageClass><Days>0</Days></Transition>",
+    )
+    .unwrap();
+    assert_eq!(
+        rules[0].actions,
+        [
+            Action::Expiration(Expiration::Days(30)),
+            Action::Transition(Transition::Days(0)),
+        ]
+    );
+    for date in [
+        "1970-01-02T00:00:00.000Z",
+        "1970-01-02T00:00:00+00:00",
+        "86400",
+    ] {
+        let rules = transition_config(&format!(
+            "<Transition><Date>{date}</Date><StorageClass>GLACIER</StorageClass></Transition>"
+        ))
+        .unwrap();
+        assert_eq!(
+            rules[0].actions,
+            [Action::Transition(Transition::Date(DAY))]
+        );
+    }
+}
+
+#[test]
+fn parse_transition_rejects_missing_repeated_conflicting_or_malformed_fields() {
+    for fields in [
+        "",
+        "<Days>1</Days>",
+        "<StorageClass>GLACIER</StorageClass>",
+        "<Days>1</Days><StorageClass/>",
+        "<StorageClass>GLACIER</StorageClass><Days/><Days>1</Days>",
+        "<StorageClass>GLACIER</StorageClass><Days>1</Days><Days>2</Days>",
+        "<StorageClass>GLACIER</StorageClass><Date>0</Date><Date>86400</Date>",
+        "<StorageClass>GLACIER</StorageClass><Days>1</Days><Date>0</Date>",
+        "<StorageClass>GLACIER</StorageClass><Days>1</Days><StorageClass>GLACIER</StorageClass>",
+        "<StorageClass>GLACIER</StorageClass><Days>-1</Days>",
+        "<StorageClass>GLACIER</StorageClass><Days>4294967296</Days>",
+        "<StorageClass>GLACIER</StorageClass><Days><Value>1</Value></Days>",
+        "<StorageClass>GLACIER</StorageClass><Date>2026-02-29T00:00:00Z</Date>",
+        "<StorageClass>GLACIER</StorageClass><Date>2026-01-01T01:00:00Z</Date>",
+        "<StorageClass>GLACIER</StorageClass><Date>2026-01-01T00:00:00.001Z</Date>",
+        "<StorageClass>GLACIER</StorageClass><Date>2026-01-01T00:00:00Zjunk</Date>",
+    ] {
+        assert!(
+            matches!(
+                transition_config(&format!("<Transition>{fields}</Transition>")),
+                Err(cairn_types::Error::MalformedXml)
+            ),
+            "invalid transition fields: {fields:?}"
+        );
+    }
+    let valid = "<Transition><StorageClass>GLACIER</StorageClass><Days>1</Days></Transition>";
+    for invalid_rule in [
+        format!("{valid}{valid}"),
+        format!("<Filter>{valid}</Filter>"),
+        format!("{valid}<Rule><Status>Disabled</Status></Rule>"),
+        format!("<Filter><ObjectSizeLessThan/></Filter>{valid}"),
+        format!(
+            "<Filter><And><ObjectSizeGreaterThan>100</ObjectSizeGreaterThan>\
+             <ObjectSizeLessThan>50</ObjectSizeLessThan></And></Filter>{valid}"
+        ),
+    ] {
+        assert!(
+            matches!(
+                transition_config(&invalid_rule),
+                Err(cairn_types::Error::MalformedXml)
+            ),
+            "invalid transition rule: {invalid_rule}"
+        );
+    }
+}
+
+#[test]
+fn parse_transition_rejects_unsupported_classes_noncurrent_and_tag_filters() {
+    for rule in [
+        "<Transition><StorageClass>STANDARD_IA</StorageClass><Days>30</Days></Transition>",
+        "<Transition><StorageClass>glacier</StorageClass><Days>0</Days></Transition>",
+        "<NoncurrentVersionTransition/>",
+        "<NoncurrentVersionTransition><StorageClass>GLACIER</StorageClass>\
+         <NoncurrentDays>1</NoncurrentDays></NoncurrentVersionTransition>",
+        "<Filter><And><Prefix>logs/</Prefix><Tag><Key>archive</Key><Value>yes</Value></Tag></And></Filter>\
+         <Transition><StorageClass>GLACIER</StorageClass><Days>0</Days></Transition>",
+    ] {
+        assert!(
+            matches!(
+                transition_config(rule),
+                Err(cairn_types::Error::NotImplemented)
+            ),
+            "unsupported transition rule: {rule}"
+        );
+    }
+}
+
+#[test]
+fn transition_days_round_up_to_utc_midnight_at_millisecond_precision() {
+    let mut rules = transition_config(
+        "<Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition>",
+    )
+    .unwrap();
+    for (last_modified, due_at) in [(0, DAY), (1, 2 * DAY), (-1, DAY), (-1_000 * DAY, 0)] {
+        let due = Timestamp::from_secs(due_at);
+        assert!(!transition_due(
+            &rules,
+            "key",
+            128 * 1024,
+            &[],
+            Timestamp(last_modified),
+            Timestamp(due.as_millis() - 1)
+        ));
+        assert!(transition_due(
+            &rules,
+            "key",
+            128 * 1024,
+            &[],
+            Timestamp(last_modified),
+            due
+        ));
+    }
+    rules[0].actions = vec![Action::Transition(Transition::Days(0))];
+    assert!(!transition_due(
+        &rules,
+        "key",
+        128 * 1024,
+        &[],
+        Timestamp(1),
+        Timestamp(1)
+    ));
+    assert!(transition_due(
+        &rules,
+        "key",
+        128 * 1024,
+        &[],
+        Timestamp(1),
+        Timestamp::from_secs(DAY)
+    ));
+}
+
+#[test]
+fn transition_size_bounds_override_the_default_floor_and_stay_exclusive() {
+    let mut rules = transition_config(
+        "<Filter><Prefix>logs/</Prefix></Filter>\
+         <Transition><Date>86400</Date><StorageClass>GLACIER</StorageClass></Transition>",
+    )
+    .unwrap();
+    let due = |rules: &[LifecycleRule], key, size, now| {
+        transition_due(
+            rules,
+            key,
+            size,
+            &[],
+            Timestamp::EPOCH,
+            Timestamp::from_secs(now),
+        )
+    };
+    assert!(!due(&rules, "logs/a", 128 * 1024 - 1, DAY));
+    assert!(!due(&rules, "logs/a", 128 * 1024, DAY - 1));
+    assert!(!due(&rules, "other", 128 * 1024, DAY));
+    assert!(due(&rules, "logs/a", 128 * 1024, DAY));
+
+    rules[0].filter.object_size_greater_than = Some(10);
+    assert!(!due(&rules, "logs/a", 10, DAY));
+    assert!(due(&rules, "logs/a", 11, DAY));
+    rules[0].filter.object_size_less_than = Some(20);
+    assert!(due(&rules, "logs/a", 19, DAY));
+    assert!(!due(&rules, "logs/a", 20, DAY));
+    rules[0].filter.object_size_greater_than = None;
+    assert!(due(&rules, "logs/a", 0, DAY));
+    rules[0].enabled = false;
+    assert!(!due(&rules, "logs/a", 0, DAY));
+}
+
+#[test]
+fn due_expiration_takes_precedence_across_rules_and_uses_tags() {
+    let tags = [("ttl".to_owned(), "short".to_owned())];
+    let mut rules = transition_config(
+        "<Transition><Date>0</Date><StorageClass>GLACIER</StorageClass></Transition>",
+    )
+    .unwrap();
+    rules.extend(
+        transition_config(
+            "<Filter><Tag><Key>ttl</Key><Value>short</Value></Tag></Filter>\
+             <Expiration><Days>1</Days></Expiration>",
+        )
+        .unwrap(),
+    );
+    let size = 128 * 1024;
+    let now = Timestamp::from_secs(DAY);
+    assert!(transition_due(
+        &rules,
+        "key",
+        size,
+        &tags,
+        Timestamp(1),
+        now
+    ));
+    assert!(!transition_due(
+        &rules,
+        "key",
+        size,
+        &tags,
+        Timestamp::EPOCH,
+        now
+    ));
+    assert!(transition_due(
+        &rules,
+        "key",
+        size,
+        &[],
+        Timestamp::EPOCH,
+        now
+    ));
+    rules[1].enabled = false;
+    assert!(transition_due(
+        &rules,
+        "key",
+        size,
+        &tags,
+        Timestamp::EPOCH,
+        now
+    ));
+    rules[0]
+        .actions
+        .push(Action::Expiration(Expiration::Date(DAY)));
+    assert!(!transition_due(
+        &rules,
+        "key",
+        size,
+        &[],
+        Timestamp::EPOCH,
+        now
+    ));
+    assert_eq!(
+        rules[0].actions.pop(),
+        Some(Action::Expiration(Expiration::Date(DAY)))
+    );
+    rules[0].filter.tags = tags.to_vec();
+    assert!(!transition_due(
+        &rules,
+        "key",
+        size,
+        &tags,
+        Timestamp::EPOCH,
+        now
+    ));
 }
 
 #[test]

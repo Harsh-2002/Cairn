@@ -258,6 +258,15 @@ pub enum Error {
     /// creation.
     #[error("invalid bucket state: {0}")]
     InvalidBucketState(String),
+    /// The object's storage class or restore state does not permit the operation.
+    #[error("The operation is not valid for the object's storage class or restore state")]
+    InvalidObjectState,
+    /// This version already has a restore request in progress.
+    #[error("Object restore is already in progress")]
+    RestoreAlreadyInProgress,
+    /// A concurrent change prevented an operation from being applied to its original target.
+    #[error("A conflicting operation is in progress against this resource. Please try again.")]
+    OperationAborted,
     /// Authorization was denied (policy, ACL, or Block Public Access).
     #[error("access denied")]
     AccessDenied,

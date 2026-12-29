@@ -166,6 +166,80 @@ fn local(name: quick_xml::name::QName<'_>) -> Vec<u8> {
     quick_xml::name::LocalName::from(name).as_ref().to_vec()
 }
 
+/// Parse a `RestoreRequest` for a temporary restored copy using the Standard retrieval tier.
+///
+/// # Errors
+/// Returns [`Error::MalformedXml`] for invalid XML, a missing or malformed `Days`, or conflicting
+/// elements. Returns [`Error::InvalidArgument`] for a duration outside `1..=36_500` days or a
+/// non-Standard retrieval tier.
+pub fn parse_restore_request(body: &[u8]) -> Result<u32, Error> {
+    const MAX_RESTORE_DAYS: u32 = 36_500;
+
+    enum Element {
+        Root,
+        Days,
+        JobParameters,
+        Tier,
+    }
+
+    let mut path = Vec::new();
+    let mut days = None;
+    let mut tier = None;
+    let mut job_parameters_seen = false;
+    drive(body, |event| {
+        match event {
+            Sax::Open(name) => {
+                let element = match (path.last(), name.as_slice()) {
+                    (None, b"RestoreRequest") => Element::Root,
+                    (Some(Element::Root), b"Days") if days.is_none() => Element::Days,
+                    (Some(Element::Root), b"GlacierJobParameters")
+                        if !job_parameters_seen && tier.is_none() =>
+                    {
+                        job_parameters_seen = true;
+                        Element::JobParameters
+                    }
+                    (Some(Element::Root), b"Tier") if !job_parameters_seen && tier.is_none() => {
+                        Element::Tier
+                    }
+                    (Some(Element::JobParameters), b"Tier") if tier.is_none() => Element::Tier,
+                    _ => return Err(malformed()),
+                };
+                path.push(element);
+            }
+            Sax::Text(text) => match path.last() {
+                Some(Element::Days) => days = Some(text.trim().to_owned()),
+                Some(Element::Tier) => tier = Some(text.trim().to_owned()),
+                _ if text.trim().is_empty() => {}
+                _ => return Err(malformed()),
+            },
+            Sax::Close(_) => {
+                if matches!(path.pop(), Some(Element::JobParameters)) && tier.is_none() {
+                    return Err(malformed());
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    let days = days.ok_or_else(malformed)?;
+    if days.is_empty() || !days.bytes().all(|b| b.is_ascii_digit()) || tier.as_deref() == Some("") {
+        return Err(malformed());
+    }
+    if tier.is_some_and(|value| value != "Standard") {
+        return Err(Error::InvalidArgument(
+            "only the Standard restore tier is supported".to_owned(),
+        ));
+    }
+    days.parse::<u32>()
+        .ok()
+        .filter(|value| (1..=MAX_RESTORE_DAYS).contains(value))
+        .ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "restore Days must be between 1 and {MAX_RESTORE_DAYS}"
+            ))
+        })
+}
+
 // ===========================================================================================
 // CompleteMultipartUpload
 // ===========================================================================================

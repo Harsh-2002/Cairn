@@ -28,6 +28,16 @@ accounting, not a completion oracle. The optional `fast-io` sendfile path is ser
 is outside this wrapper, so its existing fast-path accounting remains the authority for those
 connections; the default build always goes through the wrapper.
 
+`cairn_ktls_offload_total{result}` counts handshake outcomes when a kernel handoff is considered.
+The `ok` count is a connection count, not a count of GETs. `cairn_sendfile_get_total{result,transport}`
+counts file transfers by `plain` or `ktls`, and `cairn_fastio_stream_get_total{result}` counts
+resolved portable bodies written from the same loop. A fallback is a connection handoff; one
+handoff can precede many requests. For engagement use client-confirmed eligible responses.
+
+`cairn_archive_operations_total{result}` distinguishes `transition`, `restore` and `error`.
+`cairn_archive_verified_bytes_total{action}` records logical bytes only after a verified
+transition or restore commits. It does not measure physical space saved.
+
 
 Replication ownership counters have no per-object labels: `cairn_replication_stale_claim_total`
 counts writer-rejected ownership updates, and `cairn_replication_claim_renew_failed_total` counts

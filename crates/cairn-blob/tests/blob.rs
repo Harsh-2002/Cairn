@@ -1923,7 +1923,8 @@ async fn reflink_completion_matches_streaming_bytes_and_shares_extents() {
     let dir = holder.path();
     let store = LocalBlobStore::open(dir, cairn_types::testing::fixture_storage_io())
         .await
-        .unwrap();
+        .unwrap()
+        .with_io_uring(false);
     let bucket = BucketName::parse("reflink-bkt").unwrap();
     let upload = UploadId::generate();
 
@@ -1963,6 +1964,7 @@ async fn reflink_completion_matches_streaming_bytes_and_shares_extents() {
     };
     let before = free_bytes();
     let assembled = store
+        .with_io_uring(cfg!(feature = "io-uring"))
         .assemble_fixture(&bucket, &refs, opts(None, "application/octet-stream"))
         .await
         .unwrap();
@@ -2011,7 +2013,7 @@ async fn io_uring_staged_object_reads_back_identically() {
     let b = BucketName::parse("bkt").unwrap();
 
     // A payload large enough to span many write chunks, delivered in small chunks.
-    let data: Vec<u8> = (0..(1u32 << 18))
+    let data: Vec<u8> = (0..3 * (1u32 << 18) + 117)
         .map(|i| i.wrapping_mul(2_654_435_761) as u8)
         .collect();
 
@@ -2205,6 +2207,7 @@ async fn io_uring_compressed_encrypted_and_multipart_roundtrip() {
 async fn uring_vs_epoll_staging_throughput() {
     use std::time::Instant;
 
+    initialize_uring_benchmark();
     async fn run(store: &LocalBlobStore, payload: &[u8], iters: u32) -> f64 {
         let b = BucketName::parse("bench").unwrap();
         // Warm up so directory-creation and first-touch costs don't skew the timed loop.
@@ -2268,6 +2271,8 @@ async fn uring_vs_epoll_concurrent_staging() {
     use std::sync::Arc;
     use std::time::Instant;
 
+    initialize_uring_benchmark();
+
     async fn run(store: Arc<LocalBlobStore>, payload: Arc<Vec<u8>>, conc: usize, per: u32) -> f64 {
         let b = BucketName::parse("bench").unwrap();
         for _ in 0..4 {
@@ -2323,6 +2328,18 @@ async fn uring_vs_epoll_concurrent_staging() {
         "CONCURRENT staging ({conc} workers x {per} x 256KiB): io_uring={u:.1} MiB/s, \
          tokio::fs={e:.1} MiB/s, delta={:+.1}%",
         (u - e) / e * 100.0
+    );
+}
+
+#[cfg(feature = "io-uring")]
+fn initialize_uring_benchmark() {
+    let threads = std::env::var("CAIRN_URING_THREADS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(std::num::NonZeroUsize::MIN);
+    assert!(
+        LocalBlobStore::preflight_io_uring(threads).unwrap(),
+        "this benchmark requires io_uring"
     );
 }
 
