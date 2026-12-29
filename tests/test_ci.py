@@ -194,12 +194,20 @@ class VerdictTests(unittest.TestCase):
         })
 
     def test_native_test_and_release_jobs_share_non_canceling_target_queues(self):
-        validate = (ROOT / '.github/workflows/validate.yml').read_text()
-        release = (ROOT / '.github/workflows/release.yml').read_text()
-        for text, job in [(validate, 'cli-native'), (release, 'binaries')]:
-            block = re.search(rf'^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)', text, re.M | re.S).group(1)
-            self.assertIn('group: cairn-native-${{ matrix.target }}\n      queue: max', block)
-            self.assertNotIn('cancel-in-progress:', block)
+        allowed = {'validate.yml': 'cli-native', 'release.yml': 'binaries'}
+        for path in (ROOT / '.github/workflows').iterdir():
+            if path.suffix not in {'.yml', '.yaml'}:
+                continue
+            text = path.read_text()
+            with self.subTest(workflow=path.name):
+                if path.name not in allowed:
+                    self.assertNotRegex(text, r'(?m)^\s*queue:')
+                    continue
+                job = allowed[path.name]
+                block = re.search(rf'^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)', text, re.M | re.S).group(1)
+                self.assertEqual(re.findall(r'(?m)^\s*queue:.*$', text), ['      queue: max'])
+                self.assertIn('group: cairn-native-${{ matrix.target }}\n      queue: max', block)
+                self.assertNotIn('cancel-in-progress:', block)
 
     def test_release_gate_requires_full_validation_in_the_exact_successful_attempt(self):
         wrapper = (ROOT / '.github/workflows/ci.yml').read_text()

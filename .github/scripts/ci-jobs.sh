@@ -137,7 +137,8 @@ case "${1:?CI task required}" in
     gh release download v1.7.12 --repo rhysd/actionlint --pattern "$name" --dir "$RUNNER_TEMP" --clobber
     printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$archive" | sha256sum -c -
     tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
-    "$RUNNER_TEMP/actionlint"
+    # The pinned schema predates GitHub's queue key; test_ci.py checks its exact allowed sites and value.
+    "$RUNNER_TEMP/actionlint" -ignore '^unexpected key "queue" for "concurrency" section\.'
     ;;
   *) echo "Unknown CI task" >&2; exit 2 ;;
 esac
