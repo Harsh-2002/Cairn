@@ -2372,3 +2372,49 @@ latency guard without losing eligible GETs.
 
 [Per-arm latency, CPU, memory and connection evidence](performance-evidence/2026-12/mixed-guard-2026-12-30.jsonl)
 SHA-256: `b1f3a7fbebc86be30cc0f20a1fe1df123a37b1b8c001f28f96e8be3b8c98a444`.
+
+## 27. Unchanged Cairn control
+
+The RustFS lead in §25 does **not** establish a general improvement over
+unchanged Cairn. On the same constrained host, the default-feature `cd5fb13`
+candidate trailed `59d1fd4` in both run orders for 4 KiB PUT, multipart PUT
+and batch DELETE. It led in both orders for HEAD and multipart GET. The other
+five workloads reversed direction with run order. Do not infer a cause or
+claim performance neutrality from these short, noisy runs.
+
+`conformance/goal_control.py` reused §25's Warp binary, fresh volumes,
+workloads, limits, durability, loopback transport and scoring. Both Cairn
+executables were Rust 1.99.1 GNU release builds. Each row starts with two
+unchanged runs (A/A), then unchanged followed by candidate (A/B), then
+candidate followed by unchanged (B/A). A/A is second divided by first;
+the other columns are always candidate divided by unchanged. The two means
+exclude the A/A controls. Higher throughput is better.
+
+| Workload | A/A | A/B | B/A | Unchanged mean | Candidate mean |
+|---|---:|---:|---:|---:|---:|
+| PUT 4 KiB (obj/s) | 0.458 | 0.667 | 0.811 | 37.793 | 27.786 |
+| PUT 1 MiB (MiB/s) | 1.448 | 0.906 | 1.108 | 4.416 | 4.454 |
+| GET 4 KiB (obj/s) | 0.943 | 0.930 | 2.274 | 172.102 | 227.308 |
+| GET 1 MiB (MiB/s) | 0.942 | 0.874 | 1.116 | 62.341 | 61.788 |
+| HEAD 4 KiB (obj/s) | 1.078 | 1.106 | 1.060 | 297.435 | 322.135 |
+| LIST 1,000 keys (keys/s) | 1.498 | 0.925 | 1.063 | 2,348.555 | 2,322.687 |
+| Mixed 1 MiB (ops/s) | 1.156 | 0.732 | 1.183 | 14.390 | 12.649 |
+| Multipart GET (MiB/s) | 0.520 | 1.081 | 1.094 | 74.580 | 81.076 |
+| Multipart PUT (MiB/s) | 1.131 | 0.971 | 0.981 | 5.957 | 5.815 |
+| Batch DELETE (obj/s) | 1.072 | 0.955 | 0.584 | 286.074 | 216.654 |
+
+All 60 arms passed their canaries and reported zero operation errors across
+61,855 requests. Scored windows were 10.0–15.077 seconds. Every arm had
+in-window CPU samples, none reached the per-operation p99 floor and there
+were no cgroup OOM kills. One-minute load at arm start ranged from 0.54
+to 8.19. Even the unchanged 4 KiB PUT controls ranged from 35.21 to 76.84
+objects/s. The candidate means here are from **separate** paired runs;
+they must not replace one side of the RustFS comparison.
+
+For release qualification, isolate the small-write and delete paths on a
+non-burstable host, establish repeatable A/A measurements first, and measure
+Writer transactions, sync time and cleanup separately on the review revision.
+Neither optional transport nor ring staging was enabled in this comparison.
+
+[All control arms and identities](performance-evidence/2026-12/slate-control-2026-12-30.json)
+SHA-256: `ba099a7f4a3d219f14e15d1ebaf140fa2bd46a17410277160c13ce0da7ca83da`.
