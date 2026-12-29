@@ -23,9 +23,9 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 
 | Order | Workstream | Proven | Open decision |
 |---|---|---|---|
-| 1 | Pooled plaintext sendfile | [Matched-rate follow-up](benchmarks.md#21-fixed-rate-http-and-https-reads): direct CPU/GiB −46.0% over five pairs; proxy −17.9% over four valid pairs. | One proxy pair and both 4 KiB guards missed rate. Verify mixed traffic, slow readers, cold reads and p99 before adoption. |
-| 2 | Bounded io_uring staging | Buffer reuse, cancellation, real ring round trips and preserved reflink assembly. Serial throughput +5.9%; 16-worker throughput −12.0%. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization. Only retry a materially different candidate. |
-| 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux. TLS 1.3 key updates stay in rustls. | Prove sustained CPU benefit, handshake cost, reload, cancellation and release-target compatibility. No cipher downgrade. |
+| 1 | Pooled plaintext sendfile | [Matched-rate follow-up](benchmarks.md#21-fixed-rate-http-and-https-reads): direct CPU/GiB −46.0% over five pairs; proxy −17.9% over four valid pairs. [Cold latency](benchmarks.md#24-page-cache-cold-gets) within control variation. | One proxy pair and the cloud 4 KiB guards missed rate. The local 50/s small-read result cannot qualify cloud p99. |
+| 2 | Bounded io_uring staging | Slate 1 MiB serial throughput +5.9%, c16 −12.0%. [Five local pairs](benchmarks.md#23-local-write-qualification): −3.9% and +14.3%, noisy controls. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization before testing a different implementation. |
+| 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux, including forced RX failure. TLS 1.3 key updates stay in rustls. Both static targets passed portability checks. | Measure handshake cost separately. No cipher downgrade. |
 | 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. Native sendfile CPU/GiB −14.4%; streaming alone +13.4% vs rustls. | Below the 15% CPU gate. Device offload is unverified. |
 | 5 | Remote archive and restore | The disposable-node drill replaced a 262,144-byte payload with a 1,216-byte record, rebuilt its index, restored twice and recovered a self-contained cold backup. | Qualify races and fault boundaries before production use. Keep eviction off by default. |
 | 6 | [S3 over RDMA](rdma-research.md) | Protocol and deployment research complete. Neither available host exposes an RDMA device. | Hardware trial blocked. Do not add a native dependency or claim RDMA performance based on HTTP tests. |
@@ -56,6 +56,9 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | `f010730` ring qualification | [96 arms](benchmarks.md#23-local-write-qualification), 20,160 objects verified. Median 1 MiB throughput −3.9% c1, +14.3% c16. A real 256 KiB kernel batch stopped at a 128 KiB file limit; retries and publication failed closed. | Reject adoption: both medians missed +20%, protected metrics regressed and A/A was noisy. |
 | Cold GET screen | [384 verified GETs](benchmarks.md#24-page-cache-cold-gets), 160 sendfile completions, zero resident bytes required before each sample. | Median latency −0.3% vs 12.5% control variation. No cold improvement established. |
 | Exchange barriers | Eight interruption/retry cases passed across both directions. On XFS the 128 KiB restore had 135,168 bytes staged and a 4,096-byte old stub at the file-sync barrier. | Per-object space only; no provider price or fleet backlog estimate. |
+| `c5270a9` blob verification | Pinned `io-uring` blob suite: 197 passes and two fixture errors on the guest overlay. Both retests passed using `CAIRN_REFLINK_TEST_DIR` on tmpfs. All five assembly tests separately passed with `CAIRN_REQUIRE_REFLINK=1` on local XFS. | The guest checks fallback; XFS is the positive clone check. |
+| `c5270a9` review gate | Matched hashes for all 62 changed non-document crate and Cargo files in the isolated build. Rust 1.101: 1,687 non-blob tests passed, three skipped, plus the blob results above. Formatting, both Clippy profiles and doctests passed. The live `fast-io` build passed pooled, HTTP/2, rustls rotation, abort and cold backup drills. | The ordinary VM used TLS fallback. Its listener pass is not kTLS evidence. |
+| Pending restore recovery | [16 versions](benchmarks.md#222-retry-backlog-after-process-death) remained gated through two bad responses each and SIGKILL. All returned exact distinct bytes after restart in 1.134 s. | Synthetic local backlog only. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
@@ -120,9 +123,13 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [ ] Qualify full crash/race coverage at Writer commit, reclamation, restore publication and
   expiry, including concurrent bucket recreation, Object Lock, TTL, tags, replication and
   target rotation. Keep unsupported combinations ineligible.
-- [ ] Measure bytes actually freed, time to readable restore, peak staging space, retry backlog
+- [ ] **Blocked for production sizing:** measure bytes actually freed, time to readable restore, peak staging space, retry backlog
   and total cost including readback, egress and retained versions. Document remote orphan
   handling, credential rotation, repair and rollback before enabling eviction for real data.
+  [Local space and retry measurements](benchmarks.md#22-archive-recovery-and-space) and the
+  [operator procedure](operations.md#experimental-archive-qualification) are available.
+  A provider rate card, retention schedule, workload distribution and representative outage
+  are required to estimate a production bill and recovery time.
 
 ### 6. S3 over RDMA
 

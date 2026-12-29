@@ -75,7 +75,7 @@ def require(condition, message):
 
 
 class ArchiveEndpoint(HTTPServer):
-    def __init__(self, tls):
+    def __init__(self, tls, handler=None):
         self.tls = tls
         self.state_lock = threading.Lock()
         self.object_path = None
@@ -89,7 +89,7 @@ class ArchiveEndpoint(HTTPServer):
         self.wrong_version = threading.Event()
         self.offline = threading.Event()
         self.offline_connections = 0
-        super().__init__(("127.0.0.1", 0), ArchiveHandler)
+        super().__init__(("127.0.0.1", 0), handler or ArchiveHandler)
 
     def get_request(self):
         connection, peer = super().get_request()
@@ -173,13 +173,13 @@ class ArchiveHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def archive_endpoint(directory):
+def archive_endpoint(directory, handler=None):
     cert = directory / "localhost.crt"
     cert.write_text(LOCALHOST_CERT, encoding="ascii")
     key = ROOT / "crates/cairn-server/testdata/tls_a.key"
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(str(cert), str(key))
-    with ArchiveEndpoint(tls) as endpoint:
+    with ArchiveEndpoint(tls, handler) as endpoint:
         thread = threading.Thread(target=endpoint.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:

@@ -425,6 +425,11 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `goal_writes.py` — manual same-revision release builds, default vs `cairn-blob/io-uring`
   alone. Check the payload budget with `--dry-run` before launching the five-pair matrix.
   Both manual drivers acquire the host performance lock internally.
+- `goal_mixed.py` — manual closed-loop c1 guard for alternating PUT, GET, HEAD and GET.
+  One short control pair and two full alternating pairs; use disk-backed `TMPDIR`.
+- `goal_archive_queue.py --bin target/debug/cairn` — private retry drill with 16 distinct
+  versions, corrupt responses, SIGKILL, restart and byte-verified queue drain. Like the mixed
+  guard, this acquires the performance lock itself.
 
 ## Notes
 - `storage_lab/` is the bounded storage-evolution laboratory: standalone Rust workspace + Python

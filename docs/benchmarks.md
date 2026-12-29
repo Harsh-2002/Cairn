@@ -2206,6 +2206,19 @@ user-mode emulation alone could not satisfy the `openat2` storage requirement.
 | x86-64 | `fast-io`, debug | `ff3f915b2a943f04b6f133f151802c1b77aab8caba4fae1e8a7960b239ab031d` |
 | ARM64 | `fast-io`, debug | `a38604dbc06a72aff6f345745227ca645aa904abe707167397e4a5caad2858f4` |
 
+### 22.2 Retry backlog after process death
+
+`python3 -B conformance/goal_archive_queue.py --bin /work/target/debug/cairn`
+ran in the isolated Rust 1.101 guest against the `fast-io` debug build,
+SHA-256 `e9c8d1df091c35d62c89e20242424a3c83d8b5c0b12944eeb7f81278dc83c2cf`.
+The fixture archived 16 distinct 256 KiB objects with one pinned remote version each.
+It verified 16 initial readbacks, deliberately returned 32 corrupt bodies, checked
+all 16 local stubs and GET denials, then sent SIGKILL. All 16 requests were still
+pending after restart. From clearing the fault to the last byte-verified S3 GET,
+drain took 1.134 s with 16 more pinned remote reads. The trial transferred 16 MiB
+of remote GET bodies for 4 MiB retained. The provider was loopback HTTPS and the
+scan interval was one second. The result does not extrapolate to a remote outage.
+
 ## 23. Local write qualification
 
 **Reject default enablement.** `conformance/goal_writes.py --profile qualification
