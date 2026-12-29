@@ -132,16 +132,16 @@ const features = [
 ];
 
 const benchmarks = [
-  { workload: "PUT 4 KiB (upload)", cairn: "39.67 obj/s", rustfs: "28.29 obj/s" },
-  { workload: "PUT 1 MiB (upload)", cairn: "4.81 MiB/s", rustfs: "3.38 MiB/s" },
-  { workload: "GET 4 KiB (download)", cairn: "209.69 obj/s", rustfs: "105.17 obj/s" },
-  { workload: "GET 1 MiB (download)", cairn: "54.56 MiB/s", rustfs: "36.17 MiB/s" },
-  { workload: "HEAD 4 KiB (metadata)", cairn: "322.37 obj/s", rustfs: "93.67 obj/s" },
-  { workload: "LIST 1,000 keys", cairn: "1,988.75 keys/s", rustfs: "1,104.92 keys/s" },
-  { workload: "Mixed 1 MiB", cairn: "18.60 ops/s", rustfs: "11.05 ops/s" },
-  { workload: "Multipart GET (5 MiB parts)", cairn: "82.09 MiB/s", rustfs: "36.29 MiB/s" },
-  { workload: "Multipart PUT (5 MiB parts)", cairn: "5.52 MiB/s", rustfs: "4.26 MiB/s" },
-  { workload: "Batch DELETE 4 KiB", cairn: "218.38 obj/s", rustfs: "17.79 obj/s" },
+  { workload: "PUT 4 KiB (upload)", cairn: "45.31 obj/s", rustfs: "21.22 obj/s" },
+  { workload: "PUT 1 MiB (upload)", cairn: "4.44 MiB/s", rustfs: "3.35 MiB/s" },
+  { workload: "GET 4 KiB (download)", cairn: "209.67 obj/s", rustfs: "94.88 obj/s" },
+  { workload: "GET 1 MiB (download)", cairn: "54.36 MiB/s", rustfs: "21.56 MiB/s" },
+  { workload: "HEAD 4 KiB (metadata)", cairn: "261.81 obj/s", rustfs: "116.68 obj/s" },
+  { workload: "LIST 1,000 keys", cairn: "2,301.20 keys/s", rustfs: "1,113.44 keys/s" },
+  { workload: "Mixed 1 MiB", cairn: "20.56 ops/s", rustfs: "12.13 ops/s" },
+  { workload: "Multipart GET (5 MiB parts)", cairn: "71.68 MiB/s", rustfs: "34.99 MiB/s" },
+  { workload: "Multipart PUT (5 MiB parts)", cairn: "5.34 MiB/s", rustfs: "4.10 MiB/s" },
+  { workload: "Batch DELETE 4 KiB", cairn: "242.62 obj/s", rustfs: "16.45 obj/s" },
 ];
 
 ---
@@ -220,10 +220,10 @@ const benchmarks = [
   {/* 6 — Performance */}
   <Section id="performance" eyebrow="Performance" title="Cairn vs RustFS">
     <p>
-      Cairn led in both pairs across all ten workloads on a shared-core Google Cloud <code>e2-micro</code>.
+      Cairn <code>cd5fb13</code> led in both run orders across all ten workloads on a shared-core Google Cloud <code>e2-micro</code>.
       Each result is the average of two runs per engine.
     </p>
-    <p class="bench__meta" id="benchmark-context">Cairn vs RustFS 1.1.0 · 2026-12-28</p>
+    <p class="bench__meta" id="benchmark-context">Cairn vs RustFS 1.1.0 · 2026-12-30</p>
     <div class="table-scroll">
       <table class="benchtbl" aria-labelledby="benchmark-context">
         <thead>
@@ -252,7 +252,7 @@ const benchmarks = [
       <span class="bench__links">
         <a
           class="link"
-          href={`${docs}/benchmarks.md#19-paired-warp-comparison-vs-rustfs-110`}
+          href={`${docs}/benchmarks.md#25-cairn-cd5fb13-vs-rustfs-110`}
         >
           Method &amp; limits
         </a>{" "}
