@@ -2095,3 +2095,42 @@ staging-only probes to end-to-end uploads on a fractional CPU and persistent dis
 [Per-arm results](performance-evidence/2026-12/ring-staging-2026-12-30.jsonl).
 SHA-256: blocking `3aa794164881458a1d09679645371cd8d196aebeb9e4dd7c02f920fda127f6dc`,
 results `1c4b98ce22511d78a2e5dacf46dc15e03a2180ad5414cef0f445ce43009ea8da`.
+
+## 21. Fixed-rate HTTP and HTTPS reads
+
+The [driver](../conformance/goal_reads.py) compared a default `59d1fd4` build with the
+`6f430a3` transport build (`fast-io` only). Both used GNU Linux release optimization and the
+same web assets. These builds isolate the I/O work before archive eviction. The driver ran
+in a private network namespace on the §19 VM, cgroup limits 1.25 CPU, 280 MiB RAM, 240 MiB
+memory high and 96 MiB swap. All seven paths first passed a five-second correctness screen;
+six of those short arms had fewer than 20 CPU ticks, so none was used in the speed comparison.
+
+After eight warmups per arm, schedule one verified 1 MiB GET every 125 ms over one TCP
+connection for 30 seconds. Reverse arm order every other repetition. The comparison requires
+both sides to complete every slot, stay within 2% of the target rate and record at least 20
+total CPU ticks. The proxy case charges both Cairn and the separate Caddy 2.11.4 process.
+The native TLS comparison pins the test client to TLS 1.2 ChaCha20-Poly1305 for all three
+arms. It does not estimate default TLS 1.3 throughput.
+
+| Compared with the corresponding portable arm | Matched repetitions | Median paired change in CPU seconds per verified GiB |
+|---|---:|---:|
+| Direct HTTP sendfile | 5/5 | −46.0% |
+| Native software kTLS, streamed | 5/5 | +13.4% |
+| Native software kTLS, sendfile | 5/5 | −14.4% |
+| TLS 1.3 through Caddy, upstream sendfile | 4/5 | −17.9% |
+
+All 37 arms together verified 19,512 responses, with no reported transfer errors or scored
+reconnects. **The overall rate gate failed.** The fifth proxy repetition missed 71 control and
+14 candidate slots. At 100 requests/s the separate 4 KiB guard completed 5,453 and 5,744
+requests out of 10,000 scheduled on each side. These were missed deadlines, not wrong bytes.
+Do not report p99 or a small-read win. The 1 MiB arms have 240 scheduled observations each,
+also insufficient for p99. The four valid proxy ratios are descriptive, not a qualified win.
+
+Keep the optional transport off by default. The native file-transfer result missed the
+15% CPU gate; moving record encryption alone cost CPU. The direct result merits further
+testing, but is insufficient without the small-request, mixed and tail-latency guards.
+This is neither NIC offload nor an RDMA measurement.
+
+[Per-arm evidence](performance-evidence/2026-12/matched-reads-2026-12-30.json), including the
+four unmatched arms, executable digests, request counts, CPU, load and transfer counters.
+Evidence SHA-256: `8e5d4da71d9bc08fd049b612f6ae9d009faab63b42dfd4d272ceaaf8c2b27066`.

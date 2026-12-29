@@ -480,10 +480,12 @@ fn real_uring_write_stays_owned_after_sigkill_until_kernel_teardown() {
     fixture.writer.as_mut().unwrap().kill().unwrap();
     // A pending SIGKILL is not claimed to be a completed process exit. On kernels that drain
     // io_uring before exit_files, the node lock itself must remain held during this interval.
-    assert!(
-        frozen_ring_stack(pid).is_some(),
-        "no post-SIGKILL kernel-I/O interval observed"
-    );
+    // The worker can be transiently absent from a single /proc task-stack sample
+    // while fatal-signal delivery wakes it. Keep the filesystem frozen and require
+    // the same positive kernel witness again, before checking either lock.
+    wait_for("post-SIGKILL kernel-I/O interval", || {
+        frozen_ring_stack(pid).is_some()
+    });
     assert!(
         fixture
             .writer

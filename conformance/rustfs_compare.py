@@ -138,7 +138,7 @@ def server_environment(engine, volume, endpoint, secret, master):
     return env
 
 
-def signed_request(port, secret, method, path, body=b""):
+def signed_request(port, secret, method, path, body=b"", *, timeout=10):
     """Minimal SigV4 request for bucket preparation and RustFS mode verification."""
     now = datetime.datetime.now(datetime.timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
@@ -159,7 +159,7 @@ def signed_request(port, secret, method, path, body=b""):
     signature = hmac.new(signing, to_sign.encode(), hashlib.sha256).hexdigest()
     headers["authorization"] = (f"AWS4-HMAC-SHA256 Credential={ACCESS}/{scope}, "
                                 f"SignedHeaders={names}, Signature={signature}")
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
@@ -171,9 +171,9 @@ def signed_request(port, secret, method, path, body=b""):
         connection.close()
 
 
-def verify_rustfs_durability(port, secret):
+def verify_rustfs_durability(port, secret, *, timeout=10):
     payload = signed_request(port, secret, "GET",
-                             f"/rustfs/admin/v3/bucket-durability/{BUCKET}")
+                             f"/rustfs/admin/v3/bucket-durability/{BUCKET}", timeout=timeout)
     try:
         state = json.loads(payload)
     except (ValueError, UnicodeDecodeError) as error:
@@ -183,19 +183,19 @@ def verify_rustfs_durability(port, secret):
     return state
 
 
-def prepare_verified_bucket(port, secret, engine):
+def prepare_verified_bucket(port, secret, engine, *, timeout=10):
     # RustFS can report health before S3 quorum/readiness is established.
     deadline = time.monotonic() + 30
     while True:
         try:
-            signed_request(port, secret, "PUT", f"/{BUCKET}")
+            signed_request(port, secret, "PUT", f"/{BUCKET}", timeout=timeout)
             break
         except RuntimeError as error:
             if "HTTP 503" not in str(error) or time.monotonic() >= deadline:
                 raise
             time.sleep(0.25)
     if engine == "rustfs":
-        return verify_rustfs_durability(port, secret)
+        return verify_rustfs_durability(port, secret, timeout=timeout)
     return {"bucket": BUCKET, "mode": "full-metadata"}
 
 

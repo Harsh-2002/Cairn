@@ -39,6 +39,9 @@ PINS = {
     "warp": ("1.8.2", "118c359e4bafa292a61712b22141d0283855f38686a96a4aa4b95f7a9e59b488"),
 }
 WARP_ENV = {"GOMEMLIMIT": "64MiB"}
+# Match the constrained-host control deadline from docs/benchmarks.md §19.
+# This is outside the scored Warp load and identical for both engines.
+CONTROL_TIMEOUT = 45
 CAIRN_ENV = {
     "CAIRN_META_BACKEND": "sqlite",
     "CAIRN_ENCRYPT_AT_REST": "false",
@@ -273,7 +276,8 @@ def run_arm(args, root, case, engine, result, deadline, lock_fd):
                                           stdout=stream, stderr=subprocess.STDOUT,
                                           start_new_session=True, pass_fds=(lock_fd,))
             common.wait_health(f"http://{endpoint}{health}", server)
-            result["durability_before"] = common.prepare_verified_bucket(args.port, secret, engine)
+            result["durability_before"] = common.prepare_verified_bucket(
+                args.port, secret, engine, timeout=CONTROL_TIMEOUT)
             if case.command == "delete":
                 start = time.monotonic()
                 common.prefill_pool(args.port, secret, DELETE_COUNT, 4096,
@@ -314,7 +318,8 @@ def run_arm(args, root, case, engine, result, deadline, lock_fd):
             result["scored_cpu_sample"] = scored_cpu_samples(
                 samples, result["scored_start_unix_seconds"], result["scored_seconds"])
             if engine == "rustfs":
-                result["durability_after"] = common.verify_rustfs_durability(args.port, secret)
+                result["durability_after"] = common.verify_rustfs_durability(
+                    args.port, secret, timeout=CONTROL_TIMEOUT)
             if case.command == "delete":
                 count = result["operations"]["DELETE"]["total_objects"]
                 result["remaining_keys"] = verify_delete_count(args.port, secret, count)
@@ -541,7 +546,7 @@ def main():
             "max_gib_per_arm": args.max_gib, "arm_timeout_seconds": args.arm_timeout,
             "pairs": [list(pair_order(pair)) for pair in (1, 2)],
             "durability": common.STRICT_SETTINGS, "additional_cairn_settings": CAIRN_ENV,
-            "warp_env": WARP_ENV,
+            "warp_env": WARP_ENV, "control_timeout_seconds": CONTROL_TIMEOUT,
             "pinned_versions": {tool: version for tool, (version, _) in PINS.items()},
             "required_sha256": {tool: getattr(args, f"{tool}_sha256") for tool in PINS},
             "delete_prefill_objects": DELETE_COUNT,

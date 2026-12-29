@@ -23,10 +23,10 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 
 | Order | Workstream | Proven | Open decision |
 |---|---|---|---|
-| 1 | Pooled plaintext sendfile | All 2,290 eligible direct and 216 proxied GETs in the screen used sendfile. Direct median paired CPU/GiB −53.0%, throughput +13.1%. | Proxy CPU was inconclusive. Verify mixed traffic, connection churn, slow readers, cache-cold reads and p99 under representative load. |
+| 1 | Pooled plaintext sendfile | [Matched-rate follow-up](benchmarks.md#21-fixed-rate-http-and-https-reads): direct CPU/GiB −46.0% over five pairs; proxy −17.9% over four valid pairs. | One proxy pair and both 4 KiB guards missed rate. Verify mixed traffic, slow readers, cold reads and p99 before adoption. |
 | 2 | Bounded io_uring staging | Buffer reuse, cancellation, real ring round trips and preserved reflink assembly. Serial throughput +5.9%; 16-worker throughput −12.0%. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization. Only retry a materially different candidate. |
 | 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux. TLS 1.3 key updates stay in rustls. | Prove sustained CPU benefit, handshake cost, reload, cancellation and release-target compatibility. No cipher downgrade. |
-| 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. | Measure native rustls vs kTLS streaming vs kTLS sendfile. Require independent device evidence before claiming hardware zero-copy. |
+| 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. Native sendfile CPU/GiB −14.4%; streaming alone +13.4% vs rustls. | Below the 15% CPU gate. Device offload is unverified. |
 | 5 | Remote archive and restore | The disposable-node drill replaced a 262,144-byte payload with a 1,216-byte record, rebuilt its index, restored twice and recovered a self-contained cold backup. | Qualify races and fault boundaries before production use. Keep eviction off by default. |
 | 6 | [S3 over RDMA](rdma-research.md) | Protocol and deployment research complete. Neither available host exposes an RDMA device. | Hardware trial blocked. Do not add a native dependency or claim RDMA performance based on HTTP tests. |
 
@@ -40,6 +40,11 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | `6f430a3` | [RDMA primary sources and test matrix](rdma-research.md). Both development host and Slate: `/sys/class/infiniband` had zero devices. | Research complete; reopen the hardware trial when a matching client and fabric are available. |
 | Recovery review | A second-restore race produced `409 OperationAborted` after re-eviction. Removed the redundant post-exchange receipt write. Replayed the drill after deleting the transition rule: GET stayed blocked through expiry; the second restore passed, with exactly one quota charge after index rebuild and zero after deletion. | Keep the expired deadline as the retry fence. Require single-shard FULL SQLite and a final receipt CAS before exchange. |
 | Harness qualification | 13 offline tests for `goal_compare.py` and `goal_reads.py` passed. A five-second transport screen delivered all 40 scheduled 1 MiB GETs in each of seven arms, but six arms had fewer than 20 CPU ticks. | Use longer scored windows. Do not quote the five-second screen as a speedup. |
+| `cd5fb13` | Isolated drills passed S3 lifecycle, objects, versioning, archive, backup, authorization, Object Lock, multipart, encryption, checksums, console session, shares and CLI/MCP. The upgrade drill from the `59d1fd4` source build verified lock preservation, incompatible-reader refusal and rollback. Three SIGKILL rounds recovered 456 + 455 + 451 acknowledged PUTs and multipart layouts. | This is process-kill evidence, not power-loss evidence. No production data was migrated. |
+| `cd5fb13` release build | SHA-256 `35796c64355dbe87367b7480c7cfb281550649acd708cb13c9f49deeda48ca05`. Repeated the cold-only and rollback drills. A disposable 24 MiB tmpfs with 64 KiB left could not fit the 256 KiB restore. After two healthy remote responses the identical stub, pending receipt and GET denial survived; freeing space restored exact bytes on retry. | A separate 180.8 s development-build mixed soak completed 28,003 operations with no errors, 177 healthy probes and all three abandoned uploads reclaimed. Not a long-duration production soak. |
+| Process-death gate | Linux 6.1.0-59-cloud-amd64 in a disposable guest: a frozen ext4 io_uring write kept the node and file locks through pending SIGKILL. Cleanup refused the live staging path; after thaw and reap, exact cleanup succeeded. | A transient stack sample previously failed although the diagnostic still showed `io_write` in `percpu_rwsem_wait`. Require the same positive post-signal witness within the existing deadline; never infer success from timeout. |
+| Fixed-rate reads | [37 arms](benchmarks.md#21-fixed-rate-http-and-https-reads), 19,512 verified GETs, zero transfer errors. Four unmatched arms retained. | No default enablement. No p99 claim. |
+| Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
 
@@ -73,7 +78,8 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
   fallback, close ordering, truncated EOF and TLS 1.3 key updates.
 - [ ] Keep unsupported protocols, ciphers and hosts on rustls before handoff. Fault-inject
   partial handoff, aborts, slow clients and reload under load. Never continue in cleartext.
-- [ ] Measure direct and proxy connections separately. Test both Linux server architectures
+- [x] Measure direct and proxy connections separately. Keep missed-rate arms visible.
+- [ ] Test both Linux server architectures
   and static release builds. Separate software record offload, file-to-socket transfer and
   proven NIC offload. A skipped positive test is not evidence of engagement.
 
@@ -94,10 +100,14 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [x] Prove self-contained offline backup **from a cold-only source**. Reject missing,
   corrupt, truncated or wrong-version downloads before manifest publication. Restore from that
   backup with the provider unreachable and no archive credentials.
-- [ ] Inject failure at upload, local record sync/rename, Writer commit, reclamation,
-  restore publication and expiry. Cover deletion, bucket recreation, stale claims, Object Lock,
-  TTL, tags/ACL changes, quota, replication, ENOSPC and target changes. Prove no data loss,
-  access widening, double charge or stale cleanup. Keep unsupported combinations ineligible.
+- [x] Exercise lost upload replies, corrupt and incomplete downloads, injected exchange
+  failures around file sync, rename and directory barriers, stale claims, retained readers,
+  delete/restart, changed version permissions, generation and quota repair, and ENOSPC.
+  The exchange tests are in `crates/cairn-blob/src/archive.rs`; the recovery test is in
+  `crates/cairn-server/src/sidecar_rebuild.rs`.
+- [ ] Qualify full crash/race coverage at Writer commit, reclamation, restore publication and
+  expiry, including concurrent bucket recreation, Object Lock, TTL, tags, replication and
+  target rotation. Keep unsupported combinations ineligible.
 - [ ] Measure bytes actually freed, time to readable restore, peak staging space, retry backlog
   and total cost including readback, egress and retained versions. Document remote orphan
   handling, credential rotation, repair and rollback before enabling eviction for real data.
