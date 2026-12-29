@@ -161,8 +161,11 @@ Failed verification remains pending for retry.
 HEAD reports `x-amz-restore` with `ongoing-request="true"` or `"false"` and an expiry date.
 Renewal returns `200`. The expiry is the next UTC midnight after adding the requested days
 to completion or renewal. Expiry revokes access without modifying the version, ETag or class.
-When eviction is enabled, the worker checks the remote version again before reclaiming
-expired temporary bytes. Monitor `cairn_archive_operations_total` and
+When eviction is enabled, the worker checks the remote version again, then atomically
+revokes the exact old deadline in the Writer before reclaiming temporary bytes. A racing
+renewal that loses that comparison cannot return success. On `409 OperationAborted`, check
+HEAD and retry against the same version. A failed exchange leaves the expired grant
+unreadable and eligible for retry. Monitor `cairn_archive_operations_total` and
 `cairn_archive_verified_bytes_total`.
 
 ### 19.6 Per-object TTL extension

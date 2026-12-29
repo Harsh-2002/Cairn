@@ -166,8 +166,15 @@ pub struct ArchiveState {
 #[serde(deny_unknown_fields)]
 pub enum RestoreState {
     None,
-    Pending { days: u32 },
-    Ready { until: Timestamp },
+    Pending {
+        days: u32,
+    },
+    Ready {
+        until: Timestamp,
+    },
+    /// The Writer revoked the old deadline before reclaiming its local bytes. An
+    /// interrupted exchange retries from here; only a fresh restore may grant access.
+    Expired,
 }
 
 /// Compare-and-swap receipt passed to the single Writer. None for `lifecycle` denotes a
@@ -307,15 +314,16 @@ impl ArchiveUpdate {
                     && old.remote_version == next.remote_version
                     && matches!(
                         (old.restore, next.restore),
-                        (RestoreState::Ready { .. }, RestoreState::None)
-                            | (
-                                RestoreState::None | RestoreState::Ready { .. },
-                                RestoreState::Pending { .. }
-                            )
-                            | (
-                                RestoreState::Pending { .. } | RestoreState::Ready { .. },
-                                RestoreState::Ready { .. }
-                            )
+                        (
+                            RestoreState::Ready { .. },
+                            RestoreState::None | RestoreState::Expired
+                        ) | (
+                            RestoreState::None | RestoreState::Expired | RestoreState::Ready { .. },
+                            RestoreState::Pending { .. }
+                        ) | (
+                            RestoreState::Pending { .. } | RestoreState::Ready { .. },
+                            RestoreState::Ready { .. }
+                        )
                     )
             }
         };

@@ -1400,7 +1400,7 @@ fn verify_snapshot_blob_references(
         checked = checked.saturating_add(1);
     }
     if schema_version(database)? >= 50 {
-        archive::ensure_no_stubs(blob_root)?;
+        archive::ensure_no_stubs(&conn, blob_root)?;
         archive::verify_snapshot(&conn, blob_root)?;
     }
     Ok(checked)

@@ -405,8 +405,7 @@ impl Archive {
             let days = match state.restore {
                 RestoreState::Pending { days } => days,
                 RestoreState::Ready { until } if until > clock.now() => return Ok(None),
-                RestoreState::Ready { .. } => {
-                    // Retain the expired deadline until the physical exchange completes.
+                RestoreState::Ready { .. } | RestoreState::Expired => {
                     // Cleanup follows the named version, even after rule removal or overwrite.
                     if self.evict_local
                         && row.size_logical > 0
@@ -423,8 +422,7 @@ impl Archive {
                         verify(row, &remote)?;
                         self.evict(stack, bucket, row, None, clock).await?;
                     }
-                    // The expired deadline already denies reads. Do not race the next
-                    // RestoreObject with a redundant Ready -> None update after the swap.
+                    // No post-exchange write: a new RestoreObject may already be pending.
                     return Ok(None);
                 }
                 RestoreState::None => {
@@ -595,10 +593,11 @@ impl Archive {
                 return Err(Failure::Superseded);
             }
         }
-        let placement = ArchiveState::from_row(&current)?.ok_or(Failure::Metadata)?;
+        let mut placement = ArchiveState::from_row(&current)?.ok_or(Failure::Metadata)?;
         let authorized = match (rule, placement.restore) {
             (Some(_), RestoreState::None) => true,
             (None, RestoreState::Ready { until }) => until <= clock.now(),
+            (None, RestoreState::Expired) => true,
             _ => false,
         };
         if !authorized
@@ -614,8 +613,12 @@ impl Archive {
         {
             return Err(Failure::Superseded);
         }
-        // A cold read projection alone is insufficient authority for an exchange. The
-        // independent receipt must still agree at the last Writer savepoint before I/O.
+        // Revoke the exact old Ready receipt *before* the file exchange. A renewal
+        // prepared before expiry must lose its CAS if this claim wins, and vice versa.
+        // Keep the claim after an I/O failure so a later pass can retry safely.
+        if rule.is_none() {
+            placement.restore = RestoreState::Expired;
+        }
         if !matches!(
             stack
                 .meta

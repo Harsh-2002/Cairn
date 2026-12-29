@@ -6,6 +6,7 @@ remote-only recovery after local payload eviction, online and through a cold bac
 """
 
 import argparse
+import fcntl
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -80,6 +81,7 @@ class ArchiveEndpoint(HTTPServer):
         self.object_path = None
         self.payload = None
         self.version_reads = 0
+        self.response_bytes = 0
         self.heads = 0
         self.corrupt = threading.Event()
         self.short = threading.Event()
@@ -163,6 +165,8 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             payload = payload[:-1]
         with self.server.state_lock:
             self.server.version_reads += 1
+            if not self.server.missing.is_set():
+                self.server.response_bytes += len(payload)
         if self.server.missing.is_set():
             return self.reply(404)
         self.reply(200, "unrelated-version" if self.server.wrong_version.is_set() else DEST_VERSION, payload)
@@ -244,7 +248,7 @@ def wait_for(description, probe, process, timeout):
 
 
 @contextmanager
-def serving(binary, env, port):
+def serving(binary, env, port, *, crash_on_exit=False):
     with subprocess.Popen(
         [binary, "serve"], env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -261,6 +265,9 @@ def serving(binary, env, port):
             wait_for("local node readiness", ready, process, 20)
             yield process
             require(process.poll() is None, f"Cairn exited unexpectedly: {process.returncode}")
+            if crash_on_exit:
+                process.kill()
+                require(process.wait(timeout=10) == -signal.SIGKILL, "fixture did not die by SIGKILL")
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -364,7 +371,7 @@ def transition(port, secret, process, endpoint, bucket_directory):
     require(len(objects) == 1, "source must contain one immutable generation")
     object_path = objects[0]
     require_inline_payload(object_path)
-    original_inode = object_path.stat().st_ino
+    original = object_path.stat()
 
     endpoint.corrupt.set()
     request(port, secret, "PUT", SOURCE_BUCKET, 204, query=(("lifecycle", ""),), body=transition_rule())
@@ -390,7 +397,10 @@ def transition(port, secret, process, endpoint, bucket_directory):
     require(4 < len(stub) < SIZE, "archive stub is not smaller than the payload")
     require(not any(PAYLOAD[offset:offset + 64] in stub for offset in range(0, SIZE, 64)),
             "archive stub contains a fragment of the original payload")
-    require(object_path.stat().st_ino != original_inode, "archive stub did not replace the original inode")
+    cold = object_path.stat()
+    require(cold.st_ino != original.st_ino, "archive stub did not replace the original inode")
+    print(f"Object file bytes: {original.st_size} full, {cold.st_size} cold; "
+          f"allocated bytes: {original.st_blocks * 512} full, {cold.st_blocks * 512} cold", flush=True)
     remote_payload, reads_at_transition = endpoint.evidence()
     require(remote_payload == PAYLOAD and reads_at_transition > reads_before,
             "transition did not upload exact bytes and read back the remote version")
@@ -459,15 +469,15 @@ def restore(port, secret, process, endpoint, query, version, etag, object_path, 
     print("PASS: corrupt restore stayed gated; valid remote restore rebuilt CRNI and enabled reads", flush=True)
 
 
-def expire_fixture(env, version):
-    """Advance only this stopped fixture's matching restore receipts past their deadline."""
+def set_fixture_restore(env, version, state):
+    """Recreate a durable cut in a stopped fixture, keeping both receipt copies in sync."""
     with closing(sqlite3.connect(env["CAIRN_DB_PATH"])) as db, db:
         identity = (SOURCE_BUCKET[1:], "payload.bin", version)
         condition = "bucket_name=? AND key=? AND version_id=?"
         old = db.execute(f"SELECT cold_locator FROM object_versions WHERE {condition}", identity).fetchone()[0]
         receipt = json.loads(old)
         require("Ready" in receipt["restore"], "fixture was not materialized before expiry")
-        receipt["restore"]["Ready"]["until"] = 86_400_000
+        receipt["restore"] = state
         updated = json.dumps(receipt, separators=(",", ":"))
         for table in ("archive_receipts", "object_versions"):
             result = db.execute(
@@ -475,6 +485,28 @@ def expire_fixture(env, version):
                 (updated, *identity, old),
             )
             require(result.rowcount == 1, "fixture has inconsistent archive bindings")
+
+
+def interrupted_restore(binary, env, port, secret, endpoint, query, version, etag, object_path):
+    # Model death after the restore rename but before publishing Ready. A full
+    # local file cannot by itself authorize GET, even across a cold boot.
+    set_fixture_restore(env, version, {"Pending": {"days": 1}})
+    endpoint.corrupt.set()
+    reads = endpoint.evidence()[1]
+    with serving(binary, env, port) as process:
+        wait_for("pending replay", lambda: endpoint.evidence()[1] > reads, process, 30)
+        require_inline_payload(object_path)
+        request(port, secret, "GET", OBJECT, 403, query=query, code="InvalidObjectState")
+        headers = object_head(port, secret, query, version, etag)
+        require(headers.get("x-amz-restore", "").startswith('ongoing-request="true"'),
+                "a full inode granted access before the Writer published Ready")
+        endpoint.corrupt.clear()
+        wait_for("replayed restore",
+                 lambda: object_head(port, secret, query, version, etag)
+                 .get("x-amz-restore", "").startswith('ongoing-request="false"'), process, 30)
+        headers, body = request(port, secret, "GET", OBJECT, 200, query=query)
+        require_read(headers, body, version, etag, PAYLOAD)
+    print("PASS: full inode with Pending receipt stayed gated until validated replay", flush=True)
 
 
 def check_accounting(env, expected):
@@ -530,7 +562,33 @@ def run(binary):
                 restore(port, secret, process, endpoint, query, version, etag, object_path, stub)
                 request(port, secret, "DELETE", SOURCE_BUCKET, 204, query=(("lifecycle", ""),))
             check_accounting(env, 1)
-            expire_fixture(env, version)
+            interrupted_restore(binary, env, port, secret, endpoint, query, version, etag, object_path)
+            set_fixture_restore(env, version, {"Ready": {"until": 86_400_000}})
+            # Stop reclamation after the expiry claim but before the rename. A
+            # retained reader holds the old generation's shared inode lock.
+            with object_path.open("rb") as reader:
+                fcntl.flock(reader, fcntl.LOCK_SH)
+                with serving(binary, env, port, crash_on_exit=True) as process:
+                    def claimed():
+                        with closing(sqlite3.connect(f"file:{env['CAIRN_DB_PATH']}?mode=ro", uri=True)) as db:
+                            row = db.execute("SELECT cold_locator FROM archive_receipts WHERE version_id=?",
+                                             (version,)).fetchone()
+                        return row and json.loads(row[0])["restore"] == "Expired"
+                    wait_for("durable expiry claim", claimed, process, 30)
+                    request(port, secret, "GET", OBJECT, 403, query=query, code="InvalidObjectState")
+                    require_inline_payload(object_path)
+                require(reader.read(SIZE) == PAYLOAD, "expiry damaged an outstanding reader")
+            print("PASS: SIGKILL after Writer expiry claim with old inode held", flush=True)
+            # A different target must not receive the pinned generation. Rotating
+            # credentials for the original destination must still permit recovery.
+            changed = {**env, "CAIRN_ARCHIVE_TARGET": json.dumps({**archive, "bucket": "other-target"})}
+            reads = endpoint.evidence()[1]
+            with serving(binary, changed, port):
+                request(port, secret, "POST", OBJECT, 403, query=(*query, ("restore", "")),
+                        body=RESTORE_XML, code="InvalidObjectState")
+                require_inline_payload(object_path)
+            require(endpoint.evidence()[1] == reads, "target change redirected a pinned request")
+            env["CAIRN_ARCHIVE_TARGET"] = json.dumps({**archive, "secret": secrets.token_hex(32)})
             with serving(binary, env, port) as process:
                 request(port, secret, "GET", OBJECT, 403, query=query, code="InvalidObjectState")
                 wait_for("expiry and physical re-eviction", lambda: object_path.read_bytes() == stub,
@@ -549,6 +607,9 @@ def run(binary):
                 request(port, secret, "GET", OBJECT, 404, query=query, code="NoSuchVersion")
                 print("PASS: deleted version absent after restart", flush=True)
             check_accounting(env, 0)
+            print(f"Provider fixture: one retained version, {endpoint.heads} HEADs, "
+                  f"{endpoint.version_reads} pinned GETs, {endpoint.response_bytes} response body bytes "
+                  "including deliberate faults and backups", flush=True)
             print("PASS: exact version count, logical quota and owner charge through rebuild and delete", flush=True)
 
         restored_port, restored_env = node_env(directory / "restored", None, master_key, secret)

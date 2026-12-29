@@ -10,9 +10,11 @@ use cairn_types::archive::{ArchiveState, ArchiveStub, MAX_ARCHIVE_BYTES, MAX_STU
 use cairn_types::storage::{
     INLINE_TRAILER_FIXED, INLINE_TRAILER_MAGIC, OBJECT_METADATA_MAX_BYTES, ObjectMetadataRecord,
 };
+use rusqlite::{Connection, Statement};
 
 use super::Archive;
 use crate::config::Config;
+use crate::sidecar_rebuild::{ARCHIVE_HEADER_MAGIC, ARCHIVE_TRAILER_MAGIC};
 
 struct SnapshotRow {
     bucket: String,
@@ -32,13 +34,23 @@ fn invalid_stub() -> String {
     "snapshot archive stub does not match a live, pinned receipt".into()
 }
 
-// Match the durable ArchiveStub framing. One marker can survive damage to the other.
-const ARCHIVE_HEADER_MAGIC: &[u8; 13] = b"CairnArchive\x01";
-const ARCHIVE_TRAILER_MAGIC: &[u8; 4] = b"CRNA";
-
 /// Refuse any remaining stub, including when the index or receipt that names it is missing.
-pub(crate) fn ensure_no_stubs(blobs: &Path) -> Result<(), String> {
+pub(crate) fn ensure_no_stubs(db: &Connection, blobs: &Path) -> Result<(), String> {
     crate::ensure_directory_no_symlink(blobs, "snapshot blob root")?;
+    // Seek by the indexed storage path, and only execute this lookup for marker collisions.
+    // The multipart ETag is also how backfill recognizes assemblies predating the sidecar.
+    let mut legacy_payload = db
+        .prepare(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM object_versions
+                   WHERE storage_path = ?1 AND bucket_name = ?2
+                     AND size_physical = ?3 AND size_logical = ?3
+                     AND is_delete_marker = 0 AND storage_class = 'standard'
+                     AND cold_locator IS NULL AND compression = '"Uncompressed"'
+                     AND sse_descriptor IS NULL AND instr(etag, '-') > 0
+               )"#,
+        )
+        .map_err(|error| format!("cannot prepare snapshot legacy payload lookup: {error}"))?;
     let inspect = |error| format!("cannot inspect snapshot archive paths: {error}");
     for bucket in fs::read_dir(blobs).map_err(inspect)? {
         let bucket = bucket.map_err(inspect)?;
@@ -57,7 +69,7 @@ pub(crate) fn ensure_no_stubs(blobs: &Path) -> Result<(), String> {
                 continue;
             };
             let relative = format!("{name}/{leaf}");
-            check_snapshot_blob(&entry.path(), &relative, name)
+            check_snapshot_blob(&entry.path(), &relative, name, &mut legacy_payload)
                 .map_err(|error| format!("snapshot blob {relative}: {error}"))?;
         }
     }
@@ -68,7 +80,12 @@ fn is_object_uuid(leaf: &str) -> bool {
     leaf.len() == 32 && leaf.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn check_snapshot_blob(path: &Path, relative: &str, bucket: &str) -> io::Result<()> {
+fn check_snapshot_blob(
+    path: &Path,
+    relative: &str,
+    bucket: &str,
+    legacy_payload: &mut Statement<'_>,
+) -> io::Result<()> {
     let mut file = crate::open_regular_file_nofollow(path, "snapshot archive file")?;
     let len = file.metadata()?.len();
     let mut header = [0; ARCHIVE_HEADER_MAGIC.len()];
@@ -88,6 +105,9 @@ fn check_snapshot_blob(path: &Path, relative: &str, bucket: &str) -> io::Result<
     // sidecar cannot excuse the shorter stub from the original archived version.
     if has_matching_sidecar(path, relative, bucket, len)?
         || has_matching_inline_record(&mut file, relative, bucket, len, &trailer)?
+        || legacy_payload
+            .query_row(rusqlite::params![relative, bucket, len], |row| row.get(0))
+            .map_err(io::Error::other)?
     {
         return Ok(());
     }
@@ -428,6 +448,20 @@ mod tests {
         (row, stub)
     }
 
+    fn snapshot_index() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE object_versions (
+                storage_path TEXT, bucket_name TEXT, size_logical INTEGER, size_physical INTEGER,
+                is_delete_marker INTEGER, storage_class TEXT, cold_locator TEXT, compression TEXT,
+                sse_descriptor TEXT, etag TEXT
+            );
+            CREATE INDEX idx_object_versions_storage_path ON object_versions (storage_path);",
+        )
+        .unwrap();
+        db
+    }
+
     #[test]
     fn requires_live_identity_but_ignores_restore_progress() {
         let (mut row, mut stub) = fixture(&[2; 4096]);
@@ -481,6 +515,7 @@ mod tests {
     #[test]
     fn rejects_orphan_stubs_and_damaged_markers_without_an_index() {
         let (row, stub) = fixture(&[2; 4096]);
+        let db = snapshot_index();
         let dir = tempfile::tempdir().unwrap();
         let blobs = dir.path();
         fs::create_dir(blobs.join(&row.bucket)).unwrap();
@@ -488,29 +523,74 @@ mod tests {
         let encoded = stub.encode().unwrap();
 
         fs::write(&path, &encoded).unwrap();
-        assert!(ensure_no_stubs(blobs).unwrap_err().contains(&row.path));
+        assert!(ensure_no_stubs(&db, blobs).unwrap_err().contains(&row.path));
 
         let mut broken_header = encoded.clone();
         broken_header[0] ^= 1;
         fs::write(&path, broken_header).unwrap();
-        assert!(ensure_no_stubs(blobs).is_err());
+        assert!(ensure_no_stubs(&db, blobs).is_err());
 
         fs::write(
             &path,
             &encoded[..encoded.len() - ARCHIVE_TRAILER_MAGIC.len()],
         )
         .unwrap();
-        assert!(ensure_no_stubs(blobs).is_err());
+        assert!(ensure_no_stubs(&db, blobs).is_err());
 
         fs::write(&path, &encoded).unwrap();
         // The original full object's old sidecar cannot hide the stub's shortened file.
         fs::write(path.with_extension("meta"), stub.record.encode().unwrap()).unwrap();
-        assert!(ensure_no_stubs(blobs).is_err());
+        assert!(ensure_no_stubs(&db, blobs).is_err());
+    }
+
+    #[test]
+    fn archive_marker_collisions_require_an_exact_live_raw_multipart_row() {
+        let (row, stub) = fixture(&[2; 4096]);
+        let db = snapshot_index();
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path();
+        fs::create_dir(blobs.join(&row.bucket)).unwrap();
+        let path = blobs.join(&row.path);
+
+        for payload in [
+            b"CRNA".to_vec(),
+            [ARCHIVE_HEADER_MAGIC.as_slice(), b"raw client bytes"].concat(),
+            stub.encode().unwrap(),
+        ] {
+            fs::write(&path, &payload).unwrap();
+            assert!(ensure_no_stubs(&db, blobs).is_err());
+
+            db.execute(
+                r#"INSERT INTO object_versions VALUES
+                   (?1, ?2, ?3 + 1, ?3 + 1, 0, 'standard', NULL, '"Uncompressed"', NULL, ?4)"#,
+                rusqlite::params![
+                    row.path,
+                    row.bucket,
+                    payload.len(),
+                    ETag::multipart("0".repeat(32), 1).as_str()
+                ],
+            )
+            .unwrap();
+            assert!(ensure_no_stubs(&db, blobs).is_err(), "wrong file length");
+
+            db.execute(
+                "UPDATE object_versions SET size_logical = ?1, size_physical = ?1",
+                [payload.len()],
+            )
+            .unwrap();
+            ensure_no_stubs(&db, blobs).unwrap();
+
+            db.execute("UPDATE object_versions SET storage_class = 'cold_tier'", [])
+                .unwrap();
+            assert!(ensure_no_stubs(&db, blobs).is_err(), "cold version");
+            db.execute("DELETE FROM object_versions", []).unwrap();
+        }
     }
 
     #[test]
     fn archive_markers_inside_local_payload_formats_are_not_stubs() {
         let (_, stub) = fixture(&[3; 4096]);
+        let db = snapshot_index();
         let payload = stub.encode().unwrap();
         let (row, client_object) = fixture(&payload);
         let dir = tempfile::tempdir().unwrap();
@@ -526,7 +606,7 @@ mod tests {
                 .unwrap(),
         );
         fs::write(&path, inline).unwrap();
-        ensure_no_stubs(blobs).unwrap();
+        ensure_no_stubs(&db, blobs).unwrap();
 
         let mut multipart = client_object.record;
         multipart.multipart_parts = Some(vec![cairn_types::object::MultipartPartRecord {
@@ -535,12 +615,12 @@ mod tests {
         }]);
         fs::write(path.with_extension("meta"), multipart.encode().unwrap()).unwrap();
         fs::write(&path, &payload).unwrap();
-        ensure_no_stubs(blobs).unwrap();
+        ensure_no_stubs(&db, blobs).unwrap();
 
         let staging = blobs.join(".staging/multipart");
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("00001"), ARCHIVE_TRAILER_MAGIC).unwrap();
-        ensure_no_stubs(blobs).unwrap();
+        ensure_no_stubs(&db, blobs).unwrap();
     }
 
     #[cfg(unix)]
@@ -549,6 +629,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (mut row, stub) = fixture(&[9; 4096]);
+        let db = snapshot_index();
         let dir = tempfile::tempdir().unwrap();
         let blobs = dir.path().join("blobs");
         fs::create_dir(&blobs).unwrap();
@@ -560,12 +641,12 @@ mod tests {
         let bucket = blobs.join(&row.bucket);
         symlink(&external, &bucket).unwrap();
         assert!(row.read_stub(&blobs).is_err());
-        assert!(ensure_no_stubs(&blobs).is_err());
+        assert!(ensure_no_stubs(&db, &blobs).is_err());
         fs::remove_file(&bucket).unwrap();
         fs::create_dir(&bucket).unwrap();
         symlink(&target, blobs.join(&row.path)).unwrap();
         assert!(row.read_stub(&blobs).is_err());
-        assert!(ensure_no_stubs(&blobs).is_err());
+        assert!(ensure_no_stubs(&db, &blobs).is_err());
         row.path = format!("{}/../external/{}", row.bucket, "a".repeat(32));
         assert!(row.read_stub(&blobs).is_err());
     }

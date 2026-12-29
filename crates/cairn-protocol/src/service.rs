@@ -1870,7 +1870,7 @@ impl S3Service {
                 };
                 StatusCode::OK
             }
-            RestoreState::Ready { .. } | RestoreState::None => {
+            RestoreState::Ready { .. } | RestoreState::Expired | RestoreState::None => {
                 archive.restore = RestoreState::Pending { days };
                 StatusCode::ACCEPTED
             }
@@ -7991,7 +7991,7 @@ fn archive_headers(resp: S3Response, archive: Option<&ArchiveState>, now: Timest
                 http_date(until)
             ),
         ),
-        RestoreState::Ready { .. } | RestoreState::None => resp,
+        RestoreState::Ready { .. } | RestoreState::Expired | RestoreState::None => resp,
     }
 }
 

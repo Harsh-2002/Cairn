@@ -4045,13 +4045,20 @@ mod tests {
         transition.expected = Some(transition.next.clone());
         archive.remote_version = Some("verified-version".to_owned());
         transition.next = serde_json::to_string(&archive).unwrap();
-        conn.execute(
-            "INSERT INTO bucket_config VALUES ('archive','replication','{}')",
-            [],
-        )
-        .unwrap();
-        assert!(!submit(&transition), "new replication config fences finish");
-        conn.execute("DELETE FROM bucket_config WHERE aspect='replication'", [])
+        for aspect in ["replication", "replication_targets", "object_lock"] {
+            conn.execute(
+                "INSERT INTO bucket_config VALUES ('archive',?1,'{}')",
+                [aspect],
+            )
+            .unwrap();
+            assert!(!submit(&transition), "new {aspect} config fences finish");
+            conn.execute("DELETE FROM bucket_config WHERE aspect=?1", [aspect])
+                .unwrap();
+        }
+        conn.execute("UPDATE object_versions SET expire_at=86400000", [])
+            .unwrap();
+        assert!(!submit(&transition), "a TTL fences archive publication");
+        conn.execute("UPDATE object_versions SET expire_at=NULL", [])
             .unwrap();
         assert!(submit(&transition));
         assert_counters_match_scan(&conn);
@@ -4094,6 +4101,47 @@ mod tests {
             !submit(&request),
             "stale restore cannot reset a newer receipt"
         );
+        let mut expiry = ArchiveUpdate {
+            expected: Some(finish.next.clone()),
+            next: ArchiveState {
+                restore: RestoreState::Expired,
+                ..archive.clone()
+            }
+            .encode()
+            .unwrap(),
+            ..finish.clone()
+        };
+        let renewal = ArchiveUpdate {
+            next: ArchiveState {
+                restore: RestoreState::Ready {
+                    until: Timestamp(172_800_000),
+                },
+                ..archive.clone()
+            }
+            .encode()
+            .unwrap(),
+            ..expiry.clone()
+        };
+        assert!(submit(&expiry));
+        assert!(
+            !submit(&renewal),
+            "a late renewal cannot expose reclaimed bytes"
+        );
+        let restore_again = ArchiveUpdate {
+            expected: Some(expiry.next.clone()),
+            ..request.clone()
+        };
+        assert!(submit(&restore_again));
+        assert!(submit(&finish));
+        assert!(submit(&renewal));
+        assert!(
+            !submit(&expiry),
+            "a prior expiry cannot evict a renewed grant"
+        );
+        expiry.expected = Some(renewal.next.clone());
+        assert!(submit(&expiry));
+        assert!(submit(&restore_again));
+        assert!(submit(&finish));
         assert_counters_match_scan(&conn);
 
         // Model a missing index row and its roll-ups without creating normal delete cleanup debt.

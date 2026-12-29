@@ -14,14 +14,17 @@ use cairn_types::blob::IndexSpoolState;
 use cairn_types::error::MetaError;
 use cairn_types::id::{StoragePath, UploadId};
 use cairn_types::meta::{Mutation, MutationOutcome};
-use cairn_types::object::ObjectVersionRow;
+use cairn_types::object::{CompressionDescriptor, ObjectVersionRow};
 use cairn_types::storage::{
     ObjectMetadataRecord, StorageIntentPath, StoragePathRole, StorageToken, StorageWritePlan,
     StorageWriteTarget, storage_alias_owner,
 };
+use cairn_types::storage_baseline::StorageAuthority;
 use cairn_types::traits::{MetadataStore, ReconcileOracle};
 use cairn_types::{Bucket, InitialObjectState, Precondition, StorageClass};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// What one rebuild pass did.
@@ -43,6 +46,19 @@ enum DurableRecord {
     Hot(ObjectMetadataRecord),
     Cold(ArchiveStub),
 }
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the startup scan avoids allocating a box for every ordinary inline record"
+)]
+enum InlineRecord {
+    Hot(ObjectMetadataRecord),
+    ArchiveCandidate { len: u64 },
+}
+
+// Either marker can survive damage to the other. Neither establishes archive ownership.
+pub(crate) const ARCHIVE_HEADER_MAGIC: &[u8; 13] = b"CairnArchive\x01";
+pub(crate) const ARCHIVE_TRAILER_MAGIC: &[u8; 4] = b"CRNA";
 
 impl DurableRecord {
     fn metadata(&self) -> &ObjectMetadataRecord {
@@ -75,6 +91,7 @@ pub(crate) async fn rebuild_missing_object_rows(
 ) -> Result<RebuildReport, MetaError> {
     let mut report = RebuildReport::default();
     let mut records = Vec::new();
+    let mut archive_candidates = HashMap::new();
     let Ok(buckets) = std::fs::read_dir(data_dir) else {
         return Ok(report);
     };
@@ -182,38 +199,35 @@ pub(crate) async fn rebuild_missing_object_rows(
                 continue;
             }
             report.scanned += 1;
-            match read_inline_record(&path) {
-                Ok(Some(durable)) => {
-                    let record = durable.metadata();
+            let expected_path = entry_ownership_path(bucket_name, name);
+            match read_inline_record(&path, bucket_name, &expected_path) {
+                Ok(Some(InlineRecord::Hot(record))) => {
                     if record.is_staged() {
                         report.skipped += 1;
                         continue;
                     }
-                    let expected_path = format!("{bucket_name}/{name}");
-                    if record.bucket.as_str() != bucket_name
-                        || record.storage_path.as_str() != expected_path
-                        || record.is_delete_marker
-                    {
-                        if matches!(durable, DurableRecord::Cold(_)) {
-                            return Err(MetaError::Integrity);
-                        }
-                        fail_protected_path(&mut report, entry_ownership_path(bucket_name, name));
-                        tracing::warn!(
-                            path = %path.display(),
-                            "inline metadata trailer disagrees with its bucket or data path"
-                        );
-                    } else {
-                        records.push(durable);
-                    }
+                    records.push(DurableRecord::Hot(record));
+                }
+                Ok(Some(InlineRecord::ArchiveCandidate { len })) => {
+                    archive_candidates.insert(expected_path, len);
                 }
                 Ok(None) => report.skipped += 1,
-                Err(MetaError::Integrity) => return Err(MetaError::Integrity),
                 Err(error) => {
-                    fail_protected_path(&mut report, entry_ownership_path(bucket_name, name));
+                    fail_protected_path(&mut report, expected_path);
                     tracing::warn!(path = %path.display(), %error, "unreadable inline metadata trailer");
                 }
             }
         }
+    }
+
+    let legacy_payloads = skip_indexed_legacy_payloads(meta, &mut archive_candidates).await?;
+    report.skipped += legacy_payloads;
+    for (path, len) in archive_candidates {
+        let stub = read_archive_candidate(&data_dir.join(path.as_str()), len)?;
+        if stub.record.storage_path != path {
+            return Err(MetaError::Integrity);
+        }
+        records.push(DurableRecord::Cold(stub));
     }
 
     // Version ids are uuidv7 (time-ordered), so replaying ascending preserves which version the
@@ -315,6 +329,46 @@ pub(crate) async fn rebuild_missing_object_rows(
         }
     }
     Ok(report)
+}
+
+/// Pre-sidecar multipart assemblies store raw bytes. Resolve marker collisions in one
+/// paged authority pass, before interpreting any candidate as an archive record.
+async fn skip_indexed_legacy_payloads(
+    meta: &dyn MetadataStore,
+    candidates: &mut HashMap<StoragePath, u64>,
+) -> Result<u64, MetaError> {
+    let mut cursor = None;
+    let mut skipped = 0;
+    while !candidates.is_empty() {
+        let page = meta
+            .enumerate_storage_authority(cursor.as_ref(), 128)
+            .await?;
+        for item in page.items {
+            let StorageAuthority::Object(row) = item else {
+                continue;
+            };
+            let Some(path) = &row.storage_path else {
+                continue;
+            };
+            if candidates.get(path) == Some(&row.size_physical)
+                && row.size_physical == row.size_logical
+                && path.as_str().split_once('/').map(|(bucket, _)| bucket)
+                    == Some(row.bucket.as_str())
+                && !row.is_delete_marker
+                && row.storage_class == StorageClass::Standard
+                && row.cold_locator.is_none()
+                && row.compression == CompressionDescriptor::Uncompressed
+                && row.sse_descriptor.is_none()
+                && row.etag.is_multipart()
+            {
+                candidates.remove(path);
+                skipped += 1;
+            }
+        }
+        let Some(next) = page.next else { break };
+        cursor = Some(next);
+    }
+    Ok(skipped)
 }
 
 async fn rebuild_archive_stub(
@@ -431,9 +485,12 @@ fn special_object_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Read the inline trailer or bounded archive stub at an exact, regular object path.
-fn read_inline_record(path: &Path) -> Result<Option<DurableRecord>, MetaError> {
-    use std::io::{Read, Seek, SeekFrom};
+/// Prefer an enclosing inline trailer over an archive marker inside its payload.
+fn read_inline_record(
+    path: &Path,
+    bucket: &str,
+    expected_path: &StoragePath,
+) -> Result<Option<InlineRecord>, MetaError> {
     let metadata =
         std::fs::symlink_metadata(path).map_err(|error| MetaError::Engine(error.to_string()))?;
     if !metadata.file_type().is_file() {
@@ -447,35 +504,56 @@ fn read_inline_record(path: &Path) -> Result<Option<DurableRecord>, MetaError> {
         .metadata()
         .map_err(|error| MetaError::Engine(error.to_string()))?
         .len();
-    const FIXED: u64 = 16;
-    const ARCHIVE_MAGIC: &[u8; 4] = b"CRNA";
-    if len < ARCHIVE_MAGIC.len() as u64 {
+    if len < ARCHIVE_TRAILER_MAGIC.len() as u64 {
         return Ok(None);
     }
-    let mut fixed = [0u8; 16];
-    let prefix = FIXED.saturating_sub(len) as usize;
-    file.seek(SeekFrom::Start(len.saturating_sub(FIXED)))
+    let mut fixed = [0u8; cairn_types::storage::INLINE_TRAILER_FIXED];
+    let fixed_len = fixed.len() as u64;
+    let prefix = fixed_len.saturating_sub(len) as usize;
+    file.seek(SeekFrom::Start(len.saturating_sub(fixed_len)))
         .and_then(|_| file.read_exact(&mut fixed[prefix..]))
         .map_err(|error| MetaError::Engine(error.to_string()))?;
-    if fixed[12..] == *ARCHIVE_MAGIC {
-        if len > MAX_STUB_BYTES as u64 {
-            return Err(MetaError::Integrity);
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| MetaError::Integrity)?;
-        let mut bytes = Vec::with_capacity(len as usize);
-        file.take((MAX_STUB_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| MetaError::Integrity)?;
-        if bytes.len() as u64 != len {
-            return Err(MetaError::Integrity);
-        }
-        let stub = ArchiveStub::decode(&bytes)?.ok_or(MetaError::Integrity)?;
-        return Ok(Some(DurableRecord::Cold(stub)));
+    if fixed.ends_with(ARCHIVE_TRAILER_MAGIC) {
+        return Ok(Some(InlineRecord::ArchiveCandidate { len }));
     }
-    if len < FIXED || fixed[12..16] != cairn_types::storage::INLINE_TRAILER_MAGIC {
-        return Ok(None);
+    let inline = if len >= fixed_len && fixed.ends_with(&cairn_types::storage::INLINE_TRAILER_MAGIC)
+    {
+        read_inline_trailer(&mut file, len, &fixed).and_then(|record| match record {
+            Some(record)
+                if !record.is_staged()
+                    && (record.bucket.as_str() != bucket
+                        || record.storage_path != *expected_path
+                        || record.is_delete_marker) =>
+            {
+                Err(MetaError::Engine(
+                    "inline metadata trailer disagrees with its bucket or data path".into(),
+                ))
+            }
+            record => Ok(record.map(InlineRecord::Hot)),
+        })
+    } else {
+        Ok(None)
+    };
+    if matches!(inline, Ok(Some(_))) {
+        return inline;
     }
+    if len >= ARCHIVE_HEADER_MAGIC.len() as u64 {
+        let mut header = [0; ARCHIVE_HEADER_MAGIC.len()];
+        file.rewind()
+            .and_then(|_| file.read_exact(&mut header))
+            .map_err(|error| MetaError::Engine(error.to_string()))?;
+        if &header == ARCHIVE_HEADER_MAGIC {
+            return Ok(Some(InlineRecord::ArchiveCandidate { len }));
+        }
+    }
+    inline
+}
+
+fn read_inline_trailer(
+    file: &mut File,
+    len: u64,
+    fixed: &[u8; cairn_types::storage::INLINE_TRAILER_FIXED],
+) -> Result<Option<ObjectMetadataRecord>, MetaError> {
     let meta_len = u32::from_le_bytes(fixed[0..4].try_into().expect("four bytes")) as u64;
     // The trailer lives in bytes an unauthenticated writer can choose, so an implausible declared
     // length is not our metadata: skip it instead of allocating up to the object size on every
@@ -484,7 +562,7 @@ fn read_inline_record(path: &Path) -> Result<Option<DurableRecord>, MetaError> {
         return Ok(None);
     }
     let suffix_len = meta_len
-        .checked_add(FIXED)
+        .checked_add(fixed.len() as u64)
         .filter(|total| *total <= len)
         .ok_or_else(|| MetaError::Engine("inline trailer length exceeds its file".into()))?;
     let mut suffix = vec![0u8; suffix_len as usize];
@@ -506,7 +584,23 @@ fn read_inline_record(path: &Path) -> Result<Option<DurableRecord>, MetaError> {
             "inline trailer does not span the exact data file length".into(),
         ));
     }
-    Ok(Some(DurableRecord::Hot(record)))
+    Ok(Some(record))
+}
+
+fn read_archive_candidate(path: &Path, len: u64) -> Result<ArchiveStub, MetaError> {
+    if len > MAX_STUB_BYTES as u64 {
+        return Err(MetaError::Integrity);
+    }
+    let file = crate::open_regular_file_nofollow(path, "archive candidate")
+        .map_err(|_| MetaError::Integrity)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| MetaError::Integrity)?;
+    if bytes.len() as u64 != len {
+        return Err(MetaError::Integrity);
+    }
+    ArchiveStub::decode(&bytes)?.ok_or(MetaError::Integrity)
 }
 
 pub(crate) fn read_sidecar(path: &Path) -> Result<ObjectMetadataRecord, MetaError> {
@@ -1239,7 +1333,12 @@ mod tests {
         file.write_all(&cairn_types::storage::INLINE_TRAILER_MAGIC)
             .unwrap();
         file.flush().unwrap();
-        assert!(read_inline_record(&path).unwrap().is_none());
+        let storage_path = StoragePath::from_string("bucket/object".into());
+        assert!(
+            read_inline_record(&path, "bucket", &storage_path)
+                .unwrap()
+                .is_none()
+        );
     }
 
     fn simple_record(
@@ -1295,6 +1394,100 @@ mod tests {
         let mut record = ObjectMetadataRecord::from_staged(&seed, &staged);
         record.staged = false;
         record
+    }
+
+    #[tokio::test]
+    async fn indexed_legacy_multipart_bytes_can_match_either_archive_marker_or_a_complete_stub() {
+        use cairn_types::{
+            BucketName, ETag, OwnershipMode, Timestamp, UserId, VersionId, VersioningState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let meta = cairn_meta::open_in_memory().unwrap();
+        let bucket = Bucket {
+            name: BucketName::parse("legacy-multipart").unwrap(),
+            owner_id: UserId("owner".into()),
+            created_at: Timestamp(0),
+            incarnation_id: cairn_types::BucketIncarnationId::generate(),
+            versioning: VersioningState::Enabled,
+            ownership_mode: OwnershipMode::ObjectWriter,
+            region: "us-east-1".into(),
+            compression: None,
+        };
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+        std::fs::create_dir(dir.path().join(bucket.name.as_str())).unwrap();
+
+        let stub_path = StoragePath::generate(&bucket.name);
+        let mut record = simple_record(&bucket, "archived", &stub_path, Timestamp(1));
+        record.version_id = VersionId::generate();
+        record.size_logical = 4096;
+        record.size_physical = 4096;
+        let stub = ArchiveStub {
+            incarnation: bucket.incarnation_id.clone(),
+            placement: ArchiveState {
+                target: "remote".into(),
+                remote_key: format!("cairn-archive/v1/{}", "a".repeat(32)),
+                remote_version: Some("pinned".into()),
+                restore: RestoreState::None,
+            },
+            record,
+        };
+        let encoded = stub.encode().unwrap();
+        let candidates = [
+            (StoragePath::generate(&bucket.name), b"CRNA".to_vec()),
+            (
+                StoragePath::generate(&bucket.name),
+                [ARCHIVE_HEADER_MAGIC.as_slice(), b"raw client bytes"].concat(),
+            ),
+            (stub_path.clone(), encoded.clone()),
+        ];
+        for (index, (path, payload)) in candidates.iter().enumerate() {
+            let mut legacy = simple_record(&bucket, &format!("legacy-{index}"), path, Timestamp(1));
+            legacy.version_id = VersionId::generate();
+            legacy.format_version = cairn_types::storage::OBJECT_METADATA_V1_FORMAT_VERSION;
+            legacy.etag = ETag::multipart("0".repeat(32), 1);
+            legacy.internal_blake3 = None;
+            legacy.size_logical = payload.len() as u64;
+            legacy.size_physical = legacy.size_logical;
+            assert!(matches!(
+                publish_rebuilt(&meta, &generation, &bucket, &legacy, None)
+                    .await
+                    .unwrap(),
+                RebuildPublish::Inserted
+            ));
+            std::fs::write(dir.path().join(path.as_str()), payload).unwrap();
+        }
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation, None)
+            .await
+            .unwrap();
+        assert_eq!(report.skipped, 3);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.inserted, 0);
+        for (path, payload) in candidates {
+            assert_eq!(
+                std::fs::read(dir.path().join(path.as_str())).unwrap(),
+                payload
+            );
+        }
+
+        // Same indexed path, but a truncated stub-shaped file is not the matched raw payload.
+        std::fs::write(
+            dir.path().join(stub_path.as_str()),
+            &encoded[..encoded.len() - ARCHIVE_TRAILER_MAGIC.len()],
+        )
+        .unwrap();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, dir.path(), &generation, None).await,
+            Err(MetaError::Integrity)
+        ));
     }
 
     #[tokio::test]
@@ -1475,6 +1668,12 @@ mod tests {
         let meta = open();
         let mut corrupt = bytes.clone();
         corrupt[0] ^= 1;
+        std::fs::write(&file, corrupt).unwrap();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
+            Err(MetaError::Integrity)
+        ));
+        let corrupt = &bytes[..bytes.len() - ARCHIVE_TRAILER_MAGIC.len()];
         std::fs::write(&file, corrupt).unwrap();
         assert!(matches!(
             rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
