@@ -417,6 +417,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `goal_reads.py` — manual fixed-rate, alternating direct HTTP, native TLS and Caddy comparisons.
   Use a private network namespace and the host benchmark lock. Include Caddy in CPU/GiB; reject
   unsupported transport, unmatched rate and undersampled results. See `docs/io-archive-goal.md`.
+- `goal_tls.py --bin target/debug/cairn` — certificate rotation during an active transfer,
+  interrupted handshake, aborted download and AES fallback on a `fast-io` build. Use
+  `--require-ktls` on a qualified kernel to prevent fallback counting as engagement.
 
 ## Notes
 - `storage_lab/` is the bounded storage-evolution laboratory: standalone Rust workspace + Python

@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 
-from delete_single_key import ACCESS, signed_headers
+from delete_single_key import ACCESS, signed_headers, signed_request_with_headers
 
 
 MIB = 1024**2
@@ -234,6 +235,7 @@ def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tl
                                        stderr=subprocess.STDOUT)
             try:
                 node = Node(port, process, secret, bucket, tls_context)
+                node.fixture_data = data
                 deadline = time.monotonic() + 15
                 while True:
                     require(process.poll() is None, f"Cairn exited before it became ready: {process.returncode}")
@@ -328,6 +330,93 @@ def keepalive(binary, port, count):
                         f"{key} ({status}, {length} bytes): unexpected fast-I/O stream outcome")
             require(conn.opened == 1 and conn.sock is not None, "small/range GETs broke keep-alive")
         print("PASS: small GET and short range streamed byte-exactly; both later GETs used sendfile on the same socket")
+        verify_reader_isolation(node, port)
+
+
+def verify_reader_isolation(node, port):
+    """Pin a transfer to an opened inode, even when the current key changes underneath it."""
+    original = os.urandom(8 * MIB)
+    replacement = os.urandom(MIB)
+    path = f"{node.bucket_path}/generation"
+    with PooledConnection(port) as writer, PooledConnection(port) as reader:
+        node.request(writer, "PUT", "generation", 200, body=original)
+        reader.connect()
+        reader.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 * 1024)
+        headers, _ = signed_headers(reader, node.secret, "GET", path)
+        before = node.measure()
+        reader.request("GET", path, headers=headers)
+        with reader.getresponse() as response:
+            require(response.status == 200 and response.read(1) == original[:1], "initial GET failed")
+            node.request(writer, "PUT", "generation", 200, body=replacement)
+            require(node.infra("/readyz")[0] == 200, "slow read starved readiness")
+            require(response.read(len(original)) == original[1:], "overwrite changed the opened payload")
+        node.request(reader, "GET", "generation", 200, size=len(replacement),
+                     digest=hashlib.sha256(replacement).digest())
+        delta = node.reconcile(before, Counter({("GET", 200): 2, ("PUT", 200): 1}))
+        sendfile_delta(delta, 2, exact=2)
+        require(reader.opened == 1, "GET after overwrite lost its connection")
+
+    # Select the second part of a real multipart object. A single PUT with
+    # partNumber=1 is a whole-object 200, which would not exercise span offsets.
+    multipart_path = f"{node.bucket_path}/multipart"
+    first_part = original[:5 * MIB]
+    with PooledConnection(port) as conn:
+        status, _, result = signed_request_with_headers(
+            conn, node.secret, "POST", multipart_path, (("uploads", ""),))
+        require(status == 200, "create multipart failed")
+        upload = ET.fromstring(result).findtext("{*}UploadId")
+        require(upload, "missing upload ID")
+        complete = ET.Element("CompleteMultipartUpload")
+        for number, payload in enumerate((first_part, replacement), 1):
+            status, part_headers, _ = signed_request_with_headers(
+                conn, node.secret, "PUT", multipart_path,
+                (("uploadId", upload), ("partNumber", str(number))), body=payload)
+            require(status == 200 and "etag" in part_headers, "upload part failed")
+            part = ET.SubElement(complete, "Part")
+            ET.SubElement(part, "PartNumber").text = str(number)
+            ET.SubElement(part, "ETag").text = part_headers["etag"]
+        status, _, result = signed_request_with_headers(
+            conn, node.secret, "POST", multipart_path, (("uploadId", upload),),
+            body=ET.tostring(complete))
+        require(status == 200 and ET.fromstring(result).findtext("{*}ETag"), "complete multipart failed")
+
+    with PooledConnection(port) as conn:
+        headers, query = signed_headers(conn, node.secret, "GET", multipart_path, (("partNumber", "2"),))
+        before = node.measure()
+        conn.request("GET", multipart_path + "?" + query, headers=headers)
+        with conn.getresponse() as response:
+            require(response.status == 206, "partNumber did not return partial content")
+            total = len(first_part) + len(replacement)
+            verify_get(response, len(replacement), hashlib.sha256(replacement).digest(),
+                       f"bytes {len(first_part)}-{total-1}/{total}")
+            etag = response.getheader("etag")
+        require(etag, "missing ETag on part response")
+        headers, _ = signed_headers(conn, node.secret, "GET", multipart_path)
+        headers["if-none-match"] = etag
+        conn.request("GET", multipart_path, headers=headers)
+        with conn.getresponse() as response:
+            require(response.status == 304 and not response.read(1), "conditional read sent a body")
+        delta = node.reconcile(before, Counter({("GET", 206): 1, ("GET", 304): 1}))
+        sendfile_delta(delta, 1, exact=1)
+    print("PASS: concurrent overwrite preserved the open generation; partNumber and conditional GET matched")
+
+    if "HTTP2" not in subprocess.check_output(["curl", "--version"], text=True).split():
+        print("SKIP: curl lacks HTTP/2; no HTTP/2 claim for this host")
+        return
+    with tempfile.TemporaryDirectory(prefix="cairn-h2-") as temp:
+        output = Path(temp) / "download"
+        headers, _ = signed_headers(node, node.secret, "GET", path)
+        before = node.measure()
+        result = subprocess.run(
+            ["curl", "-q", "--silent", "--show-error", "--fail", "--noproxy", "*",
+             "--http2-prior-knowledge", "--header", "@-", "--output", str(output),
+             "--write-out", "%{http_version}:%{response_code}", f"http://127.0.0.1:{port}{path}"],
+            input="".join(f"{key}: {value}\n" for key, value in headers.items()),
+            capture_output=True, text=True, timeout=12, check=True,
+        )
+        require(result.stdout == "2:200" and output.read_bytes() == replacement, "HTTP/2 fallback failed")
+        sendfile_delta(node.reconcile(before, Counter({("GET", 200): 1})), 0, exact=0)
+    print("PASS: signed HTTP/2 GET stayed on the portable transport and returned exact bytes")
 
 
 def tls_client_context(cert, version):

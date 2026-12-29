@@ -814,8 +814,12 @@ jobs:
       run: BIN=target/debug/cairn python3 conformance/downloads.py
     - name: Sendfile keep-alive engagement
       run: BIN=target/debug/cairn bash conformance/sendfile_keepalive.sh
+    - name: TLS rotation and interrupted transfer recovery
+      run: python3 -B conformance/goal_tls.py --bin target/debug/cairn
     - name: Check transfer accounting
       run: python3 -B conformance/sendfile_probe_test.py
+    - name: Verify comparison scoring without benchmark load
+      run: python3 -B -m unittest discover -s conformance -p '*goal*.py'
     - name: Archive version, restore and offline recovery
       run: python3 -B conformance/archive_restore.py --bin target/debug/cairn
     if: ${{ inputs.profile == 'full' }}

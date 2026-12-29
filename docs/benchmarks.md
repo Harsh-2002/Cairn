@@ -2134,3 +2134,22 @@ This is neither NIC offload nor an RDMA measurement.
 [Per-arm evidence](performance-evidence/2026-12/matched-reads-2026-12-30.json), including the
 four unmatched arms, executable digests, request counts, CPU, load and transfer counters.
 Evidence SHA-256: `8e5d4da71d9bc08fd049b612f6ae9d009faab63b42dfd4d272ceaaf8c2b27066`.
+
+### 21.1 Small GET latency guard on the development host
+
+Use the same control and experimental binaries on the local six-CPU XFS host, one
+connection and 10,000 scheduled 4 KiB GETs per arm. The host-wide benchmark lock was
+held. This guard measures the streaming small-object path, not sendfile itself.
+
+| Offered rate | Verified GETs, control / experimental | p99, control / experimental |
+|---|---:|---:|
+| [100/s](performance-evidence/2026-12/dev-small-guard-2026-12-30.json) | 9,998 / 10,000 | Unqualified: two missed control slots |
+| [50/s](performance-evidence/2026-12/dev-guard-50rps-2026-12-30.json) | 10,000 / 10,000 | 6.632 / 3.980 ms |
+
+At 50/s, median latency was 0.846 / 0.809 ms. CPU ticks were 394 / 363; sampled
+one-minute load rose from 2.94 to 4.23. Both trials used the same preceding 1 MiB
+500-GET screen on each arm. All returned bytes were verified. One qualified pair
+on this host cannot repair the unmatched cloud result or establish capacity at 100/s.
+The evidence file SHA-256 values in table order are
+`3475326dca490dbd3a140de68ce06e68a9fd4ebeae94273127169cc893f423be` and
+`94f123d3da34889e69f278b0c58a67c97304c99c1ed3997349a3c74dd4f783a6`.

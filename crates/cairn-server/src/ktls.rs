@@ -110,6 +110,14 @@ pub(crate) enum Accepted {
 /// Negotiate using the unchanged server configuration, then attempt a qualified kTLS handoff.
 /// The listener calls this only after [`probe`] succeeds; a live installation error is terminal.
 pub(crate) async fn accept(stream: TcpStream, cfg: Arc<ServerConfig>) -> io::Result<Accepted> {
+    accept_with_install(stream, cfg, configure).await
+}
+
+async fn accept_with_install(
+    stream: TcpStream,
+    cfg: Arc<ServerConfig>,
+    install: impl FnOnce(&TcpStream, SocketSecret, SocketSecret) -> io::Result<()>,
+) -> io::Result<Accepted> {
     let eligible_config = cfg.enable_secret_extraction && cfg.max_fragment_size.is_none();
     let mut tls = timeout(
         HANDSHAKE_TIMEOUT,
@@ -166,7 +174,7 @@ pub(crate) async fn accept(stream: TcpStream, cfg: Arc<ServerConfig>) -> io::Res
         .map_err(io::Error::other)?;
     let tx = secret_info(secrets.tx)?;
     let rx = secret_info(secrets.rx)?;
-    configure(&socket.tcp, tx, rx)?;
+    install(&socket.tcp, tx, rx)?;
     Ok(Accepted::Kernel(KtlsIo::new(socket.tcp, prefix.into())))
 }
 
@@ -452,9 +460,14 @@ impl Drop for SocketSecret {
 }
 
 fn configure(tcp: &TcpStream, tx: SocketSecret, rx: SocketSecret) -> io::Result<()> {
+    configure_tx(tcp, &tx)?;
+    setsockopt(tcp, TcpTlsRx, &rx.0)?;
+    Ok(())
+}
+
+fn configure_tx(tcp: &TcpStream, tx: &SocketSecret) -> io::Result<()> {
     setsockopt(tcp, TcpUlp::default(), b"tls")?;
     setsockopt(tcp, TcpTlsTx, &tx.0)?;
-    setsockopt(tcp, TcpTlsRx, &rx.0)?;
     Ok(())
 }
 
@@ -940,6 +953,46 @@ mod tests {
             let mut response = Vec::new();
             io.read_to_end(&mut response).await.unwrap();
             assert_eq!(response, RESPONSE);
+        };
+        timeout(TEST_TIMEOUT, async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls12_rx_install_failure_closes_without_fallback() {
+        const RX_FAILURE: &str = "injected kTLS RX installation failure";
+        let kernel_available = probe().await;
+        if !kernel_available {
+            eprintln!("kTLS unavailable; simulating successful TX installation");
+        }
+        let (server_config, client_config) = configs(&rustls::version::TLS12, true);
+        let (client, server) = tcp_pair().await;
+        let server = async {
+            let error = accept_with_install(server, server_config, |tcp, tx, _rx| {
+                if kernel_available {
+                    configure_tx(tcp, &tx)?;
+                }
+                Err(io::Error::other(RX_FAILURE))
+            })
+            .await
+            .expect_err("a failed RX install must not expose a transport to HTTP");
+            assert_eq!(error.to_string(), RX_FAILURE);
+        };
+        let client = async {
+            let mut tls = connect(client, client_config).await;
+            // With no ALPN, this record qualifies the connection and queues HTTP bytes
+            // before install. A failed install must never let HTTP see those bytes.
+            tls.write_all(REQUEST).await.unwrap();
+            tls.flush().await.unwrap();
+            let (mut tcp, _) = tls.into_inner();
+            // Read the wire directly so a cleartext response cannot be masked as a TLS error.
+            let mut byte = [0];
+            match tcp.read(&mut byte).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                result => panic!("expected EOF or reset after failed kTLS install, got {result:?}"),
+            }
         };
         timeout(TEST_TIMEOUT, async { tokio::join!(server, client) })
             .await
