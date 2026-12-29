@@ -822,6 +822,10 @@ jobs:
       run: python3 -B -m unittest discover -s conformance -p '*goal*.py'
     - name: Archive version, restore and offline recovery
       run: python3 -B conformance/archive_restore.py --bin target/debug/cairn
+    - name: Archive conflicts during provider readback
+      run: python3 -B conformance/goal_archive_races.py --bin target/debug/cairn
+    - name: Pending restore recovery after SIGKILL
+      run: python3 -B conformance/goal_archive_queue.py --bin target/debug/cairn
     if: ${{ inputs.profile == 'full' }}
     needs:
     - web-bundle

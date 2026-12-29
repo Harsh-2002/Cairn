@@ -63,6 +63,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | Slate TLS listener | `goal_tls.py --require-ktls` passed rotation during a live file transfer, interrupted handshake, mid-transfer reset, healthy pooled recovery and AES fallback. The test TLS module was removed; all four monitored services were active. | Software TLS only. No evidence of NIC offload. |
 | Mixed guard | [84,000 verified GETs](benchmarks.md#26-mixed-connection-and-latency-guard). Per scored arm, 20,000 non-GET closes forced 20,000 new sockets. The 1 MiB GET p99 regressed 9.9% and 9.0%. | No promotion. A new design must preserve mixed pooling without sacrificing engagement. |
 | Benchmark tables | Recomputed all 20 means from unrounded scores and matched both three-column, ten-row tables. Website staging commit `7f810e5` passed check, build and dependency audit in an isolated Node 26.13.0 VM. | Publish the website after its methodology link is available on main. |
+| In-flight archive conflicts | `goal_archive_races.py` paused a real TLS provider GET. Signed delete and bucket recreation won during both transition and restore; only the replacement version was readable after restart. A newly added expiration tag won over a pending transition, leaving the original version hot behind a delete marker. | All three passed. Keep the race and backlog drills in the existing validation job. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
@@ -127,6 +128,10 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [ ] Qualify full crash/race coverage at Writer commit, reclamation, restore publication and
   expiry, including concurrent bucket recreation, Object Lock, TTL, tags, replication and
   target rotation. Keep unsupported combinations ineligible.
+  The live conflict drill and Writer tests cover pre-publication races. The remaining
+  production gate is deterministic interruption between the final Writer claim and the
+  physical exchange under concurrent configuration changes, plus power-loss testing on
+  representative storage. SIGKILL and injected I/O errors alone cannot prove that boundary.
 - [ ] **Blocked for production sizing:** measure bytes actually freed, time to readable restore, peak staging space, retry backlog
   and total cost including readback, egress and retained versions. Document remote orphan
   handling, credential rotation, repair and rollback before enabling eviction for real data.
