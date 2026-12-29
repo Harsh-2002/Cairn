@@ -1,0 +1,110 @@
+# Cairn I/O and archive goal
+
+## Goal to assign
+
+Make Cairn a fast, dependable single-node S3-compatible store. Aim to beat a pinned current
+RustFS release on all ten established workloads at matched durability. Reduce CPU per verified
+GiB on direct and proxied downloads, improve durable upload throughput without sacrificing
+serial or tail latency, and reclaim local disk only after proving that an archived version
+can be restored from its exact remote bytes after a crash or index loss. Preserve S3 correctness,
+bounded memory, tenant isolation and recoverable backups. Keep external KMS integration out of scope.
+
+**Completion rule:** record a measured win, a measured rejection or a specific blocker for every
+experiment. A rejected experiment can close a research question, not a product requirement.
+No unproven path becomes the default. Record the commit, evidence, limitations and next action
+here after each milestone. Do not mark a workstream complete merely because it compiles.
+
+## Scorecard
+
+Baseline: `59d1fd4`. First implementation: `452825f`. [Research](../reports/Cairn%20IO%20and%20archive%20research.md)
+and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-2026-12-30).
+
+| Order | Workstream | Proven | Open decision |
+|---|---|---|---|
+| 1 | Pooled plaintext sendfile | All 2,290 eligible direct and 216 proxied GETs in the screen used sendfile. Direct median paired CPU/GiB −53.0%, throughput +13.1%. | Proxy CPU was inconclusive. Verify mixed traffic, connection churn, slow readers, cache-cold reads and p99 under representative load. |
+| 2 | Bounded io_uring staging | Buffer reuse, cancellation, real ring round trips and preserved reflink assembly. Serial throughput +5.9%; 16-worker throughput −12.0%. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization. Only retry a materially different candidate. |
+| 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux. TLS 1.3 key updates stay in rustls. | Prove sustained CPU benefit, handshake cost, reload, cancellation and release-target compatibility. No cipher downgrade. |
+| 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. | Measure native rustls vs kTLS streaming vs kTLS sendfile. Require independent device evidence before claiming hardware zero-copy. |
+| 5 | Remote archive and restore | Version-pinned readback, lost upload reply, corrupt data rejection, explicit restore, index rebuild and disconnected backup with local bytes retained. | **Next:** prove recovery with no local payload. Eviction is a separate acceptance gate. |
+
+## Acceptance checklist
+
+### 1. GET paths
+
+- [x] Reconcile driver completions and digests with per-transport successful transfers. A
+  connection handoff is not a GET. Reuse the existing reconnect fix from PR #140.
+- [x] Preserve the small-read and transformed-body path, request admission, deadlines, source
+  attribution, exact ranges and read ownership until the last physical send.
+- [ ] Exercise GET-first, HEAD/PUT before GET, mixed operations, conditional and partial reads,
+  `partNumber`, overwrites during sends, disconnects, shutdown, HTTP/2, proxy pooling and TLS.
+  Check authorization, framing, fallback and byte equality at the client.
+- [ ] Require ≥15% lower total server-side CPU/GiB at matched throughput or ≥10% higher
+  sustained throughput at equal CPU. Include proxy CPU where applicable. Reject regressions
+  in low-concurrency, mixed and upload workloads or a >5% p99 increase.
+
+### 2. PUT paths
+
+- [x] Keep blocking I/O as the default. Bound ring buffers and ownership, preserve sync order,
+  handle unavailable rings before serving, and keep multipart reflink eligibility.
+- [ ] Measure 4 KiB, 1 MiB and 8 MiB writes, serial and concurrent, plus multipart upload
+  **and completion**. Match buffer placement, batching and durability. Check denied rings,
+  disk full, short writes, cancellations, process death and recovery.
+- [ ] Adopt only with ≥20% median 1 MiB throughput improvement across five interleaved pairs,
+  no protected performance/resource regression >10%, and no integrity, fairness or durability
+  regression. Do not remove a barrier to meet the target.
+
+### 3–4. TLS qualification
+
+- [x] Verify real TX/RX and full/range sends in an isolated Linux network namespace, plus
+  fallback, close ordering, truncated EOF and TLS 1.3 key updates.
+- [ ] Keep unsupported protocols, ciphers and hosts on rustls before handoff. Fault-inject
+  partial handoff, aborts, slow clients and reload under load. Never continue in cleartext.
+- [ ] Measure direct and proxy connections separately. Test both Linux server architectures
+  and static release builds. Separate software record offload, file-to-socket transfer and
+  proven NIC offload. A skipped positive test is not evidence of engagement.
+
+### 5. Archive recovery and capacity
+
+- [x] One explicit `GLACIER` class and Standard retrieval. Authorize the selected version;
+  preserve `403 InvalidObjectState`, `202`, `409`, `200`, HEAD status, renewal and UTC expiry.
+- [x] Guard outbound traffic, reserve an opaque remote key before upload, pin a non-null
+  destination version, verify a complete readback against the stored digest, and fence updates
+  through the Writer. Preserve the original local copy by default.
+- [ ] Persist a bounded per-version recovery record independent of the rebuildable index.
+  Confirm bucket incarnation, key, version, row, path, size, digest, encoding and remote identity.
+  Never trust a locator as an arbitrary URL.
+- [ ] In disposable fixtures, remove local payload bytes and the index row. Restart with the
+  provider offline. Confirm local HEAD/LIST identity, cold GET denial and no resurrection of
+  deleted or superseded data. Restore exact bytes from the pinned version, validate before
+  publication, then exercise ranges, renewal, expiry and a second restore.
+- [ ] Prove self-contained offline backup **from a cold-only source**. Reject missing,
+  corrupt, truncated or wrong-version downloads before manifest publication. Restore from that
+  backup with the provider unreachable and no archive credentials.
+- [ ] Inject failure at upload, local record sync/rename, Writer commit, reclamation,
+  restore publication and expiry. Cover deletion, bucket recreation, stale claims, Object Lock,
+  TTL, tags/ACL changes, quota, replication, ENOSPC and target changes. Prove no data loss,
+  access widening, double charge or stale cleanup. Keep unsupported combinations ineligible.
+- [ ] Measure bytes actually freed, time to readable restore, peak staging space, retry backlog
+  and total cost including readback, egress and retained versions. Document remote orphan
+  handling, credential rotation, repair and rollback before enabling eviction for real data.
+
+## Final comparison and delivery
+
+1. Freeze a candidate and compare against both unchanged Cairn and pinned RustFS. Use the
+   same client, filesystem, request signing, verified per-bucket durability, CPU/memory limits,
+   object population and concurrency. Lock the host, check A/A variability and alternate order.
+   Record host contention, throttling, cache state, errors, CPU, RSS, p50 and p99. Require
+   10,000 successes per operation per arm for p99 claims. Publish every pair, including losses.
+2. Score **PUT 4 KiB, PUT 1 MiB, GET 4 KiB, GET 1 MiB, HEAD 4 KiB, LIST 1,000 keys,
+   mixed 1 MiB, multipart GET, multipart PUT and batch DELETE**. Keep small-VM, bare-metal,
+   direct HTTPS and proxy findings distinct. Do not claim market leadership from one host.
+   Keep published README and website tables at three columns and one mean per engine per row.
+3. Run pinned formatting, both Clippy profiles, workspace tests and doctests, dependency
+   audits, web and installer checks, S3 conformance, crash/recovery drills, mixed-load soak,
+   upgrade and rollback. Preserve CLI, scoped MCP, console, OIDC and existing storage behavior.
+4. Combine compatible work into one reviewed PR and one applicable CI run. Reuse valid
+   exact-tree evidence. Record blockers explicitly; do not weaken required checks.
+5. Release and production are separate decisions. Only on explicit direction, publish the
+   signed date-only release after exact-commit CI, verify assets, take a verified rollback
+   snapshot and validate the deployed digest. Never migrate production data, evict real
+   payloads or delete remote versions as part of qualification.
