@@ -16,12 +16,14 @@ pub use timing::{MultipartStage, MultipartTiming, ObjectWriteStage, ObjectWriteT
 // the supported interface — internal callers still go through the re-exports below. The reader /
 // encoder deliberately do NOT implement `Debug`: they hold a raw DEK that must never be printed, so
 // the `missing_debug_implementations` lint (now that the module is public) is suppressed here.
+mod archive;
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub mod compress;
 mod crc64nvme;
 mod encode;
 pub mod hash;
+pub use archive::ArchiveMaterialize;
 // Safe file-placement hints (preallocation + access advice) for the write fast path (ARCH 7.5).
 #[cfg(unix)]
 mod baseline;

@@ -129,15 +129,43 @@ async fn archive_writer_parity() {
             Some(&state)
         );
         state.remote_version = Some("verified-version".to_owned());
-        let finish = state.update(&bucket, &staged, Some(lifecycle)).unwrap();
+        let finish = state
+            .update(&bucket, &staged, Some(lifecycle.clone()))
+            .unwrap();
         assert!(matches!(
             store.submit(finish).await.unwrap(),
             MutationOutcome::StorageUpdated { applied: true }
         ));
         let archived = read().await.unwrap().unwrap();
         assert_eq!(archived.storage_class, StorageClass::ColdTier);
+        let stale_fence = state
+            .update(&bucket, &archived, Some("<Changed/>".into()))
+            .unwrap();
+        let eviction_fence = state.update(&bucket, &archived, Some(lifecycle)).unwrap();
+        assert!(matches!(
+            store.submit(stale_fence).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: false }
+        ));
+        assert!(matches!(
+            store.submit(eviction_fence).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        store
+            .submit(Mutation::SetObjectAcl {
+                bucket: bucket.name.clone(),
+                key: original.key.clone(),
+                version_id: original.version_id.clone(),
+                acl: Some(Acl {
+                    owner: bucket.owner_id.clone(),
+                    grants: Vec::new(),
+                }),
+            })
+            .await
+            .unwrap();
         state.restore = RestoreState::Pending { days: 2 };
-        let restore = state.update(&bucket, &archived, None).unwrap();
+        let restore = state
+            .update(&bucket, &read().await.unwrap().unwrap(), None)
+            .unwrap();
         assert!(matches!(
             store.submit(restore.clone()).await.unwrap(),
             MutationOutcome::StorageUpdated { applied: true }
@@ -148,10 +176,36 @@ async fn archive_writer_parity() {
         ));
         let restored = read().await.unwrap().unwrap();
         assert_eq!(restored.storage_class, StorageClass::ColdTier);
-        assert_eq!(ArchiveState::from_row(&restored).unwrap(), Some(state));
+        assert_eq!(
+            ArchiveState::from_row(&restored).unwrap().as_ref(),
+            Some(&state)
+        );
         assert_eq!(restored.storage_path, original.storage_path);
         assert_eq!(restored.updated_at, original.updated_at);
         assert_eq!(restored.size_logical, original.size_logical);
+
+        state.restore = RestoreState::Ready {
+            until: Timestamp(86_400_000),
+        };
+        let ready = state.update(&bucket, &restored, None).unwrap();
+        assert!(matches!(
+            store.submit(ready).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let restored = read().await.unwrap().unwrap();
+        state.restore = RestoreState::None;
+        let reset = state.update(&bucket, &restored, None).unwrap();
+        assert!(matches!(
+            store.submit(reset).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let reset = read().await.unwrap().unwrap();
+        let verify = state.update(&bucket, &reset, None).unwrap();
+        assert!(matches!(
+            store.submit(verify).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        assert_eq!(ArchiveState::from_row(&reset).unwrap(), Some(state));
     }
 }
 

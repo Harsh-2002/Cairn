@@ -9,6 +9,7 @@
 //! reconciliation so its bytes are preserved for operator recovery (STO-20/NV-01); this pass never
 //! invents an object, and it never deletes anything.
 
+use cairn_types::archive::{ArchiveState, ArchiveStub, MAX_STUB_BYTES, RestoreState};
 use cairn_types::blob::IndexSpoolState;
 use cairn_types::error::MetaError;
 use cairn_types::id::{StoragePath, UploadId};
@@ -19,7 +20,7 @@ use cairn_types::storage::{
     StorageWriteTarget, storage_alias_owner,
 };
 use cairn_types::traits::{MetadataStore, ReconcileOracle};
-use cairn_types::{Bucket, InitialObjectState, Precondition};
+use cairn_types::{Bucket, InitialObjectState, Precondition, StorageClass};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +37,20 @@ pub(crate) struct RebuildReport {
     /// aliases are normalized to their data ownership path exactly as reconciliation queries the
     /// oracle. Staged records skipped by the Q1 marker are not failed and never appear here.
     pub protected_paths: BTreeSet<StoragePath>,
+}
+
+enum DurableRecord {
+    Hot(ObjectMetadataRecord),
+    Cold(ArchiveStub),
+}
+
+impl DurableRecord {
+    fn metadata(&self) -> &ObjectMetadataRecord {
+        match self {
+            Self::Hot(record) => record,
+            Self::Cold(stub) => &stub.record,
+        }
+    }
 }
 
 /// Normalize the ownership path of one bucket-directory entry exactly like reconciliation does.
@@ -56,6 +71,7 @@ pub(crate) async fn rebuild_missing_object_rows(
     meta: &dyn MetadataStore,
     data_dir: &Path,
     generation: &StorageToken,
+    archive_target: Option<&str>,
 ) -> Result<RebuildReport, MetaError> {
     let mut report = RebuildReport::default();
     let mut records = Vec::new();
@@ -64,7 +80,7 @@ pub(crate) async fn rebuild_missing_object_rows(
     };
     for bucket_entry in buckets.flatten() {
         let path = bucket_entry.path();
-        if !path.is_dir() {
+        if !bucket_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let Some(bucket_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -142,7 +158,7 @@ pub(crate) async fn rebuild_missing_object_rows(
                                 continue;
                             }
                         }
-                        records.push(record);
+                        records.push(DurableRecord::Hot(record));
                     }
                     Err(error) => {
                         fail_protected_path(&mut report, sidecar_ownership);
@@ -167,7 +183,8 @@ pub(crate) async fn rebuild_missing_object_rows(
             }
             report.scanned += 1;
             match read_inline_record(&path) {
-                Ok(Some(record)) => {
+                Ok(Some(durable)) => {
+                    let record = durable.metadata();
                     if record.is_staged() {
                         report.skipped += 1;
                         continue;
@@ -177,16 +194,20 @@ pub(crate) async fn rebuild_missing_object_rows(
                         || record.storage_path.as_str() != expected_path
                         || record.is_delete_marker
                     {
+                        if matches!(durable, DurableRecord::Cold(_)) {
+                            return Err(MetaError::Integrity);
+                        }
                         fail_protected_path(&mut report, entry_ownership_path(bucket_name, name));
                         tracing::warn!(
                             path = %path.display(),
                             "inline metadata trailer disagrees with its bucket or data path"
                         );
                     } else {
-                        records.push(record);
+                        records.push(durable);
                     }
                 }
                 Ok(None) => report.skipped += 1,
+                Err(MetaError::Integrity) => return Err(MetaError::Integrity),
                 Err(error) => {
                     fail_protected_path(&mut report, entry_ownership_path(bucket_name, name));
                     tracing::warn!(path = %path.display(), %error, "unreadable inline metadata trailer");
@@ -198,6 +219,7 @@ pub(crate) async fn rebuild_missing_object_rows(
     // Version ids are uuidv7 (time-ordered), so replaying ascending preserves which version the
     // index reports as current. Unversioned objects have at most one surviving sidecar per key.
     records.sort_by(|a, b| {
+        let (a, b) = (a.metadata(), b.metadata());
         (a.bucket.as_str(), a.key.as_str(), a.version_id.as_str()).cmp(&(
             b.bucket.as_str(),
             b.key.as_str(),
@@ -207,7 +229,8 @@ pub(crate) async fn rebuild_missing_object_rows(
 
     let mut buckets: std::collections::HashMap<String, Option<Bucket>> =
         std::collections::HashMap::new();
-    for record in records {
+    for durable in records {
+        let record = durable.metadata();
         let bucket_key = record.bucket.as_str().to_owned();
         let bucket = match buckets.entry(bucket_key) {
             std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
@@ -221,6 +244,15 @@ pub(crate) async fn rebuild_missing_object_rows(
             report.skipped += 1;
             continue;
         };
+        if let DurableRecord::Cold(stub) = &durable {
+            match rebuild_archive_stub(meta, generation, &bucket, stub, archive_target).await? {
+                RebuildPublish::Inserted => report.inserted += 1,
+                RebuildPublish::AlreadyIndexed => report.already_indexed += 1,
+                RebuildPublish::Skipped => report.skipped += 1,
+                RebuildPublish::Failed(reason) => return Err(MetaError::Engine(reason)),
+            }
+            continue;
+        }
         // Conservative bucket-incarnation binding without changing the sidecar format: the record
         // must belong to the current bucket owner and cannot predate the current bucket
         // incarnation. An old orphan from a deleted/recreated same-name bucket is skipped rather
@@ -246,7 +278,7 @@ pub(crate) async fn rebuild_missing_object_rows(
                     report.already_indexed += 1;
                     continue;
                 }
-                if !record_supersedes(&record, &existing) {
+                if !record_supersedes(record, &existing) {
                     // A newer row owns this version: the file is a superseded generation.
                     report.skipped += 1;
                     continue;
@@ -267,8 +299,9 @@ pub(crate) async fn rebuild_missing_object_rows(
             );
             continue;
         }
-        match publish_rebuilt(meta, generation, &bucket, &record).await? {
+        match publish_rebuilt(meta, generation, &bucket, record, None).await? {
             RebuildPublish::Inserted => report.inserted += 1,
+            RebuildPublish::AlreadyIndexed => report.already_indexed += 1,
             RebuildPublish::Skipped => report.skipped += 1,
             RebuildPublish::Failed(reason) => {
                 fail_protected_path(&mut report, record.storage_path.clone());
@@ -282,6 +315,64 @@ pub(crate) async fn rebuild_missing_object_rows(
         }
     }
     Ok(report)
+}
+
+async fn rebuild_archive_stub(
+    meta: &dyn MetadataStore,
+    generation: &StorageToken,
+    bucket: &Bucket,
+    stub: &ArchiveStub,
+    archive_target: Option<&str>,
+) -> Result<RebuildPublish, MetaError> {
+    if stub.incarnation != bucket.incarnation_id {
+        return Ok(RebuildPublish::Skipped);
+    }
+    let record = &stub.record;
+    // Exact permanent-delete cleanup is authoritative even if its stub survived the crash.
+    let owners = meta
+        .storage_path_owners(std::slice::from_ref(&record.storage_path))
+        .await?;
+    let [owner] = owners.as_slice() else {
+        return Err(MetaError::Integrity);
+    };
+    if owner.path != record.storage_path {
+        return Err(MetaError::Integrity);
+    }
+    if owner.cleanup && !owner.authoritative && !owner.intent {
+        return Ok(RebuildPublish::Skipped);
+    }
+    if archive_target != Some(stub.placement.target.as_str()) {
+        return Err(MetaError::Engine(
+            "archive stub has no matching configured archive target".into(),
+        ));
+    }
+    if let Some(row) = meta
+        .get_version(&record.bucket, &record.key, &record.version_id)
+        .await?
+    {
+        if !stub.matches(bucket, &row) || row.internal_sha256 != record.internal_sha256 {
+            return Err(MetaError::Integrity);
+        }
+        let mut state = ArchiveState::from_row(&row)?.ok_or(MetaError::Integrity)?;
+        // A temporary copy is disposable; a restart does not prove its bytes exist or are valid.
+        if matches!(state.restore, RestoreState::Ready { .. }) {
+            state.restore = RestoreState::None;
+        }
+        if !matches!(
+            meta.submit(state.update(bucket, &row, None)?).await?,
+            MutationOutcome::StorageUpdated { applied: true }
+        ) {
+            return Err(MetaError::Integrity);
+        }
+        return Ok(RebuildPublish::AlreadyIndexed);
+    }
+    // The relaxed publication requires the exact durable receipt and projects only that
+    // receipt's trusted restore state. It does not replay a restore lease from the file.
+    let outcome = publish_rebuilt(meta, generation, bucket, record, Some(&stub.placement)).await?;
+    if matches!(outcome, RebuildPublish::Skipped) {
+        return Err(MetaError::Integrity);
+    }
+    Ok(outcome)
 }
 
 /// The exact five-name path set of an ordinary object write (ARCH 8/9).
@@ -340,8 +431,8 @@ fn special_object_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Read an inline object's metadata from the trailer of its data file, if present.
-fn read_inline_record(path: &Path) -> Result<Option<ObjectMetadataRecord>, MetaError> {
+/// Read the inline trailer or bounded archive stub at an exact, regular object path.
+fn read_inline_record(path: &Path) -> Result<Option<DurableRecord>, MetaError> {
     use std::io::{Read, Seek, SeekFrom};
     let metadata =
         std::fs::symlink_metadata(path).map_err(|error| MetaError::Engine(error.to_string()))?;
@@ -350,21 +441,39 @@ fn read_inline_record(path: &Path) -> Result<Option<ObjectMetadataRecord>, MetaE
             "inline metadata path is not a regular file".into(),
         ));
     }
-    let mut file =
-        std::fs::File::open(path).map_err(|error| MetaError::Engine(error.to_string()))?;
+    let mut file = cairn_blob::open_readonly_nofollow(path)
+        .map_err(|error| MetaError::Engine(error.to_string()))?;
     let len = file
         .metadata()
         .map_err(|error| MetaError::Engine(error.to_string()))?
         .len();
     const FIXED: u64 = 16;
-    if len < FIXED {
+    const ARCHIVE_MAGIC: &[u8; 4] = b"CRNA";
+    if len < ARCHIVE_MAGIC.len() as u64 {
         return Ok(None);
     }
     let mut fixed = [0u8; 16];
-    file.seek(SeekFrom::Start(len - FIXED))
-        .and_then(|_| file.read_exact(&mut fixed))
+    let prefix = FIXED.saturating_sub(len) as usize;
+    file.seek(SeekFrom::Start(len.saturating_sub(FIXED)))
+        .and_then(|_| file.read_exact(&mut fixed[prefix..]))
         .map_err(|error| MetaError::Engine(error.to_string()))?;
-    if fixed[12..16] != cairn_types::storage::INLINE_TRAILER_MAGIC {
+    if fixed[12..] == *ARCHIVE_MAGIC {
+        if len > MAX_STUB_BYTES as u64 {
+            return Err(MetaError::Integrity);
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| MetaError::Integrity)?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take((MAX_STUB_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| MetaError::Integrity)?;
+        if bytes.len() as u64 != len {
+            return Err(MetaError::Integrity);
+        }
+        let stub = ArchiveStub::decode(&bytes)?.ok_or(MetaError::Integrity)?;
+        return Ok(Some(DurableRecord::Cold(stub)));
+    }
+    if len < FIXED || fixed[12..16] != cairn_types::storage::INLINE_TRAILER_MAGIC {
         return Ok(None);
     }
     let meta_len = u32::from_le_bytes(fixed[0..4].try_into().expect("four bytes")) as u64;
@@ -397,7 +506,7 @@ fn read_inline_record(path: &Path) -> Result<Option<ObjectMetadataRecord>, MetaE
             "inline trailer does not span the exact data file length".into(),
         ));
     }
-    Ok(Some(record))
+    Ok(Some(DurableRecord::Hot(record)))
 }
 
 pub(crate) fn read_sidecar(path: &Path) -> Result<ObjectMetadataRecord, MetaError> {
@@ -517,6 +626,7 @@ impl ReconcileOracle for ProtectedReconcileOracle {
 
 enum RebuildPublish {
     Inserted,
+    AlreadyIndexed,
     Skipped,
     Failed(String),
 }
@@ -531,6 +641,7 @@ async fn publish_rebuilt(
     generation: &StorageToken,
     bucket: &Bucket,
     record: &ObjectMetadataRecord,
+    placement: Option<&ArchiveState>,
 ) -> Result<RebuildPublish, MetaError> {
     let name = record
         .storage_path
@@ -564,10 +675,11 @@ async fn publish_rebuilt(
         Some(current) => record.version_id.as_str() >= current.version_id.as_str(),
         None => true,
     };
-    if let Err(error) = plan.validate_object_publication(&rebuilt_operation(record, is_latest)) {
-        return Ok(RebuildPublish::Failed(error.to_string()));
+    let mut row = rebuilt_row(record, is_latest);
+    if let Some(placement) = placement {
+        row.storage_class = StorageClass::ColdTier;
+        row.cold_locator = Some(placement.encode()?);
     }
-    let row = rebuilt_row(record, is_latest);
     let operation = Mutation::PutObjectVersion {
         row: Box::new(row),
         precondition: Precondition::default(),
@@ -577,6 +689,9 @@ async fn publish_rebuilt(
         },
         replication: Vec::new(),
     };
+    if let Err(error) = plan.validate_object_publication(&operation) {
+        return Ok(RebuildPublish::Failed(error.to_string()));
+    }
     match meta
         .submit(Mutation::PublishObjectWrite {
             plan: Box::new(plan),
@@ -597,18 +712,6 @@ async fn publish_rebuilt(
         other => Ok(RebuildPublish::Failed(format!(
             "unexpected rebuild publication outcome: {other:?}"
         ))),
-    }
-}
-
-fn rebuilt_operation(record: &ObjectMetadataRecord, is_latest: bool) -> Mutation {
-    Mutation::PutObjectVersion {
-        row: Box::new(rebuilt_row(record, is_latest)),
-        precondition: Precondition::default(),
-        initial_state: InitialObjectState {
-            tags: record.tags.clone(),
-            lock_intent: record.lock_intent,
-        },
-        replication: Vec::new(),
     }
 }
 
@@ -868,7 +971,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.inserted, 1, "{report:?}");
@@ -1009,7 +1112,7 @@ mod tests {
             newer_record.encode().unwrap(),
         )
         .unwrap();
-        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation)
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.inserted, 1, "{report:?}");
@@ -1023,7 +1126,7 @@ mod tests {
             older_record.encode().unwrap(),
         )
         .unwrap();
-        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation)
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.inserted, 1, "{report:?}");
@@ -1096,7 +1199,7 @@ mod tests {
             b"{not valid metadata json",
         )
         .unwrap();
-        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation)
+        let report = rebuild_missing_object_rows(&meta, dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1195,6 +1298,316 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_stub_rebuild_needs_the_exact_live_receipt_and_clears_ready() {
+        use cairn_types::authz::{Acl, Grant, Grantee, Permission};
+        use cairn_types::{
+            BucketIncarnationId, BucketName, ConfigAspect, ConfigDoc, GovernanceBypass,
+            OwnershipMode, Timestamp, UserId, VersionId, VersioningState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("metadata.db");
+        let root = dir.path().join("objects");
+        let open = || cairn_meta::open(&db, &cairn_meta::OpenOptions::default()).unwrap();
+        let meta = open();
+        let bucket = Bucket {
+            name: BucketName::parse("cold-rebuild").unwrap(),
+            owner_id: UserId("owner".to_owned()),
+            created_at: Timestamp(0),
+            incarnation_id: BucketIncarnationId::generate(),
+            versioning: VersioningState::Enabled,
+            ownership_mode: OwnershipMode::ObjectWriter,
+            region: "us-east-1".to_owned(),
+            compression: None,
+        };
+        meta.submit(Mutation::CreateBucket(Box::new(bucket.clone())))
+            .await
+            .unwrap();
+        let generation = StorageToken::generate();
+        meta.submit(Mutation::BeginStorageGeneration {
+            generation: generation.clone(),
+        })
+        .await
+        .unwrap();
+        let path = StoragePath::from_string(format!(
+            "{}/{}",
+            bucket.name.as_str(),
+            StorageToken::generate().as_str()
+        ));
+        let mut record = simple_record(&bucket, "archived", &path, Timestamp(1));
+        record.version_id = VersionId::from_string("v1".into());
+        record.size_logical = 128 * 1024;
+        record.size_physical = record.size_logical;
+        record.tags = vec![("access".into(), "shared".into())];
+        record.acl = Some(Acl {
+            owner: bucket.owner_id.clone(),
+            grants: vec![Grant {
+                grantee: Grantee::AllUsers,
+                permission: Permission::Read,
+            }],
+        });
+        assert!(matches!(
+            publish_rebuilt(&meta, &generation, &bucket, &record, None)
+                .await
+                .unwrap(),
+            RebuildPublish::Inserted
+        ));
+
+        let lifecycle = "<LifecycleConfiguration/>".to_owned();
+        meta.submit(Mutation::SetBucketConfig {
+            bucket: bucket.name.clone(),
+            aspect: ConfigAspect::Lifecycle,
+            doc: Some(ConfigDoc(lifecycle.clone())),
+        })
+        .await
+        .unwrap();
+        let mut state = ArchiveState {
+            target: "remote".to_owned(),
+            remote_key: format!("cairn-archive/v1/{}", "a".repeat(32)),
+            remote_version: None,
+            restore: RestoreState::None,
+        };
+        let row = |state: Option<&ArchiveState>| {
+            let mut row = rebuilt_row(&record, true);
+            if let Some(state) = state {
+                row.storage_class = if state.remote_version.is_some() {
+                    StorageClass::ColdTier
+                } else {
+                    StorageClass::Standard
+                };
+                row.cold_locator = Some(state.encode().unwrap());
+            }
+            row
+        };
+        for next in [
+            state.clone(),
+            ArchiveState {
+                remote_version: Some("version-on-target".into()),
+                ..state.clone()
+            },
+            ArchiveState {
+                remote_version: Some("version-on-target".into()),
+                restore: RestoreState::Pending { days: 2 },
+                ..state.clone()
+            },
+            ArchiveState {
+                remote_version: Some("version-on-target".into()),
+                restore: RestoreState::Ready {
+                    until: Timestamp(172_800_000),
+                },
+                ..state.clone()
+            },
+        ] {
+            let previous = (next != state).then_some(&state);
+            let configured = state.remote_version.is_none().then(|| lifecycle.clone());
+            let mutation = next.update(&bucket, &row(previous), configured).unwrap();
+            assert!(matches!(
+                meta.submit(mutation).await.unwrap(),
+                MutationOutcome::StorageUpdated { applied: true }
+            ));
+            state = next;
+            if state.remote_version.is_some() && state.restore == RestoreState::None {
+                let fence = state
+                    .update(&bucket, &row(Some(&state)), Some(lifecycle.clone()))
+                    .unwrap();
+                assert!(matches!(
+                    meta.submit(fence).await.unwrap(),
+                    MutationOutcome::StorageUpdated { applied: true }
+                ));
+            }
+        }
+        let stub = ArchiveStub::new(&bucket, &row(Some(&state)), record.clone()).unwrap();
+        let mutation = Mutation::SetObjectAcl {
+            bucket: bucket.name.clone(),
+            key: record.key.clone(),
+            version_id: record.version_id.clone(),
+            acl: None,
+        };
+        meta.submit(mutation).await.unwrap();
+        meta.submit(Mutation::DeleteObjectTags {
+            bucket: bucket.name.clone(),
+            key: record.key.clone(),
+            version_id: record.version_id.clone(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            meta.submit(Mutation::CreateDeleteMarker {
+                bucket: bucket.name.clone(),
+                key: record.key.clone(),
+                version_id: VersionId::from_string("v2".into()),
+                owner_id: bucket.owner_id.clone(),
+                now: Timestamp(2),
+                bypass: GovernanceBypass::Denied,
+                expected_current: None,
+                replication: Vec::new(),
+            })
+            .await
+            .unwrap(),
+            MutationOutcome::DeleteMarker { .. }
+        ));
+        let file = root.join(path.as_str());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let bytes = stub.encode().unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        meta.checkpoint_and_close().await.unwrap();
+
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE object_versions SET storage_class='standard', cold_locator=NULL",
+                [],
+            )
+            .unwrap();
+        let meta = open();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
+            Err(MetaError::Integrity)
+        ));
+        meta.checkpoint_and_close().await.unwrap();
+
+        // Lose both index rows (including the marker) while retaining control-plane state and
+        // already-charged roll-ups, as can happen when recovering a damaged index.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("DELETE FROM object_versions", [])
+            .unwrap();
+        let meta = open();
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 1;
+        std::fs::write(&file, corrupt).unwrap();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
+            Err(MetaError::Integrity)
+        ));
+        let mut wrong_version = stub.clone();
+        wrong_version.placement.remote_version = Some("another-version".into());
+        std::fs::write(&file, wrong_version.encode().unwrap()).unwrap();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
+            Err(MetaError::Integrity)
+        ));
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(
+            rebuild_missing_object_rows(&meta, &root, &generation, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote"))
+                .await
+                .unwrap()
+                .inserted,
+            1
+        );
+        let rebuilt = meta
+            .get_version(&bucket.name, &record.key, &record.version_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ArchiveState::from_row(&rebuilt).unwrap(),
+            Some(stub.placement.clone())
+        );
+        assert!(stub.matches(&bucket, &rebuilt));
+        assert!(
+            !rebuilt.is_latest,
+            "a missing delete marker must not promote the archive"
+        );
+        assert!(
+            meta.current_version(&bucket.name, &record.key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rebuilt.acl.is_none(),
+            "the old public ACL must not be replayed"
+        );
+        assert!(
+            meta.get_object_tags(&bucket.name, &record.key, &record.version_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let counts = meta.bucket_counts().await.unwrap();
+        assert_eq!(counts[0].objects, 0);
+        assert_eq!(counts[0].logical_bytes, record.size_logical);
+        assert_eq!(counts[0].physical_bytes, record.size_physical);
+        let owner_bytes: u64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT logical_bytes FROM user_stats WHERE owner_id='owner'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner_bytes, record.size_logical);
+        assert_eq!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote"))
+                .await
+                .unwrap()
+                .already_indexed,
+            1
+        );
+        assert!(matches!(
+            meta.submit(Mutation::DeleteVersion {
+                bucket: bucket.name.clone(),
+                key: record.key.clone(),
+                version_id: record.version_id.clone(),
+                expected_row_id: Some(record.row_id.clone()),
+                expected_updated_at: None,
+                require_sole_key_version: false,
+                now: Timestamp(2),
+                bypass: GovernanceBypass::Denied,
+            })
+            .await
+            .unwrap(),
+            MutationOutcome::Deleted { .. }
+        ));
+        assert_eq!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote"))
+                .await
+                .unwrap()
+                .skipped,
+            1
+        );
+        meta.checkpoint_and_close().await.unwrap();
+        // Model retired cleanup debt with a stale copy of the original stub still present.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("DELETE FROM storage_cleanups", [])
+            .unwrap();
+        let meta = open();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
+            Err(MetaError::Integrity)
+        ));
+        assert!(
+            meta.get_version(&bucket.name, &record.key, &record.version_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        meta.submit(Mutation::DeleteBucket(bucket.name.clone()))
+            .await
+            .unwrap();
+        meta.submit(Mutation::CreateBucket(Box::new(Bucket {
+            incarnation_id: BucketIncarnationId::generate(),
+            ..bucket
+        })))
+        .await
+        .unwrap();
+        assert_eq!(
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote"))
+                .await
+                .unwrap()
+                .skipped,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn rebuild_rejects_sidecar_from_previous_bucket_incarnation() {
         use cairn_types::{
             Bucket, BucketName, Mutation, ObjectKey, OwnershipMode, StoragePath, Timestamp, UserId,
@@ -1242,7 +1655,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.inserted, 0, "{report:?}");
@@ -1313,7 +1726,7 @@ mod tests {
             )
             .unwrap();
         }
-        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert!(report.inserted >= 1, "{report:?}");
@@ -1374,7 +1787,7 @@ mod tests {
             record.encode().unwrap(),
         )
         .unwrap();
-        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.inserted, 0, "{report:?}");
@@ -1399,9 +1812,10 @@ mod tests {
             short_record.encode().unwrap(),
         )
         .unwrap();
-        let report = rebuild_missing_object_rows(meta.as_ref(), short_dir.path(), &generation)
-            .await
-            .unwrap();
+        let report =
+            rebuild_missing_object_rows(meta.as_ref(), short_dir.path(), &generation, None)
+                .await
+                .unwrap();
         assert_eq!(report.inserted, 0, "{report:?}");
         assert_eq!(report.failed, 1, "{report:?}");
         assert!(report.protected_paths.contains(&short_path), "{report:?}");
@@ -1472,7 +1886,7 @@ mod tests {
         inline_bytes.extend_from_slice(&inline_record.encode_inline_trailer(11).unwrap());
         std::fs::write(dir.path().join(inline_path.as_str()), inline_bytes).unwrap();
 
-        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.scanned, 2, "{report:?}");
@@ -1536,7 +1950,7 @@ mod tests {
             record.encode().unwrap(),
         )
         .unwrap();
-        let first = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let first = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(first.inserted, 1, "{first:?}");
@@ -1550,7 +1964,7 @@ mod tests {
             staged.encode().unwrap(),
         )
         .unwrap();
-        let second = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let second = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(second.inserted, 0, "{second:?}");
@@ -1656,7 +2070,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation)
+        let report = rebuild_missing_object_rows(meta.as_ref(), dir.path(), &generation, None)
             .await
             .unwrap();
         assert_eq!(report.failed, 1, "{report:?}");

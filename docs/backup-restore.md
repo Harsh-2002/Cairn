@@ -63,8 +63,11 @@ targets and their credentials; restoring database rows does not recreate that ex
 
 ## Restore
 
-For an experimental archive, the offline snapshot includes each retained local payload and its
-placement receipt. Backup and restore verify the inline metadata, identity, length and BLAKE3
+For an experimental archive, the offline snapshot includes each local payload and its
+placement receipt. A cold-only source requires access to the configured archive during
+**backup**: Cairn downloads the exact version into the snapshot tree, leaving the source stub
+intact. Missing, truncated, mismatched or corrupt payloads prevent manifest publication.
+Backup and restore verify the inline metadata, identity, length and BLAKE3
 digest. A fresh restore detaches remote placement and returns these versions to `STANDARD`.
 This lets the restored node read its own bytes without contacting or controlling the original
 archive. Reconfigure the archive target only when the restored lifecycle rules should run.

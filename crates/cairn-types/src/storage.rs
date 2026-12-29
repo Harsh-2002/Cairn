@@ -138,6 +138,7 @@ pub fn validate_storage_path(bucket: &BucketName, path: &StoragePath) -> Result<
         }
         [".staging", name] => name
             .strip_suffix(".index.tmp")
+            .or_else(|| name.strip_suffix(".archive.tmp"))
             .or_else(|| name.strip_suffix(".meta.tmp"))
             .or_else(|| name.strip_suffix(".tmp"))
             .is_some_and(uuid_name),

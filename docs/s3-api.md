@@ -124,9 +124,10 @@ A lifecycle rule can specify that incomplete multipart uploads be aborted a numb
 
 **Experimental, off by default.** Configure one dedicated, versioned, immediately readable S3
 bucket with `CAIRN_ARCHIVE_TARGET` (ARCH 28). The `GLACIER` class describes access through
-Cairn, not the provider's physical storage class. Cairn retains the original local file and
-charges logical quota once. This phase does not reclaim local disk or delete remote versions.
-Plan for both copies and the cost of full verification reads.
+Cairn, not the provider's physical storage class. Logical quota is charged once. The default
+retains local bytes. Experimental `evict_local: true` on a single FULL-synchronous SQLite shard
+permits a verified archive to replace the local payload with a smaller `CRNA` record. This
+does not delete remote versions. Budget for remote retention, verification and backup reads.
 
 The source must have versioning enabled and no replication or Object Lock configuration.
 The scanner considers current, named, non-TTL, single-part plaintext versions with an internal
@@ -142,16 +143,27 @@ the source length and digest before the Writer changes the storage class. A fail
 leaves the version hot. An endpoint, region or destination bucket change cannot redirect
 an existing receipt. Neither the remote payload nor the locator contains source credentials.
 
+Before physical exchange Cairn checks the bucket incarnation, live version and placement,
+rechecks the rule, validates the independent receipt and verifies the local payload. The
+immutable replacement is staged, synced, atomically renamed and directory-synced; readers
+that already opened the original inode retain its bytes. A stub must be smaller than the
+payload. The local record carries the committed object metadata and pinned remote version,
+never a temporary read grant. The endpoint need not be reachable to rebuild the version, but
+its configured identity must match. Disabling new evictions does not rehydrate old stubs.
+
 HEAD and LIST remain local. Archived GET, ranged GET and copy-source reads return
 `403 InvalidObjectState` until restored. `POST ?restore` (optional `versionId`) requires
 `s3:RestoreObject`, positive `Days` and Standard retrieval. Admission returns `202`; a
 duplicate pending request returns `409 RestoreAlreadyInProgress`. On a lifecycle pass Cairn
-fetches the pinned remote version and verifies it against the digest and retained local file.
-Only then does it make the local copy readable. Failed verification remains pending for retry.
+fetches the pinned remote version and verifies its length and digest. It materializes the
+full file durably, or validates the retained local bytes, before publishing read access.
+Failed verification remains pending for retry.
 HEAD reports `x-amz-restore` with `ongoing-request="true"` or `"false"` and an expiry date.
 Renewal returns `200`. The expiry is the next UTC midnight after adding the requested days
 to completion or renewal. Expiry revokes access without modifying the version, ETag or class.
-Monitor `cairn_archive_operations_total` and `cairn_archive_verified_bytes_total`.
+When eviction is enabled, the worker checks the remote version again before reclaiming
+expired temporary bytes. Monitor `cairn_archive_operations_total` and
+`cairn_archive_verified_bytes_total`.
 
 ### 19.6 Per-object TTL extension
 

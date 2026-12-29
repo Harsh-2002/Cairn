@@ -240,6 +240,7 @@ async fn staging(
                     .name
                     .strip_suffix(".index.tmp")
                     .or_else(|| entry.name.strip_suffix(".meta.tmp"))
+                    .or_else(|| entry.name.strip_suffix(".archive.tmp"))
                     .or_else(|| entry.name.strip_suffix(".tmp"))
                     .is_some_and(|id| lower_hex(id, 32))
             {

@@ -1229,6 +1229,19 @@ CREATE TABLE archive_receipts (
 );
 "#,
     },
+    Migration {
+        version: 51,
+        name: "archive stub compatibility floor",
+        // Version 50 understands receipts but mistakes a CRNA stub for a local payload.
+        // Its existing schema preflight refuses this version before opening the Writer.
+        sql: "
+ALTER TABLE archive_receipts ADD COLUMN object_acl TEXT;
+ALTER TABLE archive_receipts ADD COLUMN object_owner TEXT;
+ALTER TABLE archive_receipts ADD COLUMN is_latest INTEGER CHECK (is_latest IN (0,1));
+ALTER TABLE bucket_stats ADD COLUMN archive_rebuild_generation TEXT;
+ALTER TABLE user_stats ADD COLUMN archive_rebuild_generation TEXT;
+",
+    },
 ];
 
 /// Highest schema version understood by this build.
@@ -2441,6 +2454,8 @@ mod tests {
                 "CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
                      versions INTEGER NOT NULL DEFAULT 0, logical_bytes INTEGER NOT NULL DEFAULT 0,
                      physical_bytes INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE user_stats (owner_id TEXT PRIMARY KEY,
+                     logical_bytes INTEGER NOT NULL DEFAULT 0);
                  CREATE TABLE replication_outbox (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,

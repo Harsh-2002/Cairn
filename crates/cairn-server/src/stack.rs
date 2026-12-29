@@ -572,6 +572,7 @@ pub async fn build(
     let meta_cache = Arc::new(CachedMetadataStore::new(inner_meta, cfg.meta_cache_bytes));
     let meta: Arc<dyn MetadataStore> = meta_cache.clone();
     let storage_lifetime: Arc<dyn Send + Sync> = node_lock;
+    let archive = crate::archive::Archive::open(cfg)?;
     let storage_generation = begin_storage_generation(&*meta).await?;
 
     // Protocol-3 object publications acknowledge after the data and metadata files are durable,
@@ -581,6 +582,7 @@ pub async fn build(
         &*meta,
         &cfg.data_dir,
         &storage_generation,
+        archive.as_ref().map(|a| a.target.as_str()),
     )
     .await
     .map_err(|error| format!("object index rebuild failed: {error}"))?;
@@ -680,7 +682,6 @@ pub async fn build(
     let multipart_claim_recovery = Arc::new(
         crate::multipart_claim_recovery::MultipartClaimRecoveryQueue::new(cfg.concurrency_limit),
     );
-    let archive = crate::archive::Archive::open(cfg)?;
     // Ordinary object acknowledgements fold their index row asynchronously; reads and every key
     // mutation drain this bounded overlay first. The control plane shares it so console operations
     // that page or delete object rows see the same view.

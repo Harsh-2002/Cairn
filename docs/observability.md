@@ -34,9 +34,13 @@ counts file transfers by `plain` or `ktls`, and `cairn_fastio_stream_get_total{r
 resolved portable bodies written from the same loop. A fallback is a connection handoff; one
 handoff can precede many requests. For engagement use client-confirmed eligible responses.
 
-`cairn_archive_operations_total{result}` distinguishes `transition`, `restore` and `error`.
+`cairn_archive_operations_total{result}` distinguishes `transition`, `restore`, `evicted` and `error`.
 `cairn_archive_verified_bytes_total{action}` records logical bytes only after a verified
 transition or restore commits. It does not measure physical space saved.
+`cairn_archive_payload_bytes_evicted_total` counts logical payload bytes exchanged for local
+records. Allocated blocks, metadata, temporary files and old readers affect actual free space.
+Local scrubbing classifies verified archive records as `skipped{reason="archived"}`: it has
+not verified the remote payload and does not incur an implicit retrieval charge.
 
 
 Replication ownership counters have no per-object labels: `cairn_replication_stale_claim_total`

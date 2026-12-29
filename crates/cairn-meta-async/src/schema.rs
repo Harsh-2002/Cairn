@@ -1037,6 +1037,18 @@ CREATE TABLE archive_receipts (
 );
 "#,
     },
+    Migration {
+        version: 48,
+        name: "archive stub compatibility floor",
+        // Version 47 understands receipts but cannot safely open a CRNA data directory.
+        sql: "
+ALTER TABLE archive_receipts ADD COLUMN object_acl TEXT;
+ALTER TABLE archive_receipts ADD COLUMN object_owner TEXT;
+ALTER TABLE archive_receipts ADD COLUMN is_latest INTEGER CHECK (is_latest IN (0,1));
+ALTER TABLE bucket_stats ADD COLUMN archive_rebuild_generation TEXT;
+ALTER TABLE user_stats ADD COLUMN archive_rebuild_generation TEXT;
+",
+    },
 ];
 
 /// Read-only compatibility preflight, before PRAGMAs, migrations, sanitation or the Writer.
@@ -1377,6 +1389,8 @@ mod tests {
                  CREATE TABLE bucket_stats (bucket_name TEXT PRIMARY KEY,
                      versions INTEGER NOT NULL DEFAULT 0, logical_bytes INTEGER NOT NULL DEFAULT 0,
                      physical_bytes INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE user_stats (owner_id TEXT PRIMARY KEY,
+                     logical_bytes INTEGER NOT NULL DEFAULT 0);
                  CREATE TABLE replication_outbox (
                      id TEXT PRIMARY KEY,
                      bucket_name TEXT NOT NULL,

@@ -27,7 +27,8 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   an expiration rule actually removes a matching object (polled, no sleep) and leaves a non-match,
   per-bucket scoping, a Disabled rule no-ops, a transition without a configured archive is rejected.
 - `archive_restore.py --bin target/debug/cairn` — isolated TLS archive, lost acknowledgement,
-  corrupt readback, explicit restore and disconnected backup recovery.
+  verified `CRNA` exchange, index-row loss, corrupt and missing readbacks, expiry after rule
+  removal, quota, second restore and disconnected cold-only backup recovery.
 - `checksums.sh` (+`.py`) — modern-SDK flexible-checksum round-trip (ARCH 21.1): PUT/GET/HEAD echo the
   stored `x-amz-checksum-<algo>` (+ `x-amz-checksum-type`) so default-on SDKs validate the transfer;
   CRC32/SHA256 always, CRC32C/CRC64NVME when `botocore[crt]` is installed; Range never echoes.
@@ -410,6 +411,12 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   build. Verify response bytes, TCP reuse, non-GET reconnects and per-transport counters. Set
   `REQUIRE_KTLS=1` on a capable host to require actual encrypted file transfers.
 - `sendfile_bench.sh` — `fast-io` plaintext sendfile A/B (CPU/GiB + engage rate); **NOT a gate.**
+- `goal_compare.py` — manual two-pair, ten-workload comparison against pinned RustFS and Warp.
+  `--dry-run` prints the plan. Uses the host benchmark lock internally. Resume only with matching
+  identities and limits. Compare strict settings and effective bucket state, not just version labels.
+- `goal_reads.py` — manual fixed-rate, alternating direct HTTP, native TLS and Caddy comparisons.
+  Use a private network namespace and the host benchmark lock. Include Caddy in CPU/GiB; reject
+  unsupported transport, unmatched rate and undersampled results. See `docs/io-archive-goal.md`.
 
 ## Notes
 - `storage_lab/` is the bounded storage-evolution laboratory: standalone Rust workspace + Python

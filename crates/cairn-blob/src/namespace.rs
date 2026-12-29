@@ -226,6 +226,20 @@ impl AnchoredPath {
         Ok(file)
     }
 
+    pub(crate) fn open_regular(&self) -> std::io::Result<File> {
+        let file = open_beneath(
+            &self.parent,
+            self.name.as_str(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fstat(&file)?;
+        if stat.st_nlink != 1 || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(std::io::Error::other("unsupported storage file"));
+        }
+        Ok(file)
+    }
+
     pub(crate) fn rename_to(&self, destination: &Self) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
@@ -250,9 +264,9 @@ impl AnchoredPath {
 
     /// Atomically replace an existing destination.
     ///
-    /// Offline maintenance only (the node lock excludes live writers): the v1 → current sidecar
-    /// upgrade rewrites the durable record in place. Every live publication keeps the
-    /// [`Self::rename_to`] no-replace guarantee.
+    /// Reserved for durable metadata finalization/maintenance and archive exchanges. An
+    /// exchange must hold and revalidate the old and new inode locks before replacement.
+    /// New object publication keeps the [`Self::rename_to`] no-replace guarantee.
     pub(crate) fn replace_to(&self, destination: &Self) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
@@ -278,17 +292,41 @@ impl AnchoredPath {
     /// Immediate scratch unlink is allowed only for the descriptor just created by this attempt.
     /// Its journal alias still needs a namespace barrier before cleanup debt can be retired.
     pub(crate) fn unlink_created(&self, file: &File) -> std::io::Result<()> {
+        self.unlink_link(file)
+    }
+
+    fn unlink_link(&self, file: &File) -> std::io::Result<()> {
+        self.require_link(file)?;
+        unlinkat(&*self.parent, self.name.as_str(), AtFlags::empty())?;
+        Ok(())
+    }
+
+    /// Check that the held, exclusively locked inode still owns this exact name.
+    pub(crate) fn require_link(&self, file: &File) -> std::io::Result<()> {
         let expected = fstat(file)?;
         let actual =
             rustix::fs::statat(&*self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
         if expected.st_dev != actual.st_dev
             || expected.st_ino != actual.st_ino
+            || actual.st_nlink != 1
             || FileType::from_raw_mode(actual.st_mode) != FileType::RegularFile
         {
-            return Err(std::io::Error::other("storage scratch identity changed"));
+            return Err(std::io::Error::other("storage file identity changed"));
         }
-        unlinkat(&*self.parent, self.name.as_str(), AtFlags::empty())?;
         Ok(())
+    }
+
+    /// Discard one deterministic archive scratch alias from a prior attempt. The caller holds
+    /// the object's name fence; reconciliation may already be locking or removing the alias.
+    pub(crate) fn clear_archive_scratch(&self) -> std::io::Result<()> {
+        match self.open_regular() {
+            Ok(file) => {
+                crate::try_lock_exclusive(&file)?;
+                self.unlink_link(&file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(test)]
@@ -534,6 +572,28 @@ fn open_existing_path(
         parent = child;
     }
     Err(std::io::Error::other("empty admitted storage path"))
+}
+
+/// Open the existing directories for the exact validated archive data path and its one staging
+/// alias. No directory can be created by an archive exchange.
+pub(crate) fn archive_paths(
+    root: &Path,
+    path: &StoragePath,
+    staging_name: &str,
+) -> std::io::Result<(AnchoredPath, AnchoredPath)> {
+    let root: File = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    let staging = AnchoredPath {
+        parent: Arc::new(open_directory(&root, ".staging", false)?),
+        name: staging_name.to_owned(),
+    };
+    let mut directories = HashMap::from([(String::new(), Arc::new(root))]);
+    let object = open_existing_path(&mut directories, path.as_str())?;
+    Ok((object, staging))
 }
 
 fn prepare_path(

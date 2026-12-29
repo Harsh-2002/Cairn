@@ -4,6 +4,29 @@ This guide covers configuring, deploying, and operating a Cairn node. Cairn is a
 locally-backed, S3-compatible object store: one process, one data filesystem, one SQLite
 metadata file. Cross-host redundancy comes from asynchronous bucket replication, not clustering.
 
+## Experimental archive qualification
+
+Keep `evict_local` disabled for production until the [archive qualification checklist](io-archive-goal.md#5-archive-recovery-and-capacity)
+is complete. Use a private, versioned destination with an exclusive prefix and no autonomous
+expiry of pinned versions. An archive is not a second backup. Account for upload requests,
+full readbacks, storage duration, restored copies, egress, offline export and retained versions.
+An expired temporary grant does not delete remote objects. There is no automatic remote purge;
+retain orphaned versions for reconciliation and do not use a prefix-wide cleanup policy.
+
+Rotate destination credentials without changing the endpoint, region or bucket. Verify the new
+identity can read the same pinned versions before retiring the prior credential. A target mismatch
+is not permission to redirect a restore. Preserve the original files and receipt database when
+diagnosing missing versions or corruption; local `integrity --repair` must not erase the last
+archive binding. Confirm the provider's version retention, permissions and connectivity before
+retrying. Track the archive counters in [observability](observability.md) and check HEAD for
+individual pending requests.
+
+Before an upgrade or rollback, take a complete [offline snapshot](backup-restore.md). Backup
+of an evicted version requires remote access and enough space to materialize the full object.
+Prove the backup on a disconnected, fresh node with archive settings removed. Disabling eviction
+does not itself pull existing objects back. Never open a stub-bearing tree with an older binary;
+rollback uses a verified compatible pre-upgrade image and data snapshot.
+
 ## 1. The one-filesystem invariant
 
 The SQLite database file, the staging directory, and the per-bucket blob directories **must

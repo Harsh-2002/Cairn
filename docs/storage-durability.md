@@ -6,9 +6,29 @@
 
 ### 8.1 The guarantee Cairn makes
 
+For an explicitly evicted version (ARCH 19.5) the complete durable object consists of the
+local `CRNA` record and the pinned version at the archive provider. Availability and retention
+of those remote bytes are additional requirements. The local file remains authoritative for
+recovery identity, not a readable substitute for a missing payload. Metadata operations and
+startup do not fetch the remote object.
+
 Cairn guarantees that after a crash during normal operation, on restart it converges to a state in which every metadata row that is visible references a present, complete, durable blob, and no orphaned blob remains, with no manual intervention. An interrupted explicit offline baseline remains stopped until the operator resumes that maintenance operation (Section 8.5.1). It guarantees that a write acknowledged to a client as successful is durable on the local storage as configured. It does not, by itself, guarantee survival of a drive failure; that is delegated to the storage layer the operator places underneath (Section 8.6), and survival of a host failure is provided by bucket replication (Section 20). Stating this boundary precisely is itself a requirement (N-1), because a production operator must know exactly where Cairn's guarantee ends and theirs begins.
 
 ### 8.2 The commit sequence
+
+Archive exchange applies only to an already committed, eligible plaintext generation. The
+bounded `CRNA` envelope contains its original `CRNI` record, immutable bucket incarnation,
+an opaque target identity, remote key and exact remote version, plus a SHA-256 integrity
+check over the framed metadata. The payload digest remains BLAKE3. The envelope must be
+smaller than the payload. It contains no access grant for a temporary restore.
+
+The exchange checks the exact source inode and digest, keeps the old and replacement files
+locked, stages a sibling on the same filesystem under `.staging`, syncs it, atomically replaces
+the original path, then syncs both directories. Existing open readers retain the old inode.
+An interrupted exchange leaves the original generation or its complete replacement; recovery
+checks the independent placement receipt. The reverse exchange verifies the pinned payload
+before writing `CRNI` and does not publish a ready grant until after the durability barriers.
+Temporary expiry gates new reads at the deadline, even if physical reclamation is delayed.
 
 Every physical object or part write starts with a bounded, immutable storage plan: attempt and
 server-generation tokens, the exact target identity, the authorized bucket owner, creation time and

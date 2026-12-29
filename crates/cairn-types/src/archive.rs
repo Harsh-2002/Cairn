@@ -1,14 +1,154 @@
 //! Version-pinned archive placement and restore receipts. An upload reservation is still hot;
 //! only a verified remote version may change the S3 storage class.
 
+use crate::storage::{OBJECT_METADATA_MAX_BYTES, ObjectMetadataRecord, validate_storage_path};
 use crate::{
     Bucket, BucketIncarnationId, BucketName, MetaError, Mutation, ObjectKey, ObjectVersionRow,
     StorageClass, Timestamp, VersionId,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// A single bounded upload and readback. Multipart archival needs its own cleanup journal.
 pub const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+/// One bounded original metadata record plus placement, incarnation and framing.
+pub const MAX_STUB_BYTES: usize = OBJECT_METADATA_MAX_BYTES + 8192;
+const STUB_MAGIC: &[u8; 4] = b"CRNA";
+const STUB_HEADER: &[u8] = b"CairnArchive\x01";
+
+/// The archived object's durable local authority. Only immutable placement is recorded
+/// here; temporary read access must always be re-established through the Writer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveStub {
+    pub incarnation: BucketIncarnationId,
+    pub placement: ArchiveState,
+    pub record: ObjectMetadataRecord,
+}
+
+impl std::fmt::Debug for ArchiveStub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveStub")
+            .field("incarnation", &self.incarnation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ArchiveStub {
+    /// Build only from the committed inline record of this verified remote version.
+    pub fn new(
+        bucket: &Bucket,
+        row: &ObjectVersionRow,
+        record: ObjectMetadataRecord,
+    ) -> Result<Self, MetaError> {
+        let mut placement = ArchiveState::from_row(row)?.ok_or(MetaError::Integrity)?;
+        placement.restore = RestoreState::None;
+        let stub = Self {
+            incarnation: bucket.incarnation_id.clone(),
+            placement,
+            record,
+        };
+        stub.validate()?;
+        if !stub.matches(bucket, row) {
+            return Err(MetaError::Integrity);
+        }
+        Ok(stub)
+    }
+
+    /// Only a named version with the original, committed plaintext metadata can be replaced.
+    pub fn validate(&self) -> Result<(), MetaError> {
+        let r = &self.record;
+        r.validate_generation()?;
+        validate_storage_path(&r.bucket, &r.storage_path)?;
+        let Some((parent, leaf)) = r.storage_path.as_str().split_once('/') else {
+            return Err(MetaError::Integrity);
+        };
+        if !self.incarnation.is_well_formed()
+            || parent != r.bucket.as_str()
+            || leaf.len() != 32
+            || !leaf.bytes().all(|b| b.is_ascii_hexdigit())
+            || r.row_id.is_empty()
+            || r.version_id.is_null()
+            || r.version_id.as_str().is_empty()
+            || ObjectKey::parse(r.key.as_str()).is_err()
+            || r.is_staged()
+            || r.is_delete_marker
+            || r.internal_blake3.is_none()
+            || r.storage_class != StorageClass::Standard
+            || r.size_physical != r.size_logical
+            || r.size_logical > MAX_ARCHIVE_BYTES
+            || r.size_logical == 0
+            || r.sse_descriptor.is_some()
+            || r.compression != crate::CompressionDescriptor::Uncompressed
+            || r.multipart_parts.is_some()
+            || r.expire_at.is_some()
+            || r.lock_intent != crate::ExplicitObjectLockIntent::default()
+            || self.placement.remote_version.is_none()
+            || self.placement.restore != RestoreState::None
+        {
+            return Err(MetaError::Integrity);
+        }
+        self.placement.encode()?;
+        r.encode()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn matches(&self, bucket: &Bucket, row: &ObjectVersionRow) -> bool {
+        let Ok(Some(mut state)) = ArchiveState::from_row(row) else {
+            return false;
+        };
+        state.restore = RestoreState::None;
+        self.incarnation == bucket.incarnation_id
+            && self.record.bucket == bucket.name
+            && self.record.matches_row_identity(row)
+            && self.placement == state
+            && self.record.owner_id == row.owner_id
+            && self.record.internal_blake3 == row.internal_blake3
+            && row.storage_class == StorageClass::ColdTier
+            && !row.is_delete_marker
+            && row.sse_descriptor.is_none()
+            && row.compression == crate::CompressionDescriptor::Uncompressed
+            && row.multipart_parts.is_none()
+            && row.expire_at.is_none()
+    }
+
+    /// The self-check detects damaged metadata. The Writer receipt, not this checksum,
+    /// establishes whether the remote version belongs to the live bucket incarnation.
+    pub fn encode(&self) -> Result<Vec<u8>, MetaError> {
+        self.validate()?;
+        let mut bytes = STUB_HEADER.to_vec();
+        serde_json::to_writer(&mut bytes, self).map_err(|_| MetaError::Integrity)?;
+        let digest = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(STUB_MAGIC);
+        if bytes.len() > MAX_STUB_BYTES || bytes.len() as u64 >= self.record.size_logical {
+            return Err(MetaError::Integrity);
+        }
+        Ok(bytes)
+    }
+
+    /// A non-stub is not an error. A recognized but damaged record is never a payload.
+    pub fn decode(bytes: &[u8]) -> Result<Option<Self>, MetaError> {
+        let Some(framed) = bytes.strip_suffix(STUB_MAGIC) else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_STUB_BYTES || framed.len() <= STUB_HEADER.len() + 32 {
+            return Err(MetaError::Integrity);
+        }
+        let (data, digest) = framed.split_at(framed.len() - 32);
+        if &Sha256::digest(data)[..] != digest {
+            return Err(MetaError::Integrity);
+        }
+        let raw = data.strip_prefix(STUB_HEADER).ok_or(MetaError::Integrity)?;
+        let stub: Self = serde_json::from_slice(raw).map_err(|_| MetaError::Integrity)?;
+        stub.validate()?;
+        if bytes.len() as u64 >= stub.record.size_logical {
+            return Err(MetaError::Integrity);
+        }
+        Ok(Some(stub))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,7 +185,14 @@ pub struct ArchiveUpdate {
 }
 
 impl ArchiveState {
-    fn decode(raw: &str) -> Result<Self, MetaError> {
+    /// Encode only a bounded, valid locator; secrets never belong in this record.
+    pub fn encode(&self) -> Result<String, MetaError> {
+        let raw = serde_json::to_string(self).map_err(|_| MetaError::Integrity)?;
+        Self::decode(&raw)?;
+        Ok(raw)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, MetaError> {
         if raw.len() > 4096 {
             return Err(MetaError::Integrity);
         }
@@ -151,18 +298,24 @@ impl ArchiveUpdate {
                     && next.remote_version.is_some()
                     && next.restore == RestoreState::None
             }
+            // Recheck the independent receipt on startup without granting read access.
+            Some(old) if old == next => {
+                self.lifecycle.is_none() || old.restore == RestoreState::None
+            }
             Some(old) => {
                 self.lifecycle.is_none()
                     && old.remote_version == next.remote_version
                     && matches!(
                         (old.restore, next.restore),
-                        (
-                            RestoreState::None | RestoreState::Ready { .. },
-                            RestoreState::Pending { .. }
-                        ) | (
-                            RestoreState::Pending { .. } | RestoreState::Ready { .. },
-                            RestoreState::Ready { .. }
-                        )
+                        (RestoreState::Ready { .. }, RestoreState::None)
+                            | (
+                                RestoreState::None | RestoreState::Ready { .. },
+                                RestoreState::Pending { .. }
+                            )
+                            | (
+                                RestoreState::Pending { .. } | RestoreState::Ready { .. },
+                                RestoreState::Ready { .. }
+                            )
                     )
             }
         };

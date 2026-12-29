@@ -180,7 +180,7 @@ disabled in standard builds; see
 [the I/O reference](docs/data-plane.md#76-the-read-data-path-and-zero-copy).
 
 The experimental [archive workflow](docs/s3-api.md#195-transition-to-a-remote-cold-tier) verifies a remote
-copy and supports explicit restore. It retains the local payload, so it does not yet free disk space.
+copy and supports explicit restore. Local eviction is opt-in and requires single-shard SQLite with full synchronization.
 
 ## Stability
 

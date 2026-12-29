@@ -489,10 +489,15 @@ fn integrity(cfg: Config, repair: bool, node_lock: Arc<node_lock::NodeLock>) -> 
         };
         // Derive the exact failed metadata paths before the forward scan, exactly as startup
         // does, and preserve them through reconciliation (STO-20/NV-01).
+        let target = match archive::settings(&cfg) {
+            Ok(settings) => settings.map(|s| s.identity()),
+            Err(_) => return ExitCode::FAILURE,
+        };
         let rebuilt = match crate::sidecar_rebuild::rebuild_missing_object_rows(
             meta.as_ref(),
             &cfg.data_dir,
             &generation,
+            target.as_deref(),
         )
         .await
         {
@@ -655,6 +660,13 @@ async fn repair_dangling_rows(
                 // treated as "missing", so a transient I/O fault never deletes good metadata.
                 match blob.probe(&path).await {
                     Ok(_present) => {}
+                    Err(BlobError::NotFound)
+                        if row.cold_locator.is_some()
+                            || row.storage_class == cairn_types::StorageClass::ColdTier =>
+                    {
+                        // A lost archive file is damage, not authority to erase its remote binding.
+                        protected += 1;
+                    }
                     Err(BlobError::NotFound) => {
                         match meta
                             .submit(Mutation::DeleteVersion {
@@ -1388,6 +1400,7 @@ fn verify_snapshot_blob_references(
         checked = checked.saturating_add(1);
     }
     if schema_version(database)? >= 50 {
+        archive::ensure_no_stubs(blob_root)?;
         archive::verify_snapshot(&conn, blob_root)?;
     }
     Ok(checked)
@@ -1825,6 +1838,7 @@ async fn create_safety_snapshot(
     let copied_entries = copy_blob_tree(&cfg.data_dir, &blobs, &excluded)
         .await
         .map_err(|error| format!("failed to copy blob tree: {error}"))?;
+    archive::materialize_snapshot(cfg, &database, &blobs).await?;
     verify_snapshot_blob_references(&database, &blobs)?;
     sync_directory(dir)
         .await
@@ -1971,6 +1985,7 @@ fn restore(cfg: Config, dir: &std::path::Path, node_lock: Arc<node_lock::NodeLoc
             &store,
             &cfg.data_dir,
             &generation,
+            None, // Restored snapshots must have fully materialized files.
         )
         .await
         {

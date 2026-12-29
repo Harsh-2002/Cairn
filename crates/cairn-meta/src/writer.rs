@@ -555,29 +555,38 @@ fn commit_batch(
     // index tail, and startup rebuild restores it from those files. A batch made only of such
     // publications therefore does not need a per-commit WAL fsync; control-plane and every mixed
     // batch keep the full barrier. (Prototype: measure before making this permanent.)
-    // `synchronous=normal` is an opt-in whole-writer mode: every batch uses NORMAL. With the
+    // `synchronous=normal` is an opt-in mode except for archive receipts. With the
     // default `full`, only a batch made entirely of overlay-backed publications may use NORMAL;
     // every control-plane or mixed batch keeps the full barrier. This is the documented config
     // contract, and the previous unconditional FULL for non-relaxed batches silently ignored it.
-    let relaxed = !synchronous_full
-        || batch.iter().all(|(mutation, _, _)| {
-            matches!(
-                mutation.as_ref(),
-                cairn_types::meta::Mutation::PublishObjectWrite { .. }
+    let archive_fence = batch.iter().any(|(mutation, _, _)| {
+        matches!(
+            mutation.as_ref(),
+            cairn_types::meta::Mutation::SetArchive(_)
+        )
+    });
+    let relaxed = !archive_fence
+        && (!synchronous_full
+            || batch.iter().all(|(mutation, _, _)| {
+                matches!(
+                    mutation.as_ref(),
+                    cairn_types::meta::Mutation::PublishObjectWrite { .. }
                 | cairn_types::meta::Mutation::AbandonObjectWrite { .. }
                 // The storage journal and its cleanup debt are recovered by the mandatory full
                 // scan; losing their WAL tail never loses an acknowledged object.
                 | cairn_types::meta::Mutation::Storage { .. }
                 | cairn_types::meta::Mutation::ClaimStorageCleanup { .. }
-            )
-        });
-    let _ = conn.execute_batch(if relaxed {
+                )
+            }));
+    let configure = conn.execute_batch(if relaxed {
         "PRAGMA synchronous=NORMAL"
     } else {
         "PRAGMA synchronous=FULL"
     });
     let begin_start = Instant::now();
-    let begin = conn.execute_batch("BEGIN IMMEDIATE");
+    // Never acknowledge a receipt on the strength of an earlier NORMAL setting if the
+    // connection rejected the requested durability barrier.
+    let begin = configure.and_then(|()| conn.execute_batch("BEGIN IMMEDIATE"));
     record_stage(stage_samples, "begin", begin_start, begin.is_ok());
     if let Err(e) = begin {
         // Could not even begin; fail the whole batch.

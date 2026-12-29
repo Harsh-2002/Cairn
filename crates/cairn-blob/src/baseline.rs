@@ -11,7 +11,10 @@ use cairn_types::storage_baseline::{
     STORAGE_BASELINE_PAGE_LIMIT, StorageAuthority, StorageAuthorityCursor, StorageAuthorityKind,
     StorageBaselineDisposition,
 };
-use cairn_types::{BlobError, BucketName, MetadataStore, Mutation, MutationOutcome, StoragePath};
+use cairn_types::{
+    BlobError, Bucket, BucketName, MetadataStore, Mutation, MutationOutcome, StorageClass,
+    StoragePath,
+};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, statat};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -528,7 +531,11 @@ fn cursor_key(cursor: &StorageAuthorityCursor) -> (u32, u8, &str, u16) {
     )
 }
 
-fn verify_authority(root: &File, authority: StorageAuthority) -> Result<bool, BlobError> {
+pub(super) fn verify_authority(
+    root: &File,
+    authority: &StorageAuthority,
+    archive_buckets: &BTreeMap<BucketName, Bucket>,
+) -> Result<bool, BlobError> {
     let mut encrypted_part = None;
     let (bucket, path, size, inline_layout) = match authority {
         StorageAuthority::Object(row) => {
@@ -540,6 +547,7 @@ fn verify_authority(root: &File, authority: StorageAuthority) -> Result<bool, Bl
             }
             let path = row
                 .storage_path
+                .as_ref()
                 .ok_or_else(|| invalid("object has no storage path"))?;
             if path.as_str().split('/').next() != Some(row.bucket.as_str()) {
                 return Err(invalid("object path does not belong to its bucket"));
@@ -550,7 +558,7 @@ fn verify_authority(root: &File, authority: StorageAuthority) -> Result<bool, Bl
                 row.compression,
                 cairn_types::object::CompressionDescriptor::Uncompressed
             ) && row.sse_descriptor.is_none();
-            (row.bucket, path, Some(row.size_physical), inline_layout)
+            (&row.bucket, path, Some(row.size_physical), inline_layout)
         }
         StorageAuthority::Part {
             bucket,
@@ -584,13 +592,13 @@ fn verify_authority(root: &File, authority: StorageAuthority) -> Result<bool, Bl
             }
             (
                 bucket,
-                part.storage_path,
+                &part.storage_path,
                 part.part_dek.is_none().then_some(part.size),
                 false,
             )
         }
     };
-    validate_storage_path(&bucket, &path).map_err(|error| invalid(error.to_string()))?;
+    validate_storage_path(bucket, path).map_err(|error| invalid(error.to_string()))?;
     // Keep each parent anchored and revalidate its single-component link after the probe. A
     // pathname stat following the complete relative name would reintroduce ancestor symlinks.
     let components: Vec<_> = path.as_str().split('/').collect();
@@ -620,7 +628,16 @@ fn verify_authority(root: &File, authority: StorageAuthority) -> Result<bool, Bl
     // validates the framing and returns the declared payload length; a file that merely ends in
     // the magic without a consistent length is still a mismatch below.
     let mut actual = on_disk;
-    if inline_layout
+    if let StorageAuthority::Object(row) = authority
+        && row.storage_class == StorageClass::ColdTier
+        && on_disk < row.size_physical
+    {
+        let bucket = archive_buckets
+            .get(bucket)
+            .ok_or_else(|| invalid("archive bucket is missing"))?;
+        crate::archive::read_stub(&mut file, on_disk, bucket, row)?;
+        actual = row.size_physical;
+    } else if inline_layout
         && let Some(expected) = size
         && expected != actual
         && let Some(payload) = crate::inline_payload_len(&mut file, on_disk).map_err(io_err)?
@@ -705,11 +722,25 @@ async fn verify_with(
         {
             return Err(invalid("invalid bounded authority page"));
         }
+        let mut archive_buckets = BTreeMap::new();
+        for authority in &page.items {
+            if let StorageAuthority::Object(row) = authority
+                && row.storage_class == StorageClass::ColdTier
+                && !archive_buckets.contains_key(&row.bucket)
+            {
+                let bucket = meta
+                    .get_bucket(&row.bucket)
+                    .await
+                    .map_err(|error| invalid(error.to_string()))?
+                    .ok_or_else(|| invalid("archive bucket is missing"))?;
+                archive_buckets.insert(row.bucket.clone(), bucket);
+            }
+        }
         let file = root.clone();
         authoritative_files += blocking(&lease, move || {
             let mut verified = 0;
-            for authority in page.items {
-                verified += u64::from(verify_authority(&file, authority)?);
+            for authority in &page.items {
+                verified += u64::from(verify_authority(&file, authority, &archive_buckets)?);
             }
             Ok(verified)
         })
@@ -1039,10 +1070,10 @@ mod tests {
         let mut paths = Vec::new();
         for index in 0..23 {
             let id = format!("{index:032x}");
-            let path = if index % 2 == 0 {
-                format!("deleted-bucket/{id}")
-            } else {
-                format!(".staging/{id}.index.tmp")
+            let path = match index % 3 {
+                0 => format!("deleted-bucket/{id}"),
+                1 => format!(".staging/{id}.index.tmp"),
+                _ => format!(".staging/{id}.archive.tmp"),
             };
             write(root.path(), &path);
             paths.push(StoragePath::from_string(path));

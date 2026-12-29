@@ -1,5 +1,8 @@
 //! Explicit-restore archive tier. Verified remote placement and restore control state are
-//! Writer-owned. Keep the original durable file until eviction and offline recovery qualify.
+//! Writer-owned. Replacing a local payload requires explicit opt-in and verified placement.
+
+mod snapshot;
+pub(crate) use snapshot::{ensure_no_stubs, materialize_snapshot};
 
 use crate::config::{Config, ConfigError};
 use crate::stack::AppStack;
@@ -114,6 +117,18 @@ pub(crate) struct Settings {
     access_key: String,
     secret: SecretString,
     ca_path: Option<std::path::PathBuf>,
+    #[serde(default)]
+    evict_local: bool,
+}
+
+impl Settings {
+    pub(crate) fn identity(&self) -> String {
+        let endpoint = self.endpoint.trim_end_matches('/').to_ascii_lowercase();
+        hex::encode(Sha256::digest(format!(
+            "{endpoint}\n{}\n{}",
+            self.bucket, self.region
+        )))
+    }
 }
 
 /// Treat the entire configuration as sensitive, including parse errors and URLs.
@@ -125,6 +140,16 @@ pub(crate) fn settings(config: &Config) -> Result<Option<Settings>, ConfigError>
         ConfigError::Invalid("CAIRN_ARCHIVE_TARGET requires a verified HTTPS origin, bucket, region, access_key and secret".into())
     };
     let settings: Settings = serde_json::from_str(raw.expose_secret()).map_err(|_| invalid())?;
+    if settings.evict_local
+        && (config.meta_backend != "sqlite"
+            || config.meta_shards != 1
+            || config.meta_synchronous != "full")
+    {
+        return Err(ConfigError::Invalid(
+            "archive eviction requires single-shard SQLite and FULL metadata synchronization"
+                .into(),
+        ));
+    }
     let uri = settings
         .endpoint
         .parse::<http::Uri>()
@@ -158,6 +183,7 @@ pub(crate) struct Archive {
     pub(crate) target: String,
     bucket: String,
     sink: HttpS3Sink,
+    evict_local: bool,
 }
 
 /// No provider response body, URL, credentials or key names enter logs or labels.
@@ -191,10 +217,7 @@ impl Archive {
         // Pin identity across credential rotation. An endpoint/bucket change must never
         // redirect an existing restore or retry, even if the same operator owns both.
         let endpoint = settings.endpoint.trim_end_matches('/').to_ascii_lowercase();
-        let target = hex::encode(Sha256::digest(format!(
-            "{endpoint}\n{}\n{}",
-            settings.bucket, settings.region
-        )));
+        let target = settings.identity();
         let sink = HttpS3Sink::new(
             S3SinkConfig {
                 endpoint,
@@ -216,13 +239,20 @@ impl Archive {
         Ok(Some(Self {
             target,
             bucket: settings.bucket,
+            evict_local: settings.evict_local,
             sink,
         }))
     }
 
     /// One task, one bounded object at a time. No extra workers, background queue, or network
     /// operations under a Writer transaction. Claim loss and restarts reuse the reserved key.
-    pub(crate) async fn run(&self, stack: &AppStack, buckets: &[Bucket], clock: &dyn Clock) {
+    pub(crate) async fn run(
+        &self,
+        stack: &AppStack,
+        buckets: &[Bucket],
+        clock: &dyn Clock,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) {
         if let Some(overlay) = &stack.overlay
             && overlay.drain().await.is_err()
         {
@@ -230,10 +260,13 @@ impl Archive {
             return;
         }
         for bucket in buckets {
+            if *shutdown.borrow() {
+                return;
+            }
             if bucket.name.as_str() == self.bucket {
                 continue;
             }
-            if let Err(reason) = self.scan_bucket(stack, bucket, clock).await {
+            if let Err(reason) = self.scan_bucket(stack, bucket, clock, shutdown).await {
                 tracing::warn!(?reason, "archive scan incomplete");
             }
         }
@@ -244,6 +277,7 @@ impl Archive {
         stack: &AppStack,
         bucket: &Bucket,
         clock: &dyn Clock,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), Failure> {
         let doc = stack
             .meta
@@ -283,6 +317,9 @@ impl Archive {
         loop {
             let page = stack.meta.list_versions(&bucket.name, &query).await?;
             for item in page.items {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
                 if item.is_delete_marker || item.version_id.is_null() || item.expire_at.is_some() {
                     continue;
                 }
@@ -365,18 +402,75 @@ impl Archive {
         if let Some(mut state) = placement.clone()
             && let Some(version) = &state.remote_version
         {
-            let RestoreState::Pending { days } = state.restore else {
-                return Ok(None);
+            let days = match state.restore {
+                RestoreState::Pending { days } => days,
+                RestoreState::Ready { until } if until > clock.now() => return Ok(None),
+                RestoreState::Ready { .. } => {
+                    // Retain the expired deadline until the physical exchange completes.
+                    // Cleanup follows the named version, even after rule removal or overwrite.
+                    if self.evict_local
+                        && row.size_logical > 0
+                        && !stack
+                            .blob_local
+                            .archive_is_stub(bucket, row, archive_lease(stack))
+                            .await
+                            .map_err(|_| Failure::Source)?
+                    {
+                        let remote = self
+                            .sink
+                            .archive_get(&state.remote_key, version, row.size_logical)
+                            .await?;
+                        verify(row, &remote)?;
+                        self.evict(stack, bucket, row, None, clock).await?;
+                    }
+                    // The expired deadline already denies reads. Do not race the next
+                    // RestoreObject with a redundant Ready -> None update after the swap.
+                    return Ok(None);
+                }
+                RestoreState::None => {
+                    if !self.evict_local
+                        || rule.is_none()
+                        || !row.is_latest
+                        || row.size_logical == 0
+                    {
+                        return Ok(None);
+                    }
+                    if stack
+                        .blob_local
+                        .archive_is_stub(bucket, row, archive_lease(stack))
+                        .await
+                        .map_err(|_| Failure::Source)?
+                    {
+                        return Ok(None);
+                    }
+                    // An earlier transition may predate opt-in, or a restore has expired.
+                    // Always recheck the exact remote generation before relinquishing bytes.
+                    let remote = self
+                        .sink
+                        .archive_get(&state.remote_key, version, row.size_logical)
+                        .await?;
+                    verify(row, &remote)?;
+                    self.evict(stack, bucket, row, rule, clock).await?;
+                    return Ok(None);
+                }
             };
             let restored = self
                 .sink
                 .archive_get(&state.remote_key, version, row.size_logical)
                 .await?;
             verify(row, &restored)?;
-            // The retained local generation remains the backing file. Never mark it
-            // readable just because the remote returned a successful response.
-            if local_payload(stack, row).await? != restored {
-                return Err(Failure::Integrity);
+            // Also handle a previously evicted version when the operator has since
+            // disabled new evictions. A successful restore is durable before Ready.
+            if row.size_logical == 0 {
+                if local_payload(stack, row).await? != restored {
+                    return Err(Failure::Integrity);
+                }
+            } else {
+                stack
+                    .blob_local
+                    .exchange_archive(bucket, row, Some(restored), archive_lease(stack))
+                    .await
+                    .map_err(|_| Failure::Source)?;
             }
             state.restore = RestoreState::Ready {
                 until: restore_expiry(clock.now(), days)?,
@@ -387,7 +481,8 @@ impl Archive {
         let Some((xml, rules)) = rule else {
             return Ok(None);
         };
-        if !row.is_latest
+        if row.size_logical == 0
+            || !row.is_latest
             || row.replication_status.is_some()
             || !still_due(stack, row, rules, clock).await?
         {
@@ -432,8 +527,120 @@ impl Archive {
         }
         state.remote_version = Some(version);
         publish(stack, bucket, &reserved, &state, Some(xml)).await?;
+        if self.evict_local {
+            reserved.cold_locator = Some(state.encode()?);
+            reserved.storage_class = StorageClass::ColdTier;
+            self.evict(stack, bucket, &reserved, rule, clock).await?;
+        }
         Ok(Some("transition"))
     }
+
+    async fn evict(
+        &self,
+        stack: &AppStack,
+        bucket: &Bucket,
+        row: &ObjectVersionRow,
+        rule: Option<(&str, &[LifecycleRule])>,
+        clock: &dyn Clock,
+    ) -> Result<(), Failure> {
+        let _stripe = if let Some(overlay) = &stack.overlay {
+            let stripe = overlay.stripe(&bucket.name, &row.key).await;
+            overlay.wait_key(bucket, &row.key).await?;
+            Some(stripe)
+        } else {
+            None
+        };
+        let live = stack
+            .meta
+            .get_bucket(&row.bucket)
+            .await?
+            .ok_or(Failure::Superseded)?;
+        let current = stack
+            .meta
+            .get_version(&row.bucket, &row.key, &row.version_id)
+            .await?
+            .ok_or(Failure::Superseded)?;
+        if live.incarnation_id != bucket.incarnation_id
+            || live.versioning != VersioningState::Enabled
+            || current.id != row.id
+            || current.storage_path != row.storage_path
+            || current.cold_locator != row.cold_locator
+            || current.replication_status.is_some()
+            || !eligible(&current)
+        {
+            return Err(Failure::Superseded);
+        }
+        if let Some((xml, rules)) = rule
+            && (!current.is_latest
+                || !still_due(stack, &current, rules, clock).await?
+                || stack
+                    .meta
+                    .get_bucket_config(&row.bucket, ConfigAspect::Lifecycle)
+                    .await?
+                    .is_none_or(|doc| doc.0 != xml))
+        {
+            return Err(Failure::Superseded);
+        }
+        for aspect in [
+            ConfigAspect::Replication,
+            ConfigAspect::ReplicationTargets,
+            ConfigAspect::ObjectLock,
+        ] {
+            if stack
+                .meta
+                .get_bucket_config(&row.bucket, aspect)
+                .await?
+                .is_some()
+            {
+                return Err(Failure::Superseded);
+            }
+        }
+        let placement = ArchiveState::from_row(&current)?.ok_or(Failure::Metadata)?;
+        let authorized = match (rule, placement.restore) {
+            (Some(_), RestoreState::None) => true,
+            (None, RestoreState::Ready { until }) => until <= clock.now(),
+            _ => false,
+        };
+        if !authorized
+            || placement.target != self.target
+            || placement.remote_version.is_none()
+            || current.internal_blake3 != row.internal_blake3
+            || current.size_logical != row.size_logical
+            || stack
+                .meta
+                .get_object_lock(&row.bucket, &row.key, &row.version_id)
+                .await?
+                != cairn_types::ObjectLockState::default()
+        {
+            return Err(Failure::Superseded);
+        }
+        // A cold read projection alone is insufficient authority for an exchange. The
+        // independent receipt must still agree at the last Writer savepoint before I/O.
+        if !matches!(
+            stack
+                .meta
+                .submit(placement.update(&live, &current, rule.map(|(xml, _)| xml.to_owned()))?)
+                .await?,
+            MutationOutcome::StorageUpdated { applied: true }
+        ) {
+            return Err(Failure::Superseded);
+        }
+        if stack
+            .blob_local
+            .exchange_archive(&live, &current, None, archive_lease(stack))
+            .await
+            .map_err(|_| Failure::Source)?
+        {
+            metrics::counter!("cairn_archive_operations_total", "result" => "evicted").increment(1);
+            metrics::counter!("cairn_archive_payload_bytes_evicted_total")
+                .increment(current.size_logical);
+        }
+        Ok(())
+    }
+}
+
+fn archive_lease(stack: &AppStack) -> cairn_types::storage::io::StorageIoLease {
+    crate::stack::maintenance_lease(&stack.storage_generation, stack.storage_lifetime.clone())
 }
 
 async fn still_due(
@@ -550,6 +757,25 @@ mod tests {
             archive_target: Some(document.to_string().into()),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn eviction_requires_the_full_durability_and_snapshot_topology() {
+        let mut cfg = target("https://archive.example.com");
+        assert!(!settings(&cfg).unwrap().unwrap().evict_local);
+        let mut json: serde_json::Value =
+            serde_json::from_str(cfg.archive_target.as_ref().unwrap().expose_secret()).unwrap();
+        json["evict_local"] = serde_json::Value::Bool(true);
+        cfg.archive_target = Some(json.to_string().into());
+        assert!(settings(&cfg).unwrap().unwrap().evict_local);
+        cfg.meta_synchronous = "normal".into();
+        assert!(settings(&cfg).is_err());
+        cfg.meta_synchronous = "full".into();
+        cfg.meta_shards = 2;
+        assert!(settings(&cfg).is_err());
+        cfg.meta_shards = 1;
+        cfg.meta_backend = "libsql".into();
+        assert!(settings(&cfg).is_err());
     }
 
     #[test]

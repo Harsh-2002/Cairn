@@ -267,7 +267,7 @@ Build in this order. Each phase lists its deliverable and the acceptance criteri
 **Phase 14, conformance, benchmarks, and documentation.** The cross-client conformance suite and the community conformance suite green for the supported surface in continuous integration, the benchmarks with published numbers and the characterised write ceiling, and the operator documentation derived from the configuration and operations sections. Accepts when the clients and the suite pass in continuous integration, the benchmark numbers are recorded, and backup and restore including the repair mode are exercised end to end. This phase is the production release gate.
 
 **Phase 15, remaining work.** External KMS integration with distinct per-key material,
-physical eviction of verified archive payloads, qualification of the optional I/O paths for
+production qualification of archive eviction, qualification of the optional I/O paths for
 standard builds, and the protective version-deletion control remain future work.
 Their API, configuration and compatibility requirements must be specified before implementation.
 

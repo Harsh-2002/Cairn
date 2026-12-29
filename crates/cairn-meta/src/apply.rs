@@ -123,14 +123,52 @@ pub fn apply(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
                     } else {
                         None
                     };
-                    put_version(
+                    let rebuilt_stub = *relaxed && row.cold_locator.is_some();
+                    if rebuilt_stub
+                        && conn
+                            .query_row(
+                                "SELECT 1 FROM object_versions
+                                 WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
+                                params![
+                                    row.bucket.as_str(),
+                                    row.key.as_str(),
+                                    row.version_id.as_str()
+                                ],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .map_err(engine_err)?
+                            .is_some()
+                    {
+                        return Err(MetaError::Integrity);
+                    }
+                    if rebuilt_stub {
+                        crate::archive::rebase_rollups(conn, &plan.generation, row)?;
+                    }
+                    let outcome = put_version(
                         conn,
                         projected.as_ref().unwrap_or(row),
                         precondition,
                         initial_state,
                         replication,
                         !*relaxed,
-                    )?
+                    )?;
+                    if rebuilt_stub {
+                        crate::archive::sync_projection(
+                            conn,
+                            &row.bucket,
+                            &row.key,
+                            &row.version_id,
+                        )?;
+                        crate::archive::reset_rebuilt_restore(
+                            conn,
+                            plan.bucket_incarnation_id
+                                .as_ref()
+                                .ok_or(MetaError::Integrity)?,
+                            projected.as_ref().ok_or(MetaError::Integrity)?,
+                        )?;
+                    }
+                    outcome
                 }
                 other => apply_inner(conn, other)?,
             };
@@ -1347,6 +1385,9 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
                 ],
             )
             .map_err(engine_err)?;
+            if !version_id.is_null() {
+                crate::archive::sync_projection(conn, bucket, key, version_id)?;
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateUser(rec) => {
@@ -2504,7 +2545,9 @@ fn put_version(
     let key = row.key.clone();
     let version_id = row.version_id.clone();
     let superseded = upsert_version(conn, row)?;
-    replace_object_tags(conn, &bucket, &key, &version_id, tags)?;
+    if row.cold_locator.is_none() {
+        replace_object_tags(conn, &bucket, &key, &version_id, tags)?;
+    }
     write_object_lock_state(conn, &bucket, &key, &version_id, lock_state)?;
     for e in replication {
         enqueue(conn, e)?;
@@ -2683,6 +2726,9 @@ fn upsert_version_inner(conn: &Connection, row: &ObjectVersionRow) -> R<Option<S
         )
         .optional()
         .map_err(engine_err)?;
+    if existing.is_some() && !row.version_id.is_null() {
+        crate::archive::forget_version(conn, &row.bucket, &row.key, &row.version_id)?;
+    }
     conn.prepare_cached(
         "DELETE FROM object_versions WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
     )
@@ -2735,13 +2781,18 @@ fn upsert_version_inner(conn: &Connection, row: &ObjectVersionRow) -> R<Option<S
 }
 
 fn demote_latest(conn: &Connection, bucket: &BucketName, key: &ObjectKey) -> R<()> {
-    conn.prepare_cached(
-        "UPDATE object_versions INDEXED BY idx_object_versions_current SET is_latest=0
-         WHERE bucket_name=?1 AND key=?2 AND is_latest=1",
-    )
-    .map_err(engine_err)?
-    .execute(params![bucket.as_str(), key.as_str()])
-    .map_err(engine_err)?;
+    if conn
+        .prepare_cached(
+            "UPDATE object_versions INDEXED BY idx_object_versions_current SET is_latest=0
+             WHERE bucket_name=?1 AND key=?2 AND is_latest=1",
+        )
+        .map_err(engine_err)?
+        .execute(params![bucket.as_str(), key.as_str()])
+        .map_err(engine_err)?
+        != 0
+    {
+        crate::archive::demote(conn, bucket, key)?;
+    }
     Ok(())
 }
 
@@ -2933,6 +2984,9 @@ fn delete_version_inner(
     if let Some(path) = &freed {
         crate::storage::enqueue_object(conn, bucket, path)?;
     }
+    if !version_id.is_null() {
+        crate::archive::forget_version(conn, bucket, key, version_id)?;
+    }
     let was_latest = latest != 0;
     conn.prepare_cached(
         "DELETE FROM object_versions WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
@@ -2963,19 +3017,23 @@ fn delete_version_inner(
     adjust_stats(conn, bucket.as_str(), &owner, -1, -logical, -physical)?;
     let mut promoted = false;
     if was_latest {
-        let promote: Option<String> = conn
+        let promote: Option<(String, String)> = conn
             .prepare_cached(
-                "SELECT id FROM object_versions WHERE bucket_name=?1 AND key=?2 ORDER BY version_id DESC LIMIT 1",
+                "SELECT id,version_id FROM object_versions WHERE bucket_name=?1 AND key=?2 ORDER BY version_id DESC LIMIT 1",
             )
             .map_err(engine_err)?
-            .query_row(params![bucket.as_str(), key.as_str()], |r| r.get(0))
+            .query_row(params![bucket.as_str(), key.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(engine_err)?;
-        if let Some(id) = promote {
+        if let Some((id, version)) = promote {
             conn.prepare_cached("UPDATE object_versions SET is_latest=1 WHERE id=?1")
                 .map_err(engine_err)?
                 .execute(params![id])
                 .map_err(engine_err)?;
+            let version = VersionId::from_string(version);
+            if !version.is_null() {
+                crate::archive::sync_projection(conn, bucket, key, &version)?;
+            }
             promoted = true;
         }
     }

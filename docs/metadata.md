@@ -205,6 +205,9 @@ The Writer compares the bucket incarnation, key, version, row identity and prior
 one transaction. Transition additionally checks the lifecycle document and source eligibility.
 The receipt survives loss of the rebuildable object row. Rebuild accepts a match only for the
 original generation, storage path, size and digests. See [ARCH 19.5](s3-api.md#195-transition-to-a-remote-cold-tier).
+SQLite v51 and libSQL/Turso v48 establish a schema compatibility floor so a pre-stub reader
+cannot mistake `CRNA` for a local payload. Opt-in physical eviction is limited to a single
+SQLite shard with full metadata synchronization.
 
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current
 generation, exact persisted intent and normalized ownership index, and the cancellation flag.

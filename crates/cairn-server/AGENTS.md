@@ -175,7 +175,8 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   `sse.rs` — the console SSE pulse channel + ticket mint. `tls.rs` — TLS load + SIGHUP reload.
 - `archive.rs` — optional version-pinned S3 archive and restore work in the existing lifecycle loop.
   Use the guarded transport, verify the entire pinned version, and check the exact Writer receipt.
-  Keep the local file intact; the offline snapshot verifies it before detaching archive state.
+  Keep local payloads by default. Opt-in `CRNA` exchange needs FULL single-shard SQLite, exact
+  receipt ownership, verified remote bytes and durable backup materialization before detachment.
 - `fast_get.rs` / `sendfile.rs` / `ktls.rs` — plaintext and qualified kTLS `sendfile(2)` GETs; **`#[cfg(all(feature =
   "fast-io", target_os = "linux"))]` only** (modules absent otherwise). Its blocking socket work
   must go through `interruptible_blocking_socket`: the async owner keeps a duplicate fd, shutdowns

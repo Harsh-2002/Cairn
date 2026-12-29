@@ -2219,6 +2219,8 @@ enum SkipReason {
     /// concurrent delete/overwrite removed the row or replaced its storage path, so the vanished
     /// file is normal lifecycle rather than corruption.
     Superseded,
+    /// The local stub was validated; no remote payload was fetched or hashed.
+    Archived,
 }
 
 impl SkipReason {
@@ -2232,10 +2234,11 @@ impl SkipReason {
             Self::MetadataUnavailable => "metadata_unavailable",
             Self::IoError => "io_error",
             Self::Superseded => "superseded",
+            Self::Archived => "archived",
         }
     }
     /// Every variant, in tally order.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::KeyUnavailable,
         Self::CompositeEtag,
         Self::NoBlob,
@@ -2243,6 +2246,7 @@ impl SkipReason {
         Self::MetadataUnavailable,
         Self::IoError,
         Self::Superseded,
+        Self::Archived,
     ];
     const fn index(self) -> usize {
         match self {
@@ -2253,6 +2257,7 @@ impl SkipReason {
             Self::MetadataUnavailable => 4,
             Self::IoError => 5,
             Self::Superseded => 6,
+            Self::Archived => 7,
         }
     }
 }
@@ -2419,7 +2424,7 @@ async fn scrub_loop(
                         {
                             Ok(Some(row)) => {
                                 tokio::select! {
-                                    outcome = scrub_version_paced(&*stack.blob, &*stack.crypto, Some(&*stack.meta), &row, bytes_per_sec) => outcome,
+                                outcome = scrub_local_version(&stack, bucket, &row, bytes_per_sec) => outcome,
                                     _ = shutdown.changed() => return,
                                 }
                             }
@@ -2497,6 +2502,7 @@ async fn scrub_loop(
             skipped_metadata_unavailable = tally.skipped_for(SkipReason::MetadataUnavailable),
             skipped_io_error = tally.skipped_for(SkipReason::IoError),
             skipped_superseded = tally.skipped_for(SkipReason::Superseded),
+            skipped_archived = tally.skipped_for(SkipReason::Archived),
             enumeration_errors = enum_errors,
             "scrub pass complete"
         );
@@ -2527,6 +2533,36 @@ async fn scrub_version(
 
 /// Pace logical bytes between chunks without accumulating credit while another object is opened.
 /// The caller selects shutdown against the complete future, including blocked reads and sleeps.
+async fn scrub_local_version(
+    stack: &AppStack,
+    bucket: &cairn_types::Bucket,
+    row: &cairn_types::ObjectVersionRow,
+    bytes_per_sec: u64,
+) -> ScrubOutcome {
+    if row.storage_class == cairn_types::StorageClass::ColdTier && row.size_logical > 0 {
+        let lease = crate::stack::maintenance_lease(
+            &stack.storage_generation,
+            stack.storage_lifetime.clone(),
+        );
+        match stack.blob_local.archive_is_stub(bucket, row, lease).await {
+            Ok(true) => return ScrubOutcome::Skipped(SkipReason::Archived),
+            Err(cairn_types::BlobError::Corruption(_)) => {
+                return ScrubOutcome::Corrupt("archive_record");
+            }
+            Err(cairn_types::BlobError::NotFound) | Ok(false) => {}
+            Err(_) => return ScrubOutcome::Skipped(SkipReason::IoError),
+        }
+    }
+    scrub_version_paced(
+        &*stack.blob,
+        &*stack.crypto,
+        Some(&*stack.meta),
+        row,
+        bytes_per_sec,
+    )
+    .await
+}
+
 async fn scrub_version_paced(
     blobs: &dyn cairn_types::traits::BlobStore,
     crypto: &dyn cairn_types::traits::Crypto,
@@ -2761,11 +2797,8 @@ async fn lifecycle_loop(
         // Expiration wins over transition. A pending restore must still run if the
         // lifecycle rule has since been removed.
         if let Some(archive) = &stack.archive {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => return,
-                () = archive.run(&stack, &buckets, &clock) => {}
-            }
+            // Stop between items rather than detaching a blocking exchange mid-barrier.
+            archive.run(&stack, &buckets, &clock, &shutdown).await;
         }
     }
 }
@@ -4591,6 +4624,7 @@ mod tests {
                 ScrubOutcome::Skipped(SkipReason::MetadataUnavailable),
                 ScrubOutcome::Skipped(SkipReason::IoError),
                 ScrubOutcome::Skipped(SkipReason::Superseded),
+                ScrubOutcome::Skipped(SkipReason::Archived),
             ];
             for o in outcomes {
                 t.record(o);
@@ -4598,7 +4632,7 @@ mod tests {
             assert_eq!(t.walked(), outcomes.len() as u64);
             assert_eq!(t.scanned, 3, "corrupt versions were still fully read");
             assert_eq!(t.corrupt, 1);
-            assert_eq!(t.skipped_total(), 7);
+            assert_eq!(t.skipped_total(), 8);
             for r in SkipReason::ALL {
                 assert_eq!(t.skipped_for(r), 1, "reason {} miscounted", r.label());
             }

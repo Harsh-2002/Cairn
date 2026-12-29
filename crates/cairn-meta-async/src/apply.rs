@@ -128,7 +128,27 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOutco
                     } else {
                         None
                     };
-                    put_version(
+                    let rebuilt_stub = *relaxed && row.cold_locator.is_some();
+                    if rebuilt_stub
+                        && query_one(
+                            driver,
+                            "SELECT 1 FROM object_versions
+                             WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
+                            vec![
+                                Value::Text(row.bucket.as_str().to_owned()),
+                                Value::Text(row.key.as_str().to_owned()),
+                                Value::Text(row.version_id.as_str().to_owned()),
+                            ],
+                        )
+                        .await?
+                        .is_some()
+                    {
+                        return Err(MetaError::Integrity);
+                    }
+                    if rebuilt_stub {
+                        crate::archive::rebase_rollups(driver, &plan.generation, row).await?;
+                    }
+                    let outcome = put_version(
                         driver,
                         projected.as_ref().unwrap_or(row),
                         precondition,
@@ -136,7 +156,25 @@ pub async fn apply(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOutco
                         replication,
                         !*relaxed,
                     )
-                    .await?
+                    .await?;
+                    if rebuilt_stub {
+                        crate::archive::sync_projection(
+                            driver,
+                            &row.bucket,
+                            &row.key,
+                            &row.version_id,
+                        )
+                        .await?;
+                        crate::archive::reset_rebuilt_restore(
+                            driver,
+                            plan.bucket_incarnation_id
+                                .as_ref()
+                                .ok_or(MetaError::Integrity)?,
+                            projected.as_ref().ok_or(MetaError::Integrity)?,
+                        )
+                        .await?;
+                    }
+                    outcome
                 }
                 other => apply_inner(driver, other).await?,
             };
@@ -1535,6 +1573,9 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
                     ],
                 )
                 .await?;
+            if !version_id.is_null() {
+                crate::archive::sync_projection(driver, bucket, key, version_id).await?;
+            }
             Ok(MutationOutcome::Ack)
         }
         Mutation::CreateUser(rec) => {
@@ -2699,7 +2740,9 @@ async fn put_version(
     let key = row.key.clone();
     let version_id = row.version_id.clone();
     let superseded = upsert_version(driver, row).await?;
-    replace_object_tags(driver, &bucket, &key, &version_id, initial_tags).await?;
+    if row.cold_locator.is_none() {
+        replace_object_tags(driver, &bucket, &key, &version_id, initial_tags).await?;
+    }
     write_object_lock_state(driver, &bucket, &key, &version_id, lock_state).await?;
     for e in replication {
         enqueue(driver, e).await?;
@@ -2907,6 +2950,9 @@ async fn upsert_version_inner(
         ],
     )
     .await?;
+    if existing.is_some() && !row.version_id.is_null() {
+        crate::archive::forget_version(driver, &row.bucket, &row.key, &row.version_id).await?;
+    }
     driver
         .execute(
             "DELETE FROM object_versions WHERE bucket_name=?1 AND key=?2 AND version_id=?3",
@@ -2965,7 +3011,7 @@ async fn upsert_version_inner(
 }
 
 async fn demote_latest(driver: &dyn AsyncSqlDriver, bucket: &BucketName, key: &ObjectKey) -> R<()> {
-    driver
+    if driver
         .execute(
             "UPDATE object_versions SET is_latest=0 WHERE bucket_name=?1 AND key=?2 AND is_latest=1",
             vec![
@@ -2973,7 +3019,10 @@ async fn demote_latest(driver: &dyn AsyncSqlDriver, bucket: &BucketName, key: &O
                 Value::Text(key.as_str().to_owned()),
             ],
         )
-        .await?;
+        .await? != 0
+    {
+        crate::archive::demote(driver, bucket, key).await?;
+    }
     Ok(())
 }
 
@@ -3142,6 +3191,9 @@ async fn delete_version_inner(
     if let Some(path) = &freed {
         crate::storage::enqueue_object(driver, bucket, path).await?;
     }
+    if !version_id.is_null() {
+        crate::archive::forget_version(driver, bucket, key, version_id).await?;
+    }
     let was_latest = existing.get_i64(1) != 0;
     let removed = (
         existing.get_text(2),
@@ -3193,23 +3245,27 @@ async fn delete_version_inner(
     .await?;
     let mut promoted = false;
     if was_latest {
-        let promote: Option<String> = query_one(
+        let promote: Option<(String, String)> = query_one(
             driver,
-            "SELECT id FROM object_versions WHERE bucket_name=?1 AND key=?2 ORDER BY version_id DESC LIMIT 1",
+            "SELECT id,version_id FROM object_versions WHERE bucket_name=?1 AND key=?2 ORDER BY version_id DESC LIMIT 1",
             vec![
                 Value::Text(bucket.as_str().to_owned()),
                 Value::Text(key.as_str().to_owned()),
             ],
         )
         .await?
-        .map(|r| r.get_text(0));
-        if let Some(id) = promote {
+        .map(|r| (r.get_text(0), r.get_text(1)));
+        if let Some((id, version)) = promote {
             driver
                 .execute(
                     "UPDATE object_versions SET is_latest=1 WHERE id=?1",
                     vec![Value::Text(id)],
                 )
                 .await?;
+            let version = VersionId::from_string(version);
+            if !version.is_null() {
+                crate::archive::sync_projection(driver, bucket, key, &version).await?;
+            }
             promoted = true;
         }
     }

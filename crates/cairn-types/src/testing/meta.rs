@@ -3,9 +3,9 @@
 //! submission order, versioning/delete-marker bookkeeping, and bounded listing — without the
 //! group-commit machinery (mutations apply atomically under one lock).
 
-use crate::archive::{ArchiveState, ArchiveUpdate};
+use crate::archive::{ArchiveState, ArchiveUpdate, RestoreState};
 use crate::auth::Role;
-use crate::authz::PublicAccessBlock;
+use crate::authz::{Acl, PublicAccessBlock};
 use crate::bucket::{
     Bucket, ConfigAspect, ConfigDoc, DefaultRetention, ObjectLockConfiguration, RetentionPeriod,
     VersioningState,
@@ -52,6 +52,9 @@ struct ArchiveReceipt {
     internal_blake3: Option<String>,
     locator: String,
     class: StorageClass,
+    acl: Option<Acl>,
+    owner: UserId,
+    is_latest: bool,
 }
 
 impl ArchiveReceipt {
@@ -128,6 +131,11 @@ struct State {
 impl State {
     fn set_archive(&mut self, update: &ArchiveUpdate) -> Result<MutationOutcome, MetaError> {
         let class = update.validate()?;
+        if storage::baseline_state(self).legacy_accounting_hold {
+            return Err(MetaError::Engine(
+                "storage baseline accounting is held".into(),
+            ));
+        }
         let not_applied = MutationOutcome::StorageUpdated { applied: false };
         let bucket_name = update.bucket.as_str();
         let Some(bucket) = self.buckets.get(bucket_name) else {
@@ -153,7 +161,12 @@ impl State {
             return Ok(not_applied);
         }
         if let Some(lifecycle) = &update.lifecycle {
-            if row.storage_class != StorageClass::Standard
+            let old_class = if update.expected.as_deref() == Some(update.next.as_str()) {
+                StorageClass::ColdTier
+            } else {
+                StorageClass::Standard
+            };
+            if row.storage_class != old_class
                 || bucket.versioning != VersioningState::Enabled
                 || !row.is_latest
                 || row.expire_at.is_some()
@@ -192,6 +205,14 @@ impl State {
         if receipt.map(|receipt| &receipt.locator) != update.expected.as_ref() {
             return Ok(not_applied);
         }
+        if receipt.is_some_and(|receipt| {
+            receipt.class != row.storage_class
+                || receipt.acl != row.acl
+                || receipt.owner != row.owner_id
+                || receipt.is_latest != row.is_latest
+        }) {
+            return Ok(not_applied);
+        }
         if receipt.is_some_and(|receipt| !receipt.matches_source(row)) {
             return Err(MetaError::Integrity);
         }
@@ -204,6 +225,9 @@ impl State {
                 internal_blake3: row.internal_blake3.clone(),
                 locator: update.next.clone(),
                 class,
+                acl: row.acl.clone(),
+                owner: row.owner_id.clone(),
+                is_latest: row.is_latest,
             },
         );
         row.storage_class = class;
@@ -215,25 +239,76 @@ impl State {
         &mut self,
         incarnation: &BucketIncarnationId,
         row: &ObjectVersionRow,
-    ) -> Result<(), MetaError> {
+    ) -> Result<Option<ObjectVersionRow>, MetaError> {
+        let stub = ArchiveState::from_row(row)?;
+        let missing_receipt = if stub.is_some() {
+            Err(MetaError::Integrity)
+        } else {
+            Ok(None)
+        };
         if row.storage_path.is_none() || row.is_delete_marker || row.version_id.is_null() {
-            return Ok(());
+            return missing_receipt;
         }
         let key = Self::version_key(row);
         let Some(receipt) =
             self.archive_receipts
-                .get(&(incarnation.clone(), key.clone(), row.id.clone()))
+                .get_mut(&(incarnation.clone(), key.clone(), row.id.clone()))
         else {
-            return Ok(());
+            return missing_receipt;
         };
         if !receipt.matches_source(row) {
             return Err(MetaError::Integrity);
         }
-        let projected = self.versions.get_mut(&key).ok_or(MetaError::Integrity)?;
+        let mut projected = row.clone();
         projected.storage_class = receipt.class;
         projected.cold_locator = Some(receipt.locator.clone());
-        ArchiveState::from_row(projected)?;
-        Ok(())
+        projected.acl.clone_from(&receipt.acl);
+        projected.is_latest &= receipt.is_latest;
+        let mut state = ArchiveState::from_row(&projected)?.ok_or(MetaError::Integrity)?;
+        if let Some(stub) = stub {
+            if stub.remote_version.is_none()
+                || stub.target != state.target
+                || stub.remote_key != state.remote_key
+                || stub.remote_version != state.remote_version
+                || row.owner_id != receipt.owner
+            {
+                return Err(MetaError::Integrity);
+            }
+            if matches!(state.restore, RestoreState::Ready { .. }) {
+                state.restore = RestoreState::None;
+                let locator = state.encode()?;
+                receipt.locator.clone_from(&locator);
+                projected.cold_locator = Some(locator);
+            }
+        }
+        Ok(Some(projected))
+    }
+
+    fn sync_archive_projection(&mut self, version_key: &VKey) {
+        if let Some(bucket) = self.buckets.get(&version_key.0)
+            && let Some(row) = self.versions.get(version_key)
+            && let Some(receipt) = self.archive_receipts.get_mut(&(
+                bucket.incarnation_id.clone(),
+                version_key.clone(),
+                row.id.clone(),
+            ))
+        {
+            receipt.acl.clone_from(&row.acl);
+            receipt.is_latest = row.is_latest;
+        }
+    }
+
+    fn forget_archive_version(&mut self, version_key: &VKey) {
+        if let Some(bucket) = self.buckets.get(&version_key.0)
+            && let Some(row) = self.versions.get(version_key)
+            && !row.version_id.is_null()
+        {
+            self.archive_receipts.remove(&(
+                bucket.incarnation_id.clone(),
+                version_key.clone(),
+                row.id.clone(),
+            ));
+        }
     }
 
     fn revoke_oidc_user(&mut self, id: &UserId) {
@@ -498,9 +573,21 @@ impl State {
     }
 
     fn demote_all(&mut self, bucket: &str, key: &str) {
+        let mut demoted = false;
         for r in self.versions.values_mut() {
-            if r.bucket.as_str() == bucket && r.key.as_str() == key {
+            if r.bucket.as_str() == bucket && r.key.as_str() == key && r.is_latest {
                 r.is_latest = false;
+                demoted = true;
+            }
+        }
+        if demoted && let Some(bucket_row) = self.buckets.get(bucket) {
+            for ((incarnation, version, _), receipt) in &mut self.archive_receipts {
+                if *incarnation == bucket_row.incarnation_id
+                    && version.0 == bucket
+                    && version.1 == key
+                {
+                    receipt.is_latest = false;
+                }
             }
         }
     }
@@ -550,6 +637,7 @@ impl State {
         if let Some(path) = &superseded {
             storage::enqueue_object(self, &row.bucket, path)?;
         }
+        self.forget_archive_version(&vk);
         // A replica carries the source's (uuidv7-ordered) version id, which may be older than a
         // version already here; it is latest only if its id is the max for the key (mirrors the SQL
         // store's replica-scoped ordering). A normal write keeps last-write-is-latest.
@@ -2900,14 +2988,39 @@ impl State {
                 if !storage::object_publication_allowed(st, plan)? {
                     return Ok(MutationOutcome::StoragePublicationNotApplied);
                 }
-                let outcome = Self::apply_inner(st, operation.as_ref())?;
+                if *relaxed
+                    && let Mutation::PutObjectVersion { row, .. } = operation.as_ref()
+                    && row.cold_locator.is_some()
+                    && (plan.bucket_incarnation_id.is_none()
+                        || st.versions.contains_key(&State::version_key(row)))
+                {
+                    return Err(MetaError::Integrity);
+                }
+                let projected = if *relaxed
+                    && let Some(incarnation) = &plan.bucket_incarnation_id
+                    && let Mutation::PutObjectVersion {
+                        row,
+                        precondition,
+                        initial_state,
+                        replication,
+                    } = operation.as_ref()
+                {
+                    st.recover_archive(incarnation, row)?.map(|projected| {
+                        Mutation::PutObjectVersion {
+                            row: Box::new(projected),
+                            precondition: precondition.clone(),
+                            initial_state: initial_state.clone(),
+                            replication: replication.clone(),
+                        }
+                    })
+                } else {
+                    None
+                };
+                let outcome =
+                    Self::apply_inner(st, projected.as_ref().unwrap_or(operation.as_ref()))?;
                 if matches!(&outcome, MutationOutcome::Put { .. }) {
-                    // The double retains full put checks but replays receipts for startup rebuilds.
-                    if *relaxed
-                        && let Some(incarnation) = &plan.bucket_incarnation_id
-                        && let Mutation::PutObjectVersion { row, .. } = operation.as_ref()
-                    {
-                        st.recover_archive(incarnation, row)?;
+                    if let Some(Mutation::PutObjectVersion { row, .. }) = &projected {
+                        st.sync_archive_projection(&State::version_key(row));
                     }
                     let mut journal = st.storage.clone();
                     storage::resolve_paths(st, &mut journal, plan, *index_spool)?;
@@ -3130,7 +3243,11 @@ impl State {
                 State::validate_initial_tags(&tags)?;
                 st.validate_outbox_inserts(replication)?;
                 let superseded = st.upsert_version(row.as_ref())?;
-                st.replace_initial_state(version_key, tags, lock);
+                if row.cold_locator.is_none() {
+                    st.replace_initial_state(version_key, tags, lock);
+                } else {
+                    st.replace_lock_state(version_key, lock);
+                }
                 for entry in replication {
                     st.outbox.push(entry.clone());
                 }
@@ -3296,6 +3413,7 @@ impl State {
                 if protected {
                     return Ok(MutationOutcome::DeleteProtected);
                 }
+                st.forget_archive_version(&vk);
                 let removed = st.versions.remove(&vk);
                 st.tags.remove(&vk);
                 st.locks.remove(&vk);
@@ -3316,6 +3434,8 @@ impl State {
                         .max_by(|a, b| a.version_id.as_str().cmp(b.version_id.as_str()))
                 {
                     next.is_latest = true;
+                    let promoted_key = State::version_key(next);
+                    st.sync_archive_projection(&promoted_key);
                     promoted = true;
                 }
                 Ok(MutationOutcome::Deleted {
@@ -4150,6 +4270,7 @@ impl State {
                 if let Some(row) = st.versions.get_mut(&vk) {
                     row.acl = acl.clone();
                 }
+                st.sync_archive_projection(&vk);
                 Ok(MutationOutcome::Ack)
             }
             Mutation::CreateUser(rec) => {

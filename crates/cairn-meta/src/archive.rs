@@ -1,9 +1,11 @@
 //! Writer-owned archive projection and replay of the durable control-plane receipt.
 
 use crate::model::{engine_err, object_version_from_row, storage_class_from, storage_class_str};
-use cairn_types::archive::{ArchiveState, ArchiveUpdate};
+use cairn_types::archive::{ArchiveState, ArchiveUpdate, RestoreState};
+use cairn_types::storage::StorageToken;
 use cairn_types::{
-    BucketIncarnationId, MetaError, MutationOutcome, ObjectVersionRow, StorageClass,
+    BucketIncarnationId, BucketName, MetaError, MutationOutcome, ObjectKey, ObjectVersionRow,
+    StorageClass, VersionId,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -13,7 +15,11 @@ WHERE bucket_name=?1 AND key=?3 AND version_id=?4 AND id=?5
   AND is_delete_marker=0 AND storage_path IS NOT NULL
   AND cold_locator IS ?6 AND storage_class=?10
   AND (
-      SELECT a.cold_locator FROM archive_receipts a
+      SELECT CASE WHEN a.storage_class=?10
+                       AND (a.object_acl IS NULL OR a.object_acl=COALESCE(object_versions.acl,'null'))
+                       AND (a.object_owner IS NULL OR a.object_owner=object_versions.owner_id)
+                       AND (a.is_latest IS NULL OR a.is_latest=object_versions.is_latest)
+                  THEN a.cold_locator ELSE '' END FROM archive_receipts a
       WHERE a.bucket_name=?1 AND a.incarnation_id=?2 AND a.key=?3 AND a.version_id=?4
         AND a.row_id=?5
   ) IS ?6
@@ -42,13 +48,16 @@ WHERE bucket_name=?1 AND key=?3 AND version_id=?4 AND id=?5
 const WRITE_RECEIPT: &str = "
 INSERT INTO archive_receipts (
     bucket_name, incarnation_id, key, version_id, row_id, storage_path,
-    size_logical, internal_sha256, internal_blake3, cold_locator, storage_class
+    size_logical, internal_sha256, internal_blake3, cold_locator, storage_class,
+    object_acl, object_owner, is_latest
 )
 SELECT bucket_name, ?2, key, version_id, id, storage_path,
-       size_logical, internal_sha256, internal_blake3, cold_locator, storage_class
+       size_logical, internal_sha256, internal_blake3, cold_locator, storage_class,
+       COALESCE(acl,'null'), owner_id, is_latest
 FROM object_versions WHERE bucket_name=?1 AND key=?3 AND version_id=?4 AND id=?5
 ON CONFLICT (bucket_name, incarnation_id, key, version_id, row_id) DO UPDATE
-SET cold_locator=excluded.cold_locator, storage_class=excluded.storage_class
+SET cold_locator=excluded.cold_locator, storage_class=excluded.storage_class,
+    object_acl=excluded.object_acl, object_owner=excluded.object_owner, is_latest=excluded.is_latest
 WHERE archive_receipts.storage_path=excluded.storage_path
   AND archive_receipts.size_logical=excluded.size_logical
   AND archive_receipts.internal_sha256 IS excluded.internal_sha256
@@ -57,13 +66,15 @@ WHERE archive_receipts.storage_path=excluded.storage_path
 
 pub(crate) fn set(conn: &Connection, update: &ArchiveUpdate) -> Result<MutationOutcome, MetaError> {
     let next_class = update.validate()?;
-    // Validation permits only Standard → Standard/ColdTier lifecycle mutations and ColdTier →
-    // ColdTier restores. The required *old* class is independent of the requested next class.
-    let old_class = if update.lifecycle.is_some() {
-        StorageClass::Standard
-    } else {
-        StorageClass::ColdTier
-    };
+    crate::baseline::ensure_unheld(conn)?;
+    // The first lifecycle transition begins hot. A lifecycle-fenced unchanged cold receipt
+    // rechecks eligibility immediately before the original payload is replaced by a stub.
+    let old_class =
+        if update.lifecycle.is_some() && update.expected.as_deref() != Some(update.next.as_str()) {
+            StorageClass::Standard
+        } else {
+            StorageClass::ColdTier
+        };
     let identity = params![
         update.bucket.as_str(),
         update.incarnation.as_str(),
@@ -103,17 +114,24 @@ pub(crate) fn recover(
     incarnation: Option<&BucketIncarnationId>,
     row: &ObjectVersionRow,
 ) -> Result<Option<ObjectVersionRow>, MetaError> {
+    let stub = ArchiveState::from_row(row)?;
+    let missing_receipt = if stub.is_some() {
+        Err(MetaError::Integrity)
+    } else {
+        Ok(None)
+    };
     let (Some(incarnation), Some(path)) = (incarnation, &row.storage_path) else {
-        return Ok(None);
+        return missing_receipt;
     };
     if row.is_delete_marker || row.version_id.is_null() {
-        return Ok(None);
+        return missing_receipt;
     }
-    let receipt: Option<(String, String, bool)> = conn
+    let receipt = conn
         .query_row(
             "SELECT cold_locator, storage_class,
                     storage_path=?6 AND size_logical=?7
-                    AND internal_sha256 IS ?8 AND internal_blake3 IS ?9
+                    AND internal_sha256 IS ?8 AND internal_blake3 IS ?9,
+                    object_acl, object_owner, is_latest
              FROM archive_receipts
              WHERE bucket_name=?1 AND incarnation_id=?2 AND key=?3 AND version_id=?4 AND row_id=?5",
             params![
@@ -127,12 +145,21 @@ pub(crate) fn recover(
                 row.internal_sha256,
                 row.internal_blake3,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<bool>>(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(engine_err)?;
-    let Some((locator, class, matches_source)) = receipt else {
-        return Ok(None);
+    let Some((locator, class, matches_source, acl, owner, is_latest)) = receipt else {
+        return missing_receipt;
     };
     if !matches_source {
         return Err(MetaError::Integrity);
@@ -140,8 +167,159 @@ pub(crate) fn recover(
     let mut projected = row.clone();
     projected.cold_locator = Some(locator);
     projected.storage_class = storage_class_from(&class);
-    ArchiveState::from_row(&projected)?;
+    let state = ArchiveState::from_row(&projected)?.ok_or(MetaError::Integrity)?;
+    if let Some(stub) = stub
+        && (stub.remote_version.is_none()
+            || stub.target != state.target
+            || stub.remote_key != state.remote_key
+            || stub.remote_version != state.remote_version
+            || owner.as_deref() != Some(row.owner_id.0.as_str())
+            || acl.is_none()
+            || is_latest.is_none())
+    {
+        return Err(MetaError::Integrity);
+    }
+    if let Some(acl) = acl {
+        projected.acl = serde_json::from_str(&acl).map_err(|_| MetaError::Integrity)?;
+    }
+    if let Some(is_latest) = is_latest {
+        projected.is_latest &= is_latest;
+    }
     Ok(Some(projected))
+}
+
+/// Sync mutable authorization and visibility facts only for the receipt of the exact live row.
+pub(crate) fn sync_projection(
+    conn: &Connection,
+    bucket: &BucketName,
+    key: &ObjectKey,
+    version_id: &VersionId,
+) -> Result<(), MetaError> {
+    conn.execute(
+        "UPDATE archive_receipts SET (object_acl,object_owner,is_latest)=(
+             SELECT COALESCE(o.acl,'null'),o.owner_id,o.is_latest FROM object_versions o
+             WHERE o.bucket_name=?1 AND o.key=?2 AND o.version_id=?3 AND o.id=archive_receipts.row_id
+         )
+         WHERE bucket_name=?1 AND key=?2 AND version_id=?3
+           AND incarnation_id=(SELECT incarnation_id FROM buckets WHERE name=?1)
+           AND row_id=(SELECT id FROM object_versions
+                       WHERE bucket_name=?1 AND key=?2 AND version_id=?3)",
+        params![bucket.as_str(), key.as_str(), version_id.as_str()],
+    )
+    .map_err(engine_err)?;
+    Ok(())
+}
+
+/// Preserve a demotion even if the newer current row, including a delete marker, is later lost.
+pub(crate) fn demote(
+    conn: &Connection,
+    bucket: &BucketName,
+    key: &ObjectKey,
+) -> Result<(), MetaError> {
+    conn.prepare_cached(
+        "UPDATE archive_receipts SET is_latest=0
+         WHERE bucket_name=?1 AND key=?2 AND is_latest=1
+           AND incarnation_id=(SELECT incarnation_id FROM buckets WHERE name=?1)",
+    )
+    .map_err(engine_err)?
+    .execute(params![bucket.as_str(), key.as_str()])
+    .map_err(engine_err)?;
+    Ok(())
+}
+
+/// Roll-ups may already include a lost index row. Rebase affected counters once per startup
+/// generation before applying normal insert deltas, so repeated losses cannot double charge.
+pub(crate) fn rebase_rollups(
+    conn: &Connection,
+    generation: &StorageToken,
+    row: &ObjectVersionRow,
+) -> Result<(), MetaError> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bucket_stats WHERE bucket_name=?1 AND archive_rebuild_generation=?2)",
+        params![row.bucket.as_str(), generation.as_str()],
+        |row| row.get::<_, bool>(0),
+    ).map_err(engine_err)? {
+    conn.execute(
+        "INSERT INTO bucket_stats
+             (bucket_name,versions,logical_bytes,physical_bytes,objects,archive_rebuild_generation)
+         SELECT ?1,COUNT(*),COALESCE(SUM(size_logical),0),COALESCE(SUM(size_physical),0),
+                COALESCE(SUM(is_latest=1 AND is_delete_marker=0),0),?2
+         FROM object_versions WHERE bucket_name=?1
+         ON CONFLICT(bucket_name) DO UPDATE SET versions=excluded.versions,
+             logical_bytes=excluded.logical_bytes,physical_bytes=excluded.physical_bytes,
+             objects=excluded.objects,archive_rebuild_generation=excluded.archive_rebuild_generation",
+        params![row.bucket.as_str(), generation.as_str()],
+    )
+    .map_err(engine_err)?;
+    }
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_stats WHERE owner_id=?1 AND archive_rebuild_generation=?2)",
+        params![row.owner_id.0, generation.as_str()],
+        |row| row.get::<_, bool>(0),
+    ).map_err(engine_err)? {
+    conn.execute(
+        "INSERT INTO user_stats(owner_id,logical_bytes,archive_rebuild_generation)
+         SELECT ?1,COALESCE(SUM(size_logical),0),?2
+         FROM object_versions WHERE owner_id=?1
+         ON CONFLICT(owner_id) DO UPDATE SET logical_bytes=excluded.logical_bytes,
+             archive_rebuild_generation=excluded.archive_rebuild_generation",
+        params![row.owner_id.0, generation.as_str()],
+    )
+    .map_err(engine_err)?;
+    }
+    Ok(())
+}
+
+/// Strip any restored-until projection when the only recovered file is a stub. This runs after
+/// the row insert in the same savepoint, so the receipt and projection cannot diverge on retry.
+pub(crate) fn reset_rebuilt_restore(
+    conn: &Connection,
+    incarnation: &BucketIncarnationId,
+    row: &ObjectVersionRow,
+) -> Result<(), MetaError> {
+    let mut state = ArchiveState::from_row(row)?.ok_or(MetaError::Integrity)?;
+    if matches!(state.restore, RestoreState::Ready { .. }) {
+        state.restore = RestoreState::None;
+        if !matches!(
+            set(
+                conn,
+                &ArchiveUpdate {
+                    bucket: row.bucket.clone(),
+                    incarnation: incarnation.clone(),
+                    key: row.key.clone(),
+                    version_id: row.version_id.clone(),
+                    row_id: row.id.clone(),
+                    expected: row.cold_locator.clone(),
+                    next: state.encode()?,
+                    lifecycle: None,
+                }
+            )?,
+            MutationOutcome::StorageUpdated { applied: true }
+        ) {
+            return Err(MetaError::Integrity);
+        }
+    }
+    Ok(())
+}
+
+/// Invalidate the exact live receipt before deleting or replacing its row. Index loss must not
+/// replay a permanently deleted version, even after its exact cleanup debt has been settled.
+pub(crate) fn forget_version(
+    conn: &Connection,
+    bucket: &BucketName,
+    key: &ObjectKey,
+    version_id: &VersionId,
+) -> Result<(), MetaError> {
+    conn.execute(
+        "DELETE FROM archive_receipts
+         WHERE bucket_name=?1 AND key=?2 AND version_id=?3
+           AND incarnation_id=(SELECT incarnation_id FROM buckets WHERE name=?1)
+           AND row_id=(SELECT id FROM object_versions
+                       WHERE bucket_name=?1 AND key=?2 AND version_id=?3)",
+        params![bucket.as_str(), key.as_str(), version_id.as_str()],
+    )
+    .map_err(engine_err)?;
+    Ok(())
 }
 
 /// Check the staged database's live archive projection before detaching it. Unreferenced receipts
