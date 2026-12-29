@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,16 +18,27 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ".github/workflows/ci.yml"
-VERSION = 1
+VERSION = 2
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DOCS = {"README.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md", "CODE_OF_CONDUCT.md"}
 INSTRUCTIONS = {"AGENTS.md", "CONTRACT.md"}
+WEB_DEPENDENCIES = {"web/package.json", "web/package-lock.json"}
+WEB_PRESENTATION = {
+    "web/src/globals.css", "web/src/components/empty-state.tsx",
+    "web/src/components/page-header.tsx", "web/src/components/stat-card.tsx",
+    "web/src/components/status-badge.tsx", "web/src/components/theme-toggle.tsx",
+}
 MAX_RECEIPT = 64 * 1024
 MAX_ARCHIVE = 1024 * 1024
+RECEIPT_RETRY_DELAYS = (2, 5, 10)
 
 
 class EvidenceError(ValueError):
     """Evidence cannot authorize reuse; the caller must select fresh full validation."""
+
+
+class EvidenceNotReady(EvidenceError):
+    """GitHub may not yet expose the independent records needed to verify a receipt."""
 
 
 def require(condition, message):
@@ -58,25 +70,51 @@ def documentation(path):
 
 
 def classify(paths):
-    return "docs" if paths and all(documentation(path) for path in paths) else "full"
+    if paths and all(documentation(path) for path in paths):
+        return "docs"
+    if paths and all(
+        documentation(path) or path in WEB_DEPENDENCIES or path in WEB_PRESENTATION
+        or (path.startswith("web/src/components/primitives/") and path.endswith(".tsx"))
+        for path in paths
+    ):
+        return "web"
+    return "full"
+
+
+def dependency_only_manifest(base, revision):
+    def package(commit):
+        manifest = json.loads(git("show", f"{commit}:web/package.json"))
+        require(isinstance(manifest, dict), "invalid console package manifest")
+        return {name: value for name, value in manifest.items() if name not in {"dependencies", "devDependencies"}}
+
+    try:
+        return package(base) == package(revision)
+    except (subprocess.CalledProcessError, ValueError):
+        return False
 
 
 def change_profile(base, revision):
     changes = git("diff", "--name-only", "--no-renames", "-z", sha(base), sha(revision)).split(b"\0")
     paths = [path.decode("utf-8", errors="surrogateescape") for path in changes if path]
-    if classify(paths) != "docs":
+    profile = classify(paths)
+    if profile == "full":
         return "full"
     for commit in (base, revision):
         entries = git("ls-tree", "-z", commit, "--", *paths).split(b"\0")
         if any(entry and not entry.startswith(b"100644 blob ") for entry in entries):
             return "full"
-    return "docs"
+    if profile == "web" and "web/package.json" in paths and not dependency_only_manifest(base, revision):
+        return "full"
+    return profile
 
 
 def expected_jobs(profile):
-    require(profile in {"docs", "full"}, "unknown validation profile")
+    require(profile in {"docs", "web", "full"}, "unknown validation profile")
     jobs = json.loads((ROOT / ".github/scripts/validation-jobs.json").read_text())
-    return {job: "success" if group in {"always", profile} else "skipped" for job, group in jobs.items()}
+    selected = {"always", profile}
+    if profile == "full":
+        selected.add("web")
+    return {job: "success" if group in selected else "skipped" for job, group in jobs.items()}
 
 
 def check_results(profile, results):
@@ -129,7 +167,8 @@ class GitHub:
         try:
             response = self.request(f"{self.prefix}/actions/artifacts/{int(artifact['id'])}/zip")
         except urllib.error.HTTPError as error:
-            require(error.code == 302, "artifact download refused")
+            if error.code != 302:
+                raise
             location = error.headers.get("Location", "")
             parsed = urllib.parse.urlparse(location)
             require(parsed.scheme == "https" and parsed.hostname and (
@@ -184,16 +223,23 @@ def verify_receipt(receipt, *, run, pr, revision, current_tree, parents, tested_
 def reusable_evidence(api, revision, repository, repository_id):
     prs = api.pages(f"/commits/{revision}/pulls")
     prs = [pr for pr in prs if pr.get("merge_commit_sha") == revision and pr.get("merged_at")]
+    if not prs:
+        raise EvidenceNotReady("merged PR is not visible for this commit")
     require(len(prs) == 1, "no unique merged PR for this commit")
     pr = api.get(f"/pulls/{int(prs[0]['number'])}")
     runs = api.pages(f"/actions/workflows/ci.yml/runs?event=pull_request&head_sha={sha(pr['head']['sha'])}", "workflow_runs")
     runs = [run for run in runs if run["head_sha"] == pr["head"]["sha"]]
-    require(bool(runs), "no PR validation run")
+    if not runs:
+        raise EvidenceNotReady("PR validation run is not visible")
     run = max(runs, key=lambda item: item["id"])
+    if run["status"] != "completed":
+        raise EvidenceNotReady("latest PR validation is not complete")
     require(run["status"] == "completed" and run["conclusion"] == "success", "latest PR validation is not successful")
     artifacts = api.pages(f"/actions/runs/{int(run['id'])}/artifacts", "artifacts")
     name = f"ci-receipt-{run['id']}-{run['run_attempt']}"
     artifacts = [artifact for artifact in artifacts if artifact["name"] == name]
+    if not artifacts:
+        raise EvidenceNotReady("validation receipt is not visible")
     require(len(artifacts) == 1, "missing or ambiguous validation receipt")
     receipt = api.artifact(artifacts[0])
     parents = git("show", "-s", "--format=%P", revision).decode().split()
@@ -201,16 +247,33 @@ def reusable_evidence(api, revision, repository, repository_id):
     profile = change_profile(parents[0], revision)
     tested = api.get(f"/git/commits/{sha(receipt['revision'])}")
     jobs = api.pages(f"/actions/runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs", "jobs")
+    required_jobs = [job for job in jobs if job["name"] == "required"]
+    if not required_jobs:
+        raise EvidenceNotReady("required job record is not visible")
     verify_receipt(receipt, run=run, pr=pr, revision=revision, current_tree=tree(revision), parents=parents,
                    tested_commit=tested, profile=profile, digest=policy_digest(), repository=repository,
-                   repository_id=repository_id, required_jobs=[job for job in jobs if job["name"] == "required"])
-    if profile == "docs":
+                   repository_id=repository_id, required_jobs=required_jobs)
+    if profile in {"docs", "web"}:
         base_runs = api.pages(f"/actions/workflows/ci.yml/runs?branch=main&head_sha={parents[0]}", "workflow_runs")
         base_runs = [item for item in base_runs if item["head_sha"] == parents[0] and item["event"] in {"push", "workflow_dispatch"}]
-        require(bool(base_runs), "documentation base has no main validation")
+        require(bool(base_runs), "targeted base has no main validation")
         latest = max(base_runs, key=lambda item: item["id"])
-        require(latest["status"] == "completed" and latest["conclusion"] == "success", "documentation base is not validated")
+        require(latest["status"] == "completed" and latest["conclusion"] == "success", "targeted base is not validated")
     return receipt
+
+
+def wait_for_reusable_evidence(api, revision, repository, repository_id):
+    for attempt, delay in enumerate((0, *RECEIPT_RETRY_DELAYS)):
+        if delay:
+            print(f"Retrying PR evidence lookup in {delay}s")
+            time.sleep(delay)
+        try:
+            return reusable_evidence(api, revision, repository, repository_id)
+        except (EvidenceNotReady, urllib.error.URLError) as error:
+            if attempt == len(RECEIPT_RETRY_DELAYS):
+                raise
+            if isinstance(error, urllib.error.HTTPError) and error.code not in {404, 429, 500, 502, 503, 504}:
+                raise
 
 
 def output(values):
@@ -240,12 +303,16 @@ def plan():
         if kind == "push":
             try:
                 api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
-                receipt = reusable_evidence(api, revision, os.environ["GITHUB_REPOSITORY"], int(os.environ["GITHUB_REPOSITORY_ID"]))
+                receipt = wait_for_reusable_evidence(
+                    api, revision, os.environ["GITHUB_REPOSITORY"], int(os.environ["GITHUB_REPOSITORY_ID"])
+                )
                 values.update(profile=receipt["profile"], reused="true", source=receipt)
                 print(f"Reusing PR #{receipt['pr_number']} validation run {receipt['run_id']} attempt {receipt['run_attempt']}")
             except (ValueError, KeyError, TypeError, OSError, zipfile.BadZipFile, RuntimeError) as error:
                 # No unavailable or malformed evidence can authorize a successful reuse.
                 reason = str(error) if isinstance(error, EvidenceError) else type(error).__name__
+                if isinstance(error, urllib.error.HTTPError):
+                    reason = f"HTTP {error.code} reading validation evidence"
                 print(f"Fresh full validation required: {reason}")
     output(values)
     print(f"Validation profile: {values['profile']}; reused: {values['reused']}")

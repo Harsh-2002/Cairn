@@ -486,9 +486,12 @@ if "verify-ci" in blocks:
         'if [ "$RELEASE_REF" != "refs/heads/main" ]',
         '--repo "$REPOSITORY"',
         '--branch "$RELEASE_REF_NAME"',
-        "--json headSha,status,conclusion",
+        "--json databaseId,attempt,headSha,status,conclusion",
         '--arg sha "$RELEASE_SHA"',
         ".headSha == $sha",
+        '/actions/runs/$run/attempts/$attempt/jobs?per_page=100',
+        '$jobs[0].run_attempt == $attempt',
+        '.name == "Confirm full release validation" and .conclusion == "success"',
     ):
         if required not in verify_ci_block:
             fail(

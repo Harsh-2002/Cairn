@@ -164,11 +164,16 @@ the baked-in version on runnable artifacts before signing. The operator should c
 
 ### 31.7 CI validation and result reuse
 
-`CI` runs on PR updates, pushes to `main`, and manual validation dispatches. PRs select either
-`docs` or `full`: only ordinary Markdown under `docs/` and the root README, contributor, governance,
+`CI` runs on PR updates, pushes to `main`, and manual validation dispatches. PRs select `docs`,
+`web`, or `full`. Only ordinary Markdown under `docs/` and the root README, contributor, governance,
 security and conduct guides qualify for `docs`. Agent instructions, the contract, executable or
-symlinked files, mixed changes and unknown paths select `full`. Documentation checks cover local
-links, incoming heading links and shell-example syntax; workflow policy checks run in both profiles.
+symlinked files, cross-component changes and unknown paths select `full`. Documentation checks cover local
+links, incoming heading links and shell-example syntax; workflow policy checks run in every profile.
+The `web` profile covers an explicit allowlist of presentation files and console dependency
+updates. A `web/package.json` edit qualifies only if changes are limited to `dependencies` and
+`devDependencies`. This profile still builds and serves the new embedded console through the real
+Linux binary, runs browser regressions, audits dependencies, and scans JavaScript/TypeScript with
+CodeQL. Console API, authorization, object preview, and build configuration changes select `full`.
 Every other change receives the complete correctness suite, including GNU/musl tests, optional
 features, audits, CodeQL, crash tests, bounded soaks and large encrypted replication. The required
 `console-browser` job checks native administration, headless S3/CLI operation, browser uploads and
@@ -178,18 +183,22 @@ MCP stdio revisions against a disposable Cairn node, including transfers, sharin
 
 The final `required` job checks every selected result, including unexpected skips, before recording
 its versioned JSON receipt. A push to `main` can reuse a successful PR run only when its merged PR,
-head/base identities, tested merge tree, workflow policy and required job results match. A docs
+head/base identities, tested merge tree, workflow policy and required job results match. A targeted
 receipt additionally requires successful `main` validation for its base. The verifier checks
 GitHub's run and attempt metadata and the artifact digest; it parses bounded data and never executes
-PR artifacts. Receipts follow the repository's configured retention period. Missing, expired, ambiguous or mismatched evidence
-selects fresh full validation. A manual `CI` dispatch on `main` always forces full validation.
+PR artifacts. Receipts follow the repository's configured retention period. The main planner
+briefly retries GitHub metadata that may not be visible immediately after a merge. Missing evidence
+after those retries, ambiguous evidence, and provenance mismatches select fresh full validation.
+A manual `CI` dispatch on `main` always forces full validation.
 
 This maintainer-approved reuse policy retains a green CI verdict for the exact merged SHA while
-avoiding duplicate tests on identical source. Release dispatch still requires that exact-SHA verdict;
-it does not run the suite again. Release binaries and signed artifacts are built afresh and remain
+avoiding duplicate tests on identical source. Release dispatch requires the exact-SHA `full`
+verdict, either tested on `main` or reused from matching full PR validation. If the latest run
+used `docs` or `web`, dispatch full CI on `main` before releasing. Releases never run the suite
+again themselves. Release binaries and signed artifacts are built afresh and remain
 bound to the release commit under Section 31.6. PR test binaries are never promoted to releases.
 
-The console is linted, audited and built once per full validation, then its bundle is shared with
+The console is linted, audited and built once per web or full validation, then its bundle is shared with
 Rust build jobs. The mock-backed browser regressions run as a separate required job in parallel with
 bundle creation. GNU doctests use the same explicit target as Nextest to reuse compiled dependencies.
 Hashed Python requirements are cached across conformance jobs. Each CodeQL matrix job fetches only
@@ -199,7 +208,10 @@ conformance binary runs without the build checkout or a runtime `web/dist` direc
 conformance jobs share one server binary; distinct target,
 feature and coverage builds remain separate. Temporary binaries/bundles expire after one day and
 are deleted at run completion where token permissions permit. Only superseded runs of the same PR
-are cancelled; validations of distinct `main` commits do not cancel one another.
+are cancelled; validations of distinct `main` commits do not cancel one another. Native test and
+release jobs queue by target across workflows. Cairn can use at most two hosted macOS job slots
+at once (one Intel and one ARM64), leaving room under the GitHub Free plan's five-job macOS
+limit for other repositories. Runner capacity can still delay either target.
 
 `Extended checks` runs weekly on Monday at 03:17 UTC or by manual dispatch. It runs CodeQL on `main`;
 the encrypted 2 GiB/5 GiB replication correctness harness stays in ordinary full validation. CodeQL

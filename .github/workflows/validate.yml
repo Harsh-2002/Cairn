@@ -54,7 +54,7 @@ jobs:
         BASE_REVISION: ${{ inputs.base }}
   web-bundle:
     name: shared console bundle
-    if: ${{ inputs.profile == 'full' }}
+    if: ${{ inputs.profile == 'full' || inputs.profile == 'web' }}
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -76,7 +76,7 @@ jobs:
         if-no-files-found: error
   web-regressions:
     name: console lint, audit and browser regressions
-    if: ${{ inputs.profile == 'full' }}
+    if: ${{ inputs.profile == 'full' || inputs.profile == 'web' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -150,7 +150,7 @@ jobs:
           target/debug/cairn-cli
         retention-days: 1
         if-no-files-found: error
-    if: ${{ inputs.profile == 'full' }}
+    if: ${{ inputs.profile == 'full' || inputs.profile == 'web' }}
     needs:
     - web-bundle
   rust-audit:
@@ -307,6 +307,9 @@ jobs:
   cli-native:
     name: native CLI and MCP (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: cairn-native-${{ matrix.target }}
+      queue: max
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -718,7 +721,7 @@ jobs:
         cache-dependency-path: .github/requirements/conformance.txt
     - run: python -m pip install --require-hashes -r .github/requirements/conformance.txt
     - run: bash .github/scripts/ci-jobs.sh console-browser
-    if: ${{ inputs.profile == 'full' }}
+    if: ${{ inputs.profile == 'full' || inputs.profile == 'web' }}
   error-pages:
     name: browser error-page negotiation (ARCH 25.1.1)
     needs:
@@ -1270,7 +1273,7 @@ jobs:
     - benches
     - coverage
     - large-replication
-    if: ${{ always() && inputs.profile == 'full' }}
+    if: ${{ always() && (inputs.profile == 'full' || inputs.profile == 'web') }}
     runs-on: ubuntu-24.04
     permissions:
       actions: write
@@ -1313,10 +1316,11 @@ jobs:
     needs:
     - web-bundle
   codeql:
-    if: ${{ inputs.profile == 'full' }}
+    if: ${{ inputs.profile == 'full' || inputs.profile == 'web' }}
     uses: ./.github/workflows/codeql.yml
     with:
       revision: ${{ inputs.revision }}
+      web_only: ${{ inputs.profile == 'web' }}
     permissions:
       contents: read
       security-events: write

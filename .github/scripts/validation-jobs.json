@@ -1,11 +1,11 @@
 {
   "policy": "always",
   "docs": "always",
-  "web-bundle": "full",
-  "web-regressions": "full",
+  "web-bundle": "web",
+  "web-regressions": "web",
   "storage-lab": "full",
   "reflink-filesystem": "full",
-  "build": "full",
+  "build": "web",
   "rust-audit": "full",
   "installer": "full",
   "lint": "full",
@@ -51,8 +51,8 @@
   "fuzz-smoke": "full",
   "benches": "full",
   "coverage": "full",
-  "cleanup": "full",
+  "cleanup": "web",
   "large-replication": "full",
-  "codeql": "full",
-  "console-browser": "full"
+  "codeql": "web",
+  "console-browser": "web"
 }
