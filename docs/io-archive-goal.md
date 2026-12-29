@@ -1,4 +1,4 @@
-# Cairn I/O and archive goal
+# Cairn I/O, archive and RDMA goal
 
 ## Goal to assign
 
@@ -7,7 +7,9 @@ RustFS release on all ten established workloads at matched durability. Reduce CP
 GiB on direct and proxied downloads, improve durable upload throughput without sacrificing
 serial or tail latency, and reclaim local disk only after proving that an archived version
 can be restored from its exact remote bytes after a crash or index loss. Preserve S3 correctness,
-bounded memory, tenant isolation and recoverable backups. Keep external KMS integration out of scope.
+bounded memory, tenant isolation and recoverable backups. Evaluate S3 over RDMA as workstream
+six, with an evidence-based decision on interoperability, security, deployment and performance.
+Keep external KMS integration out of scope.
 
 **Completion rule:** record a measured win, a measured rejection or a specific blocker for every
 experiment. A rejected experiment can close a research question, not a product requirement.
@@ -25,7 +27,17 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | 2 | Bounded io_uring staging | Buffer reuse, cancellation, real ring round trips and preserved reflink assembly. Serial throughput +5.9%; 16-worker throughput −12.0%. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization. Only retry a materially different candidate. |
 | 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux. TLS 1.3 key updates stay in rustls. | Prove sustained CPU benefit, handshake cost, reload, cancellation and release-target compatibility. No cipher downgrade. |
 | 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. | Measure native rustls vs kTLS streaming vs kTLS sendfile. Require independent device evidence before claiming hardware zero-copy. |
-| 5 | Remote archive and restore | Version-pinned readback, lost upload reply, corrupt data rejection, explicit restore, index rebuild and disconnected backup with local bytes retained. | **Next:** prove recovery with no local payload. Eviction is a separate acceptance gate. |
+| 5 | Remote archive and restore | The disposable-node drill replaced a 262,144-byte payload with a 1,216-byte record, rebuilt its index, restored twice and recovered a self-contained cold backup. | Qualify races and fault boundaries before production use. Keep eviction off by default. |
+| 6 | [S3 over RDMA](rdma-research.md) | Protocol and deployment research complete. Neither available host exposes an RDMA device. | Hardware trial blocked. Do not add a native dependency or claim RDMA performance based on HTTP tests. |
+
+### Milestone log
+
+| Revision | Evidence | Decision |
+|---|---|---|
+| `452825f` | Rust 1.101: 1,861 nextest passes (183 blob + 1,678 other), five skipped; both Clippy profiles, doctests, RustSec, web and installer checks passed. [Read and write measurements](benchmarks.md#20-pooled-read-screen-and-tls-qualification-2026-12-30). | Keep optional I/O off by default. The proxy result and ring-write regression need separate follow-up. |
+| `da1ac12` | Acceptance criteria recorded. Confirmed the official RustFS 1.1.0 GNU and Warp 1.8.2 executable digests against [the previous campaign](benchmarks.md#19-paired-warp-comparison-vs-rustfs-110). | Start remote-only recovery drills and prepare a fresh comparison; do not reuse old scores as candidate results. |
+| Remote-only fixture | `python3 -B conformance/archive_restore.py --bin target/debug/cairn` passed lost-ack recovery, full remote verification, physical file replacement, loss of the index row, failed readbacks, temporary restore, expiry, second restore, deletion and disconnected snapshot restore. | The 1.07 s second restore used a loopback fixture and one-second scan interval. It is not a provider latency estimate. |
+| RDMA research | [Primary sources and test matrix](rdma-research.md). Both development host and Slate: `/sys/class/infiniband` had zero devices. | Complete the research milestone; reopen the hardware trial when a matching client and fabric are available. |
 
 ## Acceptance checklist
 
@@ -70,14 +82,14 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [x] Guard outbound traffic, reserve an opaque remote key before upload, pin a non-null
   destination version, verify a complete readback against the stored digest, and fence updates
   through the Writer. Preserve the original local copy by default.
-- [ ] Persist a bounded per-version recovery record independent of the rebuildable index.
+- [x] Persist a bounded per-version recovery record independent of the rebuildable index.
   Confirm bucket incarnation, key, version, row, path, size, digest, encoding and remote identity.
   Never trust a locator as an arbitrary URL.
-- [ ] In disposable fixtures, remove local payload bytes and the index row. Restart with the
+- [x] In disposable fixtures, remove local payload bytes and the index row. Restart with the
   provider offline. Confirm local HEAD/LIST identity, cold GET denial and no resurrection of
   deleted or superseded data. Restore exact bytes from the pinned version, validate before
   publication, then exercise ranges, renewal, expiry and a second restore.
-- [ ] Prove self-contained offline backup **from a cold-only source**. Reject missing,
+- [x] Prove self-contained offline backup **from a cold-only source**. Reject missing,
   corrupt, truncated or wrong-version downloads before manifest publication. Restore from that
   backup with the provider unreachable and no archive credentials.
 - [ ] Inject failure at upload, local record sync/rename, Writer commit, reclamation,
@@ -87,6 +99,30 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [ ] Measure bytes actually freed, time to readable restore, peak staging space, retry backlog
   and total cost including readback, egress and retained versions. Document remote orphan
   handling, credential rotation, repair and rollback before enabling eviction for real data.
+
+### 6. S3 over RDMA
+
+- [x] [Compare the available protocols and products](rdma-research.md): NVIDIA cuObject/SCADA,
+  MinIO AIStor, RustFS 1.1.0 NIXL/UCX and cuObject options, IBM Storage Scale and AWS S3.
+  An RDMA-capable Warp executable over HTTP is not an RDMA workload.
+- [x] Assess signing, payload confidentiality, tenant isolation, memory registration, cancellation,
+  ordinary SDK fallback, licensing, native dependencies and compatibility with static releases.
+- [x] **Decision: defer implementation.** Research is complete; the following are conditional
+  hardware gates, not permission to deploy a new transport or change the static binary contract.
+- [ ] **Blocked — workload and hardware:** identify a real large-object client, a specific
+  supported wire profile, and two Linux endpoints on an isolated RDMA-capable fabric.
+  Verify active NICs, drivers, firmware, provider, MTU, congestion controls and NUMA topology.
+- [ ] **Blocked — architecture:** approve transport packaging and a payload security model.
+  HTTPS protects the control channel only. Bound pinned bytes per tenant and globally;
+  retain and revoke transfer permissions safely across disconnects, retries and shutdown.
+- [ ] **Conditional lab:** start with full, immutable, plaintext-at-rest GETs. Keep ordinary
+  clients on HTTPS. Verify SigV4, exact versions, byte counts, end-to-end digests, RDMA
+  completions and independent NIC counters. Fail strict RDMA mode if it silently used TCP.
+  Defer PUT and multipart until GET qualifies; completion must never substitute for durable ACK.
+- [ ] **Conditional adoption:** run A/A then alternating pairs against the best qualified
+  HTTPS implementation and a compatible competitor. Propose ≥20% less combined client/server
+  CPU per verified GiB at matched throughput or ≥20% more throughput at equal CPU. Check
+  p99, cancellation, memory bounds and ordinary SDK performance before a shipping decision.
 
 ## Final comparison and delivery
 
