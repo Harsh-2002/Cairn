@@ -63,6 +63,40 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual(ci.classify(paths), 'full')
 
+    def test_web_profile_is_limited_to_presentation_and_dependencies(self):
+        for paths in [
+            ['web/src/globals.css'],
+            ['web/src/components/primitives/button.tsx', 'docs/design.md'],
+            ['web/package.json', 'web/package-lock.json'],
+        ]:
+            with self.subTest(paths=paths):
+                self.assertEqual(ci.classify(paths), 'web')
+        for paths in [
+            ['web/src/globals.css', 'crates/cairn-client/src/lib.rs'],
+            ['web/src/components/object-preview.tsx'],
+            ['web/src/providers/auth-provider.tsx'],
+            ['web/src/lib/s3.ts'],
+            ['web/package.json', 'web/vite.config.ts'],
+            ['web/package-lock.json', 'Cargo.lock'],
+        ]:
+            with self.subTest(paths=paths):
+                self.assertEqual(ci.classify(paths), 'full')
+
+    def test_package_script_edits_and_malformed_manifests_require_full_validation(self):
+        original = b'{"scripts":{"lint":"eslint ."},"dependencies":{"react":"1"}}'
+        for replacement, expected in [
+            (b'{"scripts":{"lint":"eslint ."},"dependencies":{"react":"2"}}', 'web'),
+            (b'{"scripts":{"lint":"true"},"dependencies":{"react":"2"}}', 'full'),
+            (b'[]', 'full'),
+        ]:
+            with self.subTest(expected=expected, replacement=replacement), patch.object(
+                ci, 'git', side_effect=[
+                    b'web/package.json\0', b'100644 blob fixture\0', b'100644 blob fixture\0',
+                    original, replacement,
+                ],
+            ):
+                self.assertEqual(ci.change_profile('a' * 40, 'b' * 40), expected)
+
     def test_renames_modes_and_symlinks_use_complete_git_diff(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'ROOT', Path(directory)):
             root = Path(directory)
@@ -89,7 +123,7 @@ class SelectionTests(unittest.TestCase):
 
 class VerdictTests(unittest.TestCase):
     def test_every_selected_job_must_succeed(self):
-        for profile in ['docs', 'full']:
+        for profile in ['docs', 'web', 'full']:
             valid=ci.expected_jobs(profile)
             ci.check_results(profile, valid)
             for job, expected in valid.items():
@@ -149,7 +183,45 @@ class VerdictTests(unittest.TestCase):
             self.assertIn('- '+job+'\n',blocks['validation-result'])
             if job not in {'policy','docs'}:
                 self.assertIn("inputs.profile == 'full'",blocks[job])
+            self.assertEqual("inputs.profile == 'web'" in blocks[job], ci.expected_jobs('web')[job] == 'success'
+                             and job not in {'policy', 'docs'})
         self.assertIn('always()',blocks['validation-result'])
+
+    def test_web_requires_the_real_console_and_no_native_matrix(self):
+        selected = {job for job, result in ci.expected_jobs('web').items() if result == 'success'}
+        self.assertEqual(selected, {
+            'policy', 'docs', 'web-bundle', 'web-regressions', 'build', 'console-browser', 'cleanup', 'codeql',
+        })
+
+    def test_native_test_and_release_jobs_share_non_canceling_target_queues(self):
+        validate = (ROOT / '.github/workflows/validate.yml').read_text()
+        release = (ROOT / '.github/workflows/release.yml').read_text()
+        for text, job in [(validate, 'cli-native'), (release, 'binaries')]:
+            block = re.search(rf'^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)', text, re.M | re.S).group(1)
+            self.assertIn('group: cairn-native-${{ matrix.target }}\n      queue: max', block)
+            self.assertNotIn('cancel-in-progress:', block)
+
+    def test_release_gate_requires_full_validation_in_the_exact_successful_attempt(self):
+        wrapper = (ROOT / '.github/workflows/ci.yml').read_text()
+        release = (ROOT / '.github/workflows/release.yml').read_text()
+        self.assertIn("github.ref == 'refs/heads/main' && needs.plan.outputs.profile == 'full'", wrapper)
+        jq_filter = re.search(r"jq -e --argjson attempt \"\$attempt\" '(.*?)' >/dev/null", release, re.S).group(1)
+        step = {'name': 'Confirm full release validation', 'conclusion': 'success'}
+        job = {'name': 'required', 'run_attempt': 2, 'conclusion': 'success', 'steps': [step]}
+        for jobs, accepted in [
+            ([job], True),
+            ([], False),
+            ([job, job], False),
+            ([{**job, 'run_attempt': 1}], False),
+            ([{**job, 'conclusion': 'failure'}], False),
+            ([{**job, 'steps': [{**step, 'conclusion': 'skipped'}]}], False),
+        ]:
+            with self.subTest(jobs=jobs):
+                result = subprocess.run(
+                    ['jq', '-e', '--argjson', 'attempt', '2', jq_filter],
+                    input=json.dumps([{'jobs': jobs}]), text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_workflow_contract_and_release_still_require_main_ci(self):
         for name in ['ci','validate','codeql','extended']:
@@ -343,6 +415,22 @@ class EvidenceTests(unittest.TestCase):
                 ci.plan()
             values=dict(line.split('=',1) for line in out.read_text().splitlines())
             self.assertEqual(values['profile'],'full');self.assertEqual(values['reused'],'false')
+
+    def test_retry_recovers_delayed_evidence_but_not_a_mismatched_receipt(self):
+        receipt = {'profile': 'full'}
+        delayed = ci.EvidenceNotReady('validation receipt is not visible')
+        with patch.object(ci, 'reusable_evidence', side_effect=[delayed, receipt]), patch.object(ci.time, 'sleep') as sleep:
+            self.assertEqual(ci.wait_for_reusable_evidence(None, None, None, None), receipt)
+            sleep.assert_called_once_with(ci.RECEIPT_RETRY_DELAYS[0])
+        with patch.object(ci, 'reusable_evidence', side_effect=ci.EvidenceError('tested source differs')), \
+                patch.object(ci.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(ci.EvidenceError, 'tested source differs'):
+                ci.wait_for_reusable_evidence(None, None, None, None)
+            sleep.assert_not_called()
+        with patch.object(ci, 'reusable_evidence', side_effect=delayed) as evidence, patch.object(ci.time, 'sleep'):
+            with self.assertRaises(ci.EvidenceNotReady):
+                ci.wait_for_reusable_evidence(None, None, None, None)
+            self.assertEqual(evidence.call_count, 1 + len(ci.RECEIPT_RETRY_DELAYS))
 
     def test_manual_validation_never_reuses_and_nonmain_dispatch_is_refused(self):
         revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()

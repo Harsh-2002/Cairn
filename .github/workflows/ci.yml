@@ -68,6 +68,11 @@ jobs:
     - run: python3 .github/scripts/ci.py record
       env:
         NEEDS_JSON: ${{ toJSON(needs) }}
+    - name: Confirm full release validation
+      if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.profile == 'full' }}
+      env:
+        VALIDATION_PROFILE: ${{ needs.plan.outputs.profile }}
+      run: test "$VALIDATION_PROFILE" = full
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: ci-receipt-${{ github.run_id }}-${{ github.run_attempt }}

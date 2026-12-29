@@ -103,16 +103,32 @@ jobs:
             exit 1
           fi
           GH="${RUNNER_TEMP}/gh_${GH_VERSION}_linux_amd64/bin/gh"
-          conclusion="$(
+          result="$(
             "$GH" run list --repo "$REPOSITORY" --workflow ci.yml \
               --branch "$RELEASE_REF_NAME" --limit 50 \
-              --json headSha,status,conclusion \
-              | jq -er --arg sha "$RELEASE_SHA" \
-                '[.[] | select(.headSha == $sha)] | first | (.conclusion // .status // "none")'
+              --json databaseId,attempt,headSha,status,conclusion \
+              | jq -c --arg sha "$RELEASE_SHA" \
+                '[.[] | select(.headSha == $sha)] | first // {}'
           )"
+          conclusion="$(jq -r '.conclusion // .status // "none"' <<<"$result")"
           echo "CI conclusion for $RELEASE_SHA: $conclusion"
           if [ "$conclusion" != "success" ]; then
             echo "::error::CI has not succeeded for this commit ($conclusion); refusing to release."
+            exit 1
+          fi
+          run="$(jq -er '.databaseId | numbers' <<<"$result")"
+          attempt="$(jq -er '.attempt | numbers' <<<"$result")"
+          if ! "$GH" api --paginate --slurp \
+            "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs?per_page=100" |
+            jq -e --argjson attempt "$attempt" '
+              [.[].jobs[] | select(.name == "required")] as $jobs
+              | ($jobs | length) == 1
+                and $jobs[0].run_attempt == $attempt
+                and $jobs[0].conclusion == "success"
+                and any($jobs[0].steps[];
+                  .name == "Confirm full release validation" and .conclusion == "success")
+            ' >/dev/null; then
+            echo "::error::CI did not record full validation for this commit; run CI on main first."
             exit 1
           fi
 
@@ -120,6 +136,9 @@ jobs:
     name: release binary (${{ matrix.arch }})
     needs: verify-ci
     runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: cairn-native-${{ matrix.target }}
+      queue: max
     permissions:
       contents: read
     strategy:
