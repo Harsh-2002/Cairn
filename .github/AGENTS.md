@@ -73,10 +73,14 @@ run's byte-identical draft and never re-uploads its assets. Run
 `python3 -m unittest discover -s tests -p test_release_reissue.py` to exercise this handoff and
 its failure paths against a local bare Git remote.
 `retire-prior-releases` runs last, independently paginates releases and Git refs, deletes only exact
-older `vYYYY.MM.DD[.revision]` names (ordered numerically within a day), verifies both sets again, and fails on every unexpected error. Unrelated
+older CalVer names (including legacy suffixes), verifies both sets again, and fails on every unexpected error. Unrelated
 and later-dated releases and tags are untouched. A failed cross-service handoff can therefore leave
 a valid signed immutable release/candidate for diagnosis, but can never advance `:latest` to an
 unsigned or older image or silently claim that older releases were retired.
+New releases use `vYYYY.MM.DD`. Same-day updates use the existing exact-tag reissue path.
+The guarded `restore_from_tag`/`restore_from_sha` recovery path is only for an already-published
+legacy suffix whose date-only tag was retired. It verifies signed draft bytes before publication
+and retires the checked predecessor only after promotion.
 
 Before signing assets, `sign-assets` downloads both original `binaries` artifacts independently of
 the assembly artifact. It rechecks each checksum, commit/version/target tuple, and builder-bound

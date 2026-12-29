@@ -6,11 +6,6 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      revision:
-        description: "Same-day revision (blank for the first release, positive integer thereafter)"
-        required: false
-        default: ""
-        type: string
       reissue_tag:
         description: "Exact existing CalVer tag to reissue (requires reissue_from)"
         required: false
@@ -18,6 +13,16 @@ on:
         type: string
       reissue_from:
         description: "Full commit SHA currently published at reissue_tag"
+        required: false
+        default: ""
+        type: string
+      restore_from_tag:
+        description: "Exact published suffixed tag to replace with its date-only tag"
+        required: false
+        default: ""
+        type: string
+      restore_from_sha:
+        description: "Full commit SHA currently published at restore_from_tag"
         required: false
         default: ""
         type: string
@@ -60,23 +65,29 @@ jobs:
         id: release
         env:
           REPOSITORY: ${{ github.repository }}
-          REVISION: ${{ inputs.revision }}
           REISSUE_TAG: ${{ inputs.reissue_tag }}
           REISSUE_FROM: ${{ inputs.reissue_from }}
+          RESTORE_FROM_TAG: ${{ inputs.restore_from_tag }}
+          RESTORE_FROM_SHA: ${{ inputs.restore_from_sha }}
         run: |
           set -euo pipefail
           version="$(date -u +v%Y.%m.%d)"
           if [ -n "$REISSUE_TAG" ] || [ -n "$REISSUE_FROM" ]; then
-            if ! [[ "$REISSUE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ \
+            if ! [[ "$REISSUE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ \
                  && "$REISSUE_FROM" =~ ^[0-9a-f]{40}$ \
-                 && "$REISSUE_FROM" != "$GITHUB_SHA" && -z "$REVISION" ]]; then
-              echo "::error::reissue needs an exact CalVer tag and a distinct prior commit SHA, without revision"
+                 && "$REISSUE_FROM" != "$GITHUB_SHA" \
+                 && -z "${RESTORE_FROM_TAG}${RESTORE_FROM_SHA}" ]]; then
+              echo "::error::reissue needs an exact date-only tag and a distinct prior SHA"
               exit 1
             fi
             version="$REISSUE_TAG"
-          elif [ -n "$REVISION" ]; then
-            [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "::error::revision must be a positive integer"; exit 1; }
-            version="${version}.${REVISION}"
+          elif [ -n "${RESTORE_FROM_TAG}${RESTORE_FROM_SHA}" ]; then
+            if ! [[ "$RESTORE_FROM_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ \
+                 && "$RESTORE_FROM_SHA" =~ ^[0-9a-f]{40}$ && "$RESTORE_FROM_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::restoration needs an exact suffixed tag and a distinct prior SHA"
+              exit 1
+            fi
+            version="${RESTORE_FROM_TAG%.*}"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')" \
@@ -1133,6 +1144,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.verify-ci.outputs.version }}
           REISSUE_FROM: ${{ inputs.reissue_from }}
+          RESTORE_FROM_TAG: ${{ inputs.restore_from_tag }}
+          RESTORE_FROM_SHA: ${{ inputs.restore_from_sha }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1194,6 +1207,7 @@ jobs:
             jq -r '.[][] | .tag_name' "$releases" > "$release_tags"
             while read -r candidate; do
               [[ "$candidate" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]] || continue
+              [ "$candidate" != "$RESTORE_FROM_TAG" ] || continue
               if calver_before "$TAG" "$candidate"; then
                 echo "::error::newer CalVer release ${candidate} exists; refusing to promote ${TAG} backward" >&2
                 return 1
@@ -1206,6 +1220,7 @@ jobs:
               ref_path="${ref#refs/tags/}"
               [ "$ref_path" != "$ref" ] || continue
               [[ "$ref_path" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]] || continue
+              [ "$ref_path" != "$RESTORE_FROM_TAG" ] || continue
               if calver_before "$TAG" "$ref_path"; then
                 echo "::error::newer CalVer tag ${ref_path} exists; refusing to promote ${TAG} backward" >&2
                 return 1
@@ -1269,6 +1284,27 @@ jobs:
           tag_json="${RUNNER_TEMP}/existing-tag.json"
           tag_url="${GITHUB_API_URL}/repos/${REPO}/git/ref/tags/${TAG}"
           list_releases "$releases_json"
+          if [ -n "$RESTORE_FROM_TAG" ]; then
+            # Allow only the named successor of this date-only tag, and only for a forward source move.
+            "$GH" api "/repos/${REPO}/compare/${RESTORE_FROM_SHA}...${GITHUB_SHA}" | \
+              jq -e --arg sha "$RESTORE_FROM_SHA" \
+                '.status == "ahead" and .merge_base_commit.sha == $sha' >/dev/null
+            restore_count="$(jq -er --arg tag "$RESTORE_FROM_TAG" \
+              '[.[][] | select(.tag_name == $tag)] | length' "$releases_json")"
+            if [ "$restore_count" = 0 ]; then
+              # After retirement started, only the already-published replacement can resume.
+              jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" \
+                'any(.[][]; .tag_name == $tag and .target_commitish == $sha and .draft == false and .prerelease == false)' \
+                "$releases_json" >/dev/null
+            else
+              test "$restore_count" = 1
+              jq -e --arg tag "$RESTORE_FROM_TAG" --arg sha "$RESTORE_FROM_SHA" \
+                'any(.[][]; .tag_name == $tag and .target_commitish == $sha and .draft == false
+                  and .prerelease == false and .immutable == false)' "$releases_json" >/dev/null
+              "$GH" api "/repos/${REPO}/git/ref/tags/${RESTORE_FROM_TAG}" | \
+                jq -e --arg sha "$RESTORE_FROM_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+            fi
+          fi
           refuse_newer_calver "$releases_json"
           release_count="$(matching_release_count "$releases_json")"
           tag_status="$(get_status tag "$tag_url" "$tag_json")"
@@ -1346,6 +1382,7 @@ jobs:
           DIGEST: ${{ needs.stage-image.outputs.digest }}
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.verify-ci.outputs.version }}
+          RESTORE_FROM_TAG: ${{ inputs.restore_from_tag }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1358,7 +1395,7 @@ jobs:
           done
           "$GH" release create "$TAG" --repo "$REPO" --target "$GITHUB_SHA" \
             --title "$TAG" --draft \
-            --notes "Calendar-versioned release \`$TAG\` (vYYYY.MM.DD[.revision]). The static Linux binaries serve as either node or CLI (amd64 + arm64, including Alpine). The native macOS and Windows binaries (amd64 + arm64) contain the CLI and stdio MCP server; they connect to a running Cairn node. See the README for setup. The signed immutable multi-arch container subject is \`$IMAGE@$DIGEST\`; after this workflow completes, \`$IMAGE:$TAG\` and \`$IMAGE:latest\` resolve to that same digest. Binaries and checksums are cosign-keyless-signed (\`*.cosign.bundle\`), an SPDX dependency SBOM is attached, and both the binaries and image carry SLSA build-provenance attestations — see SECURITY.md for verification." \
+            --notes "Signed Cairn release \`$TAG\`. Linux includes the server, CLI, and stdio MCP; macOS and Windows include the CLI and stdio MCP. All three platforms have x86-64 and ARM64 builds. The immutable container image is \`$IMAGE@$DIGEST\`. See SECURITY.md for signature and provenance verification." \
             rel/cairn-linux-amd64 rel/cairn-linux-arm64 rel/SHA256SUMS \
             rel/cairn-sbom.spdx.json rel/IMAGE-DIGEST rel/PUBLISH-MANIFEST.sha256 \
             rel/cairn-linux-amd64.provenance.json rel/cairn-linux-arm64.provenance.json \
@@ -1396,6 +1433,13 @@ jobs:
               "cairn-sbom.spdx.json"
             ] | sort)
           ' | grep -Fx true
+          if [ -n "$RESTORE_FROM_TAG" ]; then
+            draft_assets="$(mktemp -d "${RUNNER_TEMP}/restore-draft.XXXXXXXX")"
+            "$GH" release download "$TAG" --repo "$REPO" --dir "$draft_assets"
+            for signed_file in rel/*; do
+              cmp -- "$signed_file" "$draft_assets/${signed_file##*/}"
+            done
+          fi
           "$GH" release edit "$TAG" --repo "$REPO" --draft=false --latest \
             --target "$GITHUB_SHA"
           ref="$("$GH" api "/repos/${REPO}/git/ref/tags/${TAG}")"
@@ -1708,6 +1752,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.verify-ci.outputs.version }}
+          RESTORE_FROM_TAG: ${{ inputs.restore_from_tag }}
+          RESTORE_FROM_SHA: ${{ inputs.restore_from_sha }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1733,8 +1779,16 @@ jobs:
           while IFS=$'\t' read -r release_id previous; do
             [[ "$previous" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]] || continue
             [ "$previous" = "$TAG" ] && continue
-            calver_before "$previous" "$TAG" || continue
+            calver_before "$previous" "$TAG" || [ "$previous" = "$RESTORE_FROM_TAG" ] || continue
             [[ "$release_id" =~ ^[0-9]+$ ]]
+            if [ "$previous" = "$RESTORE_FROM_TAG" ]; then
+              "$GH" api "/repos/${REPO}/releases/${release_id}" | \
+                jq -e --arg tag "$previous" --arg sha "$RESTORE_FROM_SHA" \
+                  '.tag_name == $tag and .target_commitish == $sha and .draft == false
+                    and .prerelease == false and .immutable == false' >/dev/null
+              "$GH" api "/repos/${REPO}/git/ref/tags/${previous}" | \
+                jq -e --arg sha "$RESTORE_FROM_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+            fi
             echo "retiring prior CalVer release: $previous"
             "$GH" api --method DELETE "/repos/${REPO}/releases/${release_id}"
           done < "$releases"
@@ -1747,7 +1801,11 @@ jobs:
             [ "$ref_path" != "$ref" ] || continue
             [[ "$ref_path" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]] || continue
             [ "$ref_path" = "$TAG" ] && continue
-            calver_before "$ref_path" "$TAG" || continue
+            calver_before "$ref_path" "$TAG" || [ "$ref_path" = "$RESTORE_FROM_TAG" ] || continue
+            if [ "$ref_path" = "$RESTORE_FROM_TAG" ]; then
+              "$GH" api "/repos/${REPO}/git/ref/tags/${ref_path}" | \
+                jq -e --arg sha "$RESTORE_FROM_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+            fi
             echo "retiring prior CalVer tag: $ref_path"
             "$GH" api --method DELETE \
               "/repos/${REPO}/git/refs/tags/${ref_path}"
@@ -1758,7 +1816,7 @@ jobs:
           while IFS=$'\t' read -r release_id remaining; do
             [[ "$remaining" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]] || continue
             [ "$remaining" = "$TAG" ] && continue
-            calver_before "$remaining" "$TAG" || continue
+            calver_before "$remaining" "$TAG" || [ "$remaining" = "$RESTORE_FROM_TAG" ] || continue
             echo "::error::prior CalVer release remains after retirement: ${remaining} (${release_id})" >&2
             exit 1
           done < "$releases"
@@ -1771,7 +1829,7 @@ jobs:
             [ "$ref_path" != "$ref" ] || continue
             [[ "$ref_path" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]] || continue
             [ "$ref_path" = "$TAG" ] && continue
-            calver_before "$ref_path" "$TAG" || continue
+            calver_before "$ref_path" "$TAG" || [ "$ref_path" = "$RESTORE_FROM_TAG" ] || continue
             echo "::error::prior CalVer tag remains after retirement: ${ref_path}" >&2
             exit 1
           done < "$refs"
