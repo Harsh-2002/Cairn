@@ -18,7 +18,7 @@ ground-truth tool. Where `warp` can run, it corroborates 2; see 3 for an importa
 
 The results below are specific to the hardware and workload described in each section.
 Re-run on the target hardware for absolute figures. The most recent paired comparison is
-[Cairn vs RustFS 1.1.0](#19-paired-warp-comparison-vs-rustfs-110).
+[Cairn vs RustFS 1.1.0](#25-cairn-cd5fb13-vs-rustfs-110).
 
 ---
 
@@ -2273,3 +2273,63 @@ No cold-read gain or tail-latency claim. CPU ticks include the eviction waits.
 
 [Samples, retries and excluded arms](performance-evidence/2026-12/cold-8m-2026-12-30.json)
 SHA-256: `06485fdf84efe2f6ba652990b3693affcf21179c98f27b5f27a03a80afed4287`.
+
+## 25. Cairn cd5fb13 vs RustFS 1.1.0
+
+On 2026-12-30 (IST), the frozen **default-feature** Cairn candidate led in
+both orders on all ten workloads. Warp reported zero errors across 27,234
+requests in 40 runs. Every run passed a separate signed 4 KiB PUT/GET
+readback. No operation reached 10,000 samples in one arm, so the evidence
+includes p50 but no qualified p99. These results apply to this VM and these
+builds. They do not measure the later archive fixes or prove a gain from
+sendfile, kTLS, io_uring or RDMA.
+
+The README and website use arithmetic means of the two unrounded scores per
+engine. Below, each cell is **pair 1 / pair 2**. Pair 1 ran Cairn first;
+pair 2 ran RustFS first. The smallest paired lead was 1.246× on multipart PUT.
+
+| Workload | Cairn | RustFS 1.1.0 |
+|---|---:|---:|
+| PUT 4 KiB (obj/s) | 57.834 / 32.781 | 17.620 / 24.826 |
+| PUT 1 MiB (MiB/s) | 4.251 / 4.619 | 3.101 / 3.599 |
+| GET 4 KiB (obj/s) | 197.427 / 221.904 | 90.629 / 99.136 |
+| GET 1 MiB (MiB/s) | 58.168 / 50.545 | 14.476 / 28.643 |
+| HEAD 4 KiB (obj/s) | 273.973 / 249.644 | 127.275 / 106.086 |
+| LIST 1,000 keys (keys/s) | 2,134.909 / 2,467.491 | 1,587.094 / 639.791 |
+| Mixed 1 MiB (ops/s) | 19.497 / 21.624 | 13.777 / 10.487 |
+| Multipart GET, 5 MiB parts (MiB/s) | 65.260 / 78.093 | 33.416 / 36.558 |
+| Multipart PUT, 5 MiB parts (MiB/s) | 5.039 / 5.632 | 3.674 / 4.520 |
+| Batch DELETE 4 KiB (obj/s) | 269.906 / 215.340 | 16.015 / 16.877 |
+
+**Host.** The [same shared-core e2-micro](#19-paired-warp-comparison-vs-rustfs-110)
+exposed two logical CPUs, 987,704 KiB RAM and ext4 with write-back caching.
+Linux `6.12.122+deb13-cloud-amd64`. The locked, isolated loopback campaign took
+47.86 minutes. The server and driver shared 1.25 CPU, 270 MiB memory high,
+320 MiB memory max and 128 MiB swap. One-minute load samples ranged from
+0.33 to 8.86. Both engines encountered throttling. Peak sampled server RSS was
+41.72 MiB for Cairn and 195.18 MiB for RustFS, with no cgroup OOM kills.
+Only 37 arms had two CPU samples wholly within the score window; this is not
+an equal-CPU comparison.
+
+**Driver and durability.** [goal_compare.py](../conformance/goal_compare.py)
+used fresh per-arm volumes, warm fixtures, path-style SigV4 HTTP and Warp
+1.8.2 with a 64 MiB Go memory target. Cairn used a Rust 1.99.1 GNU release
+build, one SQLite shard, FULL metadata sync and zero group-commit linger.
+RustFS used strict process and new-bucket defaults with drive sync enabled.
+The harness confirmed explicit `strict` for the benchmark bucket before and
+after each RustFS run. Cairn's settings were verified at launch; its ordinary
+object ACK follows the file barrier with asynchronous index folding. Matching
+these settings does not establish equivalent power-loss behavior.
+
+Warp requested 14 seconds; trimmed windows were 11–15 seconds. DELETE used
+the untrimmed interval from the first request start through the final response
+on both engines (14.396–24.977 seconds). All four listings reconciled
+6,000 prefilled keys against successful 100-key batches. An earlier campaign
+stopped on a RustFS control timeout before scoring that arm. The unpaired
+Cairn 4 KiB PUT result (31.485 obj/s) is excluded. The complete campaign used
+a fresh root and a 45-second control timeout for both engines, outside scoring.
+
+[Sanitized evidence](performance-evidence/2026-12/slate-comparison-2026-12-30.json)
+includes run order, windows, counts, latency, CPU sampling coverage, memory,
+throttling, driver and binary hashes. SHA-256:
+`0fc1a69473c6f9077bddbb313b25efa26227de40b67cdc7020a9efc1a36a451e`.

@@ -155,25 +155,25 @@ for your durability requirements.
 
 ### Cairn vs RustFS 1.1.0
 
-Cairn led in both pairs across all ten workloads on a shared-core Google Cloud `e2-micro`.
-Each result is the average of two runs per engine.
+Cairn `cd5fb13` led in both run orders across all ten workloads on a shared-core
+Google Cloud `e2-micro`. Each result is the mean of two runs per engine.
 
 | Workload | Cairn | RustFS 1.1.0 |
 |---|---:|---:|
-| PUT 4 KiB (upload) | 39.67 obj/s | 28.29 obj/s |
-| PUT 1 MiB (upload) | 4.81 MiB/s | 3.38 MiB/s |
-| GET 4 KiB (download) | 209.69 obj/s | 105.17 obj/s |
-| GET 1 MiB (download) | 54.56 MiB/s | 36.17 MiB/s |
-| HEAD 4 KiB (metadata) | 322.37 obj/s | 93.67 obj/s |
-| LIST 1,000 keys | 1,988.75 keys/s | 1,104.92 keys/s |
-| Mixed 1 MiB | 18.60 ops/s | 11.05 ops/s |
-| Multipart GET (5 MiB parts) | 82.09 MiB/s | 36.29 MiB/s |
-| Multipart PUT (5 MiB parts) | 5.52 MiB/s | 4.26 MiB/s |
-| Batch DELETE 4 KiB | 218.38 obj/s | 17.79 obj/s |
+| PUT 4 KiB (upload) | 45.31 obj/s | 21.22 obj/s |
+| PUT 1 MiB (upload) | 4.44 MiB/s | 3.35 MiB/s |
+| GET 4 KiB (download) | 209.67 obj/s | 94.88 obj/s |
+| GET 1 MiB (download) | 54.36 MiB/s | 21.56 MiB/s |
+| HEAD 4 KiB (metadata) | 261.81 obj/s | 116.68 obj/s |
+| LIST 1,000 keys | 2,301.20 keys/s | 1,113.44 keys/s |
+| Mixed 1 MiB | 20.56 ops/s | 12.13 ops/s |
+| Multipart GET (5 MiB parts) | 71.68 MiB/s | 34.99 MiB/s |
+| Multipart PUT (5 MiB parts) | 5.34 MiB/s | 4.10 MiB/s |
+| Batch DELETE 4 KiB | 242.62 obj/s | 16.45 obj/s |
 
 Both servers used the same workloads over local loopback. These results apply to the tested
 configurations and do not establish equivalent power-loss durability.
-[Benchmark setup, latency, and limits](docs/benchmarks.md#19-paired-warp-comparison-vs-rustfs-110).
+[Benchmark setup, latency, and limits](docs/benchmarks.md#25-cairn-cd5fb13-vs-rustfs-110).
 
 Optional io_uring writes and sendfile over plaintext or eligible kTLS connections are experimental and
 disabled in standard builds; see

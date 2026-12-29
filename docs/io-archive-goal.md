@@ -59,6 +59,8 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | `c5270a9` blob verification | Pinned `io-uring` blob suite: 197 passes and two fixture errors on the guest overlay. Both retests passed using `CAIRN_REFLINK_TEST_DIR` on tmpfs. All five assembly tests separately passed with `CAIRN_REQUIRE_REFLINK=1` on local XFS. | The guest checks fallback; XFS is the positive clone check. |
 | `c5270a9` review gate | Matched hashes for all 62 changed non-document crate and Cargo files in the isolated build. Rust 1.101: 1,687 non-blob tests passed, three skipped, plus the blob results above. Formatting, both Clippy profiles and doctests passed. The live `fast-io` build passed pooled, HTTP/2, rustls rotation, abort and cold backup drills. | The ordinary VM used TLS fallback. Its listener pass is not kTLS evidence. |
 | Pending restore recovery | [16 versions](benchmarks.md#222-retry-backlog-after-process-death) remained gated through two bad responses each and SIGKILL. All returned exact distinct bytes after restart in 1.134 s. | Synthetic local backlog only. |
+| `cd5fb13` vs RustFS 1.1.0 | [All ten workloads](benchmarks.md#25-cairn-cd5fb13-vs-rustfs-110) led in both orders. All 40 arms passed, 27,234 requests, zero reported operation errors, matching canaries and strict RustFS bucket readbacks. | Default-feature candidate, not the subsequent review commit. No qualified p99 or power-loss equivalence claim. |
+| Slate TLS listener | `goal_tls.py --require-ktls` passed rotation during a live file transfer, interrupted handshake, mid-transfer reset, healthy pooled recovery and AES fallback. The test TLS module was removed; all four monitored services were active. | Software TLS only. No evidence of NIC offload. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
@@ -69,7 +71,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
   connection handoff is not a GET. Reuse the existing reconnect fix from PR #140.
 - [x] Preserve the small-read and transformed-body path, request admission, deadlines, source
   attribution, exact ranges and read ownership until the last physical send.
-- [ ] Exercise GET-first, HEAD/PUT before GET, mixed operations, conditional and partial reads,
+- [x] Exercise GET-first, HEAD/PUT before GET, mixed operations, conditional and partial reads,
   `partNumber`, overwrites during sends, disconnects, shutdown, HTTP/2, proxy pooling and TLS.
   Check authorization, framing, fallback and byte equality at the client.
 - [ ] Require ≥15% lower total server-side CPU/GiB at matched throughput or ≥10% higher
@@ -91,7 +93,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 
 - [x] Verify real TX/RX and full/range sends in an isolated Linux network namespace, plus
   fallback, close ordering, truncated EOF and TLS 1.3 key updates.
-- [ ] Keep unsupported protocols, ciphers and hosts on rustls before handoff. Fault-inject
+- [x] Keep unsupported protocols, ciphers and hosts on rustls before handoff. Fault-inject
   partial handoff, aborts, slow clients and reload under load. Never continue in cleartext.
 - [x] Measure direct and proxy connections separately. Keep missed-rate arms visible.
 - [x] Test both Linux server architectures
