@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_file_send_count_cannot_substitute_for_method_handbacks(self):
+        rows = gate.evidence("mixed-finite", "jsonl")
+        rows[3]["handbacks"]["PUT"] -= 1
+        with self.assertRaisesRegex(ValueError, "incomplete mixed handback"):
+            gate.mixed_evidence(rows, finite=True)
+
     def test_idle_must_end_before_allocator_intervention(self):
         report = gate.evidence("soak-heap")
         report["glibc_heap"][-3]["trim_result"] = 1

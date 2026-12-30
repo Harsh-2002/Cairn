@@ -195,7 +195,7 @@ def check_scoreboard(data):
                 f"{case}: frozen two-order win not supported")
 
 
-def mixed_evidence(rows):
+def mixed_evidence(rows, *, finite=False):
     require([(r["pair"], r["fast"]) for r in rows] ==
             [(0, False), (0, False), (1, False), (1, True), (2, True), (2, False)],
             "incomplete or reordered mixed-pool replay")
@@ -214,6 +214,14 @@ def mixed_evidence(rows):
                 "undersampled mixed-pool replay")
     require(all(r["eligible_sendfile_misses"] == r["eligible_gets"] - r["sendfile"]
                 for r in candidates), "mixed pool misses do not reconcile")
+    if finite:
+        for row in rows:
+            expected = row["cycles"] if row["fast"] else 0
+            require(row["handbacks"] == {"HEAD": expected, "PUT": expected}
+                    and row["fast_stream_gets"] == row["sendfile"] == expected
+                    and row["method_handoffs"] == 2 * expected, "incomplete mixed handback evidence")
+        require(sends == eligible == 20000, "unexpected prototype coverage")
+        return sends, eligible
     head_ratio = rows[4]["latency"]["head"]["p99"]["ms"] / rows[5]["latency"]["head"]["p99"]["ms"]
     require(head_ratio > 1.05, "reassess mixed-pool HEAD tail rejection")
     require(0 <= sends < eligible, "reassess mixed-pool engagement rejection")
@@ -475,6 +483,10 @@ def verdicts():
             regressions.append(b["ms"] / a["ms"])
     require(max(regressions) > 1.05, "reassess the recorded mixed p99 rejection")
     sends, eligible = mixed_evidence(evidence("mixed-pooling", "jsonl"))
+    finite = evidence("mixed-finite", "jsonl")
+    recovered, _ = mixed_evidence(finite, finite=True)
+    put_tail = finite[3]["latency"]["put"]["p99"]["ms"] / finite[2]["latency"]["put"]["p99"]["ms"]
+    require(put_tail > 1.05, "reassess prototype PUT tail")
     writes = evidence("writes-full")["arms"]
     check_attribution(evidence("put-stages"))
     stages = evidence("put-finalize")
@@ -518,7 +530,8 @@ def verdicts():
     check_virtual_rdma(evidence("rdma-pressure", "txt"))
     check_virtual_rdma(evidence("rdma-teardown", "txt"), teardown=True)
     return [
-        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}, replay {plain_cpu-1:+.1%}; mixed file sends {sends}/{eligible}"),
+        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}, replay {plain_cpu-1:+.1%}; "
+                              f"mixed sends {sends} → {recovered}/{eligible}, prototype PUT p99 {put_tail-1:+.1%}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
         ("Failed acceptance", f"streaming CPU/GiB: 1 MiB {stream_cpu-1:+.1%}, 8 MiB {bulk_stream-1:+.1%}"),
         ("Failed acceptance", f"native 1/8 MiB {file_cpu-1:+.1%}/{bulk_file-1:+.1%}; "

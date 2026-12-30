@@ -3042,5 +3042,42 @@ covering mixed batches and the following cleanup-only transaction.
 [All arms, CPU, I/O and Writer stages](performance-evidence/2026-12/writer-replay-2026-12-30.jsonl)
 SHA-256 `bda485509d9106b6767c96fdc5b8028219547885629099c9e1856888ee939f18`.
 
+## 46. Mixed HTTP/1.1 handback prototype
+
+An isolated Linux `fast-io` prototype let Hyper serve a bodyless HEAD or
+a bounded fixed-length PUT and return a confirmed HTTP/1.1 socket to the
+file-send loop. Its control was optimized default `81518c2`; the draft used
+the same Rust build inputs plus the finite-view changes on `10cd5a9`.
+Both had the §45 classifier, subsequently reverted. The prototype patch
+SHA-256 was `68456d92c15eafeb10c31fd82ccf4b0e799d9ece3aa796d212f17d22e8ef0fcb`.
+
+The [§32 sequence](#32-mixed-pooling-after-removing-forced-reconnects) ran
+under the exclusive lock on XFS. Each of two 10,000-cycle experimental arms
+verified exactly 10,000 HEAD handbacks, 10,000 PUT handbacks, 10,000 small
+streamed reads and 10,000 large file sends, with no new sockets or forced
+closes. All 84,000 GETs across six arms verified. A/A control throughput
+was 173.68 and 189.14 ops/s. One-minute load ranged from 1.19 to 2.61 at
+arm boundaries.
+
+| Metric | Pair 1 control / draft | Pair 2 control / draft |
+|---|---:|---:|
+| Throughput (ops/s) | 159.38 / 139.80 | 143.72 / 142.19 |
+| Server CPU (s) | 33.46 / 29.43 | 33.75 / 29.44 |
+| PUT 4 KiB p50 (ms) | 16.971 / 17.214 | 17.337 / 17.464 |
+| PUT 4 KiB p99 (ms) | 61.562 / 100.846 | 94.190 / 87.689 |
+| GET 4 KiB p99 (ms) | 1.909 / 1.399 | 1.967 / 1.762 |
+| HEAD p99 (ms) | 1.355 / 1.129 | 1.300 / 1.299 |
+| GET 1 MiB p99 (ms) | 6.116 / 4.860 | 5.847 / 5.688 |
+
+**Engagement recovered; latency qualification failed.** Both experimental
+arms used about 12% less server CPU, but PUT p99 increased 63.8% in the
+first pair and decreased 6.9% in the second. The direction reversal does
+not cancel the failure. Even the unchanged control varied from 61.562 to
+94.190 ms. The two run orders do not isolate a causal contribution from the
+HTTP adapter versus durable writes.
+
+[All six arms and direct handback counts](performance-evidence/2026-12/mixed-finite-2026-12-30.jsonl)
+SHA-256 `5eb57ef69a954a48cd3f2d92666c51b1d046bd1af81cf058a32a8cb01a77f6ce`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
