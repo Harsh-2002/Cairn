@@ -302,11 +302,23 @@ class ReadinessTests(unittest.TestCase):
             gate.check_attribution(report, detailed=True)
 
     def test_ring_fallback_is_not_valid_write_evidence(self):
-        rows = gate.evidence("writes-full")["arms"]
-        candidate = next(row for row in rows if row["arm"]["build"] == "candidate")
+        report = gate.evidence("writes-full")
+        candidate = next(row for row in report["arms"] if row["arm"]["build"] == "candidate")
         candidate["ring_fds_after"] = 0
         with self.assertRaisesRegex(ValueError, "unverified ring"):
-            gate.write_ratio(rows, candidate["arm"]["workload"])
+            gate.check_write_qualification(report)
+
+    def test_write_rejection_still_requires_unchanged_controls(self):
+        report = gate.evidence("writes-full")
+        del report["arms"][0]
+        with self.assertRaisesRegex(ValueError, "missing or reordered write arm"):
+            gate.check_write_qualification(report)
+
+    def test_completed_parts_cannot_substitute_for_verified_assembly(self):
+        report = gate.evidence("writes-full")
+        report["arms"][-1]["reconciled_s3_requests"]["POST 200"] -= 1
+        with self.assertRaisesRegex(ValueError, "invalid PUT evidence"):
+            gate.check_write_qualification(report)
 
     def test_mixed_connection_reuse_does_not_prove_engagement(self):
         rows = gate.evidence("mixed-pooling", "jsonl")

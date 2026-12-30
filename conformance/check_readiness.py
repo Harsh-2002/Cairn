@@ -233,25 +233,52 @@ def check_private_control(report, builds):
             "unstable private controls")
 
 
-def write_ratio(arms, workload):
-    ratios = []
-    for pair in range(1, 6):
-        rows = [r for r in arms if r["arm"]["workload"] == workload and r["arm"]["pair"] == pair]
-        expected = ["baseline", "candidate"] if pair % 2 else ["candidate", "baseline"]
-        require([r["arm"]["build"] for r in rows] == expected, f"{workload}: wrong arm order")
-        require(rows[0]["fixture_sha256"] == rows[1]["fixture_sha256"], "unequal PUT fixtures")
-        values = {}
-        for row in rows:
-            build = row["arm"]["build"]
-            require(row["ring_fds_before"] == row["ring_fds_after"] == int(build == "candidate"),
-                    "unverified ring or fallback")
-            require(row["status"] == "ok" and not row["operation_errors"]
-                    and row["verified_objects"] == row["shape"]["objects"] > 0
-                    and row["verified_bytes"] == row["completed_payload_bytes"] > 0
-                    and row["successful_writes"] == row["expected_writes"], "invalid PUT evidence")
-            values[build] = row["mib_s"]
-        ratios.append(values["candidate"] / values["baseline"])
-    return median(ratios)
+def check_write_qualification(report):
+    """Reconcile the controls and protected workloads, not just the 1 MiB medians."""
+    from dataclasses import asdict
+    from goal_writes import arm_plan, summarize, workloads
+
+    plan, arms = report["plan"], report["arms"]
+    shapes = {s.name: s for s in workloads("qualification")}
+    require(plan["pairs"] == 5 and plan["profile"] == "qualification"
+            and [r["arm"] for r in arms] == [asdict(a) for a in arm_plan(shapes.values(), 5)],
+            "missing or reordered write arm")
+    completion = []
+    for row in arms:
+        arm = row["arm"]
+        shape = shapes[arm["workload"]]
+        n = shape.objects
+        expected = shape.expected(n)
+        requests = {"GET 200": n, "PUT 200": n}
+        if shape.multipart:
+            requests.update({"POST 200": 2 * n, "PUT 200": expected["upload_part"]})
+        require(row["shape"] == dict(asdict(shape), sizes=list(shape.sizes))
+                and row["status"] == "ok" and not row["operation_errors"]
+                and row["verified_objects"] == row["completed_objects"] == row["verification_attempts"] == n
+                and row["verified_bytes"] == row["completed_payload_bytes"] == sum(shape.sizes) * n
+                and row["attempted_writes"] == row["successful_writes"] == row["expected_writes"] == expected
+                and row["reconciled_s3_requests"] == requests, "invalid PUT evidence")
+        require(row["ring_fds_before"] == row["ring_fds_after"] == int(arm["build"] == "candidate"),
+                "unverified ring or fallback")
+        require(row["elapsed_s"] > 0
+                and math.isclose(row["mib_s"], row["verified_bytes"] / 1048576 / row["elapsed_s"]),
+                "invalid write throughput")
+        for operation, count in dict(expected, object_cycle=n).items():
+            latency = row["latency"][operation]
+            require(latency["count"] == count and latency["p50_ms"] > 0 and latency["p99_ms"] is None,
+                    "incorrect write sample count or undersampled p99")
+    for first, second in zip(arms[::2], arms[1::2], strict=True):
+        require(first["fixture_sha256"] == second["fixture_sha256"], "unequal PUT fixtures")
+        if first["arm"]["workload"] == "multipart-c16" and first["arm"]["pair"]:
+            values = {r["arm"]["build"]: r["latency"]["complete_upload"]["p50_ms"] for r in (first, second)}
+            completion.append(values["candidate"] / values["baseline"])
+    summary = summarize(arms)
+    require(summary == report["summary"], "write summary does not match observations")
+    ratios = [summary[name]["ab_medians"]["throughput_ratio"]["median"]
+              for name in ("put-1m-c1", "put-1m-c16", "put-8m-c16")]
+    require(max(ratios[:2]) < 1.20 and ratios[2] < 0.90 and median(completion) > 1.10,
+            "reassess the PUT and multipart rejections")
+    return ratios
 
 
 def check_scoreboard(data):
@@ -1044,7 +1071,7 @@ def verdicts():
     tails = [r["latency"]["put"]["p99"]["ms"] for r in blocks]
     require(tails[4] > 1.05 * tails[5] and abs(tails[1] / tails[0] - 1) > 0.05,
             "reassess interleaved PUT variance")
-    writes = evidence("writes-full")["arms"]
+    writes = evidence("writes-full")
     check_attribution(evidence("put-stages"))
     stages = evidence("put-finalize")
     check_attribution(stages, detailed=True)
@@ -1052,9 +1079,7 @@ def verdicts():
     check_metadata_screen(evidence("metadata-cpu", "jsonl"))
     check_headers(evidence("headers", "jsonl"))
     check_put_observer(evidence("put-wall"))
-    serial, concurrent, large = (write_ratio(writes, name) for name in
-                                 ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
-    require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")
+    serial, concurrent, large = check_write_qualification(writes)
     require(stream > 0.85 and large_stream > 0.85 and native > 0.85 and large_native > 0.85,
             "reassess the native TLS rejection")
     require(large_proxy <= 0.85, "large proxy CPU target is not supported")
