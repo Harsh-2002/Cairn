@@ -2644,5 +2644,36 @@ workload windows and samples idle memory separately; idle cannot improve load ga
 [RSS component report](performance-evidence/2026-12/soak-rss-components-2026-12-30.json)
 SHA-256 `b6a21080e67ebbec19d8f7369d1d7525776aef354471a8327bfbb30d4f160957`.
 
+## 35. Staging cost attribution
+
+`goal_writes.py --profile attribution --pairs 2` ran on XFS with the two
+`f010730` binaries from §23, under the exclusive performance lock. The
+driver verified 2,688 one-MiB objects, including both baseline controls.
+Each arm had one warm-up, then 224 measured PUTs; the exporter waits were
+outside the measured interval. Seven one-in-32 stage samples per arm were
+reconciled after removing warm-up. No interrupted or dropped samples were
+accepted. One-minute load at arm start ranged from 0.94 to 2.39.
+
+| Stage, mean wall ms | c1 blocking / ring | c16 blocking / ring |
+|---|---:|---:|
+| Create staging file | 0.123 / 0.200 | 2.875 / 1.095 |
+| Wait for body input | 0.085 / 0.077 | 0.863 / 1.123 |
+| Hash | 5.888 / 5.544 | 5.639 / 5.588 |
+| Body sink | 0.923 / 1.109 | 4.797 / 5.841 |
+| Finalize | 8.975 / 14.982 | 105.403 / 77.137 |
+| Directory sync | 4.295 / 3.903 | 24.201 / 28.946 |
+
+Each cell averages the two A/B arms per backend, excluding A/A. These are
+wall times, not additive CPU costs. The largest difference was in finalization
+and its direction reversed under concurrency. The ring sink itself took longer
+on average in both shapes. A/A throughput ratios were 1.122 and 0.929; ring
+versus blocking was 1.018 and 0.986 at c1, 1.058 and 1.325 at c16.
+Two pairs cannot replace the five-pair qualification. The frozen ring build
+cannot separate its flush, handoff, sync and rename. Use the new
+[substage timings](observability.md) before changing the write algorithm.
+
+[Per-arm timing, CPU and memory](performance-evidence/2026-12/put-stages-2026-12-30.json)
+SHA-256 `0e3b8752c9a1d20fe384000108587e64e2a5db33a6c9c14a42a497c3343c032a`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

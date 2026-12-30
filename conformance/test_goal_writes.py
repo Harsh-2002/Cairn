@@ -148,6 +148,19 @@ class ClientTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_stage_samples_do_not_silently_hide_missing_data_or_interruption(self):
+        key = "cairn_blob_object_write_stage_seconds"
+        observations = (f'{key}_sum{{result="ok",stage="body"}} 0.125\n'
+                        f'{key}_count{{stage="body",result="ok"}} 1')
+        text = observations + "\ncairn_blob_object_write_timing_dropped_total 0"
+        self.assertEqual(driver.stage_totals(text), {"body": {"sum": 0.125, "count": 1}})
+        with self.assertRaises(RuntimeError):
+            driver.stage_delta({}, driver.stage_totals(text), 1)
+        for broken in (observations, text.replace('"ok"', '"interrupted"'), text.replace("0.125", "NaN"),
+                       text + "\ncairn_blob_object_write_timing_dropped_total 1"):
+            with self.assertRaises(RuntimeError):
+                driver.stage_totals(broken)
+
     def test_workers_cover_each_key_once(self):
         shape = driver.Workload("test", (64,), 16, 24)
         items = driver.fixtures(shape)[1:]

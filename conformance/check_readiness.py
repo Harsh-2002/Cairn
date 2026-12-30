@@ -140,6 +140,13 @@ def verdicts():
     native_n, native = read_ratio(arms, "native", "rustls", "ktls-sendfile")
     proxy_n, proxy = read_ratio(arms, "proxy", "baseline", "sendfile")
     require(direct_n == stream_n == native_n == 5, "incomplete direct transport evidence")
+    large_reads = evidence("large-8m")["arms"]
+    require(len(large_reads) == 25 and all(r["object_bytes"] == 8 * 1024 * 1024 for r in large_reads),
+            "large transfer profile changed")
+    k_n, large_stream = read_ratio(large_reads, "native", "rustls", "ktls-stream")
+    s_n, large_native = read_ratio(large_reads, "native", "rustls", "ktls-sendfile")
+    p_n, large_proxy = read_ratio(large_reads, "proxy", "baseline", "sendfile")
+    require(k_n == s_n == p_n == 5, "incomplete large transfer pairs")
     mixed = [r for r in evidence("mixed-guard", "jsonl") if r["pair"]]
     require(len(mixed) == 4, "missing mixed read pair")
     regressions = []
@@ -158,7 +165,9 @@ def verdicts():
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")
-    require(stream > 0.85 and (native > 0.85 or proxy_n < 5), "reassess the TLS rejection")
+    require(stream > 0.85 and large_stream > 0.85 and native > 0.85 and large_native > 0.85,
+            "reassess the native TLS rejection")
+    require(large_proxy <= 0.85, "large proxy CPU target is not supported")
     archive = evidence("archive-pressure")
     require(archive["result"] == "pass" and archive["crossed_archive_scan_page"]
             and archive["outage_attempts_per_restore"]["beyond_first_page_min"] >= 2
@@ -177,8 +186,9 @@ def verdicts():
     return [
         ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; mixed file sends {sends}/{eligible}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
-        ("Failed acceptance", f"streaming CPU/GiB {stream-1:+.1%}"),
-        ("Failed acceptance", f"native {native-1:+.1%}; proxy {proxy-1:+.1%} in {proxy_n}/5 pairs"),
+        ("Failed acceptance", f"stream CPU/GiB: 1 MiB {stream-1:+.1%}, 8 MiB {large_stream-1:+.1%}"),
+        ("Failed acceptance", f"native {native-1:+.1%}/{large_native-1:+.1%}; "
+                              f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
         ("Externally blocked", f"{archive['archived_versions']} restored in fixture; provider and power-loss proof required"),
         ("Externally blocked", "virtual cancellation and replay passed; no hardware adoption proof"),
     ]

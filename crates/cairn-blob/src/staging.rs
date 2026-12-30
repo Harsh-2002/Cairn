@@ -253,7 +253,7 @@ impl Staging {
                     .map_err(io_err)
             }
             #[cfg(feature = "io-uring")]
-            Self::Uring(writer) => writer.commit(destination.clone(), replace).await,
+            Self::Uring(writer) => writer.commit(destination.clone(), replace, timing).await,
         }
     }
 

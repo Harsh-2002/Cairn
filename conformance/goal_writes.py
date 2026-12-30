@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -97,6 +98,10 @@ class Arm:
 
 
 def workloads(profile):
+    if profile == "attribution":
+        # The first object warms the server. The next 224 include seven
+        # samples at the server's one-in-32 ordinary-write sampling cadence.
+        return [Workload(f"put-1m-c{workers}", (MIB,), workers, 224) for workers in (1, 16)]
     rows = (
         ("put-4k", (4 * KIB,), 512, 1024),
         ("put-1m", (MIB,), 40, 64),
@@ -360,7 +365,63 @@ def score_writes(node, shape, items):
     return completed, clients, elapsed, client_cpu, before, after
 
 
-def run_arm(node, arm, shape, items, record):
+def stage_totals(text):
+    """Extract only complete stage sum/count pairs. Never infer missing stages as zero."""
+    totals = defaultdict(dict)
+    dropped_seen = False
+    for line in text.splitlines():
+        if line.startswith("cairn_blob_object_write_timing_dropped_total "):
+            probe.require(float(line.split()[-1]) == 0, "dropped blob timing samples")
+            dropped_seen = True
+        match = re.fullmatch(r'cairn_blob_object_write_stage_seconds_(sum|count)\{([^}]+)\} (\S+)', line)
+        if not match:
+            continue
+        field, raw, value = match.groups()
+        labels = dict(re.findall(r'(\w+)="(\w+)"', raw))
+        value = float(value)
+        probe.require(math.isfinite(value) and value >= 0, "invalid stage sample")
+        probe.require(labels.get("result") == "ok" and "stage" in labels, "interrupted blob timing")
+        stage = totals[labels["stage"]]
+        probe.require(field not in stage, "duplicate timing series")
+        stage[field] = value
+    if totals:
+        probe.require(dropped_seen, "missing blob timing drop counter")
+    return dict(totals)
+
+
+def sample_stages(node, expected):
+    # Outside the timer. The refresh loop exports buffered samples every 15 seconds.
+    deadline = time.monotonic() + 35
+    while True:
+        status, text = node.infra("/metrics")
+        probe.require(status == 200, "metrics unavailable")
+        stages = stage_totals(text.decode())
+        if stages.get("body", {}).get("count") == expected:
+            return stages
+        probe.require(time.monotonic() < deadline, "missing or unexpected stage observations")
+        time.sleep(1)
+
+
+def stage_delta(before, after, expected):
+    result = {}
+    stages = ["permit_wait", "namespace", "staging_create", "body", "body_input_wait",
+              "body_hash", "body_sink", "finalize", "directory_sync"]
+    # Older ring builds only exposed inclusive finalize. Missing detail is
+    # distinct from zero duration; a partial set is never a valid breakdown.
+    detail = ("finalize_flush", "finalize_queue", "finalize_sync", "finalize_rename")
+    if any(name in before or name in after for name in detail):
+        stages.extend(detail)
+    for name in stages:
+        for window in (before, after):
+            probe.require(set(window.get(name, {})) == {"sum", "count"}, f"missing timing for {name}")
+        samples = after[name]["count"] - before[name]["count"]
+        seconds = after[name]["sum"] - before[name]["sum"]
+        probe.require(samples == expected and seconds >= 0, f"invalid {name} delta")
+        result[name] = {"samples": int(samples), "mean_ms": 1000 * seconds / samples}
+    return result
+
+
+def run_arm(node, arm, shape, items, record, *, attribution=False):
     warm, *scored = items
     with probe.PooledConnection(node.port) as conn:
         client = Client(conn, node.secret)
@@ -372,6 +433,7 @@ def run_arm(node, arm, shape, items, record):
             record["warmup_attempts"] = dict(client.attempts)
             record["operation_errors"].extend(client.errors)
     record["ring_fds_before"] = require_ring(node.process.pid, arm.build)
+    stage_start = sample_stages(node, 1) if attribution else None
     baseline = node.measure()
     check_transport(baseline)
     completed, clients, elapsed, client_cpu, before, after = score_writes(node, shape, scored)
@@ -427,6 +489,10 @@ def run_arm(node, arm, shape, items, record):
     record["reconciled_s3_requests"] = {f"{method} {status}": count
                                         for (method, status), count in expected_s3.items()}
     record["ring_fds_after"] = require_ring(node.process.pid, arm.build)
+    if attribution:
+        expected_samples = shape.objects // 32
+        record["blob_stage_delta"] = stage_delta(
+            stage_start, sample_stages(node, expected_samples + 1), expected_samples)
 
 
 def compare(first, second):
@@ -567,7 +633,7 @@ def campaign(args, shapes, costs, plan):
             try:
                 with TemporaryDirectory(prefix="cairn-goal-writes-", dir=work_dir) as directory:
                     with running_node(getattr(args, arm.build), args.port, Path(directory), lock_fd) as node:
-                        run_arm(node, arm, shape, items, record)
+                        run_arm(node, arm, shape, items, record, attribution=args.profile == "attribution")
                 probe.require(record["resources_before"]["host_limits"] == header["host_limits"]
                               == record["resources_after"]["host_limits"],
                               "cgroup limits or CPU affinity changed during the campaign")
@@ -591,7 +657,8 @@ def main():
     parser.add_argument("--output", type=Path, help="new JSONL file, or matching completed prefix with --resume")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="print counts and budget without starting a node")
-    parser.add_argument("--profile", choices=("small", "qualification"), default="qualification")
+    parser.add_argument("--profile", choices=("small", "qualification", "attribution"),
+                        default="qualification")
     parser.add_argument("--pairs", type=int, choices=range(1, 6), default=5,
                         help="A/B pairs per workload; always adds one A/A pair")
     parser.add_argument("--port", type=int, default=31494)

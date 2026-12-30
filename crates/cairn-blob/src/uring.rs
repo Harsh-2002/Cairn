@@ -17,12 +17,14 @@
 
 use crate::namespace::AnchoredPath;
 use crate::owned_file::FileOwner;
+use crate::timing::{ObjectWriteStage, ObjectWriteTimings};
 use cairn_types::{error::BlobError, storage::io::StorageIoLease};
 use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const WRITE_BATCH: usize = 256 * 1024;
@@ -217,7 +219,12 @@ pub(crate) struct UringStaging {
 
 enum WriteCmd {
     Batch(Vec<u8>, oneshot::Sender<BatchResult>),
-    Commit(AnchoredPath, bool, oneshot::Sender<Result<(), BlobError>>),
+    Commit {
+        destination: AnchoredPath,
+        replace: bool,
+        reply: oneshot::Sender<Result<(), BlobError>>,
+        timing: Option<(Arc<ObjectWriteTimings>, Instant)>,
+    },
     FsyncInPlace(oneshot::Sender<Result<(), BlobError>>),
     Sync(oneshot::Sender<Result<(), BlobError>>),
     Rename(AnchoredPath, oneshot::Sender<Result<(), BlobError>>),
@@ -318,12 +325,26 @@ impl UringStaging {
         mut self,
         destination: AnchoredPath,
         replace: bool,
+        timing: Option<Arc<ObjectWriteTimings>>,
     ) -> Result<(), BlobError> {
-        self.flush().await?;
+        {
+            let timer = timing
+                .as_ref()
+                .map(|t| t.start(ObjectWriteStage::FinalizeFlush));
+            self.flush().await?;
+            if let Some(timer) = timer {
+                timer.complete();
+            }
+        }
         let _operation = self.owner.child().map_err(io_err)?;
         let (reply, result) = oneshot::channel();
         self.cmd_tx
-            .send(WriteCmd::Commit(destination, replace, reply))
+            .send(WriteCmd::Commit {
+                destination,
+                replace,
+                reply,
+                timing: timing.map(|t| (t, Instant::now())),
+            })
             .await
             .map_err(|_| BlobError::Io("io_uring staging writer stopped".into()))?;
         result
@@ -437,17 +458,46 @@ async fn writer_task(
                 }
                 offset += len;
             }
-            WriteCmd::Commit(destination, replace, reply) => {
-                let synced = file.sync_data().await.map_err(io_err);
+            WriteCmd::Commit {
+                destination,
+                replace,
+                reply,
+                timing,
+            } => {
+                let timing = timing.map(|(t, queued)| {
+                    t.record_elapsed(ObjectWriteStage::FinalizeQueue, queued.elapsed(), true);
+                    t
+                });
+                let synced = {
+                    let timer = timing
+                        .as_ref()
+                        .map(|t| t.start(ObjectWriteStage::FinalizeSync));
+                    let result = file.sync_data().await.map_err(io_err);
+                    if let Some(timer) = timer
+                        && result.is_ok()
+                    {
+                        timer.complete();
+                    }
+                    result
+                };
                 let closed = file.close().await.map_err(io_err);
                 let result = match synced.and(closed) {
                     Ok(()) => owner
                         .run(move |_| {
-                            if replace {
+                            let timer = timing
+                                .as_ref()
+                                .map(|t| t.start(ObjectWriteStage::FinalizeRename));
+                            let renamed = if replace {
                                 staging.replace_to(&destination)
                             } else {
                                 staging.rename_to(&destination)
+                            };
+                            if let Some(timer) = timer
+                                && renamed.is_ok()
+                            {
+                                timer.complete();
                             }
+                            renamed
                         })
                         .await
                         .map_err(io_err),
@@ -745,10 +795,58 @@ mod tests {
         );
         next.write_all(&payload).await.unwrap();
         let destination = root.path().join("published");
-        next.commit(AnchoredPath::fixture(&destination), false)
+        next.commit(AnchoredPath::fixture(&destination), false, None)
             .await
             .unwrap();
         assert_eq!(std::fs::read(destination).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn sampled_ring_commit_distinguishes_a_failed_rename_from_a_failed_sync() {
+        for collision in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("staging");
+            let destination = root.path().join("destination");
+            if collision {
+                std::fs::write(&destination, b"already present").unwrap();
+            }
+            let mut writer = UringStaging::create(
+                AnchoredPath::fixture(&source),
+                crate::owned_file::test_lease(),
+            )
+            .await
+            .unwrap();
+            writer.write_all(b"unsent tail").await.unwrap();
+            let timing = Arc::new(ObjectWriteTimings::default());
+            let result = writer
+                .commit(
+                    AnchoredPath::fixture(&destination),
+                    false,
+                    Some(timing.clone()),
+                )
+                .await;
+            assert_eq!(result.is_err(), collision);
+            let samples = timing.drain();
+            assert_eq!(
+                samples
+                    .iter()
+                    .map(|s| (s.stage, s.completed))
+                    .collect::<Vec<_>>(),
+                [
+                    (ObjectWriteStage::FinalizeFlush, true),
+                    (ObjectWriteStage::FinalizeQueue, true),
+                    (ObjectWriteStage::FinalizeSync, true),
+                    (ObjectWriteStage::FinalizeRename, !collision),
+                ]
+            );
+            if collision {
+                assert_eq!(std::fs::read(&destination).unwrap(), b"already present");
+                assert_eq!(std::fs::read(&source).unwrap(), b"unsent tail");
+            } else {
+                assert_eq!(std::fs::read(&destination).unwrap(), b"unsent tail");
+                assert!(!source.exists());
+            }
+        }
     }
 
     #[tokio::test]
@@ -785,7 +883,7 @@ mod tests {
         assert!(writer.write_all(b"retry").await.is_err());
         assert!(
             writer
-                .commit(AnchoredPath::fixture(&destination), false)
+                .commit(AnchoredPath::fixture(&destination), false, None)
                 .await
                 .is_err()
         );
@@ -907,7 +1005,12 @@ mod tests {
                     let destination = AnchoredPath::fixture(&final_path);
                     rustix::fs::flock(&*destination.parent, rustix::fs::FlockOperation::LockShared)
                         .unwrap();
-                    Some(WriteCmd::Commit(destination, false, reply))
+                    Some(WriteCmd::Commit {
+                        destination,
+                        replace: false,
+                        reply,
+                        timing: None,
+                    })
                 }
                 Terminal::Sync => Some(WriteCmd::FsyncInPlace(reply)),
                 Terminal::Abort => Some(WriteCmd::Abort(reply)),

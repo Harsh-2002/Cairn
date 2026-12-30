@@ -117,7 +117,12 @@ On the default retained-blocking-file backend, `finalize_flush` includes any res
 buffered write, `finalize_queue` is submission-to-worker-start, `finalize_sync`
 includes mandatory preallocation trim plus file `sync_data`, `finalize_advice` is emitted
 only when page-release advice is attempted, and `finalize_rename` is the exact admitted
-rename. The optional io_uring backend retains only the inclusive `finalize` label.
+rename. On the optional io_uring backend `finalize_flush` covers the outstanding
+tail batch, `finalize_queue` the command handoff to the ring worker, `finalize_sync`
+the file `sync_data` completion, and `finalize_rename` the anchored rename in the
+blocking worker. Close, blocking-worker dispatch and caller wakeup are included in
+`finalize` but not in its component labels. An interrupted rename must not be reported
+as a failed sync. Older ring builds report only inclusive `finalize`.
 For sampled **raw plaintext** writes only, three additional fixed stages subdivide `body`:
 `body_input_wait` (awaiting the next chunk or end of stream), `body_hash` (mandatory hash updates
 and finalization), and `body_sink` (awaiting the buffered staging sink). Each is aggregated once
