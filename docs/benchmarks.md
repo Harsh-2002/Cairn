@@ -2448,5 +2448,16 @@ work. It does not explain the whole elapsed difference. Batch DELETE did not
 reproduce a consistent loss. This is a diagnostic of the frozen builds,
 not the performance of the subsequent archive fences.
 
+The fixture creates fresh keys in an unversioned bucket. In `cd5fb13`,
+[`upsert_version_inner`](https://github.com/Harsh-2002/Cairn/blob/cd5fb13f55dc26ac4d9c2c10719bc25fefe16eb9/crates/cairn-meta/src/apply.rs#L2710-L2797)
+forgets a receipt only on named-version replacement; `demote_latest` updates
+receipts only when an older current row was actually demoted. Neither condition
+applies to these PUTs. The [delete savepoint](https://github.com/Harsh-2002/Cairn/blob/cd5fb13f55dc26ac4d9c2c10719bc25fefe16eb9/crates/cairn-meta/src/apply.rs#L2983-L3038)
+skips receipt deletion for the null version, with no preceding version to promote.
+The [Writer batch classifier](https://github.com/Harsh-2002/Cairn/blob/cd5fb13f55dc26ac4d9c2c10719bc25fefe16eb9/crates/cairn-meta/src/writer.rs#L562-L586)
+checks for archive mutations even on ordinary batches. No stage sample isolates
+that check. The results do not justify relaxing a durability barrier or attributing
+the measured difference to archive SQL.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
