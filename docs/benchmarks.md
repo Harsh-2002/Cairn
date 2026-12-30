@@ -3633,5 +3633,32 @@ partial allocation verdict is permitted.
 [Workload, schedule, failure record and build identity](performance-evidence/2026-12/live-pager-timeout-2026-12-30.json)
 SHA-256 `182da99a9921e166be78118655c4413113664e9362b133979f648f38fea207d2`.
 
+## 55. Independent scheduling control
+
+**Inconclusive.** The uninstrumented §47.2 static binary served the
+mixed loopback fixture on tmpfs. Client CPU affinity was restricted to
+CPU 5 and server affinity to CPUs 0–4, retaining six compute workers.
+The CPU sets were disjoint but not reserved. Four arms each completed
+10,000 PUTs, 10,000 HEADs and 20,000 byte-verified GETs on a single
+warmed connection. Adjacent blocks alternated in balanced order.
+
+| Mode | PUT median ms | PUT p99 ms |
+|---|---:|---:|
+| Null A | 1.167 | 5.208 |
+| Null B | 1.174 | 5.516 |
+| Observer off | 1.185 | 7.995 |
+| Observer on | 1.175 | 6.426 |
+
+Only the last arm sampled per-task runnable wait and context switches
+at block boundaries. All 100 observed blocks had complete task coverage.
+However, the null p99s differed by +5.91%, observer on vs off differed by
+−19.63%, and all four cross-phase comparisons missed the 5% limit.
+Boundary snapshots took 6.08% of total observer-phase time against a
+1% ceiling. The longest took 91.77 ms against a 5 ms ceiling. These
+measurements cannot attribute specific PUT delays to the scheduler.
+
+[Per-block client durations and observer controls](performance-evidence/2026-12/scheduler-control-2026-12-30.json)
+SHA-256 `e51362c9c5f8e03ba06d451f805b226b5bbdce634ba025549823bc92e15e7864`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

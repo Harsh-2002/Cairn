@@ -349,6 +349,28 @@ def check_put_boundary(report, *, trailer=False):
     return share
 
 
+def check_schedule_control(report):
+    names = ["null_a", "null_b", "observer_off", "observer_on"]
+    order, blocks, result = report["block_order"], report["put_ns_by_block"], report["result"]
+    require(report["arms"] == names and len(order) == len(blocks) == 400
+            and all(len(b) == 100 and min(b) > 0 for b in blocks)
+            and report["verified"] == {"puts": 40000, "heads": 40000, "gets": 80000, "workload_sockets": 1},
+            "incomplete scheduler controls")
+    for i in (0, 2):
+        pairs = [order[j:j+2] for j in range(100*i, 100*i+200, 2)]
+        require(pairs.count([i, i+1]) == pairs.count([i+1, i]) == 50, "unbalanced scheduler phases")
+    tails = {name: sorted(t for m, b in zip(order, blocks, strict=True) if m == i for t in b)[9899]
+             for i, name in enumerate(names)}
+    require(tails == result["p99_ns"] and all(100 * abs(tails[a] - tails[b]) > 5 * tails[a]
+            for i, a in enumerate(names) for b in names[i+1:]), "reassess scheduler control tails")
+    durations = report["snapshot_ns"]
+    require(len(durations) == 100 and all(len(pair) == 2 and min(pair) >= 0 for pair in durations)
+            and sum(map(sum, durations)) == result["snapshot_wall_ns"]
+            and 99 * result["snapshot_wall_ns"] > result["observer_wall_ns"]
+            and max(map(max, durations)) > 5_000_000 and not result["timing_gate"]
+            and result["verdict"] == "inconclusive", "scheduler observer overhead disallows attribution")
+
+
 def check_headers(records):
     plan, *rows, result = records
     require(plan["kind"] == "plan" and plan["fixture"]["wide_extra_headers"] == 24
@@ -947,6 +969,7 @@ if __name__ == "__main__":
         share = check_put_boundary(evidence("put-boundary"))
         print(f"PUT diagnostic: {share:.1%} of tail excess inside handler, including scheduling.")
         check_put_boundary(evidence("put-trailer"), trailer=True)
+        check_schedule_control(evidence("scheduler-control"))
         print("Trailer timing: inconclusive; identical controls exceeded the 5% p99 guard.")
         require(check_endurance(evidence("soak-load-idle")), "reassess the recorded memory trend")
         limited = evidence("soak-cache-limit")

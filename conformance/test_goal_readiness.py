@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_scheduler_coverage_does_not_excuse_excessive_measurement_time(self):
+        report = gate.evidence("scheduler-control")
+        report["result"]["verdict"] = "gross_runnable_wait_observed"
+        with self.assertRaisesRegex(ValueError, "scheduler observer overhead"):
+            gate.check_schedule_control(report)
+
     def test_timed_out_pager_sample_cannot_be_replaced_by_zero(self):
         report = gate.evidence("live-pager-timeout")
         report["observations"][13]["sample"] = 0
