@@ -1,0 +1,433 @@
+{
+ "arms": [
+  {
+   "attempted": 60000,
+   "bytes_verified": 245760000,
+   "disqualified_windows": 7,
+   "final_metrics": {
+    "body_histogram": {
+     "GET": 60001,
+     "PUT": 2
+    },
+    "body_outcomes": {
+     "GET:dropped": 60001,
+     "PUT:dropped": 2
+    },
+    "histogram": {
+     "GET": 60001,
+     "PUT": 2
+    },
+    "method_status": {
+     "GET:200": 60001,
+     "PUT:200": 2
+    },
+    "request_buckets": {}
+   },
+   "fixture_ready_age_ns": 1991656458,
+   "gate_match": true,
+   "gate_status": 200,
+   "health_status": 200,
+   "identity_verified": true,
+   "load_elapsed_ns": 59999708942,
+   "metrics_calls": 1,
+   "metrics_status": 200,
+   "mismatches": 0,
+   "phase": 4,
+   "pid": 1034,
+   "post_load_pre_scrape": {
+    "anonymous_kib": 7856,
+    "exe_dev": 1792,
+    "exe_inode": 131520,
+    "guest_cpu_ticks": [
+     86842,
+     0,
+     4407,
+     56958,
+     1685,
+     0,
+     525,
+     1258,
+     0,
+     0
+    ],
+    "private_dirty_kib": 7868,
+    "process_age_ns": 61999711008,
+    "pss_kib": 22931,
+    "rss_kib": 23960,
+    "start_ticks": 69666,
+    "swap_kib": 0,
+    "sys_ticks": 766,
+    "threads": 17,
+    "user_ticks": 724
+   },
+   "pre_load": {
+    "anonymous_kib": 4940,
+    "exe_dev": 1792,
+    "exe_inode": 131520,
+    "guest_cpu_ticks": [
+     84930,
+     0,
+     4103,
+     47899,
+     1628,
+     0,
+     301,
+     816,
+     0,
+     0
+    ],
+    "private_dirty_kib": 4972,
+    "process_age_ns": 1995165209,
+    "pss_kib": 19951,
+    "rss_kib": 20980,
+    "start_ticks": 69666,
+    "swap_kib": 0,
+    "sys_ticks": 2,
+    "threads": 9,
+    "user_ticks": 4
+   },
+   "qualified": true,
+   "readiness_attempts": 69,
+   "ready_age_ns": 1725061753,
+   "requests_sha256": "a4c0d3eac0a43de989772e396f4dd524e1b42302dcd0333254ed9e2760357b2f",
+   "responses": 60000,
+   "retries": 0,
+   "sample_count": 68,
+   "sample_errors_ns": [],
+   "samples_sha256": "cd48e949575f328992be2931ec585df160c00dfa2801e93531f4d5033f5ebf64",
+   "scrape_elapsed_ns": 23638686,
+   "sequence": 1,
+   "server_exit": 0,
+   "server_identities": [
+    [
+     69666,
+     1792,
+     131520
+    ]
+   ],
+   "setup_statuses": [
+    200,
+    200
+   ],
+   "spawn_monotonic_ns": 696663457065,
+   "statuses": {
+    "200": 60000
+   },
+   "variant": "a",
+   "verified": 60000,
+   "workload_socket_count": 1
+  },
+  {
+   "attempted": 60000,
+   "bytes_verified": 245760000,
+   "disqualified_windows": 5,
+   "final_metrics": {
+    "body_histogram": {
+     "GET": 60001,
+     "PUT": 2
+    },
+    "body_outcomes": {
+     "GET:dropped": 60001,
+     "PUT:dropped": 2
+    },
+    "histogram": {
+     "GET": 60001,
+     "PUT": 2
+    },
+    "method_status": {
+     "GET:200": 60001,
+     "PUT:200": 2
+    },
+    "request_buckets": {}
+   },
+   "fixture_ready_age_ns": 1915474060,
+   "gate_match": true,
+   "gate_status": 200,
+   "health_status": 200,
+   "identity_verified": true,
+   "load_elapsed_ns": 59999550414,
+   "metrics_calls": 1,
+   "metrics_status": 200,
+   "mismatches": 0,
+   "phase": 4,
+   "pid": 1054,
+   "post_load_pre_scrape": {
+    "anonymous_kib": 10820,
+    "exe_dev": 1792,
+    "exe_inode": 131521,
+    "guest_cpu_ticks": [
+     90770,
+     0,
+     5989,
+     66377,
+     1897,
+     0,
+     953,
+     1559,
+     0,
+     0
+    ],
+    "private_dirty_kib": 10832,
+    "process_age_ns": 61999551449,
+    "pss_kib": 26071,
+    "rss_kib": 27088,
+    "start_ticks": 75928,
+    "swap_kib": 0,
+    "sys_ticks": 714,
+    "threads": 22,
+    "user_ticks": 802
+   },
+   "pre_load": {
+    "anonymous_kib": 5068,
+    "exe_dev": 1792,
+    "exe_inode": 131521,
+    "guest_cpu_ticks": [
+     86899,
+     0,
+     4413,
+     57224,
+     1875,
+     0,
+     531,
+     1259,
+     0,
+     0
+    ],
+    "private_dirty_kib": 5100,
+    "process_age_ns": 1995215169,
+    "pss_kib": 20199,
+    "rss_kib": 21208,
+    "start_ticks": 75928,
+    "swap_kib": 0,
+    "sys_ticks": 1,
+    "threads": 10,
+    "user_ticks": 5
+   },
+   "qualified": true,
+   "readiness_attempts": 65,
+   "ready_age_ns": 1632525988,
+   "requests_sha256": "5daf8ba7e318a5c8ec75ce993f4929cb5ff96b249b8286f8aca59172e283573a",
+   "responses": 60000,
+   "retries": 0,
+   "sample_count": 68,
+   "sample_errors_ns": [],
+   "samples_sha256": "6df6492bc88454dbec0c645a77bf266f3f6cbae22e818201a1275483ee19bad8",
+   "scrape_elapsed_ns": 4872231,
+   "sequence": 2,
+   "server_exit": 0,
+   "server_identities": [
+    [
+     75928,
+     1792,
+     131521
+    ]
+   ],
+   "setup_statuses": [
+    200,
+    200
+   ],
+   "spawn_monotonic_ns": 759287640666,
+   "statuses": {
+    "200": 60000
+   },
+   "variant": "b",
+   "verified": 60000,
+   "workload_socket_count": 1
+  },
+  {
+   "attempted": 60000,
+   "bytes_verified": 245760000,
+   "disqualified_windows": 11,
+   "final_metrics": {
+    "body_histogram": {
+     "GET": 60001,
+     "PUT": 2
+    },
+    "body_outcomes": {
+     "GET:dropped": 60001,
+     "PUT:dropped": 2
+    },
+    "histogram": {
+     "GET": 60001,
+     "PUT": 2
+    },
+    "method_status": {
+     "GET:200": 60001,
+     "PUT:200": 2
+    },
+    "request_buckets": {}
+   },
+   "fixture_ready_age_ns": 1999004572,
+   "gate_match": true,
+   "gate_status": 200,
+   "health_status": 200,
+   "identity_verified": true,
+   "load_elapsed_ns": 60006145425,
+   "metrics_calls": 1,
+   "metrics_status": 200,
+   "mismatches": 0,
+   "phase": 4,
+   "pid": 1077,
+   "post_load_pre_scrape": {
+    "anonymous_kib": 11440,
+    "exe_dev": 1792,
+    "exe_inode": 131521,
+    "guest_cpu_ticks": [
+     92659,
+     0,
+     7264,
+     73362,
+     2245,
+     0,
+     1585,
+     4014,
+     0,
+     0
+    ],
+    "private_dirty_kib": 11452,
+    "process_age_ns": 62006146700,
+    "pss_kib": 26387,
+    "rss_kib": 27404,
+    "start_ticks": 82184,
+    "swap_kib": 0,
+    "sys_ticks": 1162,
+    "threads": 19,
+    "user_ticks": 894
+   },
+   "pre_load": {
+    "anonymous_kib": 4984,
+    "exe_dev": 1792,
+    "exe_inode": 131521,
+    "guest_cpu_ticks": [
+     90826,
+     0,
+     6000,
+     66513,
+     2204,
+     0,
+     960,
+     1565,
+     0,
+     0
+    ],
+    "private_dirty_kib": 5016,
+    "process_age_ns": 1999007984,
+    "pss_kib": 19747,
+    "rss_kib": 20756,
+    "start_ticks": 82184,
+    "swap_kib": 0,
+    "sys_ticks": 2,
+    "threads": 10,
+    "user_ticks": 5
+   },
+   "qualified": true,
+   "readiness_attempts": 69,
+   "ready_age_ns": 1730700956,
+   "requests_sha256": "17c94e6b2a4953ff3f6202244a123925502b88bd57d8bda11e10c3eb76067a91",
+   "responses": 60000,
+   "retries": 0,
+   "sample_count": 68,
+   "sample_errors_ns": [],
+   "samples_sha256": "6d4dc7521ed63a4966dc64d1c00b962f29c06e260b81a2605ae072a8b6da8889",
+   "scrape_elapsed_ns": 6325040,
+   "sequence": 3,
+   "server_exit": 0,
+   "server_identities": [
+    [
+     82184,
+     1792,
+     131521
+    ]
+   ],
+   "setup_statuses": [
+    200,
+    200
+   ],
+   "spawn_monotonic_ns": 821848908338,
+   "statuses": {
+    "200": 60000
+   },
+   "variant": "b",
+   "verified": 60000,
+   "workload_socket_count": 1
+  },
+  {
+   "attempted": 0,
+   "bytes_verified": 0,
+   "disqualified_windows": 0,
+   "failure_line": 270,
+   "failure_type": "AssertionError",
+   "fixture_ready_age_ns": 3161699598,
+   "gate_match": true,
+   "gate_status": 200,
+   "health_status": 200,
+   "metrics_calls": 0,
+   "mismatches": 0,
+   "phase": 2,
+   "pid": 1097,
+   "qualified": false,
+   "readiness_attempts": 105,
+   "ready_age_ns": 2726242042,
+   "requests_sha256": "f9b37a46f5497e94e5c7e11647bc9d9b1c68b1c08b8aedec48400aa6e3c880e5",
+   "responses": 0,
+   "retries": 0,
+   "sample_errors_ns": [],
+   "samples_sha256": "26b50e15c8847801701cb31096222033aef996b8fea2da3e1f7040eb78876c14",
+   "sequence": 4,
+   "server_exit": 0,
+   "setup_statuses": [
+    200,
+    200
+   ],
+   "spawn_monotonic_ns": 884671007494,
+   "statuses": {},
+   "variant": "a",
+   "verified": 0,
+   "workload_socket_count": 1
+  }
+ ],
+ "binaries": {
+  "a": "9269d11e70d7eb515e81b56da8966c7c434b0a97385c504c63bd90e73234a7ac",
+  "b": "350c4cc0d99756a8807a518927355bbdcf4c563b587d297ed2a07e70ad7e905e"
+ },
+ "build": {
+  "build_target": "x86_64-unknown-linux-gnu",
+  "cargo_lock_sha256": "386fe7a6b7721a9483f0cb20c430c1923ae49fa7979a75f616aacfc5fddfa0f5",
+  "cargo_locked_offline": true,
+  "changed_server_files": 3,
+  "identical_source_files": 285,
+  "method_sha256": {
+   "guest-build.sh": "cf1a6948d5ba407c9dad112960cb5c609571ea019971f7567f95b1e24fe5844e",
+   "host-run.sh": "316e379ed37ee845af726aaa646fbc8465f4adb31defdfa3b9349e1d4a5d69ba",
+   "score.py": "e8148bc4e78adb9da9c29e5f92c11098b450118e1e51c370d1adbaa930053a53",
+   "study.py": "c33f69f347458095a014d15db7bdb88ddc94c063e6b2146e8736c3e24706566f"
+  },
+  "release_profile": true,
+  "setup_attempt_exit_codes": [
+   1,
+   1,
+   0
+  ],
+  "setup_failed_before_any_workload": 2,
+  "vm_lifetime_limit_minutes": 90,
+  "vm_memory_gib": 3,
+  "vm_root_disk_gib": 20,
+  "vm_vcpus": 2
+ },
+ "paired_latency_eligible": false,
+ "paired_memory_eligible": false,
+ "protocol": {
+  "clock_ticks_per_second": 100,
+  "disk_st_dev": 1792,
+  "first_and_only_scrape_after_end_sample": 1,
+  "guest_vcpus": 2,
+  "order": "abba",
+  "payload_bytes": 4096,
+  "payload_sha256": "72954e9cd424e1cbc76f7c26bcb64bb86f5c9e08c341dc122f639107f2fdd1e6",
+  "requests_per_arm": 60000,
+  "same_signed_get_all_arms": 1,
+  "startup_ns": 2000000000,
+  "target_rate_per_second": 1000,
+  "upkeep_nominal_seconds": 5
+ }
+}

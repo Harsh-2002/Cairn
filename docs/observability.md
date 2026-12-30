@@ -24,8 +24,13 @@ socket after the handler returns. `cairn_response_body_completed_total{method,ro
 `cairn_response_body_bytes_total{method,route}`, and
 `cairn_response_body_duration_seconds{method,route}` record what the transport was actually handed:
 the produced byte count is counted from the frames polled, and `outcome` is one of `complete`,
-`error`, or `dropped` (the peer disconnected or the connection was cancelled before the body
-ended). A dropped or errored body still contributes its partial byte count and one outcome sample,
+`error`, or `dropped`. A fixed-length body is complete once the transport has
+taken exactly the expected bytes, even if it never polls for a final EOF.
+HEAD and bodyless statuses expect zero bytes. Unknown-length streams need an
+end-of-stream signal. An explicit body error or an EOF inconsistent with the
+expected length counts as `error`; cancellation before completion counts as
+`dropped`. These metrics do not prove delivery to the peer.
+A dropped or errored body still contributes its partial byte count and one outcome sample,
 so a short transfer is never indistinguishable from a full one. The wrapper covers S3 and
 management responses; infrastructure endpoints keep their separate budget and are not wrapped.
 `cairn_bytes_sent_total` and `cairn_bytes_received_total` retain their declared/observed-at-head

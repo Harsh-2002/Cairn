@@ -1131,6 +1131,28 @@ def check_recorder_upkeep(report):
     return min(savings)
 
 
+def check_server_recorder(report):
+    arms = report["arms"]
+    require([a["variant"] for a in arms] == ["a", "b", "b", "a"]
+            and not report["paired_memory_eligible"] and not report["paired_latency_eligible"],
+            "incomplete server trial cannot qualify")
+    for arm in arms[:3]:
+        metrics = arm["final_metrics"]
+        require(arm["verified"] == arm["attempted"] == arm["responses"] == 60_000
+                and arm["bytes_verified"] == 60_000 * 4096 and arm["statuses"] == {"200": 60_000}
+                and arm["mismatches"] == arm["retries"] == arm["server_exit"] == 0
+                and arm["metrics_calls"] == arm["workload_socket_count"] == 1 and arm["identity_verified"]
+                and arm["disqualified_windows"] > 0, "incomplete recorder workload")
+        require(metrics["histogram"] == metrics["body_histogram"] == {"GET": 60_001, "PUT": 2}
+                and metrics["method_status"] == {"GET:200": 60_001, "PUT:200": 2}
+                and metrics["body_outcomes"] == {"GET:dropped": 60_001, "PUT:dropped": 2},
+                "missing pre-fix outcome evidence")
+    require(arms[3]["fixture_ready_age_ns"] > report["protocol"]["startup_ns"] == 2_000_000_000
+            and arms[3]["attempted"] == 0 and not arms[3]["qualified"]
+            and arms[1]["post_load_pre_scrape"]["rss_kib"] - arms[0]["post_load_pre_scrape"]["rss_kib"] == 3128,
+            "reassess server recorder result")
+
+
 def check_live_pager_timeout(report):
     check_disk_activity(report)
     require(report["probe_eligible"] is False and report["server_exit_code"] == 0
@@ -1575,6 +1597,8 @@ if __name__ == "__main__":
         print(f"Fixed 64 keys: RSS change (MiB) GET / overwrite+GET / GET: {fixed}.")
         saving = check_recorder_upkeep(evidence("recorder-upkeep", date="2026-12-31"))
         print(f"Standalone recorder, no scrapes: pre-scrape RSS savings at least {saving:.1%} across two pairs.")
+        check_server_recorder(evidence("server-upkeep", date="2026-12-31"))
+        print("Real server: incomplete A/B, B/A; no memory saving established.")
         print(f"Memory HOLD: glibc trim reclaimed {reclaimed} KiB in a separate run; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

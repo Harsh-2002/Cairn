@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_recorder_fixture_saving_cannot_replace_missing_server_control(self):
+        report = gate.evidence("server-upkeep", date="2026-12-31")
+        report["paired_memory_eligible"] = True
+        with self.assertRaisesRegex(ValueError, "incomplete server trial"):
+            gate.check_server_recorder(report)
+
     def test_private_control_miss_must_match_the_preceding_completion(self):
         row = gate.evidence("mumbai-timed", date="2026-12-31")["arms"][1]
         row["skipped_slots"][0][2] += 1

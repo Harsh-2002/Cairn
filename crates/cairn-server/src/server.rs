@@ -937,7 +937,7 @@ async fn handle(
     };
     // Approximate inbound payload size from the declared content-length (the body itself is streamed
     // and never fully buffered here, so the header is the cheapest available proxy).
-    let req_bytes = content_length(req.headers());
+    let req_bytes = content_length(req.headers()).unwrap_or(0);
     // Redact the share token from logs (see `redact_log_path`).
     let log_path = redact_log_path(&path);
     let route = classify_route(role, &path);
@@ -1002,13 +1002,22 @@ async fn handle(
             ),
         };
         let status = resp.status();
+        let declared = content_length(resp.headers());
         // The request counters below describe the response head, not the bytes a client received:
         // a lazily streamed object body can still fail, be dropped by the peer, or end early. Wrap
         // S3/management bodies so the produced-bytes and completion outcome are observable too.
         // Infrastructure responses keep their dedicated budget and are left untouched.
         if !infra {
             let (parts, body) = resp.into_parts();
-            resp = Response::from_parts(parts, measured_body(body, method_label, route));
+            let expected = if method == Method::HEAD
+                || status.is_informational()
+                || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+            {
+                Some(0)
+            } else {
+                declared
+            };
+            resp = Response::from_parts(parts, measured_body(body, method_label, route, expected));
         }
         let elapsed_dur = start.elapsed();
         let elapsed = elapsed_dur.as_secs_f64();
@@ -1032,7 +1041,7 @@ async fn handle(
         if req_bytes > 0 {
             metrics::counter!("cairn_bytes_received_total").increment(req_bytes);
         }
-        let resp_bytes = content_length(resp.headers());
+        let resp_bytes = declared.unwrap_or(0);
         if resp_bytes > 0 {
             metrics::counter!("cairn_bytes_sent_total").increment(resp_bytes);
         }
@@ -1093,14 +1102,12 @@ async fn handle(
     Ok(response)
 }
 
-/// Read a `content-length` header as a byte count, or `0` when absent/unparseable. Used as the
-/// bounded-cost proxy for the declared-byte counters (the bodies themselves stream past unbuffered).
-fn content_length(headers: &hyper::HeaderMap) -> u64 {
+/// A missing length is not an empty body: an open-ended stream needs an explicit end.
+fn content_length(headers: &hyper::HeaderMap) -> Option<u64> {
     headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 /// A response body that records what the transport was actually handed.
@@ -1116,10 +1123,21 @@ struct MeasuredBody {
     route: &'static str,
     started: Instant,
     bytes: u64,
+    expected: Option<u64>,
     finished: bool,
 }
 
 impl MeasuredBody {
+    fn finish_at_end(&mut self, ended: bool) {
+        let outcome = match self.expected {
+            Some(n) if self.bytes == n => "complete",
+            Some(n) if ended || self.bytes > n => "error",
+            None if ended => "complete",
+            _ => "dropped",
+        };
+        self.finish(outcome);
+    }
+
     fn finish(&mut self, outcome: &'static str) {
         if self.finished {
             return;
@@ -1208,9 +1226,12 @@ fn status_label(status: StatusCode) -> &'static str {
 
 impl Drop for MeasuredBody {
     fn drop(&mut self) {
-        // A body that neither ended nor errored was dropped before completion — typically a client
-        // disconnect or a canceled connection. Record it explicitly instead of losing the sample.
-        self.finish("dropped");
+        // Hyper can stop polling at Content-Length or skip an empty body entirely.
+        // Count bytes handed to the transport, not an acknowledgement by the peer.
+        if !self.finished {
+            use hyper::body::Body as _;
+            self.finish_at_end(self.inner.is_end_stream());
+        }
     }
 }
 
@@ -1235,7 +1256,7 @@ impl hyper::body::Body for MeasuredBody {
                 std::task::Poll::Ready(Some(Err(error)))
             }
             std::task::Poll::Ready(None) => {
-                this.finish("complete");
+                this.finish_at_end(true);
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -1251,7 +1272,12 @@ impl hyper::body::Body for MeasuredBody {
     }
 }
 
-fn measured_body(inner: ResponseBody, method: &'static str, route: &'static str) -> ResponseBody {
+fn measured_body(
+    inner: ResponseBody,
+    method: &'static str,
+    route: &'static str,
+    expected: Option<u64>,
+) -> ResponseBody {
     use http_body_util::BodyExt;
     MeasuredBody {
         inner,
@@ -1259,6 +1285,7 @@ fn measured_body(inner: ResponseBody, method: &'static str, route: &'static str)
         route,
         started: Instant::now(),
         bytes: 0,
+        expected,
         finished: false,
     }
     .boxed_unsync()
@@ -1300,6 +1327,7 @@ mod measured_body_tests {
             route: "object",
             started: Instant::now(),
             bytes: 0,
+            expected: Some(11),
             finished: false,
         };
         let (frames, bytes) = poll_body(&mut body);
@@ -1310,24 +1338,82 @@ mod measured_body_tests {
     }
 
     #[test]
-    fn a_dropped_partial_body_is_not_reported_complete() {
-        let mut body = MeasuredBody {
-            inner: full_body(Bytes::from_static(b"hello world")),
-            method: "GET",
-            route: "object",
-            started: Instant::now(),
-            bytes: 0,
-            finished: false,
-        };
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let first = std::pin::Pin::new(&mut body).poll_frame(&mut cx);
-        assert!(matches!(first, std::task::Poll::Ready(Some(Ok(_)))));
-        assert!(!body.finished, "one frame is not a completed response");
-        assert_eq!(body.bytes, 11);
+    fn observed_body_error_takes_precedence_over_matching_byte_count() {
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::body::Frame;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let frames = [
+            Ok(Frame::data(Bytes::from_static(b"ok"))),
+            Err(cairn_types::error::BodyError::Transport("fixture".into())),
+        ];
+        let stream = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let mut body = measured_body(stream, "GET", "object", Some(2));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx),
+            std::task::Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx),
+            std::task::Poll::Ready(Some(Err(_)))
+        ));
         drop(body);
-        // `Drop` records the dropped outcome; the assertion is that teardown neither panics nor
-        // treats an unfinished body as complete.
+        let rendered = recorder.handle().render();
+        let mut outcomes = rendered
+            .lines()
+            .filter(|line| line.starts_with("cairn_response_body_completed_total{"));
+        assert!(outcomes.next().unwrap().contains("outcome=\"error\""));
+        assert_eq!(outcomes.next(), None);
+        assert!(rendered.lines().any(|line| {
+            line.starts_with("cairn_response_body_bytes_total{") && line.ends_with(" 2")
+        }));
+    }
+
+    #[test]
+    fn outcomes_follow_produced_bytes_even_without_a_final_poll() {
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::body::Frame;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let stream = || {
+            let chunks = [b"hello", b"world"].map(|b| Ok(Frame::data(Bytes::from_static(b))));
+            StreamBody::new(futures_util::stream::iter(chunks)).boxed_unsync()
+        };
+        // A full fixed-length transfer need not get a third poll for EOF.
+        for (route, length, polls) in [
+            ("full", Some(10), 2),
+            ("partial", Some(10), 1),
+            ("unknown", None, 1),
+            ("short", Some(11), 3),
+        ] {
+            let mut body = measured_body(stream(), "GET", route, length);
+            for i in 0..polls {
+                let frame = std::pin::Pin::new(&mut body).poll_frame(&mut cx);
+                assert_eq!(matches!(frame, std::task::Poll::Ready(Some(Ok(_)))), i < 2);
+            }
+        }
+        drop(measured_body(full_body(Bytes::new()), "PUT", "empty", None));
+        let rendered = recorder.handle().render();
+        for (route, outcome) in [
+            ("full", "complete"),
+            ("partial", "dropped"),
+            ("unknown", "dropped"),
+            ("short", "error"),
+            ("empty", "complete"),
+        ] {
+            let lines: Vec<_> = rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("cairn_response_body_completed_total{")
+                        && line.contains(&format!("route=\"{route}\""))
+                })
+                .collect();
+            assert_eq!(lines.len(), 1, "{route}");
+            assert!(lines[0].contains(&format!("outcome=\"{outcome}\"")));
+            assert!(lines[0].ends_with(" 1"));
+        }
     }
 }
 

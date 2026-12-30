@@ -4028,5 +4028,38 @@ same setup until a change addresses the source of variability.
 [All launch offsets, slot indices, ordered durations and counters](performance-evidence/2026-12/mumbai-timed-2026-12-31.json)
 SHA-256 `474a8d3c6a5123b09baa50121d45c3d65d33f1360a56b3ec1c24495471ec484f`.
 
+## 67. Server recorder trial and body accounting
+
+**Incomplete comparison.** The §64 recorder result did not establish an
+RSS saving for the server. Release builds of `29c4074` (A) and `6747131`
+(B) ran in A/B, B/A order with Rust 1.101.0 on ext4. Each fresh server
+had a fixed two-second fixture preparation gate. The workload scheduled
+60,000 signed 4 KiB reads at 1,000/s over one connection. Its sole scrape
+followed the final memory sample. Every completed arm had client timing
+violations, so no arm-level p99 is reported.
+
+| Arm | Verified reads | Pre-scrape anonymous KiB | Pre-scrape RSS KiB | Server CPU s |
+|---|---:|---:|---:|---:|
+| A1 | 60,000 | 7,856 | 23,960 | 14.84 |
+| B1 | 60,000 | 10,820 | 27,088 | 15.10 |
+| B2 | 60,000 | 11,440 | 27,404 | 20.49 |
+| A2 | 0 | — | — | — |
+
+A2 passed the byte check but needed 3.162 s to prepare. In the one
+complete pair B used **3,128 KiB more RSS**. Neither a reduction nor
+a causal regression can be established from the incomplete comparison.
+
+All 180,000 scored bodies verified without retries or 5xx. Each completed
+arm reconciled 60,001 GETs including the warm-up and two PUTs, with
+matching histogram counts. However, the recorder classified every one of
+those bodies as `dropped`. The wrapper relied on a final EOF poll that
+the transport need not perform after consuming `Content-Length` or
+skipping an empty body. The corrected accounting distinguishes those
+cases from an interrupted stream and an explicit body error. It records
+production of bytes, not remote acknowledgement.
+
+[All attempts, counter snapshots and build identities](performance-evidence/2026-12/server-upkeep-2026-12-31.json)
+SHA-256 `d2472a3274af33e1967d2fb10ba9c915fb3d24427187899f7ffaa659995f58b0`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
