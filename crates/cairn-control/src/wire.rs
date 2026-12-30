@@ -883,19 +883,19 @@ pub struct ReplicationRetryResp {
 }
 
 /// `POST /buckets/{name}/replication/resync` response: the backfill has been accepted and runs as a
-/// background task (HTTP 202). Progress is observable via the replication-status endpoint/metrics.
+/// background task (HTTP 202). Progress is observable via replication status and metrics. The
+/// activity feed reports when the scan skips versions that are archived or being archived.
 #[derive(Debug, Serialize)]
 pub struct ReplicationResyncResp {
     /// Always `true` once the backfill task is spawned.
     pub started: bool,
-    /// Whether `?force=true` was honoured: the bucket's already-terminal (`completed`/`failed`)
-    /// outbox entries were requeued before the backfill, so versions that replicated *successfully
-    /// but wrongly* are re-shipped. Without this a repeat resync inside
+    /// Whether `?force=true` was requested: the task attempts to requeue eligible terminal
+    /// (`completed`/`failed`) outbox entries before the backfill. Without this a repeat resync inside
     /// `CAIRN_REPLICATION_RETENTION_SECS` is silently a no-op (the idempotent enqueue ignores an
     /// id that still has a row).
     pub forced: bool,
     /// Whether `?force=true` was scoped to encrypted versions only (the default, and the blast
-    /// radius of the SSE replication defect). `false` means every terminal entry was requeued.
+    /// radius of the SSE replication defect). `false` means the requeue also considers plaintext.
     pub only_encrypted: bool,
     /// Whether some enabled rule actually sets `ExistingObjectReplication`. Echoed because a
     /// backfill without it enqueues NOTHING — the endpoint no longer rejects the request outright

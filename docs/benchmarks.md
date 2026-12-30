@@ -2459,5 +2459,35 @@ checks for archive mutations even on ordinary batches. No stage sample isolates
 that check. The results do not justify relaxing a durability barrier or attributing
 the measured difference to archive SQL.
 
+## 29. Archive backlog under foreground load
+
+`conformance/goal_archive_pressure.py` ran against a local `fast-io` debug build
+on XFS with a one-second scanner, one FULL SQLite shard and two runtime workers.
+The loopback provider returned HTTP 503 during the outage, including after
+accepting eight new PUTs. The server was killed with SIGKILL, restarted with
+the fault still active, and then allowed to recover. These are process-crash
+and request-count observations, not a provider bill or power-loss test.
+
+- The initial 272 versions crossed the 256-entry scan page. Each pending version
+  saw at least two attempts during the outage, including every entry on page two.
+  The fixture saw 280 distinct retained versions and **exactly 280 PUTs**. No
+  reservation was redirected or uploaded twice after a lost reply.
+- Each of the outage and recovery phases completed 16 foreground PUTs, 16
+  byte-verified GETs and 16 readiness checks. Eight of each were required
+  while a provider request was deliberately held. After recovery, all 272
+  restores were visible by 8.337 s and byte-verified by 9.808 s. The final
+  312 local versions charged 36,831,512 logical bytes to both bucket and owner.
+- Initial object allocation fell by 35,651,584 bytes, then returned to its
+  original size after restore. Peak observed archive scratch was 135,168 bytes
+  at 50 ms sampling. The largest process RSS high-water mark was 48,427,008
+  bytes and the largest sampled open-FD count was 50.
+- The provider saw 659 failed-phase GETs and 18 more after restart before
+  recovery. These are real retry costs even when response bodies are empty.
+  Do not project this fixed, short, local outage onto an unbounded production
+  backlog.
+
+[Counts, readbacks, accounting, resource samples and binary identity](performance-evidence/2026-12/archive-pressure-2026-12-30.json)
+SHA-256: `c0cb85a0b828a50d05e29f26ebcbad501f3b0a6879c3c8fa29247e0146587bc0`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

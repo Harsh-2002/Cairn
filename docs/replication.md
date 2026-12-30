@@ -29,6 +29,12 @@ opaque `InternalError` responses, never the stored document. An unavailable remo
 still does not block local writes: its durable tasks retry asynchronously.
 
 This protection applies to future writes. It does not infer which historical versions lost intent.
+Existing-object resync skips versions with pending archive reservations or verified cold
+placement, including temporarily restored copies. The activity feed records
+`ResyncReplicationSkippedArchived` once per affected resync. An accepted resync is not a
+delivery receipt. The Writer rechecks archive eligibility before standalone enqueue so
+a transition racing the listing cannot enqueue a stub as an ordinary local payload.
+
 Use the existing explicit resync/backfill surfaces after investigating an affected interval, and
 observe their documented current-version/all-version and rule-selection limits.
 

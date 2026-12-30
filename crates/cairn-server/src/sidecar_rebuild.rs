@@ -19,7 +19,7 @@ use cairn_types::storage::{
     ObjectMetadataRecord, StorageIntentPath, StoragePathRole, StorageToken, StorageWritePlan,
     StorageWriteTarget, storage_alias_owner,
 };
-use cairn_types::storage_baseline::StorageAuthority;
+use cairn_types::storage_baseline::{STORAGE_BASELINE_PAGE_LIMIT, StorageAuthority};
 use cairn_types::traits::{MetadataStore, ReconcileOracle};
 use cairn_types::{Bucket, InitialObjectState, Precondition, StorageClass};
 use std::collections::{BTreeSet, HashMap};
@@ -222,12 +222,42 @@ pub(crate) async fn rebuild_missing_object_rows(
 
     let legacy_payloads = skip_indexed_legacy_payloads(meta, &mut archive_candidates).await?;
     report.skipped += legacy_payloads;
-    for (path, len) in archive_candidates {
-        let stub = read_archive_candidate(&data_dir.join(path.as_str()), len)?;
-        if stub.record.storage_path != path {
+    let mut archive_candidates = archive_candidates.into_iter();
+    loop {
+        let batch: Vec<_> = archive_candidates
+            .by_ref()
+            .take(STORAGE_BASELINE_PAGE_LIMIT)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        let paths: Vec<_> = batch.iter().map(|(path, _)| path.clone()).collect();
+        let owners = meta.storage_path_owners(&paths).await?;
+        if owners.len() != batch.len() {
             return Err(MetaError::Integrity);
         }
-        records.push(DurableRecord::Cold(stub));
+        for ((path, len), owner) in batch.into_iter().zip(owners) {
+            if owner.path != path {
+                return Err(MetaError::Integrity);
+            }
+            let bucket = path.as_str().split_once('/').map(|(bucket, _)| bucket);
+            // The Writer already committed this exact removal. Leave it for journal cleanup,
+            // even if the bytes no longer decode as a stub or the bucket no longer exists.
+            if owner.cleanup
+                && !owner.authoritative
+                && !owner.intent
+                && !owner.legacy_debt
+                && owner.bucket.as_ref().map(|name| name.as_str()) == bucket
+            {
+                report.skipped += 1;
+                continue;
+            }
+            let stub = read_archive_candidate(&data_dir.join(path.as_str()), len)?;
+            if stub.record.storage_path != path {
+                return Err(MetaError::Integrity);
+            }
+            records.push(DurableRecord::Cold(stub));
+        }
     }
 
     // Version ids are uuidv7 (time-ordered), so replaying ascending preserves which version the
@@ -382,19 +412,6 @@ async fn rebuild_archive_stub(
         return Ok(RebuildPublish::Skipped);
     }
     let record = &stub.record;
-    // Exact permanent-delete cleanup is authoritative even if its stub survived the crash.
-    let owners = meta
-        .storage_path_owners(std::slice::from_ref(&record.storage_path))
-        .await?;
-    let [owner] = owners.as_slice() else {
-        return Err(MetaError::Integrity);
-    };
-    if owner.path != record.storage_path {
-        return Err(MetaError::Integrity);
-    }
-    if owner.cleanup && !owner.authoritative && !owner.intent {
-        return Ok(RebuildPublish::Skipped);
-    }
     if archive_target != Some(stub.placement.target.as_str()) {
         return Err(MetaError::Engine(
             "archive stub has no matching configured archive target".into(),
@@ -409,7 +426,10 @@ async fn rebuild_archive_stub(
         }
         let mut state = ArchiveState::from_row(&row)?.ok_or(MetaError::Integrity)?;
         // A temporary copy is disposable; a restart does not prove its bytes exist or are valid.
-        if matches!(state.restore, RestoreState::Ready { .. }) {
+        if matches!(
+            state.restore,
+            RestoreState::Ready { .. } | RestoreState::Temporary { .. }
+        ) {
             state.restore = RestoreState::None;
         }
         if !matches!(
@@ -1749,6 +1769,46 @@ mod tests {
                 .already_indexed,
             1
         );
+        let mut current = rebuilt;
+        for (restore, recovered) in [
+            (
+                RestoreState::Pending { days: 2 },
+                RestoreState::Pending { days: 2 },
+            ),
+            (
+                RestoreState::Restoring { days: 2 },
+                RestoreState::Restoring { days: 2 },
+            ),
+            (
+                RestoreState::Temporary {
+                    until: Timestamp(172_800_000),
+                },
+                RestoreState::None,
+            ),
+        ] {
+            let next = ArchiveState {
+                restore,
+                ..stub.placement.clone()
+            };
+            assert!(matches!(
+                meta.submit(next.update(&bucket, &current, None).unwrap())
+                    .await
+                    .unwrap(),
+                MutationOutcome::StorageUpdated { applied: true }
+            ));
+            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote"))
+                .await
+                .unwrap();
+            current = meta
+                .get_version(&bucket.name, &record.key, &record.version_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ArchiveState::from_row(&current).unwrap().unwrap().restore,
+                recovered
+            );
+        }
         assert!(matches!(
             meta.submit(Mutation::DeleteVersion {
                 bucket: bucket.name.clone(),
@@ -1764,20 +1824,39 @@ mod tests {
             .unwrap(),
             MutationOutcome::Deleted { .. }
         ));
+        meta.checkpoint_and_close().await.unwrap();
+        let meta = open();
         assert_eq!(
-            rebuild_missing_object_rows(&meta, &root, &generation, Some("remote"))
+            rebuild_missing_object_rows(&meta, &root, &generation, None)
                 .await
                 .unwrap()
                 .skipped,
             1
         );
+        let damaged = &bytes[..bytes.len() - ARCHIVE_TRAILER_MAGIC.len()];
+        std::fs::write(&file, damaged).unwrap();
+        let report = rebuild_missing_object_rows(&meta, &root, &generation, None)
+            .await
+            .unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.inserted, 0);
+        assert!(report.protected_paths.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), damaged);
         meta.checkpoint_and_close().await.unwrap();
-        // Model retired cleanup debt with a stale copy of the original stub still present.
+        // A sibling sidecar debt cannot authorize ignoring the damaged data file.
         rusqlite::Connection::open(&db)
             .unwrap()
-            .execute("DELETE FROM storage_cleanups", [])
+            .execute(
+                "DELETE FROM storage_cleanups WHERE storage_path=?1",
+                [path.as_str()],
+            )
             .unwrap();
         let meta = open();
+        assert!(matches!(
+            rebuild_missing_object_rows(&meta, &root, &generation, None).await,
+            Err(MetaError::Integrity)
+        ));
+        std::fs::write(&file, &bytes).unwrap();
         assert!(matches!(
             rebuild_missing_object_rows(&meta, &root, &generation, Some("remote")).await,
             Err(MetaError::Integrity)

@@ -21,10 +21,10 @@ use cairn_types::meta::{
     ImportJobCursor, ImportJobListQuery, ListQuery, MetricsRange, Mutation, MutationOutcome,
     ShareDisposition, ShareRow, StoreCounts, TagSummary, TaggedObject, User, UserRecord,
 };
-use cairn_types::object::GovernanceBypass;
+use cairn_types::object::{GovernanceBypass, StorageClass};
 use cairn_types::time::Timestamp;
 use cairn_types::traits::{BlobStore, Clock, Crypto, MetadataStore};
-use cairn_types::{PendingWriteDrain, WriteFence};
+use cairn_types::{MetaError, PendingWriteDrain, WriteFence};
 use http::{Method, StatusCode};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -3473,14 +3473,14 @@ impl ControlService {
         let actor = principal.map(|p| p.access_key_id.clone());
         self.spawn_background_task(async move {
             if force {
-                requeue_all(&meta, &clock, &bucket, only_encrypted, actor).await;
+                requeue_all(&meta, &clock, &bucket, only_encrypted, actor.clone()).await;
                 // The requeued entries are due immediately; wake the worker so the repair starts
                 // draining now rather than on the next heartbeat.
                 if let Some(w) = &wake {
                     w();
                 }
             }
-            backfill_replication(meta, clock, bucket, cfg, wake).await;
+            backfill_replication(meta, clock, bucket, cfg, wake, actor).await;
         });
 
         self.record_activity(
@@ -3898,15 +3898,6 @@ fn generate_secret() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Page a bucket's current object versions and idempotently enqueue a replication-outbox entry for
-/// each one a backfill-enabled rule selects (existing-object replication / resync, ARCH 20.5).
-///
-/// The entry id is deterministic (`backfill:{rule}:{key}:{version}`) and the enqueue is
-/// `INSERT OR IGNORE`, so a repeated resync is a no-op for already-queued versions and an
-/// already-completed entry is never re-shipped. Enumeration is bounded paging (metadata-only — the
-/// byte transfer is the worker's job), run on a spawned task so a large bucket never blocks a
-/// request. Tag predicates are honoured by loading an object's tags only when the matched rule
-/// actually carries them.
 /// Seconds since the oldest still-pending enqueue (`0` when nothing is pending or the time is
 /// unknown — a pre-migration row). The replication-lag figure for status/summary responses.
 fn replication_lag_seconds(now: cairn_types::time::Timestamp, oldest_pending_at_ms: i64) -> u64 {
@@ -3993,7 +3984,7 @@ async fn requeue_all(
                      WILL re-ship, keys at or past `resume_after` were NOT requeued and will not — \
                      re-run the resync"
                 );
-                record_resync_incident(
+                record_resync_activity(
                     meta,
                     clock,
                     bucket,
@@ -4026,7 +4017,7 @@ async fn requeue_all(
              with keys still unrequeued. The repair is INCOMPLETE: keys at or past `resume_after` \
              were NOT requeued and will NOT re-ship. Re-run the resync."
         );
-        record_resync_incident(
+        record_resync_activity(
             meta,
             clock,
             bucket,
@@ -4046,7 +4037,7 @@ async fn requeue_all(
     );
 }
 
-/// Record an incomplete forced-requeue in the activity feed.
+/// Surface a background resync's failure or skipped archive work in the activity feed.
 ///
 /// Both non-convergence paths — the batch budget running out and the mutation erroring part-way —
 /// leave the repair INCOMPLETE, and both happen inside the spawned task long after the `202
@@ -4056,7 +4047,7 @@ async fn requeue_all(
 ///
 /// Best-effort by construction — this runs on a path where the store is already misbehaving, and a
 /// failure to record the incident must not panic the task or mask the log line above it.
-async fn record_resync_incident(
+async fn record_resync_activity(
     meta: &Arc<dyn MetadataStore>,
     clock: &Arc<dyn Clock>,
     bucket: &BucketName,
@@ -4077,15 +4068,21 @@ async fn record_resync_incident(
     let _ = meta.submit(Mutation::RecordActivity(Box::new(entry))).await;
 }
 
+/// Page current objects and enqueue each selected version once per matching target (ARCH 20.5).
+///
+/// The deterministic `backfill:{rule}:{key}:{version}` ID makes repeat requests idempotent.
+/// Enumeration and fan-out are metadata-only; the replication worker transfers the payloads.
 async fn backfill_replication(
     meta: Arc<dyn MetadataStore>,
     clock: Arc<dyn Clock>,
     bucket: BucketName,
     cfg: cairn_replication::ReplicationConfig,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    mut actor: Option<String>,
 ) {
     let mut cursor: Option<String> = None;
-    let mut enqueued: u64 = 0;
+    let mut enqueue_requests_accepted = 0_u64;
+    let mut archived_versions_skipped = 0_u64;
     loop {
         let query = ListQuery {
             prefix: None,
@@ -4106,6 +4103,7 @@ async fn backfill_replication(
         };
         // Load tags only when some enabled backfill rule actually filters on them.
         let needs_tags = cfg.backfill_needs_tags();
+        let enqueue_requests_before_page = enqueue_requests_accepted;
         for summary in &page.items {
             let key = &summary.key;
             let tags = if needs_tags {
@@ -4115,43 +4113,80 @@ async fn backfill_replication(
             } else {
                 Vec::new()
             };
-            // Fan-out: one entry per distinct target whose highest-priority enabled
-            // existing-object-replication rule matches this key+tags. The id is scoped by rule so
-            // N targets never collide on one primary key, and `INSERT OR IGNORE` keeps resync
-            // idempotent per target.
-            for rule in cfg.backfill_rules_for_all(key.as_str(), &tags) {
-                let id = format!(
-                    "backfill:{}:{}:{}",
-                    rule.id,
-                    key.as_str(),
-                    summary.version_id.as_str()
-                );
-                let entry = cairn_replication::outbox_entry_for(
-                    id,
-                    bucket.clone(),
-                    key.clone(),
-                    summary.version_id.clone(),
-                    cairn_types::meta::ReplicationOp::ObjectCreate,
-                    rule.id.clone(),
-                    rule.target_arn.clone(),
-                    clock.now(),
-                    rule.priority,
-                );
-                if let Err(e) = meta
-                    .submit(Mutation::EnqueueReplication(Box::new(entry)))
-                    .await
-                {
-                    tracing::warn!(bucket = %bucket.as_str(), error = %e,
-                        "replication backfill: enqueue failed");
+            let rules = cfg.backfill_rules_for_all(key.as_str(), &tags);
+            if rules.is_empty() {
+                continue;
+            }
+            // A reserved archive still lists as STANDARD until the remote version is verified.
+            // It is not eligible for replication once the archive locator is present.
+            let row = match meta.get_version(&bucket, key, &summary.version_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(bucket = %bucket.as_str(), %error,
+                        "replication backfill: reading source version failed");
                     return;
                 }
-                enqueued += 1;
+            };
+            let mut archived =
+                row.cold_locator.is_some() || row.storage_class == StorageClass::ColdTier;
+            if !archived {
+                // The deterministic, rule-scoped ID makes fan-out idempotent per target.
+                for rule in rules {
+                    let id = format!(
+                        "backfill:{}:{}:{}",
+                        rule.id,
+                        key.as_str(),
+                        summary.version_id.as_str()
+                    );
+                    let entry = cairn_replication::outbox_entry_for(
+                        id,
+                        bucket.clone(),
+                        key.clone(),
+                        summary.version_id.clone(),
+                        cairn_types::meta::ReplicationOp::ObjectCreate,
+                        rule.id.clone(),
+                        rule.target_arn.clone(),
+                        clock.now(),
+                        rule.priority,
+                    );
+                    match meta
+                        .submit(Mutation::EnqueueReplication(Box::new(entry)))
+                        .await
+                    {
+                        Ok(_) => enqueue_requests_accepted += 1,
+                        // The Writer found an archive reservation or cold version after our read.
+                        Err(MetaError::InvalidBucketState) => {
+                            archived = true;
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(bucket = %bucket.as_str(), %error,
+                                "replication backfill: enqueue failed");
+                            return;
+                        }
+                    }
+                }
+            }
+            if archived {
+                if archived_versions_skipped == 0 {
+                    record_resync_activity(
+                        &meta,
+                        &clock,
+                        &bucket,
+                        "ResyncReplicationSkippedArchived",
+                        None,
+                        actor.take(),
+                    )
+                    .await;
+                }
+                archived_versions_skipped += 1;
             }
         }
         // Wake the worker as each page lands so a large backfill starts draining while it is still
         // enumerating, rather than waiting out the heartbeat (best-effort; the heartbeat is the
         // safety net).
-        if enqueued > 0
+        if enqueue_requests_accepted > enqueue_requests_before_page
             && let Some(w) = &wake
         {
             w();
@@ -4161,12 +4196,17 @@ async fn backfill_replication(
             None => break,
         }
     }
-    tracing::info!(bucket = %bucket.as_str(), enqueued, "replication backfill complete");
+    tracing::info!(
+        bucket = %bucket.as_str(),
+        enqueue_requests_accepted,
+        archived_versions_skipped,
+        "replication backfill scan finished"
+    );
 }
 
 #[cfg(test)]
 mod resync_incident_tests {
-    use super::record_resync_incident;
+    use super::record_resync_activity;
     use cairn_types::id::BucketName;
     use cairn_types::testing::{InMemoryMetadataStore, TestClock};
     use cairn_types::traits::{Clock, MetadataStore};
@@ -4183,7 +4223,7 @@ mod resync_incident_tests {
         let bucket = BucketName::parse("photos").unwrap();
 
         for action in ["ResyncReplicationTruncated", "ResyncReplicationFailed"] {
-            record_resync_incident(
+            record_resync_activity(
                 &meta,
                 &clock,
                 &bucket,

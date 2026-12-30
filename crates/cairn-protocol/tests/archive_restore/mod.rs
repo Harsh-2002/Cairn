@@ -64,9 +64,14 @@ async fn assert_error(response: S3Response, status: StatusCode, code: &str) {
 async fn archive_harness() -> (Harness, Arc<cairn_types::testing::TestClock>, VersionId) {
     let clock = Arc::new(cairn_types::testing::TestClock::default());
     let mut h = harness_with_clock(Arc::new(cairn_authz::PolicyEngine), clock.clone()).await;
-    h.svc = h.svc.with_archive_target(Some(TARGET.to_owned()));
-    nv07_create_bucket(&h, BUCKET).await;
-    enable_versioning(&h).await;
+    let version = seed_archive(&mut h, b"payload").await;
+    (h, clock, version)
+}
+
+async fn seed_archive(h: &mut Harness, payload: &[u8]) -> VersionId {
+    h.svc = h.svc.clone().with_archive_target(Some(TARGET.to_owned()));
+    nv07_create_bucket(h, BUCKET).await;
+    enable_versioning(h).await;
     assert_eq!(
         put_transition(&h.svc, BUCKET).await.status,
         StatusCode::NO_CONTENT
@@ -79,7 +84,7 @@ async fn archive_harness() -> (Harness, Arc<cairn_types::testing::TestClock>, Ve
             Some(KEY),
             &[],
             &[("x-amz-tagging", "access=allow")],
-            b"payload",
+            payload,
         ),
     )
     .await;
@@ -122,10 +127,10 @@ async fn archive_harness() -> (Harness, Arc<cairn_types::testing::TestClock>, Ve
             let (status, headers, body) = drain(resp).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(header(&headers, "x-amz-storage-class"), None);
-            assert_eq!(body, b"payload");
+            assert_eq!(body, payload);
         }
     }
-    (h, clock, version)
+    version
 }
 
 #[tokio::test]
@@ -445,6 +450,188 @@ async fn restore_gates_cold_reads_and_copies_until_ready_and_before_expiry() {
         .status,
         StatusCode::ACCEPTED,
     );
+}
+
+#[tokio::test]
+async fn temporary_restore_reclamation_during_payload_open_is_not_corruption() {
+    let clock = Arc::new(cairn_types::testing::TestClock::default());
+    let dir = tempfile::tempdir().unwrap();
+    let lease = cairn_types::testing::fixture_storage_io();
+    let blob = Arc::new(
+        cairn_blob::LocalBlobStore::open(dir.path(), lease.try_child().unwrap())
+            .await
+            .unwrap()
+            .with_read_io_pool_size(1)
+            .with_small_read_max(0),
+    );
+    // Metadata reads complete inline so the first poll of each request reaches the payload gate.
+    let meta = Arc::new(cairn_types::testing::InMemoryMetadataStore::new());
+    let (runtime, recovery_slots) = storage_runtime_with_slots(meta.clone(), blob.clone()).await;
+    let svc = S3Service::new(
+        meta.clone(),
+        blob.clone(),
+        Arc::new(cairn_types::testing::AllowAll),
+        clock.clone(),
+        Arc::new(cairn_crypto::SystemCrypto::new([7u8; 32].into())),
+        "us-east-1".to_owned(),
+        5 * 1024 * 1024 * 1024,
+    )
+    .with_storage_runtime(runtime.clone());
+    let mut h = Harness {
+        svc,
+        runtime,
+        recovery_slots,
+        meta,
+        blob: blob.clone(),
+        _dir: dir,
+    };
+    let payload = vec![b'x'; 64 * 1024];
+    let version = seed_archive(&mut h, &payload).await;
+    let bucket_name = BucketName::parse(BUCKET).unwrap();
+    let bucket = h.meta.get_bucket(&bucket_name).await.unwrap().unwrap();
+    let key = ObjectKey::parse(KEY).unwrap();
+    let exact_row = || h.meta.get_version(&bucket.name, &key, &version);
+    let named = [("versionId", version.as_str())];
+    let restore_query = [named[0], ("restore", "")];
+    let restore = |body| request(Method::POST, Some(KEY), &restore_query, &[], body);
+    let post = send(&h.svc, restore(RESTORE_XML)).await;
+    assert_eq!(post.status, StatusCode::ACCEPTED);
+    let mut until = restore_expiry(clock.now(), 2).unwrap();
+    for next in [
+        RestoreState::Restoring { days: 2 },
+        RestoreState::Temporary { until },
+    ] {
+        let row = exact_row().await.unwrap().unwrap();
+        let mut placement = ArchiveState::from_row(&row).unwrap().unwrap();
+        placement.restore = next;
+        assert!(matches!(
+            h.meta
+                .submit(placement.update(&bucket, &row, None).unwrap())
+                .await
+                .unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+    }
+    let renewed = send(
+        &h.svc,
+        restore(b"<RestoreRequest><Days>3</Days></RestoreRequest>"),
+    )
+    .await;
+    assert_eq!(renewed.status, StatusCode::OK);
+    until = restore_expiry(clock.now(), 3).unwrap();
+    let snapshot = exact_row().await.unwrap().unwrap();
+    let placement = ArchiveState::from_row(&snapshot).unwrap().unwrap();
+    assert_eq!(placement.restore, RestoreState::Temporary { until });
+
+    let path = h
+        ._dir
+        .path()
+        .join(snapshot.storage_path.as_ref().unwrap().as_str());
+    let original_file = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"truncated").unwrap();
+    assert_error(
+        send(&h.svc, request(Method::GET, Some(KEY), &named, &[], b"")).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalError",
+    )
+    .await;
+    assert_eq!(blob.plaintext_length_mismatch_total(), 1);
+    std::fs::write(&path, original_file).unwrap();
+
+    let source = format!("/{BUCKET}/{KEY}?versionId={}", version.as_str());
+    let copy = [("x-amz-copy-source", source.as_str())];
+    let (status, _, xml) = drain(
+        send(
+            &h.svc,
+            request(Method::POST, Some("part"), &[("uploads", "")], &[], b""),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload = between(
+        &String::from_utf8(xml).unwrap(),
+        "<UploadId>",
+        "</UploadId>",
+    );
+    let part = [("uploadId", upload.as_str()), ("partNumber", "1")];
+    let reads = [
+        request(Method::GET, Some(KEY), &[], &[], b""),
+        request(
+            Method::GET,
+            Some(KEY),
+            &named,
+            &[("range", "bytes=1-2")],
+            b"",
+        ),
+        request(Method::PUT, Some("copy"), &[], &copy, b""),
+        request(Method::PUT, Some("part"), &part, &copy, b""),
+    ];
+
+    // The already-open portable/sendfile descriptor holds the sole read permit. A delayed raw
+    // open would see the stub below, while the already-open stream must still see the old inode.
+    let opened = send(&h.svc, request(Method::GET, Some(KEY), &named, &[], b"")).await;
+    assert!(matches!(&opened.body, S3Body::ZeroCopy { .. }));
+    let reclaim = h.svc.fence_archive_reclamation(&bucket.name).await.unwrap();
+    let mut delayed = std::pin::pin!(futures_util::future::join_all(
+        reads.into_iter().map(|read| send(&h.svc, read))
+    ));
+    assert!(
+        delayed
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+
+    clock.set(until);
+    assert!(matches!(
+        h.meta
+            .submit(placement.claim_expiry(&bucket, &snapshot, until).unwrap())
+            .await
+            .unwrap(),
+        MutationOutcome::StorageUpdated { applied: true }
+    ));
+    assert!(
+        blob.exchange_archive(&bucket, &snapshot, None, lease)
+            .await
+            .unwrap()
+    );
+    // A read with no version selector must remain pinned to the old row, even if a hot version
+    // becomes current while the open is delayed.
+    let successor = request(Method::PUT, Some(KEY), &[], &[], b"hot successor");
+    assert_eq!(send(&h.svc, successor).await.status, StatusCode::OK);
+    drop(reclaim);
+    let (status, _, bytes) = drain(opened).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, payload);
+    let responses = tokio::time::timeout(std::time::Duration::from_secs(5), delayed)
+        .await
+        .expect("the delayed reads should finish once the exchange releases the fence");
+    for response in responses {
+        assert_error(response, StatusCode::FORBIDDEN, "InvalidObjectState").await;
+    }
+    assert_eq!(blob.plaintext_length_mismatch_total(), 1);
+
+    assert_eq!(
+        send(&h.svc, restore(RESTORE_XML)).await.status,
+        StatusCode::ACCEPTED
+    );
+    let row = exact_row().await.unwrap().unwrap();
+    assert_eq!(
+        ArchiveState::from_row(&row).unwrap().unwrap().restore,
+        RestoreState::Restoring { days: 2 }
+    );
+    let head = send(&h.svc, request(Method::HEAD, Some(KEY), &named, &[], b"")).await;
+    assert_eq!(
+        header(&head.headers, "x-amz-restore"),
+        Some("ongoing-request=\"true\"")
+    );
+    assert_error(
+        send(&h.svc, restore(RESTORE_XML)).await,
+        StatusCode::CONFLICT,
+        "RestoreAlreadyInProgress",
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -208,6 +208,13 @@ the Writer accepts only a due `Ready` grant or a retry of `Expired`. It rechecks
 TTL, replication state, replication outbox, Object Lock and bucket protections at the same
 savepoint. Unlike a lifecycle transition, reclamation may target a historical version after
 the rule was removed. An unchanged receipt check at startup does not authorize reclamation.
+`Pending` alone says nothing about whether the original payload was retained. Before
+replacing a verified stub, persist `Restoring` with the same requested duration. Completion
+then publishes `Temporary`, even when replay finds the full inode already installed.
+`Ready` represents read access to a retained original; it cannot authorize reclamation.
+Renewal preserves that distinction. No expiry of a retained original bypasses lifecycle
+eligibility, and an archive reservation and replication backfill exclude one another in
+the Writer.
 The receipt survives loss of the rebuildable object row. Rebuild accepts a match only for the
 original generation, storage path, size and digests. See [ARCH 19.5](s3-api.md#195-transition-to-a-remote-cold-tier).
 SQLite v51 and libSQL/Turso v48 establish a schema compatibility floor so a pre-stub reader

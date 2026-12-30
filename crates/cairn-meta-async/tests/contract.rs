@@ -124,6 +124,27 @@ async fn archive_writer_parity() {
         ));
         let staged = read().await.unwrap().unwrap();
         assert_eq!(staged.storage_class, StorageClass::Standard);
+        let resync = Mutation::EnqueueReplication(Box::new(OutboxEntry {
+            claim_token: None,
+            id: "stale-backfill".to_owned(),
+            bucket: bucket.name.clone(),
+            key: original.key.clone(),
+            version_id: original.version_id.clone(),
+            operation: ReplicationOp::ObjectCreate,
+            rule_id: "backfill".to_owned(),
+            target_arn: None,
+            attempts: 0,
+            next_attempt_at: Timestamp(300),
+            status: ReplicationStatus::Pending,
+            last_error: None,
+            priority: 0,
+            lease_until: None,
+            enqueued_at: Timestamp(300),
+        }));
+        assert!(matches!(
+            store.submit(resync.clone()).await,
+            Err(MetaError::InvalidBucketState)
+        ));
         assert_eq!(
             ArchiveState::from_row(&staged).unwrap().as_ref(),
             Some(&state)
@@ -138,6 +159,10 @@ async fn archive_writer_parity() {
         ));
         let archived = read().await.unwrap().unwrap();
         assert_eq!(archived.storage_class, StorageClass::ColdTier);
+        assert!(matches!(
+            store.submit(resync).await,
+            Err(MetaError::InvalidBucketState)
+        ));
         let stale_fence = state
             .update(&bucket, &archived, Some("<Changed/>".into()))
             .unwrap();
@@ -184,7 +209,16 @@ async fn archive_writer_parity() {
         assert_eq!(restored.updated_at, original.updated_at);
         assert_eq!(restored.size_logical, original.size_logical);
 
-        state.restore = RestoreState::Ready {
+        state.restore = RestoreState::Restoring { days: 2 };
+        assert!(matches!(
+            store
+                .submit(state.update(&bucket, &restored, None).unwrap())
+                .await
+                .unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let restored = read().await.unwrap().unwrap();
+        state.restore = RestoreState::Temporary {
             until: Timestamp(86_400_000),
         };
         let ready = state.update(&bucket, &restored, None).unwrap();
@@ -252,7 +286,7 @@ async fn archive_writer_parity() {
             store.submit(retry).await.unwrap(),
             MutationOutcome::StorageUpdated { applied: true }
         ));
-        state.restore = RestoreState::Pending { days: 1 };
+        state.restore = RestoreState::Restoring { days: 1 };
         assert!(matches!(
             store
                 .submit(state.update(&bucket, &expired, None).unwrap())
@@ -261,7 +295,7 @@ async fn archive_writer_parity() {
             MutationOutcome::StorageUpdated { applied: true }
         ));
         let pending = read().await.unwrap().unwrap();
-        state.restore = RestoreState::Ready {
+        state.restore = RestoreState::Temporary {
             until: Timestamp(172_800_000),
         };
         assert!(matches!(

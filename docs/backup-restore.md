@@ -72,6 +72,11 @@ digest. A fresh restore detaches remote placement and returns these versions to 
 This lets the restored node read its own bytes without contacting or controlling the original
 archive. Reconfigure the archive target only when the restored lifecycle rules should run.
 
+If a permanent delete committed before the physical unlink, the snapshot omits the leftover
+archive stub only when exact cleanup debt establishes that no live object, part, intent or
+staging reservation owns that path. The source files and cleanup journal are unchanged.
+Unexplained or mismatched stubs still prevent manifest publication.
+
 Restore only a directory produced by `cairn backup`, with the server stopped and the original
 master-key material available:
 

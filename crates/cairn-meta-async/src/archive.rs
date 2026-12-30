@@ -278,7 +278,10 @@ pub(crate) async fn reset_rebuilt_restore(
     row: &ObjectVersionRow,
 ) -> Result<(), MetaError> {
     let mut state = ArchiveState::from_row(row)?.ok_or(MetaError::Integrity)?;
-    if matches!(state.restore, RestoreState::Ready { .. }) {
+    if matches!(
+        state.restore,
+        RestoreState::Ready { .. } | RestoreState::Temporary { .. }
+    ) {
         state.restore = RestoreState::None;
         if !matches!(
             set(

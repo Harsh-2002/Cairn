@@ -161,6 +161,9 @@ Failed verification remains pending for retry.
 HEAD reports `x-amz-restore` with `ongoing-request="true"` or `"false"` and an expiry date.
 Renewal returns `200`. The expiry is the next UTC midnight after adding the requested days
 to completion or renewal. Expiry revokes access without modifying the version, ETag or class.
+Readers that already opened an inode can finish; a delayed open rechecks the exact authorized
+version before accessing its bytes. A retained original cannot be evicted solely because its
+read grant expired. A first eviction still requires an eligible current version and live rule.
 When eviction is enabled, the worker checks the remote version again, then atomically
 revokes the exact old deadline in the Writer before reclaiming temporary bytes. A racing
 renewal that loses that comparison cannot return success. On `409 OperationAborted`, check

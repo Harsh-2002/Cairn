@@ -407,9 +407,23 @@ impl Archive {
             && let Some(version) = &state.remote_version
         {
             let days = match state.restore {
-                RestoreState::Pending { days } => days,
-                RestoreState::Ready { until } if until > clock.now() => return Ok(None),
-                RestoreState::Ready { .. } | RestoreState::Expired => {
+                RestoreState::Pending { days } | RestoreState::Restoring { days } => days,
+                RestoreState::Ready { until } | RestoreState::Temporary { until }
+                    if until > clock.now() =>
+                {
+                    return Ok(None);
+                }
+                RestoreState::Ready { .. } => {
+                    // This was the retained original, not a temporary copy. Expiry
+                    // revokes reads only. A first eviction needs a fresh rule check
+                    // and version fence on a later pass, never the expiry shortcut.
+                    if self.evict_local && rule.is_some() && row.is_latest {
+                        state.restore = RestoreState::None;
+                        publish(stack, bucket, row, &state, None).await?;
+                    }
+                    return Ok(None);
+                }
+                RestoreState::Temporary { .. } | RestoreState::Expired => {
                     // Cleanup follows the named version, even after rule removal or overwrite.
                     if self.evict_local
                         && row.size_logical > 0
@@ -461,6 +475,24 @@ impl Archive {
                 .archive_get(&state.remote_key, version, row.size_logical)
                 .await?;
             verify(row, &restored)?;
+            let mut claimed;
+            let mut source = row;
+            if matches!(state.restore, RestoreState::Pending { .. })
+                && row.size_logical > 0
+                && stack
+                    .blob_local
+                    .archive_is_stub(bucket, row, archive_lease(stack))
+                    .await
+                    .map_err(|_| Failure::Source)?
+            {
+                // Persist provenance before replacing the stub. A retry that sees
+                // a full inode must still know that the bytes are temporary.
+                state.restore = RestoreState::Restoring { days };
+                publish(stack, bucket, row, &state, None).await?;
+                claimed = row.clone();
+                claimed.cold_locator = Some(state.encode()?);
+                source = &claimed;
+            }
             // Also handle a previously evicted version when the operator has since
             // disabled new evictions. A successful restore is durable before Ready.
             if row.size_logical == 0 {
@@ -470,14 +502,17 @@ impl Archive {
             } else {
                 stack
                     .blob_local
-                    .exchange_archive(bucket, row, Some(restored), archive_lease(stack))
+                    .exchange_archive(bucket, source, Some(restored), archive_lease(stack))
                     .await
                     .map_err(|_| Failure::Source)?;
             }
-            state.restore = RestoreState::Ready {
-                until: restore_expiry(clock.now(), days)?,
+            let until = restore_expiry(clock.now(), days)?;
+            state.restore = if matches!(state.restore, RestoreState::Restoring { .. }) {
+                RestoreState::Temporary { until }
+            } else {
+                RestoreState::Ready { until }
             };
-            publish(stack, bucket, row, &state, None).await?;
+            publish(stack, bucket, source, &state, None).await?;
             return Ok(Some("restore"));
         }
         let Some((xml, rules)) = rule else {
@@ -555,6 +590,13 @@ impl Archive {
         let [sqlite] = stack.store.as_slice() else {
             return Err(Failure::Metadata);
         };
+        // Never wait for a read slot under the configuration stripe. The separate
+        // open fence must survive cancellation through the last physical file job.
+        let readers = stack
+            .s3
+            .fence_archive_reclamation(&bucket.name)
+            .await
+            .ok_or(Failure::Metadata)?;
         let exchange = sqlite
             .try_archive_exchange(&bucket.name)
             .await?
@@ -608,7 +650,7 @@ impl Archive {
         let now = clock.now();
         let authorized = match (rule, placement.restore) {
             (Some(_), RestoreState::None) => true,
-            (None, RestoreState::Ready { until }) => until <= now,
+            (None, RestoreState::Temporary { until }) => until <= now,
             (None, RestoreState::Expired) => true,
             _ => false,
         };
@@ -625,7 +667,7 @@ impl Archive {
         {
             return Err(Failure::Superseded);
         }
-        // Revoke the exact old Ready receipt *before* the file exchange. A renewal
+        // Revoke the exact temporary receipt *before* the file exchange. A renewal
         // prepared before expiry must lose its CAS if this claim wins, and vice versa.
         // Keep the claim after an I/O failure so a later pass can retry safely.
         let claim = match rule {
@@ -640,7 +682,7 @@ impl Archive {
         }
         let lease = crate::stack::maintenance_lease(
             &stack.storage_generation,
-            std::sync::Arc::new((stack.storage_lifetime.clone(), exchange)),
+            std::sync::Arc::new((stack.storage_lifetime.clone(), exchange, readers)),
         );
         if stack
             .blob_local

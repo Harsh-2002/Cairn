@@ -1862,6 +1862,23 @@ fn apply_inner(conn: &Connection, m: &Mutation) -> R<MutationOutcome> {
             Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
         }
         Mutation::EnqueueReplication(e) => {
+            // A backfill can have listed a hot object just before an archive reservation.
+            // Serialize this check with SetArchive's reciprocal outbox exclusion.
+            if e.operation == cairn_types::ReplicationOp::ObjectCreate
+                && conn
+                    .query_row(
+                        "SELECT 1 FROM object_versions
+                         WHERE bucket_name=?1 AND key=?2 AND version_id=?3
+                           AND (cold_locator IS NOT NULL OR storage_class='cold_tier')",
+                        params![e.bucket.as_str(), e.key.as_str(), e.version_id.as_str()],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(engine_err)?
+                    .is_some()
+            {
+                return Err(MetaError::InvalidBucketState);
+            }
             // Idempotent: a repeated resync of the same (rule, key, version) — which produces the
             // same deterministic entry id — is a no-op rather than a duplicate or a PK error.
             conn.execute(
@@ -4078,13 +4095,20 @@ mod tests {
             ..transition
         };
         assert!(submit(&request), "historical version remains restorable");
-        archive.restore = RestoreState::Ready {
+        archive.restore = RestoreState::Restoring { days: 1 };
+        let restoring = ArchiveUpdate {
+            expected: Some(request.next.clone()),
+            next: archive.encode().unwrap(),
+            ..request.clone()
+        };
+        assert!(submit(&restoring));
+        archive.restore = RestoreState::Temporary {
             until: Timestamp(86_400_000),
         };
         let mut finish = ArchiveUpdate {
             expected: Some(
                 serde_json::to_string(&ArchiveState {
-                    restore: RestoreState::Pending { days: 2 },
+                    restore: RestoreState::Restoring { days: 2 },
                     ..archive.clone()
                 })
                 .unwrap(),
@@ -4096,7 +4120,7 @@ mod tests {
             !submit(&finish),
             "finish cannot use a different pending restore locator"
         );
-        finish.expected = Some(request.next.clone());
+        finish.expected = Some(restoring.next.clone());
         assert!(submit(&finish));
         assert!(
             !submit(&request),
@@ -4116,7 +4140,7 @@ mod tests {
         let renewal = ArchiveUpdate {
             reclaim_at: None,
             next: ArchiveState {
-                restore: RestoreState::Ready {
+                restore: RestoreState::Temporary {
                     until: Timestamp(172_800_000),
                 },
                 ..archive.clone()
@@ -4138,7 +4162,7 @@ mod tests {
         );
         let restore_again = ArchiveUpdate {
             expected: Some(expiry.next.clone()),
-            ..request.clone()
+            ..restoring.clone()
         };
         assert!(submit(&restore_again));
         assert!(submit(&finish));

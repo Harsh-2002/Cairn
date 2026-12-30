@@ -13,19 +13,22 @@ use crate::request::{S3Body, S3Request, S3Response};
 use crate::storage_write::{PreparedStorageWrite, StorageWriteGuard, StorageWriteRuntime};
 use base64::Engine;
 use cairn_types::SecretKey32;
-use cairn_types::WriteFence;
 use cairn_types::archive::{ArchiveState, RestoreState, restore_expiry};
 use cairn_types::auth::{AuthMethod, Principal, RequesterClass, Role};
 use cairn_types::authz::{
     Acl, Action, AuthzInput, Decision, Grant, Grantee, OwnershipMode, Permission,
     PublicAccessBlock, RequestContext, Resource,
 };
-use cairn_types::blob::{ByteRange, ContentRange, PartRef, StageOptions};
+use cairn_types::blob::{
+    BlobReadHandle, ByteRange, ContentRange, PartRef, ReadBufferLease, StageOptions,
+};
 use cairn_types::bucket::{
     Bucket, ConfigAspect, ConfigDoc, ObjectLockConfiguration, ObjectTtlConfig, VersioningState,
 };
 use cairn_types::error::Error;
-use cairn_types::id::{BucketName, MultipartClaimToken, ObjectKey, UploadId, VersionId};
+use cairn_types::id::{
+    BucketName, MultipartClaimToken, ObjectKey, StoragePath, UploadId, VersionId,
+};
 use cairn_types::meta::{
     ClaimOutcome, IfNoneMatch, InitialObjectState, ListPage, ListQuery, MultipartLimits,
     MultipartSession, MultipartTerminalOutcome, Mutation, MutationOutcome, ObjectSummary,
@@ -45,6 +48,7 @@ use cairn_types::storage::{
 };
 use cairn_types::time::Timestamp;
 use cairn_types::traits::{AuthorizationEngine, BlobStore, Clock, Crypto, MetadataStore};
+use cairn_types::{WriteFence, WriteFenceGuard};
 use cairn_xml::{ObjectAttributesSelection, ObjectPartsPage};
 use http::{Method, StatusCode};
 use std::sync::Arc;
@@ -92,6 +96,8 @@ pub struct S3Service {
     overlay: Option<Arc<Overlay>>,
     /// Identity of the qualified archive destination accepted for transitions and restores.
     archive_target: Option<String>,
+    /// Keeps an expiring restore stable until its reader has opened the payload.
+    archive_read_fence: Option<Arc<WriteFence>>,
     /// In-process bucket/user write fence shared with the management plane so overlay-fast
     /// acknowledgements cannot race bucket delete/recreate or quota changes (STO-04).
     fence: Arc<WriteFence>,
@@ -136,6 +142,7 @@ impl S3Service {
             put_timings: Arc::new(PutTimings::default()),
             overlay: None,
             archive_target: None,
+            archive_read_fence: None,
             fence: Arc::new(WriteFence::new()),
         }
     }
@@ -143,8 +150,21 @@ impl S3Service {
     /// Enable archive transitions and restore requests for the named archive destination.
     #[must_use]
     pub fn with_archive_target(mut self, target: Option<String>) -> Self {
+        if target.is_some() {
+            self.archive_read_fence
+                .get_or_insert_with(|| Arc::new(WriteFence::new()));
+        } else {
+            self.archive_read_fence = None;
+        }
         self.archive_target = target;
         self
+    }
+
+    /// Exclude restored payload opens while revoking access and replacing the payload.
+    /// Keep the guard through the exchange's actual I/O lifetime.
+    pub async fn fence_archive_reclamation(&self, bucket: &BucketName) -> Option<WriteFenceGuard> {
+        let fence = self.archive_read_fence.as_ref()?;
+        Some(fence.write_bucket(bucket.as_str()).await)
     }
 
     /// Set the SSE-KMS [`KeyProvider`] (ARCH 27): resolves a KMS key id to its DEK-sealing crypto and
@@ -809,7 +829,7 @@ impl S3Service {
             // `PUT object?attributes` must not overwrite the object body). Answer NotImplemented.
             _ if unhandled_object_subresource(&req) => Err(Error::NotImplemented),
             Method::PUT => self.put_object(req, body, is_replica, &bucket).await,
-            Method::GET => self.get_object(&req, &object_snapshot).await,
+            Method::GET => self.get_object(&req, &bucket, &object_snapshot).await,
             Method::DELETE => {
                 self.delete_object(&req, is_replica, &bucket, &object_snapshot)
                     .await
@@ -1626,6 +1646,7 @@ impl S3Service {
     async fn get_object(
         &self,
         req: &S3Request,
+        bucket: &Bucket,
         snapshot: &AuthorizedObjectSnapshot,
     ) -> Result<S3Response> {
         validate_response_overrides(req)?;
@@ -1647,16 +1668,9 @@ impl S3Service {
             }),
             None => parse_range(req.header("range"), row.size_logical)?,
         };
-        let storage = row.storage_path.clone().ok_or(Error::NoSuchKey)?;
-        // SSE-S3 (ARCH 27): resolve both the DEK and the persisted CRNB format expectation before
-        // reading. An unencrypted version is explicitly known plaintext.
-        let cipher = match row.sse_descriptor.as_deref() {
-            Some(d) => self.open_sse_cipher(d)?,
-            None => cairn_types::blob::BlobCipher::KnownPlaintext,
-        };
+        let path = row.storage_path.as_ref().ok_or(Error::NoSuchKey)?;
         let handle = self
-            .blob
-            .open_raw(&storage, range, cipher, &row.compression, row.size_logical)
+            .open_object_payload(bucket, &row, path, archive.as_ref(), range)
             .await?;
         let status = if part.is_some() || handle.content_range.is_some() {
             StatusCode::PARTIAL_CONTENT
@@ -1863,14 +1877,26 @@ impl S3Service {
             .ok_or(Error::InvalidObjectState)?;
         let now = self.clock.now();
         let status = match archive.restore {
-            RestoreState::Pending { .. } => return Err(Error::RestoreAlreadyInProgress),
+            RestoreState::Pending { .. } | RestoreState::Restoring { .. } => {
+                return Err(Error::RestoreAlreadyInProgress);
+            }
             RestoreState::Ready { until } if now < until => {
                 archive.restore = RestoreState::Ready {
                     until: restore_expiry(now, days)?,
                 };
                 StatusCode::OK
             }
-            RestoreState::Ready { .. } | RestoreState::Expired | RestoreState::None => {
+            RestoreState::Temporary { until } if now < until => {
+                archive.restore = RestoreState::Temporary {
+                    until: restore_expiry(now, days)?,
+                };
+                StatusCode::OK
+            }
+            RestoreState::Temporary { .. } | RestoreState::Expired => {
+                archive.restore = RestoreState::Restoring { days };
+                StatusCode::ACCEPTED
+            }
+            RestoreState::Ready { .. } | RestoreState::None => {
                 archive.restore = RestoreState::Pending { days };
                 StatusCode::ACCEPTED
             }
@@ -1901,7 +1927,10 @@ impl S3Service {
                     && state.target == target
                     && state.remote_key == archive.remote_key
                     && state.remote_version == archive.remote_version
-                    && matches!(state.restore, RestoreState::Pending { .. })
+                    && matches!(
+                        state.restore,
+                        RestoreState::Pending { .. } | RestoreState::Restoring { .. }
+                    )
                 {
                     return Err(Error::RestoreAlreadyInProgress);
                 }
@@ -2758,7 +2787,7 @@ impl S3Service {
         if src_row.is_delete_marker {
             return Err(Error::NoSuchKey);
         }
-        readable_archive(&src_row, self.clock.now())?;
+        let archive = readable_archive(&src_row, self.clock.now())?;
         check_copy_source_conditions(req, &src_row)?;
         if self.object_is_expired(&src_row) {
             return Err(if src_versioned {
@@ -2767,8 +2796,7 @@ impl S3Service {
                 Error::NoSuchKey
             });
         }
-        let src_path = src_row.storage_path.clone().ok_or(Error::NoSuchKey)?;
-
+        let path = src_row.storage_path.as_ref().ok_or(Error::NoSuchKey)?;
         // Parse the optional copy-source range (logical bytes of the source object). An absent
         // header copies the whole object.
         let range =
@@ -2777,19 +2805,8 @@ impl S3Service {
         // Open the source range and feed its logical bytes into the part stager, re-tagging blob
         // read errors as body errors so the source can drive `stage_part`. An SSE-encrypted source
         // is decrypted transparently via its unwrapped DEK (ARCH 27).
-        let src_cipher = match src_row.sse_descriptor.as_deref() {
-            Some(d) => self.open_sse_cipher(d)?,
-            None => cairn_types::blob::BlobCipher::KnownPlaintext,
-        };
         let handle = self
-            .blob
-            .open_raw(
-                &src_path,
-                range,
-                src_cipher,
-                &src_row.compression,
-                src_row.size_logical,
-            )
+            .open_object_payload(&src_bucket_obj, &src_row, path, archive.as_ref(), range)
             .await?;
         let declared_size = handle.logical_len;
         if declared_size > self.max_object_size {
@@ -3918,7 +3935,7 @@ impl S3Service {
         if src_row.is_delete_marker {
             return Err(Error::NoSuchKey);
         }
-        readable_archive(&src_row, self.clock.now())?;
+        let archive = readable_archive(&src_row, self.clock.now())?;
         // Evaluate any x-amz-copy-source-if-* preconditions against the source version (21.6).
         check_copy_source_conditions(req, &src_row)?;
         if self.object_is_expired(&src_row) {
@@ -3928,8 +3945,7 @@ impl S3Service {
                 Error::NoSuchKey
             });
         }
-        let src_path = src_row.storage_path.clone().ok_or(Error::NoSuchKey)?;
-
+        let path = src_row.storage_path.as_ref().ok_or(Error::NoSuchKey)?;
         // `x-amz-metadata-directive` (ARCH 21.6): COPY (the default) carries the SOURCE's system
         // headers and user metadata onto the destination verbatim; REPLACE takes them from THIS
         // request and drops the source's. Any other value is a client error — silently treating a
@@ -4001,19 +4017,8 @@ impl S3Service {
         }
 
         // An SSE-encrypted source is decrypted transparently via its unwrapped DEK (ARCH 27).
-        let src_cipher = match src_row.sse_descriptor.as_deref() {
-            Some(d) => self.open_sse_cipher(d)?,
-            None => cairn_types::blob::BlobCipher::KnownPlaintext,
-        };
         let handle = self
-            .blob
-            .open_raw(
-                &src_path,
-                None,
-                src_cipher,
-                &src_row.compression,
-                src_row.size_logical,
-            )
+            .open_object_payload(&src_bucket_obj, &src_row, path, archive.as_ref(), None)
             .await?;
         // Re-tag the blob read errors as body errors so the source can feed `stage`.
         let src_stream: cairn_types::BodyStream =
@@ -6745,6 +6750,93 @@ impl S3Service {
         })
     }
 
+    async fn open_object_payload(
+        &self,
+        bucket: &Bucket,
+        row: &ObjectVersionRow,
+        path: &StoragePath,
+        archive: Option<&ArchiveState>,
+        range: Option<ByteRange>,
+    ) -> Result<BlobReadHandle> {
+        // An eligible hot version can also transition between authorization and
+        // opening its inode. Do not pay for a second lookup on ordinary stores,
+        // unversioned keys or bodies that cannot be physically archived.
+        let reclamation = if let Some(fence) = self.archive_read_fence.as_ref()
+            && !row.version_id.is_null()
+            && row.sse_descriptor.is_none()
+            && row.compression == CompressionDescriptor::Uncompressed
+            && row.multipart_parts.is_none()
+            && row.internal_blake3.is_some()
+            && row.size_logical <= cairn_types::archive::MAX_ARCHIVE_BYTES
+        {
+            // Revocation precedes replacement. Recheck the exact authorized version after
+            // acquiring the fence, which keeps the payload stable until open_raw pins its
+            // descriptor (or buffers a small payload). Streaming and sendfile can then outlive it.
+            let guard = fence.read_bucket(bucket.name.as_str()).await;
+            if self
+                .meta
+                .get_bucket(&bucket.name)
+                .await?
+                .is_none_or(|live| live.incarnation_id != bucket.incarnation_id)
+            {
+                return Err(Error::OperationAborted);
+            }
+            let current = self
+                .lookup_version(bucket, &row.key, Some(&row.version_id))
+                .await?
+                .filter(|current| {
+                    current.id == row.id && current.storage_path.as_ref() == Some(path)
+                })
+                .ok_or(Error::OperationAborted)?;
+            let state = readable_archive(&current, self.clock.now())?;
+            if let Some(archive) = archive
+                && state.as_ref().is_none_or(|live| {
+                    live.target != archive.target
+                        || live.remote_key != archive.remote_key
+                        || live.remote_version != archive.remote_version
+                })
+            {
+                return Err(Error::OperationAborted);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        // SSE-S3 (ARCH 27): resolve the DEK and the persisted CRNB format expectation together.
+        let cipher = match row.sse_descriptor.as_deref() {
+            Some(d) => self.open_sse_cipher(d)?,
+            None => cairn_types::blob::BlobCipher::KnownPlaintext,
+        };
+        if let Some(guard) = reclamation {
+            // If the request is cancelled, the blocking probe must retain the fence until its
+            // open has finished. On success, release it now rather than for the life of the body.
+            let slot = Arc::new(std::sync::Mutex::new(Some(guard)));
+            let lease = ReadBufferLease::new(slot.clone());
+            let opened = self
+                .blob
+                .open_raw_guarded(
+                    path,
+                    range,
+                    cipher,
+                    &row.compression,
+                    row.size_logical,
+                    lease,
+                )
+                .await?;
+            drop(
+                slot.lock()
+                    .expect("archive read fence lock poisoned")
+                    .take(),
+            );
+            return Ok(opened);
+        }
+        Ok(self
+            .blob
+            .open_raw(path, range, cipher, &row.compression, row.size_logical)
+            .await?)
+    }
+
     /// Resolve a GET/HEAD read target with full delete-marker fidelity (ARCH 16, Medium #4).
     ///
     /// - A plain read (no `?versionId`) of a key whose latest version is a delete marker returns a
@@ -7981,17 +8073,21 @@ fn archive_headers(resp: S3Response, archive: Option<&ArchiveState>, now: Timest
         cairn_xml::storage_class_str(StorageClass::ColdTier),
     );
     match archive.restore {
-        RestoreState::Pending { .. } => {
+        RestoreState::Pending { .. } | RestoreState::Restoring { .. } => {
             resp.with_header("x-amz-restore", "ongoing-request=\"true\"")
         }
-        RestoreState::Ready { until } if now < until => resp.with_header(
-            "x-amz-restore",
-            format!(
-                "ongoing-request=\"false\", expiry-date=\"{}\"",
-                http_date(until)
+        RestoreState::Ready { until } | RestoreState::Temporary { until } if now < until => resp
+            .with_header(
+                "x-amz-restore",
+                format!(
+                    "ongoing-request=\"false\", expiry-date=\"{}\"",
+                    http_date(until)
+                ),
             ),
-        ),
-        RestoreState::Ready { .. } | RestoreState::Expired | RestoreState::None => resp,
+        RestoreState::Ready { .. }
+        | RestoreState::Temporary { .. }
+        | RestoreState::Expired
+        | RestoreState::None => resp,
     }
 }
 

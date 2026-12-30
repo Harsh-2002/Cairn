@@ -469,14 +469,14 @@ def restore(port, secret, process, endpoint, query, version, etag, object_path, 
     print("PASS: corrupt restore stayed gated; valid remote restore rebuilt CRNI and enabled reads", flush=True)
 
 
-def set_fixture_restore(env, version, state):
+def set_fixture_restore(env, version, state, *, previous="Temporary"):
     """Recreate a durable cut in a stopped fixture, keeping both receipt copies in sync."""
     with closing(sqlite3.connect(env["CAIRN_DB_PATH"])) as db, db:
         identity = (SOURCE_BUCKET[1:], "payload.bin", version)
         condition = "bucket_name=? AND key=? AND version_id=?"
         old = db.execute(f"SELECT cold_locator FROM object_versions WHERE {condition}", identity).fetchone()[0]
         receipt = json.loads(old)
-        require("Ready" in receipt["restore"], "fixture was not materialized before expiry")
+        require(previous in receipt["restore"], "lost restore provenance before expiry")
         receipt["restore"] = state
         updated = json.dumps(receipt, separators=(",", ":"))
         for table in ("archive_receipts", "object_versions"):
@@ -490,7 +490,7 @@ def set_fixture_restore(env, version, state):
 def interrupted_restore(binary, env, port, secret, endpoint, query, version, etag, object_path):
     # Model death after the restore rename but before publishing Ready. A full
     # local file cannot by itself authorize GET, even across a cold boot.
-    set_fixture_restore(env, version, {"Pending": {"days": 1}})
+    set_fixture_restore(env, version, {"Restoring": {"days": 1}})
     endpoint.corrupt.set()
     reads = endpoint.evidence()[1]
     with serving(binary, env, port) as process:
@@ -506,7 +506,7 @@ def interrupted_restore(binary, env, port, secret, endpoint, query, version, eta
                  .get("x-amz-restore", "").startswith('ongoing-request="false"'), process, 30)
         headers, body = request(port, secret, "GET", OBJECT, 200, query=query)
         require_read(headers, body, version, etag, PAYLOAD)
-    print("PASS: full inode with Pending receipt stayed gated until validated replay", flush=True)
+    print("PASS: full inode with Restoring receipt stayed gated until validated replay", flush=True)
 
 
 def check_accounting(env, expected):
@@ -563,7 +563,7 @@ def run(binary):
                 request(port, secret, "DELETE", SOURCE_BUCKET, 204, query=(("lifecycle", ""),))
             check_accounting(env, 1)
             interrupted_restore(binary, env, port, secret, endpoint, query, version, etag, object_path)
-            set_fixture_restore(env, version, {"Ready": {"until": 86_400_000}})
+            set_fixture_restore(env, version, {"Temporary": {"until": 86_400_000}})
             # Stop reclamation after the expiry claim but before the rename. A
             # retained reader holds the old generation's shared inode lock.
             with object_path.open("rb") as reader:

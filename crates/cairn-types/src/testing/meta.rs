@@ -278,7 +278,10 @@ impl State {
             {
                 return Err(MetaError::Integrity);
             }
-            if matches!(state.restore, RestoreState::Ready { .. }) {
+            if matches!(
+                state.restore,
+                RestoreState::Ready { .. } | RestoreState::Temporary { .. }
+            ) {
                 state.restore = RestoreState::None;
                 let locator = state.encode()?;
                 receipt.locator.clone_from(&locator);
@@ -4660,6 +4663,21 @@ impl State {
                 Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
             }
             Mutation::EnqueueReplication(entry) => {
+                if entry.operation == crate::ReplicationOp::ObjectCreate
+                    && st
+                        .versions
+                        .get(&(
+                            entry.bucket.as_str().to_owned(),
+                            entry.key.as_str().to_owned(),
+                            entry.version_id.as_str().to_owned(),
+                        ))
+                        .is_some_and(|row| {
+                            row.cold_locator.is_some()
+                                || row.storage_class == StorageClass::ColdTier
+                        })
+                {
+                    return Err(MetaError::InvalidBucketState);
+                }
                 // Idempotent on the entry id (mirrors INSERT OR IGNORE in the SQLite stores).
                 if !st.outbox.iter().any(|e| e.id == entry.id) {
                     st.outbox.push((**entry).clone());

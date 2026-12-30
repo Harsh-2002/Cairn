@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import re
 import secrets
@@ -115,11 +116,68 @@ def race(binary, directory, endpoint, archive, conflict):
     print(f"PASS: {conflict} during provider readback; exact version and class after restart")
 
 
+def retained_original(binary, directory, endpoint, archive):
+    """An expired read grant alone cannot authorize first-time physical eviction."""
+    endpoint.versions = {}
+    endpoint.failed_reads = Counter()
+    endpoint.verified_reads = Counter()
+    secret = secrets.token_hex(32)
+    source = directory / "retained"
+    port, env = fixture.node_env(source, {**archive, "evict_local": False}, secrets.token_hex(32), secret)
+    fixture.offline(binary, env, "bootstrap")
+    bucket, key = fixture.SOURCE_BUCKET, fixture.OBJECT
+
+    def call(method, path, expected, **kwargs):
+        return fixture.request(port, secret, method, path, expected, **kwargs)
+
+    def ready(path, query):
+        return call("HEAD", path, 200, query=query)[0].get("x-amz-restore", "").startswith(
+            'ongoing-request="false"')
+
+    with fixture.serving(binary, env, port) as process:
+        call("PUT", bucket, 200)
+        call("PUT", bucket, 200, query=(("versioning", ""),),
+             body=b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+        version = call("PUT", key, 200, body=fixture.PAYLOAD)[0]["x-amz-version-id"]
+        path, = (source / bucket[1:]).glob("?" * 32)
+        inode = path.stat().st_ino
+        query = (("versionId", version),)
+        # A later key acts as a positive witness that the scanner has already
+        # visited the expired original after the restart.
+        later = key + "-witness"
+        other = call("PUT", later, 200, body=fixture.PAYLOAD)[0]["x-amz-version-id"]
+        witness = (("versionId", other),)
+        call("PUT", bucket, 204, query=(("lifecycle", ""),), body=fixture.transition_rule())
+        fixture.wait_for("both retained receipts",
+                         lambda: all(call("HEAD", k, 200)[0].get("x-amz-storage-class") == "GLACIER"
+                                     for k in (key, later)), process, 30)
+        call("POST", key, 202, query=(*query, ("restore", "")), body=fixture.RESTORE_XML)
+        fixture.wait_for("retained restore", lambda: ready(key, query), process, 30)
+        call("POST", key, 200, query=(*query, ("restore", "")), body=fixture.RESTORE_XML)
+        call("DELETE", bucket, 204, query=(("lifecycle", ""),))
+    fixture.set_fixture_restore(env, version, {"Ready": {"until": 86_400_000}}, previous="Ready")
+    env["CAIRN_ARCHIVE_TARGET"] = json.dumps(archive)
+    reads = sum(endpoint.verified_reads.values())
+    with fixture.serving(binary, env, port) as process:
+        call("POST", later, 202, query=(*witness, ("restore", "")), body=fixture.RESTORE_XML)
+        fixture.wait_for("scan beyond expired retained original", lambda: ready(later, witness), process, 30)
+        call("GET", key, 403, query=query, code="InvalidObjectState")
+        fixture.require_inline_payload(path)
+        fixture.require(path.stat().st_ino == inode, "expiry replaced the retained original")
+        fixture.require(sum(endpoint.verified_reads.values()) == reads + 1,
+                        "unrequested eviction readback after lifecycle removal")
+    print("PASS: expiry revoked access without evicting a retained original after rule removal")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True, type=Path)
     args = parser.parse_args()
     with benchmark_lock():
+        with tempfile.TemporaryDirectory(prefix="archive-retained-") as temp:
+            directory = Path(temp).resolve()
+            with fixture.archive_endpoint(directory, Provider) as (endpoint, archive):
+                retained_original(args.bin.resolve(), directory, endpoint, archive)
         for conflict in ("upload-delete", "restore-delete", "expiry-tag"):
             with tempfile.TemporaryDirectory(prefix="archive-race-") as temp:
                 directory = Path(temp).resolve()

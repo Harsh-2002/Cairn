@@ -88,18 +88,9 @@ fn check_snapshot_blob(
 ) -> io::Result<()> {
     let mut file = crate::open_regular_file_nofollow(path, "snapshot archive file")?;
     let len = file.metadata()?.len();
-    let mut header = [0; ARCHIVE_HEADER_MAGIC.len()];
-    let header_len = len.min(header.len() as u64) as usize;
-    file.read_exact(&mut header[..header_len])?;
-
-    let mut trailer = [0; INLINE_TRAILER_FIXED];
-    let trailer_len = len.min(trailer.len() as u64) as usize;
-    let trailer_start = trailer.len() - trailer_len;
-    file.seek(SeekFrom::Start(len - trailer_len as u64))?;
-    file.read_exact(&mut trailer[trailer_start..])?;
-    if &header != ARCHIVE_HEADER_MAGIC && !trailer.ends_with(ARCHIVE_TRAILER_MAGIC) {
+    let Some(trailer) = archive_marker(&mut file, len)? else {
         return Ok(());
-    }
+    };
 
     // A valid enclosing format establishes these are user bytes. A leftover, mismatched
     // sidecar cannot excuse the shorter stub from the original archived version.
@@ -112,6 +103,22 @@ fn check_snapshot_blob(
         return Ok(());
     }
     Err(io::Error::other("unresolved or damaged archive stub"))
+}
+
+fn archive_marker(file: &mut File, len: u64) -> io::Result<Option<[u8; INLINE_TRAILER_FIXED]>> {
+    let mut header = [0; ARCHIVE_HEADER_MAGIC.len()];
+    let header_len = len.min(header.len() as u64) as usize;
+    file.read_exact(&mut header[..header_len])?;
+
+    let mut trailer = [0; INLINE_TRAILER_FIXED];
+    let trailer_len = len.min(trailer.len() as u64) as usize;
+    let trailer_start = trailer.len() - trailer_len;
+    file.seek(SeekFrom::Start(len - trailer_len as u64))?;
+    file.read_exact(&mut trailer[trailer_start..])?;
+    Ok(
+        (&header == ARCHIVE_HEADER_MAGIC || trailer.ends_with(ARCHIVE_TRAILER_MAGIC))
+            .then_some(trailer),
+    )
 }
 
 fn has_matching_sidecar(path: &Path, relative: &str, bucket: &str, len: u64) -> io::Result<bool> {
@@ -174,6 +181,60 @@ fn record_names_payload(
         && record.size_physical == len
 }
 
+/// Omit crash leftovers only from the private snapshot copy. Keep the Writer's journal
+/// unchanged; each retained cleanup entry still requires its normal absence barrier on restore.
+fn discard_deleted_stubs(db: &Connection, blobs: &Path) -> io::Result<()> {
+    let mut exact_cleanup = db
+        .prepare(
+            r#"SELECT c.bucket_name, c.storage_path
+               FROM storage_cleanups c
+               WHERE c.quota_debt_id IS NULL AND c.quota_owner_path IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM object_versions WHERE storage_path = c.storage_path)
+                 AND NOT EXISTS (SELECT 1 FROM multipart_parts WHERE storage_path = c.storage_path)
+                 AND NOT EXISTS (SELECT 1 FROM storage_intent_paths WHERE storage_path = c.storage_path)
+                 AND NOT EXISTS (SELECT 1 FROM multipart_staging_cleanups WHERE storage_path = c.storage_path)
+                 AND NOT EXISTS (SELECT 1 FROM storage_cleanups WHERE quota_owner_path = c.storage_path)"#,
+        )
+        .map_err(io::Error::other)?;
+    let rows = exact_cleanup
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(io::Error::other)?;
+    for row in rows {
+        let (bucket, relative) = row.map_err(io::Error::other)?;
+        let Some((parent, leaf)) = relative.split_once('/') else {
+            continue;
+        };
+        if parent != bucket || BucketName::parse(parent).is_err() || !is_object_uuid(leaf) {
+            continue;
+        }
+        let parent = blobs.join(parent);
+        let directory = match cairn_blob::open_readonly_nofollow(&parent) {
+            Ok(directory) if directory.metadata()?.is_dir() => directory,
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "snapshot archive bucket is not a directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let path = parent.join(leaf);
+        let mut file = match crate::open_regular_file_nofollow(&path, "snapshot archive file") {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        if archive_marker(&mut file, len)?.is_some() {
+            fs::remove_file(&path)?;
+            directory.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 /// Make the copied tree self-contained before the backup verifier and manifest publication.
 /// The closed SQLite image and the source blob tree are untouched.
 pub(crate) async fn materialize_snapshot(
@@ -192,6 +253,9 @@ pub(crate) async fn materialize_snapshot(
     if !has_archive_schema {
         return Ok(());
     }
+    crate::ensure_directory_no_symlink(blobs, "snapshot blob root")?;
+    discard_deleted_stubs(&db, blobs)
+        .map_err(|error| format!("cannot omit deleted archive stubs from snapshot: {error}"))?;
 
     let mut statement = db
         .prepare(
@@ -456,7 +520,14 @@ mod tests {
                 is_delete_marker INTEGER, storage_class TEXT, cold_locator TEXT, compression TEXT,
                 sse_descriptor TEXT, etag TEXT
             );
-            CREATE INDEX idx_object_versions_storage_path ON object_versions (storage_path);",
+            CREATE INDEX idx_object_versions_storage_path ON object_versions (storage_path);
+            CREATE TABLE storage_cleanups (
+                storage_path TEXT PRIMARY KEY, bucket_name TEXT, quota_debt_id TEXT,
+                quota_owner_path TEXT
+            );
+            CREATE TABLE multipart_parts (storage_path TEXT);
+            CREATE TABLE storage_intent_paths (storage_path TEXT);
+            CREATE TABLE multipart_staging_cleanups (storage_path TEXT);",
         )
         .unwrap();
         db
@@ -540,6 +611,86 @@ mod tests {
         fs::write(&path, &encoded).unwrap();
         // The original full object's old sidecar cannot hide the stub's shortened file.
         fs::write(path.with_extension("meta"), stub.record.encode().unwrap()).unwrap();
+        assert!(ensure_no_stubs(&db, blobs).is_err());
+    }
+
+    #[test]
+    fn snapshot_omits_intact_and_damaged_stubs_with_exact_deletion_debt() {
+        let (row, stub) = fixture(&[2; 4096]);
+        let db = snapshot_index();
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        fs::create_dir_all(blobs.join(&row.bucket)).unwrap();
+        let source = dir.path().join("source-stub");
+        let copied = blobs.join(&row.path);
+        let encoded = stub.encode().unwrap();
+        db.execute(
+            "INSERT INTO storage_cleanups (storage_path, bucket_name) VALUES (?1, ?2)",
+            rusqlite::params![row.path, row.bucket],
+        )
+        .unwrap();
+
+        let header_only = &encoded[..encoded.len() - ARCHIVE_TRAILER_MAGIC.len()];
+        let mut trailer_only = encoded.clone();
+        trailer_only[0] ^= 1;
+        for bytes in [encoded.as_slice(), header_only, trailer_only.as_slice()] {
+            fs::write(&source, bytes).unwrap();
+            fs::hard_link(&source, &copied).unwrap();
+            assert!(ensure_no_stubs(&db, &blobs).is_err());
+            discard_deleted_stubs(&db, &blobs).unwrap();
+            assert!(!copied.exists());
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+            ensure_no_stubs(&db, &blobs).unwrap();
+        }
+        let debts: u64 = db
+            .query_row("SELECT COUNT(*) FROM storage_cleanups", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(debts, 1);
+    }
+
+    #[test]
+    fn snapshot_cleanup_does_not_excuse_unrelated_debt_or_live_ownership() {
+        let (row, stub) = fixture(&[2; 4096]);
+        let db = snapshot_index();
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path();
+        fs::create_dir(blobs.join(&row.bucket)).unwrap();
+        let path = blobs.join(&row.path);
+        let encoded = stub.encode().unwrap();
+        fs::write(&path, &encoded).unwrap();
+        db.execute(
+            "INSERT INTO storage_cleanups (storage_path, bucket_name)
+             VALUES (?1 || '.meta', ?2), (?1, 'other-bucket')",
+            rusqlite::params![row.path, row.bucket],
+        )
+        .unwrap();
+        discard_deleted_stubs(&db, blobs).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), encoded);
+        assert!(ensure_no_stubs(&db, blobs).is_err());
+
+        db.execute(
+            "UPDATE storage_cleanups SET bucket_name=?2 WHERE storage_path=?1",
+            rusqlite::params![row.path, row.bucket],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO object_versions (storage_path, bucket_name) VALUES (?1, ?2)",
+            rusqlite::params![row.path, row.bucket],
+        )
+        .unwrap();
+        discard_deleted_stubs(&db, blobs).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), encoded);
+
+        db.execute("DELETE FROM object_versions", []).unwrap();
+        db.execute(
+            "INSERT INTO storage_intent_paths (storage_path) VALUES (?1)",
+            [&row.path],
+        )
+        .unwrap();
+        discard_deleted_stubs(&db, blobs).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), encoded);
         assert!(ensure_no_stubs(&db, blobs).is_err());
     }
 

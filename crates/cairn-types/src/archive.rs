@@ -169,7 +169,17 @@ pub enum RestoreState {
     Pending {
         days: u32,
     },
+    /// The worker verified a stub before materializing a temporary local copy.
+    /// This claim survives a crash between the rename and publishing access.
+    Restoring {
+        days: u32,
+    },
+    /// Read access to the retained original. Expiry never authorizes its removal.
     Ready {
+        until: Timestamp,
+    },
+    /// Read access to a copy materialized from a previously evicted version.
+    Temporary {
         until: Timestamp,
     },
     /// The Writer revoked the old deadline before reclaiming its local bytes. An
@@ -229,8 +239,11 @@ impl ArchiveState {
                     || !v.bytes().all(|b| b.is_ascii_graphic())
             })
             || (state.remote_version.is_none() && state.restore != RestoreState::None)
-            || matches!(state.restore, RestoreState::Pending { days: 0 })
-            || matches!(state.restore, RestoreState::Ready { until } if until.0 <= 0 || until.0 % 86_400_000 != 0)
+            || matches!(
+                state.restore,
+                RestoreState::Pending { days: 0 } | RestoreState::Restoring { days: 0 }
+            )
+            || matches!(state.restore, RestoreState::Ready { until } | RestoreState::Temporary { until } if until.0 <= 0 || until.0 % 86_400_000 != 0)
         {
             return Err(MetaError::Integrity);
         }
@@ -257,7 +270,7 @@ impl ArchiveState {
     #[must_use]
     pub fn readable(&self, now: Timestamp) -> bool {
         self.remote_version.is_none()
-            || matches!(self.restore, RestoreState::Ready { until } if now < until)
+            || matches!(self.restore, RestoreState::Ready { until } | RestoreState::Temporary { until } if now < until)
     }
 
     /// Preserve the exact old serialization for the CAS, including a pending upload identity.
@@ -326,9 +339,12 @@ impl ArchiveUpdate {
         if let Some(now) = self.reclaim_at {
             let old = previous.ok_or(MetaError::Integrity)?;
             let due = match old.restore {
-                RestoreState::Ready { until } => until <= now,
+                RestoreState::Temporary { until } => until <= now,
                 RestoreState::Expired => true,
-                RestoreState::None | RestoreState::Pending { .. } => false,
+                RestoreState::None
+                | RestoreState::Ready { .. }
+                | RestoreState::Pending { .. }
+                | RestoreState::Restoring { .. } => false,
             };
             if !due
                 || self.lifecycle.is_some()
@@ -357,26 +373,27 @@ impl ArchiveUpdate {
             Some(old) => {
                 self.lifecycle.is_none()
                     && old.remote_version == next.remote_version
-                    && matches!(
-                        (old.restore, next.restore),
-                        (RestoreState::Ready { .. }, RestoreState::None)
-                            | (
-                                RestoreState::None
-                                    | RestoreState::Expired
-                                    | RestoreState::Ready { .. },
-                                RestoreState::Pending { .. }
-                            )
-                            | (
-                                RestoreState::Pending { .. } | RestoreState::Ready { .. },
-                                RestoreState::Ready { .. }
-                            )
-                    )
+                    && old.restore.permits(next.restore)
             }
         };
         if !allowed {
             return Err(MetaError::Integrity);
         }
         Ok(next.class())
+    }
+}
+
+impl RestoreState {
+    fn permits(self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Pending { days }, Self::Restoring { days: requested }) => days == requested,
+            (Self::Ready { .. } | Self::Temporary { .. }, Self::None)
+            | (Self::None | Self::Ready { .. }, Self::Pending { .. })
+            | (Self::Expired | Self::Temporary { .. }, Self::Restoring { .. })
+            | (Self::Pending { .. } | Self::Ready { .. }, Self::Ready { .. })
+            | (Self::Restoring { .. } | Self::Temporary { .. }, Self::Temporary { .. }) => true,
+            _ => false,
+        }
     }
 }
 

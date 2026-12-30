@@ -3905,6 +3905,118 @@ async fn forced_resync_requeues_completed_work_while_an_unforced_resync_is_a_no_
     assert_eq!(claimed[0].attempts, 0);
 }
 
+#[tokio::test]
+async fn replication_resync_skips_cold_and_archiving_versions_and_enqueues_hot_versions() {
+    use cairn_types::archive::{ArchiveState, RestoreState};
+    use cairn_types::bucket::{ConfigAspect, ConfigDoc};
+
+    let h = harness().await;
+    let a = admin();
+    make_bucket(&h, &a, "repl").await;
+    let bucket = BucketName::parse("repl").unwrap();
+    h.meta
+        .submit(Mutation::SetVersioning {
+            bucket: bucket.clone(),
+            state: VersioningState::Enabled,
+        })
+        .await
+        .unwrap();
+    let lifecycle = "<LifecycleConfiguration><Rule><ID>archive</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition></Rule></LifecycleConfiguration>";
+    h.meta
+        .submit(Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: ConfigAspect::Lifecycle,
+            doc: Some(ConfigDoc(lifecycle.to_owned())),
+        })
+        .await
+        .unwrap();
+    let bucket_row = h.meta.get_bucket(&bucket).await.unwrap().unwrap();
+    for (name, verified) in [("archiving", false), ("cold", true)] {
+        put_object(&h, "repl", name, b"source payload").await;
+        let key = ObjectKey::parse(name).unwrap();
+        let row = h
+            .meta
+            .current_version(&bucket, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut archive = ArchiveState {
+            target: "test-target".to_owned(),
+            remote_key: format!("cairn-archive/v1/{}", uuid::Uuid::new_v4().simple()),
+            remote_version: None,
+            restore: RestoreState::None,
+        };
+        let reserve = archive
+            .update(&bucket_row, &row, Some(lifecycle.to_owned()))
+            .unwrap();
+        assert!(matches!(
+            h.meta.submit(reserve).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        if verified {
+            let row = h
+                .meta
+                .current_version(&bucket, &key)
+                .await
+                .unwrap()
+                .unwrap();
+            archive.remote_version = Some("verified-remote-version".to_owned());
+            let publish = archive
+                .update(&bucket_row, &row, Some(lifecycle.to_owned()))
+                .unwrap();
+            assert!(matches!(
+                h.meta.submit(publish).await.unwrap(),
+                MutationOutcome::StorageUpdated { applied: true }
+            ));
+        }
+    }
+    put_object(&h, "repl", "hot", b"local payload").await;
+    // An administrator may turn on replication after archive placement has already changed.
+    h.meta
+        .submit(Mutation::SetBucketConfig {
+            bucket: bucket.clone(),
+            aspect: ConfigAspect::Replication,
+            doc: Some(ConfigDoc(
+                r#"<ReplicationConfiguration><Role>r</Role><Rule><ID>r1</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::mirror</Bucket></Destination><ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication></Rule></ReplicationConfiguration>"#
+                    .to_owned(),
+            )),
+        })
+        .await
+        .unwrap();
+
+    let response = h
+        .svc
+        .handle(
+            &Method::POST,
+            "/buckets/repl/replication/resync",
+            &[],
+            Some(&a),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    let report = h
+        .svc
+        .stop_background_tasks(std::time::Duration::from_secs(1))
+        .await;
+    assert_eq!(report.completed, 1);
+    let due = h
+        .meta
+        .list_due_replication(10, h.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].key.as_str(), "hot");
+    let activity = h.meta.list_activity(10).await.unwrap();
+    let skipped: Vec<_> = activity
+        .iter()
+        .filter(|entry| entry.action == "ResyncReplicationSkippedArchived")
+        .collect();
+    assert_eq!(skipped.len(), 1, "report skips once per resync");
+    assert_eq!(skipped[0].bucket.as_deref(), Some("repl"));
+    assert_eq!(skipped[0].actor.as_deref(), Some(a.access_key_id.as_str()));
+}
+
 /// Without `?force=true` a bucket whose rules lack `ExistingObjectReplication` is refused outright
 /// (TRAP 1). WITH `force` the request is accepted — the requeue half is still worth doing — but the
 /// response must say the backfill will enqueue nothing, or the operator reads a success that

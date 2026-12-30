@@ -2060,6 +2060,23 @@ async fn apply_inner(driver: &dyn AsyncSqlDriver, m: &Mutation) -> R<MutationOut
             Ok(MutationOutcome::ReplicationClaimUpdated { applied: true })
         }
         Mutation::EnqueueReplication(e) => {
+            if e.operation == cairn_types::ReplicationOp::ObjectCreate
+                && query_one(
+                    driver,
+                    "SELECT 1 FROM object_versions
+                     WHERE bucket_name=?1 AND key=?2 AND version_id=?3
+                       AND (cold_locator IS NOT NULL OR storage_class='cold_tier')",
+                    vec![
+                        Value::Text(e.bucket.as_str().to_owned()),
+                        Value::Text(e.key.as_str().to_owned()),
+                        Value::Text(e.version_id.as_str().to_owned()),
+                    ],
+                )
+                .await?
+                .is_some()
+            {
+                return Err(MetaError::InvalidBucketState);
+            }
             // Idempotent (INSERT OR IGNORE on the deterministic backfill id); see the sync store.
             driver
                 .execute(
