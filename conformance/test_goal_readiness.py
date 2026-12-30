@@ -8,6 +8,18 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_attribution_cannot_hide_kernel_ticks_or_use_wrong_path(self):
+        builds = {r["arm"]: r["binary_sha256"] for r in gate.evidence("handshakes-negotiated")["arms"]}
+        rows = gate.evidence("transport-attribution")["arms"]
+        row = next(r for r in rows if r["arm"] == "ktls-sendfile")
+        row["cpu_ticks_by_mode"]["cairn"]["system"] -= 1
+        with self.assertRaisesRegex(ValueError, "attribution counters"):
+            gate.check_cpu_split(rows, builds)
+        row["cpu_ticks_by_mode"]["cairn"]["system"] += 1
+        row["transfers"][0]["labels"]["transport"] = "plain"
+        with self.assertRaisesRegex(ValueError, "path witness"):
+            gate.check_cpu_split(rows, builds)
+
     def test_cancelled_lane_requires_local_stop_and_no_success_credit(self):
         trace = gate.evidence("rdma-teardown", "txt")
         for broken in (trace.replace("stage=stop ", "stage=skip ", 1),

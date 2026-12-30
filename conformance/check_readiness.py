@@ -73,6 +73,48 @@ def read_ratio(arms, case, control, candidate):
     return len(ratios), median(ratios)
 
 
+def check_cpu_split(arms, builds):
+    require(len(arms) == 30, "missing CPU attribution arm")
+    for row in arms:
+        ticks = row["cpu_ticks_by_mode"]["cairn"]
+        total = row["cpu_ticks"]["cairn"]
+        require(min(ticks["user"], ticks["system"]) >= 0
+                and ticks["user"] + ticks["system"] == total >= 20
+                and row["cpu_ticks_hz"] == 100 and row["cpu_ticks"]["caddy"] == 0
+                and row["verified_gets"] == 240 and row["object_bytes"] == 1048576
+                and row["scored_netns_active_opens"] == 0
+                and row["cairn_process_io"]["read_bytes"] == 0, "invalid CPU attribution counters")
+        cost = total / row["cpu_ticks_hz"] * 1024**3 / row["verified_bytes"]
+        require(math.isclose(cost, row["server_plus_proxy_cpu_seconds_per_verified_gib"]),
+                "CPU/GiB does not reconcile with ticks")
+        native = row["case"] == "native"
+        portable = row["arm"] in ("baseline", "rustls")
+        require(row["binary_sha256"] == builds["rustls" if portable else "ktls"]
+                and row["offloads"] == int(native and not portable)
+                and (not native or row["tls_alpn"] == "http/1.1"), "wrong transport build or handoff")
+        transfers = row["transfers"]
+        if portable:
+            require(not transfers, "unexpected fast-path control")
+        else:
+            file_send = row["arm"].endswith("sendfile")
+            metric = "cairn_sendfile_get_total" if file_send else "cairn_fastio_stream_get_total"
+            labels = {"result": "ok"}
+            if file_send:
+                labels["transport"] = "ktls" if native else "plain"
+            require(transfers == [{"metric": metric, "labels": labels, "delta": 240}],
+                    "missing attribution path witness")
+    ratios = []
+    for case, base, fast, send in (("plain-stages", "baseline", "fast-stream", "sendfile"),
+                                   ("native", "rustls", "ktls-stream", "ktls-sendfile")):
+        for path in (fast, send):
+            pairs, ratio = read_ratio(arms, case, base, path)
+            require(pairs == 5, "unmatched CPU attribution pair")
+            ratios.append(ratio)
+    _, plain, stream, native = ratios
+    require(plain <= 0.85 < native and stream > 1, "reassess attributed read decisions")
+    return plain, stream, native
+
+
 def write_ratio(arms, workload):
     ratios = []
     for pair in range(1, 6):
@@ -353,6 +395,8 @@ def verdicts():
     fresh = evidence("handshakes-negotiated")["arms"]
     check_handshakes(fresh)
     check_archive_peer(evidence("archive-peer"), {r["binary_sha256"] for r in fresh})
+    plain_cpu, stream_cpu, file_cpu = check_cpu_split(
+        evidence("transport-attribution")["arms"], {r["arm"]: r["binary_sha256"] for r in fresh})
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
@@ -378,10 +422,10 @@ def verdicts():
     check_virtual_rdma(evidence("rdma-pressure", "txt"))
     check_virtual_rdma(evidence("rdma-teardown", "txt"), teardown=True)
     return [
-        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; mixed file sends {sends}/{eligible}"),
+        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}, replay {plain_cpu-1:+.1%}; mixed file sends {sends}/{eligible}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
-        ("Failed acceptance", f"negotiated 1 MiB streaming CPU/GiB {negotiated_stream-1:+.1%}"),
-        ("Failed acceptance", f"negotiated 1 MiB native {negotiated_file-1:+.1%}; "
+        ("Failed acceptance", f"negotiated 1 MiB streaming CPU/GiB {negotiated_stream-1:+.1%}, replay {stream_cpu-1:+.1%}"),
+        ("Failed acceptance", f"negotiated 1 MiB native {negotiated_file-1:+.1%}, replay {file_cpu-1:+.1%}; "
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
         ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "
                                "production power-loss and sizing gates open"),

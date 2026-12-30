@@ -2818,5 +2818,43 @@ remain distinct.
 [Paired binary identities and per-run checks](performance-evidence/2026-12/archive-peer-2026-12-30.json)
 SHA-256 `01249517be54e932bcb54c05a0ca93161b49f6ee0f49a8577154e1ee558deef5`.
 
+## 40. Where the HTTPS CPU cost moved
+
+The §36 binaries ran the same 1 MiB load on Slate with `--suite plain-stages
+--suite native --require-http11-alpn --netns-accounting --pairs 5 --rps 8
+--seconds 30`. The new plaintext streaming control uses the same experimental
+dispatch as plaintext sendfile but raises the file-send floor above the payload.
+Each suite reversed its order on even pairs. The first attempt failed to set up
+the private namespace before any arm started. The corrected isolated invocation
+matched all 30 arms: 7,200 verified GETs and 240 warm-ups, no scored TCP opens
+or request errors. One-minute load at arm start ranged from 0.13 to 0.63.
+
+| Path | User ticks | System ticks | Total ticks | Median paired CPU/GiB vs ordinary path |
+|---|---:|---:|---:|---:|
+| Plain HTTP, ordinary | 113 | 129 | 242 | Reference |
+| Plain HTTP, fast stream | 83 | 151 | 234 | −2.1% |
+| Plain HTTP, sendfile | 54 | 74 | 128 | −48.0% |
+| Native HTTPS, rustls | 287 | 172 | 459 | Reference |
+| Native HTTPS, kTLS stream | 96 | 427 | 523 | +14.3% |
+| Native HTTPS, kTLS sendfile | 65 | 342 | 407 | −10.0% |
+
+Ticks are process totals across five arms per path at 100 Hz; percentages
+are medians of five pairwise ratios, not ratios of sums. At equal volume,
+kTLS streaming saved 191 user ticks but added 255 system ticks versus
+rustls. Sendfile saved 116 ticks versus kTLS streaming, almost the same as
+the 106 ticks saved versus plaintext fast streaming. Relative to the matching
+stream, the median savings were 22.1% on kTLS and 45.7% on plaintext. The
+native adoption baseline is **rustls**, not the more expensive kTLS stream.
+
+Each experimental path reconciled 1,200 successful responses. No disk-read
+bytes were charged to the server. Process I/O counters are not wire-byte
+counts; in particular, the streaming socket writes are not all reflected in
+`wchar`. User/system accounting localizes the remaining cost to kernel work
+but cannot identify a specific kernel function. The 240 requests per arm
+do not support a p99 claim. The earlier §36 result remains separate.
+
+[Per-arm CPU split, I/O deltas, path counters and rates](performance-evidence/2026-12/transport-attribution-2026-12-30.json)
+SHA-256 `01a8efcda654f02bd4841b653ae7fa6f35739fbd52c31e75d5d2a64171176a2d`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
