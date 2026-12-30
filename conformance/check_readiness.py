@@ -487,6 +487,13 @@ def verdicts():
     recovered, _ = mixed_evidence(finite, finite=True)
     put_tail = finite[3]["latency"]["put"]["p99"]["ms"] / finite[2]["latency"]["put"]["p99"]["ms"]
     require(put_tail > 1.05, "reassess prototype PUT tail")
+    memory_backed = evidence("mixed-tmpfs", "jsonl")
+    mixed_evidence(memory_backed, finite=True)
+    require(all(a["sha256"] == b["sha256"] for a, b in zip(finite, memory_backed, strict=True)),
+            "different builds in mixed storage control")
+    require(all(memory_backed[4]["latency"][op]["p99"]["ms"] >
+                1.05 * memory_backed[5]["latency"][op]["p99"]["ms"]
+                for op in ("put", "small", "head")), "reassess tmpfs tail comparison")
     writes = evidence("writes-full")["arms"]
     check_attribution(evidence("put-stages"))
     stages = evidence("put-finalize")

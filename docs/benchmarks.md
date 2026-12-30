@@ -3079,5 +3079,36 @@ HTTP adapter versus durable writes.
 [All six arms and direct handback counts](performance-evidence/2026-12/mixed-finite-2026-12-30.jsonl)
 SHA-256 `5eb57ef69a954a48cd3f2d92666c51b1d046bd1af81cf058a32a8cb01a77f6ce`.
 
+### 46.1 Storage isolation control
+
+Repeat the same binaries, client, operation counts, run orders and thresholds
+with the synthetic data root on tmpfs. This removes persistent media from
+the experiment; it cannot qualify storage durability or replace the XFS result.
+Another 84,000 GETs verified, with all 20,000 eligible sends, 20,000 HEAD
+and 20,000 PUT handbacks in the experimental arms and no reconnects.
+One-minute load at arm boundaries ranged from 1.39 to 4.06.
+
+| Metric | Pair 1 control / draft | Pair 2 control / draft |
+|---|---:|---:|
+| Throughput (ops/s) | 658.61 / 671.08 | 680.55 / 677.89 |
+| Server CPU (s) | 26.74 / 22.27 | 26.54 / 22.20 |
+| PUT 4 KiB p99 (ms) | 4.264 / 4.192 | 3.108 / 3.522 |
+| GET 4 KiB p99 (ms) | 1.577 / 1.428 | 1.093 / 1.228 |
+| HEAD p99 (ms) | 1.188 / 1.225 | 0.916 / 1.065 |
+| GET 1 MiB p99 (ms) | 5.745 / 5.387 | 4.834 / 4.782 |
+
+PUT p99 was much lower without persistent media, but the second pair still
+failed for PUT (+13.3%), small GET (+12.3%) and HEAD (+16.4%). The median
+of individual requests followed a more consistent pattern across both
+filesystems: HEAD was 2.2–4.2% slower and small GET was 3.0–9.2% faster.
+This separates the magnitude of the disk delay from the remaining short
+request variability. It does not establish that the adapter caused every
+tail change. Keep the finite-view draft out of the server. A follow-up needs
+short interleaved blocks and full-sized A/A tails to measure scheduling
+variance separately from the per-request dispatcher cost.
+
+[All six memory-backed arms](performance-evidence/2026-12/mixed-tmpfs-2026-12-30.jsonl)
+SHA-256 `2a0b8ac54efa9c17baba915057a4165f8c9a36476b9d038af1416d32eb195bf4`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
