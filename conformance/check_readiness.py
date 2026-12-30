@@ -685,6 +685,66 @@ def check_live_pager_timeout(report):
             "missing pager timeout or fabricated sample")
 
 
+def check_live_pager_v2(report):
+    check_disk_activity(report)
+    build, smoke = report["lab_build"], report["preflight"]
+    require(build["binary_sha256"] == report["backing"]["binary_sha256"]
+            and build["target"] == "x86_64-unknown-linux-musl"
+            and not build["elf_interpreter"] and not build["elf_needed"]
+            and build["sqlite_providers"] == 1 and smoke["distinct_handles"] == 9
+            and smoke["verified_gets"] == 96 and smoke["calibration_passed"] and smoke["clean_shutdown"]
+            and report["server_exit_code"] == 0, "missing v2 observer preflight")
+    plan = [tuple(map(int, step.split(":"))) for step in report["probe_schedule"].split(",")]
+    rows, windows, anchors = report["observations"], report["probe_windows"], report["probe_anchors"]
+    require(len(rows) == len(windows) == 21 and [mode for _, mode in plan] == [1] * 19 + [2]
+            and [(r["target_us"], r["mode"]) for r in rows] == [*plan, (0, 3)], "missing v2 observation")
+    for i, (row, window) in enumerate(zip(rows, windows, strict=True)):
+        stage, epoch = row["stages"], row["epoch_us"]
+        require(row["probe"] == 2 and row["version"] == 3054001 and row["status"] == 0
+                and 0 <= stage["dispatch_us"] <= stage["execute_begin_us"] <= stage["execute_end_us"]
+                <= stage["observed_us"] < (250_000 if i < 20 else 2_000_000)
+                and (i == 20 or 0 <= epoch - row["target_us"] <= 100_000), "late or invalid v2 observation")
+        if i < 18:
+            third = 3 * (epoch - anchors["load-start"]) // (anchors["load-end"] - anchors["load-start"])
+            require(third == i // 6, "missing load third")
+        elif i < 20:
+            require(anchors["idle-start"] <= epoch < anchors["idle-end"], "missing idle observation")
+        else:
+            require(epoch >= anchors["idle-end"], "premature release")
+        if i < 19:
+            sample = row["sample"]
+            rss = [sample[k] for k in ("rss_before", "rss_after")]
+            require(all(m["swap_kib"] == 0 for m in rss)
+                    and sorted(m["anon_kib"] for m in rss) == window["anonymous_rss_kib_bracket"]
+                    and sorted(sample["global"]["values"][:2]) == window["sqlite_live_bytes_bracket"],
+                    "incorrect v2 measurement bracket")
+    for start, expected_live, expected_anon in ((6, 9.69, 58.59), (12, 13.34, 67.27)):
+        group = windows[start:start + 6]
+        for bound in (0, 1):
+            live = sum(w["sqlite_live_bytes_bracket"][bound] for w in group) / (6 * 1024**2)
+            anon = sum(w["anonymous_rss_kib_bracket"][bound] for w in group) / (6 * 1024)
+            require((round(live, 2), round(anon, 2)) == (expected_live, expected_anon),
+                    "reassess live allocation trend")
+    terminal = rows[-1]["sample"]
+    releases = terminal["releases"]
+    require(len(releases) == 9 and releases[0]["role"] == 0
+            and len({r["id"] for r in releases if r["role"] == 1}) == 8,
+            "incomplete v2 release census")
+    identities = {(r["role"], r["id"]) for r in releases}
+    for phase in ("before", "after"):
+        handles = terminal[phase]["handles"]
+        require(len(handles) == 9 and {(h["role"], h["id"]) for h in handles} == identities,
+                "changed v2 release census")
+    initial = current = terminal["before"]["handles"][0]["native"]["values"][0]
+    for release in releases:
+        require(release["before"]["values"][:2] == [current, current], "discontinuous release")
+        current = release["after"]["values"][0]
+    require(terminal["calibration"]["values"][:4] == [current, current, 16384, current + 16384]
+            and initial - current == 13_348_608
+            and terminal["before"]["rss_before"]["anon_kib"] - terminal["after"]["rss_after"]["anon_kib"] == 788,
+            "reassess live allocation versus anonymous RSS")
+
+
 def check_terminal_release(report):
     check_disk_activity(report)
     require(report["lab_build"]["binary_sha256"] == report["backing"]["binary_sha256"]
@@ -1031,6 +1091,7 @@ if __name__ == "__main__":
         print(f"4 MiB cache: anonymous RSS {disk_control:+.1%}; peak and idle total RSS above default.")
         require(check_terminal_release(evidence("sqlite-release")) == 792, "reassess SQLite resident drop")
         check_live_pager_timeout(evidence("live-pager-timeout"))
+        check_live_pager_v2(evidence("live-pager-v2"))
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

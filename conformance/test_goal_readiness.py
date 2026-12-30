@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_live_observer_rejects_late_delivery_even_if_execution_finished(self):
+        trial = gate.evidence("live-pager-v2")
+        trial["observations"][13]["stages"]["observed_us"] = 250_001
+        with self.assertRaisesRegex(ValueError, "late or invalid v2"):
+            gate.check_live_pager_v2(trial)
+
     def test_shared_diagnostic_cannot_be_reported_as_dedicated_cpu(self):
         rows = gate.evidence("slate-pacing")["arms"]
         rows[0]["dedicated_cpu_eligible"] = True

@@ -3713,5 +3713,33 @@ bootstrapped, served `/readyz` over TLS with HTTP 200 and exited cleanly.
 This establishes local startup compatibility only. The storage safeguards
 and Cairn binaries were unchanged.
 
+## 57. Connectionless SQLite allocation observations
+
+The non-shipping `d3a0419` musl build sampled the process-wide SQLite
+allocation counter without entering the Writer queue during load. The
+terminal census still used the Writer and eight distinct readers. The
+single-provider link check and ext4 preflight passed. On ext4 the 2,401.7 s
+trial verified 66,235 operations, 94,085 requests and 2,032 terminal cleanups
+without mismatches, failed requests or HTTP 5xx. Idle observation lasted 120 s.
+
+All 21 observations passed, including the window that timed out in §54.
+Maximum launch delay was 3.813 ms (limit 100 ms); the longest scheduled
+observation took 15.046 ms (limit 250 ms). The terminal census took 9.333 ms
+and confirmed the 16 KiB calibration. Each load third had six probe samples.
+From the middle to final third, mean live SQLite bytes rose from 9.69 to
+13.34 MiB and mean anonymous RSS at those probes rose from 58.59 to
+67.27 MiB. The independent workload sampler measured 59,549 → 68,620 KiB
+anonymous RSS (+15.2%). These are distinct sampling schedules.
+
+At idle, releasing all nine handles' reclaimable memory reduced SQLite's
+live allocation counter by 13,348,608 bytes (12.73 MiB), while anonymous
+RSS fell only 788 KiB. **Live SQLite bytes and resident memory are not
+interchangeable.** The release did not return most of that memory to the
+OS immediately. This does not identify the remaining allocations or prove
+a sustained memory plateau. The endurance gate stays open.
+
+[Workload, timing brackets, native counters and release census](performance-evidence/2026-12/live-pager-v2-2026-12-30.json)
+SHA-256 `5f1a371e31e84787c316ec03f20b2ea163254fcf9fab48959451802940275e49`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
