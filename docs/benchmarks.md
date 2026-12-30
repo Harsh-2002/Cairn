@@ -3204,5 +3204,43 @@ does not qualify p99 or substitute for the XFS comparison.
 [Per-request intervals and numeric summary](performance-evidence/2026-12/sync-overlap-2026-12-30.json)
 SHA-256 `4e9e0b2d8483a403937c78e5425b28d167dc7b7f2485d624b68a6373a67d14ec`.
 
+### 47.3 Static release profile on ext4
+
+The static `d3a0419` binary from §47.2 ran for 2,400.9 s followed by 120 s
+idle, with the default cache budget, 14 workers and the §47.1 guest layout.
+There was no syscall tracer or allocator intervention. The harness recorded
+2,223 load samples. **Correctness passed; memory acceptance remains open.**
+
+- 70,644 operations and 100,050 requests, zero 5xx, errors or reported byte
+  mismatches. All 2,162 terminal cleanups verified, none pending. The sweeper
+  and session-expiry checks passed. All 6,869 protected deletes were refused.
+- 2,393 successful health probes, worst 25 ms. Guest disk counters advanced
+  throughout: 62,154,016 sectors written and 244,009 flushes between the
+  outer sync points. These are guest-level counters, not device durability proof.
+
+| Load window | Anonymous KiB | File-backed KiB | Mean threads | Main DB logical KiB at midpoint |
+|---|---:|---:|---:|---:|
+| 1 | 38,249 | 15,954 | 92 | 1,836 |
+| 2 | 52,740 | 15,566 | 97 | 3,696 |
+| 3 | 67,089 | 14,814 | 98 | 5,896 |
+| 4 | 79,975 | 14,946 | 100 | 7,828 |
+| 5 | 84,531 | 14,994 | 100 | 9,436 |
+| 6 | 90,343 | 14,764 | 100 | 11,364 |
+
+Anonymous RSS rose from 73,541 to 87,441 KiB between the middle and final
+thirds (+18.9%). Total RSS rose by 13,899 KiB, below the harness's 64 MiB
+absolute threshold. Over the idle interval anonymous RSS fell only 992 KiB
+(90,672 → 89,680) as threads fell from 100 to 64. Activity and its indexes
+accounted for 9,432 of the 9,508 KiB increase in B-tree allocation (99.2%).
+The measured main database mapping never exceeded 2,764 KiB.
+
+The growth recurs without glibc or tmpfs. Neither one alone explains it.
+This run changed build profile, allocator and filesystem relative to §37,
+so differences in magnitude cannot be attributed to any one factor. Keep
+the disk-backed 24-hour and 72-hour requirements separate.
+
+[Disk counters, load windows, lifecycle and idle evidence](performance-evidence/2026-12/disk-release-2026-12-30.json)
+SHA-256 `c58217f650b9ee15de9b08c2746269bea78a9d717a17e9989d884fcbdc138616`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

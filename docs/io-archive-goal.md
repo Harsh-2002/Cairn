@@ -60,9 +60,9 @@ not the suitability of any feature for production.
 
 **Cross-cutting release blockers:** reproduce the [small-write and delete findings](benchmarks.md#27-unchanged-cairn-control)
 under repeatable load, investigate [XFS small PUT cost](benchmarks.md#28-local-small-write-and-delete-control),
-and resolve the [anonymous-memory trend](benchmarks.md#37-forty-minute-load-and-idle-memory).
-The existing absolute leak threshold passed but anonymous RSS grew through all six
-windows. The 18- and 40-minute tmpfs runs do not qualify the proposed 24-hour
+and resolve the [disk-backed anonymous-memory trend](benchmarks.md#473-static-release-profile-on-ext4).
+The absolute leak threshold passed but anonymous RSS grew through all six windows
+on both tmpfs and ext4. The short runs do not qualify the proposed 24-hour
 disk-backed run and 72-hour release-candidate soak.
 
 ### Milestone log
@@ -145,6 +145,7 @@ disk-backed run and 72-hour release-candidate soak.
 | [Disk-backed pilot](benchmarks.md#471-fixture-verification) | The §37 debug build ran on ext4 over a virtual disk: 5,600 operations, 176 verified cleanups, zero 5xx or mismatches. Guest disk counters advanced throughout. | Fixture pass only. Anonymous RSS rose 18.3%; session expiry was skipped at 181 s. Require a sustained release-profile run. |
 | `d3a0419` [mixed request timing](benchmarks.md#472-mixed-put-sync-overlap) | Static musl build, 1,024 timed overwrites and 2,048 byte-verified GETs. Sync calls overlapped 97.36% of measured PUT wall time and 98.03% for the slowest 52. | Separate object, bucket and cleanup costs. Overlap is not causation; no fsync removal or p99 claim. |
 | `d3a0419` hosted validation | [All 66 jobs passed](https://github.com/Harsh-2002/Cairn/actions/runs/52721604713), including the required check and the two-Cairn archive step. | Applies to the published PR head, not later evidence changes. Performance and endurance gates remain independent. |
+| `d3a0419` [static disk soak](benchmarks.md#473-static-release-profile-on-ext4) | 70,644 operations, 100,050 requests, 2,162 cleanups, no reported errors. Anonymous RSS rose 18.9% and fell only 992 KiB after idle. | Memory hold. The behavior also occurs with musl on disk; isolate the page-cache budget on that same build. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |

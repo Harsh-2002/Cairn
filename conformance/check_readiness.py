@@ -624,7 +624,14 @@ if __name__ == "__main__":
         require(reclaimed == 43776, "reassess allocator retention")
         check_disk_activity(evidence("disk-pilot"), pilot=True)
         check_sync_overlap(evidence("sync-overlap"))
-        print("Disk pilot: six ext4 intervals with process writes, device writes and guest flushes.")
+        disk = evidence("disk-release")
+        check_disk_activity(disk)
+        require(disk["backing"]["binary_sha256"] == evidence("sync-overlap")["binary_sha256"]
+                and "cache_bytes_per_conn" not in disk, "disk release build or cache changed")
+        growth = disk["rss_anon_late_kib"] / disk["rss_anon_mid_kib"] - 1
+        require(growth > 0.10, "reassess disk-backed memory growth")
+        print(f"Disk-backed release: {disk['total_ops']} operations, {disk['http_5xx']} HTTP 5xx, "
+              f"{disk['terminal_cleanup']['verified']} cleanups, anonymous RSS {growth:+.1%}.")
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:
