@@ -113,6 +113,7 @@ class PooledConnection(http.client.HTTPConnection):
         super().__init__("127.0.0.1", port, timeout=10)
         self.tls_context = tls_context
         self.opened = 0
+        self.response_closes = 0
 
     def __enter__(self):
         return self
@@ -130,6 +131,11 @@ class PooledConnection(http.client.HTTPConnection):
                 self.close()
                 raise
         self.opened += 1
+
+    def getresponse(self):
+        response = super().getresponse()
+        self.response_closes += int(response.will_close)
+        return response
 
 
 def verify_get(response, size, digest, content_range):
@@ -193,6 +199,8 @@ class Node:
             first, last, total = byte_range
             headers["range"] = f"bytes={first}-{last}"
             content_range = f"bytes {first}-{last}/{total}"
+        if close:
+            headers["connection"] = "close"
         # http.client adds Content-Length: 0 for b"", which makes a GET ineligible for sendfile.
         conn.request(method, path, body=body if method == "PUT" else None, headers=headers)
         with conn.getresponse() as response:
@@ -200,7 +208,7 @@ class Node:
             require(response.status == status, f"{method} {key}: expected {status}, got {response.status}")
             if close:
                 require(response.getheader("connection", "").lower() == "close" and response.will_close,
-                        f"{method} {key}: expected the non-GET handoff to close the connection")
+                        f"{method} {key}: server did not honor explicit Connection: close")
             if method == "GET":
                 return verify_get(response, size, digest, content_range)
             if method == "HEAD":
@@ -210,7 +218,8 @@ class Node:
 
 
 @contextmanager
-def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tls_context=None):
+def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tls_context=None,
+                 read_slots=None, prepare=None):
     require(os.access(binary, os.X_OK) and binary.is_file(), f"binary not executable: {binary}")
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -230,9 +239,22 @@ def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tl
         # Bootstrap stdout contains credentials. Do not place it in the report or failure output.
         subprocess.run([binary, "bootstrap"], env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=30, check=True)
-        with open(Path(directory) / "server.log", "w") as log:
-            process = subprocess.Popen([binary, "serve"], env=env, stdout=log,
-                                       stderr=subprocess.STDOUT)
+        if prepare is not None:
+            # Keep setup (including a large, signed PUT under emulation) outside
+            # the short request deadline used to verify saturation.
+            with serve_fixture(binary, port, bucket, tls_context, data, secret, env, directory) as node:
+                prepare(node)
+        if read_slots is not None:
+            env.update(CAIRN_BLOB_IO_READ_POOL_SIZE=str(read_slots), CAIRN_REQUEST_TIMEOUT_SECS="2")
+        with serve_fixture(binary, port, bucket, tls_context, data, secret, env, directory) as node:
+            yield node
+
+
+@contextmanager
+def serve_fixture(binary, port, bucket, tls_context, data, secret, env, directory):
+    with open(Path(directory) / "server.log", "w") as log:
+        with subprocess.Popen([binary, "serve"], env=env, stdout=log,
+                              stderr=subprocess.STDOUT) as process:
             try:
                 node = Node(port, process, secret, bucket, tls_context)
                 node.fixture_data = data
@@ -272,9 +294,10 @@ def keepalive(binary, port, count):
     small_range_hash = hashlib.sha256(large[1:1 + len(small)]).digest()
     with running_node(binary, port, "keepalive", READ_FLOOR) as node:
         with PooledConnection(port) as conn:
-            node.request(conn, "PUT", "", 200, close=True)
-            node.request(conn, "PUT", "large", 200, body=large, close=True)
-            node.request(conn, "PUT", "small", 200, body=small, close=True)
+            node.request(conn, "PUT", "", 200)
+            node.request(conn, "PUT", "large", 200, body=large)
+            node.request(conn, "PUT", "small", 200, body=small)
+            require(conn.opened == 1 and conn.sock is not None, "PUT-only pool did not retain its socket")
 
         before = node.measure()
         with PooledConnection(port) as conn:
@@ -291,27 +314,36 @@ def keepalive(binary, port, count):
             key = f"scratch-{index}"
             with PooledConnection(port) as conn:
                 start_together.wait()
-                node.request(conn, "HEAD", "large", 200, size=size, close=True)
+                if index:
+                    node.request(conn, "GET", "large", 200, size=size, digest=large_hash)
+                    node.request(conn, "PUT", key, 200, body=large)
+                node.request(conn, "HEAD", "large", 200, size=size)
                 for _ in range(2):
                     node.request(conn, "GET", "large", 200, size=size, digest=large_hash)
                 node.request(conn, "GET", "large", 206, size=range_size, digest=range_hash,
                              byte_range=(1, range_size, size))
-                require(conn.opened == 2, "eligible full and range GETs did not reuse the socket after HEAD")
-                node.request(conn, "PUT", key, 200, body=small, close=True)
+                # Read back an exact overwrite, then verify that later large GETs still work.
+                node.request(conn, "PUT", key, 200, body=small)
+                node.request(conn, "GET", key, 200, size=len(small), digest=small_hash)
+                node.request(conn, "DELETE", key, 204)
                 node.request(conn, "GET", "large", 200, size=size, digest=large_hash)
-                node.request(conn, "DELETE", key, 204, close=True)
-                node.request(conn, "GET", "large", 200, size=size, digest=large_hash)
-                require(conn.opened == 4 and conn.sock is not None,
-                        "mixed sequence did not reconnect after each non-GET and reuse after GETs")
+                require(conn.opened == 1 and conn.sock is not None,
+                        "mixed pool did not retain its socket across method changes")
 
         before = node.measure()
         with ThreadPoolExecutor(max_workers=2) as workers:
             list(workers.map(mixed, range(2)))
-        delta = node.reconcile(before, Counter({("GET", 200): 8, ("GET", 206): 2,
-                                               ("HEAD", 200): 2, ("PUT", 200): 2, ("DELETE", 204): 2}))
-        sendfile_delta(delta, 10, exact=10)
-        require(delta.get((CEDED, ())) == 6, "expected six non-GET handoff closes in the mixed pool")
-        print("  mixed pool: 10/10 eligible GETs (two 206), six non-GET closes, eight TCP connections")
+        delta = node.reconcile(before, Counter({("GET", 200): 9, ("GET", 206): 2,
+                                               ("HEAD", 200): 2, ("PUT", 200): 3, ("DELETE", 204): 2}))
+        sent = sendfile_delta(delta, 9, exact=1)
+        require(delta.get((FALLBACK, (("reason", "method"),)), 0) == 2,
+                "expected one non-GET handoff per mixed connection")
+        require(delta.get((CEDED, ()), 0) == 0, "mixed pool reported a forced close")
+        print(f"  mixed pool: {sent}/9 eligible GETs used sendfile before handoff; two TCP connections")
+
+        with PooledConnection(port) as conn:
+            node.request(conn, "HEAD", "large", 200, size=size, close=True)
+            require(conn.opened == 1 and conn.sock is None, "client-requested close did not end the socket")
 
         with PooledConnection(port) as conn:
             cases = (
@@ -396,8 +428,11 @@ def verify_reader_isolation(node, port):
         conn.request("GET", multipart_path, headers=headers)
         with conn.getresponse() as response:
             require(response.status == 304 and not response.read(1), "conditional read sent a body")
-        delta = node.reconcile(before, Counter({("GET", 206): 1, ("GET", 304): 1}))
-        sendfile_delta(delta, 1, exact=1)
+        node.request(conn, "GET", "generation", 200, size=len(replacement),
+                     digest=hashlib.sha256(replacement).digest())
+        require(conn.opened == 1, "conditional GET handoff lost its connection")
+        delta = node.reconcile(before, Counter({("GET", 206): 1, ("GET", 304): 1, ("GET", 200): 1}))
+        sendfile_delta(delta, 2, exact=1)
     print("PASS: concurrent overwrite preserved the open generation; partNumber and conditional GET matched")
 
     if "HTTP2" not in subprocess.check_output(["curl", "--version"], text=True).split():

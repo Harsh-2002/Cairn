@@ -93,9 +93,11 @@ The optional `fast-io` feature supplies two distinct optimizations on supported 
   directly to the socket, including a single resolved range. It keeps the connection for subsequent
   eligible GETs. Small, transformed and below-floor reads stream the already-authorized object
   on the same connection. Both paths share the ordinary request budget and deadlines. Ambiguous
-  requests and conditional GETs are handed to hyper. A non-GET handoff closes after that response
-  so a pooled client can reconnect into the fast path. The July zero-engagement result predates
-  this change; see [the later pooled measurement](benchmarks.md#pooled-client-history).
+  requests, conditional requests and non-GETs are handed to hyper. After handoff hyper owns
+  the connection until close; later GETs on it use ordinary streaming. This preserves mixed
+  connection pools but confines sendfile to GET-first traffic before handoff. The prior
+  [forced reconnect policy](benchmarks.md#26-mixed-connection-and-latency-guard) increased
+  tail latency in both mixed run orders.
 - **kTLS and HTTPS file transfer:** probe both directions on connected sockets. Only a normally
   negotiated TLS 1.2 ChaCha20-Poly1305 API connection using HTTP/1.1 is eligible. The TLS
   configuration does not lower its version or change cipher preference. TLS 1.3 (including key

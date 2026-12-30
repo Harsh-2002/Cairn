@@ -619,7 +619,7 @@ async fn serve_tls(
             }
             Ok(Ok(crate::ktls::Accepted::Userspace(io))) => {
                 metrics::counter!("cairn_ktls_offload_total", "result" => "fallback").increment(1);
-                serve_io(io, state, peer, true, role, conn_shutdown, false).await;
+                serve_io(io, state, peer, true, role, conn_shutdown).await;
             }
             Ok(Err(_)) | Err(_) => {
                 metrics::counter!("cairn_ktls_offload_total", "result" => "error").increment(1);
@@ -633,7 +633,7 @@ async fn serve_tls(
     let _ = ktls_ready;
     let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
     match acceptor.accept(stream).await {
-        Ok(tls) => serve_io(tls, state, peer, true, role, conn_shutdown, false).await,
+        Ok(tls) => serve_io(tls, state, peer, true, role, conn_shutdown).await,
         Err(e) => tracing::debug!(error = %e, "TLS handshake failed"),
     }
 }
@@ -772,7 +772,7 @@ async fn serve_plaintext(
         serve_fast(stream, state, peer, conn_shutdown).await;
         return;
     }
-    serve_io(stream, state, peer, false, role, conn_shutdown, false).await;
+    serve_io(stream, state, peer, false, role, conn_shutdown).await;
 }
 
 #[cfg(all(feature = "fast-io", target_os = "linux"))]
@@ -800,10 +800,7 @@ async fn serve_fast<S: crate::fast_get::FileTransport>(
     .await
     {
         crate::fast_get::Fast::Handled => {}
-        crate::fast_get::Fast::Fallback {
-            stream,
-            close_after,
-        } => {
+        crate::fast_get::Fast::Fallback(stream) => {
             serve_io(
                 stream,
                 state,
@@ -811,7 +808,6 @@ async fn serve_fast<S: crate::fast_get::FileTransport>(
                 S::SECURE,
                 ListenerRole::Api,
                 conn_shutdown,
-                close_after,
             )
             .await;
         }
@@ -825,7 +821,6 @@ async fn serve_io<S>(
     secure: bool,
     role: ListenerRole,
     mut conn_shutdown: watch::Receiver<bool>,
-    close_after_response: bool,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -843,7 +838,6 @@ async fn serve_io<S>(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .keep_alive(!close_after_response)
         .header_read_timeout(header_read_timeout);
     let conn = builder.serve_connection(io, svc);
     tokio::pin!(conn);

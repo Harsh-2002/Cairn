@@ -4,13 +4,12 @@
 //! loop. Per request it CONSUMES the request head and, for a clean `GET` of an uncompressed,
 //! unencrypted object — the full object OR a single byte-range — it writes the response head and
 //! then the body with one `sendfile(2)` (file → socket, no userspace copy) and KEEPS the connection
-//! alive for the next request. So a pooled client (boto3/warp) is served entirely on the zero-copy
-//! path, not just its first request.
+//! alive for the next request. A pool of eligible GETs can stay on the zero-copy path.
 //!
 //! A successful small, encoded or below-floor GET uses the already resolved portable stream.
 //! Other requests (including conditionals, upgrades and ambiguous heads) go to hyper via [`Rewind`],
 //! which replays the bytes already consumed so hyper serves the request exactly as the client sent
-//! it. Once a connection hands off, hyper owns it for the rest of its life.
+//! it. Hyper owns the rest of the connection and keeps its normal HTTP keep-alive policy.
 //!
 //! Security: the fast path authorizes through the SAME [`cairn_protocol::S3Service::handle`] as the
 //! normal path (same authenticator, same bucket policy/ACL evaluation), and only diverges in HOW the
@@ -81,13 +80,8 @@ pub enum Fast<S> {
     /// The connection was fully served (one or more `sendfile` GETs) and is now closed.
     Handled,
     /// A request the fast path cannot serve was encountered; hand the connection to hyper with the
-    /// already-consumed bytes replayed first (see [`Rewind`]). `close_after` asks hyper to close the
-    /// socket after that response so a client that reconnects starts its next request (often a GET)
-    /// on a fresh connection the fast path can serve.
-    Fallback {
-        stream: Rewind<S>,
-        close_after: bool,
-    },
+    /// already-consumed bytes replayed first (see [`Rewind`]).
+    Fallback(Rewind<S>),
 }
 
 /// A connection handed back to hyper after the fast-path loop consumed (read) some bytes from it. It
@@ -149,21 +143,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
 /// its reasons) stay observable; `reason` is a fixed, low-cardinality label, never request-derived.
 fn fallback<S>(stream: S, consumed: Vec<u8>, reason: &'static str) -> Fast<S> {
     metrics::counter!("cairn_sendfile_fallback_total", "reason" => reason).increment(1);
-    Fast::Fallback {
-        stream: Rewind::new(consumed, stream),
-        close_after: false,
-    }
-}
-
-/// Cede a non-GET connection to hyper but close it after the response. The client reconnects for
-/// its next request; a GET then starts on a fresh socket and can be served with sendfile.
-fn fallback_close<S>(stream: S, consumed: Vec<u8>, reason: &'static str) -> Fast<S> {
-    metrics::counter!("cairn_sendfile_fallback_total", "reason" => reason).increment(1);
-    metrics::counter!("cairn_sendfile_ceded_close_total").increment(1);
-    Fast::Fallback {
-        stream: Rewind::new(consumed, stream),
-        close_after: true,
-    }
+    Fast::Fallback(Rewind::new(consumed, stream))
 }
 
 type BlockingSocketJoin<T> = Result<std::io::Result<T>, tokio::task::JoinError>;
@@ -475,15 +455,14 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
         };
         // See [`head_eligible`] for the single source of truth on header-level eligibility.
         if !head_eligible(&head) {
-            // A non-GET first request (Warp/Go sends HEAD or PUT before pooled GETs) would otherwise
-            // cede this socket to hyper for its entire life. Closing it lets the client reconnect;
-            // the next GET starts on a fresh connection that the sendfile loop can serve. GETs that
-            // are ineligible for other reasons (conditionals, Origin, upgrade) stay on hyper.
-            return if head.is_get || S::SECURE {
-                fallback(stream, buf, "ineligible")
+            // Hyper owns request framing from here, including any body and pipelined bytes.
+            // Keep the connection reusable rather than forcing a reconnect to seek another GET.
+            let reason = if head.is_get || S::SECURE {
+                "ineligible"
             } else {
-                fallback_close(stream, buf, "method")
+                "method"
             };
+            return fallback(stream, buf, reason);
         }
 
         let (path, query) = match head.target.split_once('?') {
@@ -1154,21 +1133,26 @@ mod tests {
     /// hyper sees the request stream exactly as the client sent it — even across small reads.
     #[tokio::test]
     async fn rewind_replays_prefix_then_socket_bytes() {
-        // A real socket pair so `Rewind` wraps an actual `TcpStream` (its inner type).
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
+        let requests = b"PUT /b/key HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\ndata\
+                         GET /b/key HTTP/1.1\r\nHost: h\r\n\r\n";
+        let head_len = head_end(requests).unwrap();
+        for split in [head_len, head_len + 2, head_len + 8, requests.len()] {
+            let (mut client, server) = tokio::io::duplex(128);
+            client.write_all(&requests[split..]).await.unwrap();
+            client.shutdown().await.unwrap();
 
-        // The client writes the "socket" portion; the prefix is the part the fast path already read.
-        let mut client = client;
-        client.write_all(b" world from the socket").await.unwrap();
-        client.flush().await.unwrap();
-
-        let mut rw = Rewind::new(b"hello".to_vec(), server);
-        let mut got = vec![0u8; b"hello world from the socket".len()];
-        rw.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"hello world from the socket");
+            let mut rewind = Rewind::new(requests[..split].to_vec(), server);
+            let mut got = Vec::new();
+            let mut chunk = [0; 7];
+            loop {
+                let n = rewind.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(got.as_slice(), requests, "buffered prefix length {split}");
+        }
     }
 
     #[tokio::test]

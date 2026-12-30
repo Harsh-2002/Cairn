@@ -26,7 +26,9 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const WRITE_BATCH: usize = 256 * 1024;
-/// At most 16 MiB of owned write buffers across the process, including queued and cancelled work.
+/// At most 64 admitted staging writers, each with one lazy batch holding up to 256 KiB
+/// of payload (16 MiB process-wide). The slot covers queueing, kernel I/O and acknowledgement;
+/// caller input, allocator overhead, ring memory and the page cache are outside this bound.
 const STAGING_SLOTS: usize = 64;
 
 /// Map a `std::io::Error` from an io_uring op into a [`BlobError`], preserving the `OutOfSpace`
@@ -398,8 +400,9 @@ fn interrupted_write() -> BlobError {
     BlobError::Io("io_uring staging write failed or was interrupted".into())
 }
 
-/// This detached task drives every submitted operation to completion even after the request's
-/// channel closes. The original locked descriptor and its node lifetime remain in `owner`.
+/// This detached task drives every kernel operation it starts to completion even after the
+/// request's channel closes. The original locked descriptor and its node lifetime remain in
+/// `owner`.
 async fn writer_task(
     staging: AnchoredPath,
     owner: FileOwner,
@@ -419,12 +422,17 @@ async fn writer_task(
     while let Some(command) = commands.recv().await {
         match command {
             WriteCmd::Batch(bytes, reply) => {
+                // Losing the acknowledgement poisons the caller's staging handle. A batch
+                // still in the command queue cannot contribute to any successful publication.
+                if reply.is_closed() {
+                    break;
+                }
                 let len = bytes.len() as u64;
                 let (result, bytes) = file.write_all_at(bytes, offset).await;
                 let failed = result.is_err();
-                let _ = reply.send((result.map_err(io_err), bytes));
-                if failed {
-                    // A partial write may already be on disk. Never sync or rename this file.
+                if reply.send((result.map_err(io_err), bytes)).is_err() || failed {
+                    // A failed or abandoned batch may already be on disk. Close without
+                    // syncing or renaming; the journal owns the provisional file.
                     break;
                 }
                 offset += len;
@@ -587,13 +595,29 @@ mod tests {
             tx,
             staging_slots: slots.clone(),
         };
+        let create_executor = executor.clone();
         let create =
-            tokio::spawn(async move { UringStaging::create_on(&executor, staging, lease).await });
+            tokio::spawn(
+                async move { UringStaging::create_on(&create_executor, staging, lease).await },
+            );
         let job = jobs.recv().await.unwrap();
         create.abort();
         assert!(matches!(create.await, Err(error) if error.is_cancelled()));
 
         assert!(slots.try_acquire().is_err());
+        let waiting_path = dir.path().join("waiting");
+        let waiting = UringStaging::create_on(
+            &executor,
+            AnchoredPath::fixture(&waiting_path),
+            crate::owned_file::test_lease(),
+        );
+        // Drop a waiter deterministically while the only slot is still held.
+        assert!(waiting.now_or_never().is_none());
+        assert!(!waiting_path.exists());
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         assert!(watch.quiescent().now_or_never().is_none());
         let file = crate::open_readonly_nofollow(&source).unwrap();
         assert!(crate::try_lock_exclusive(&file).is_err());
@@ -655,6 +679,76 @@ mod tests {
         assert!(writer.fsync_in_place().await.is_err());
         assert!(reply.send((Ok(()), batch)).is_err());
         assert!(commands.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_batch_closes_without_writing_and_unblocks_the_next_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("staging");
+        let staging = AnchoredPath::fixture(&source);
+        let (mut watch, lease) = StorageIoWatch::new(
+            StorageToken::generate(),
+            StorageToken::generate(),
+            Arc::new(()),
+        );
+        let owner = FileOwner::new(staging.create_new().unwrap(), lease);
+        let worker_owner = owner.child().unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = Arc::new(slots.clone().try_acquire_owned().unwrap());
+        let (cmd_tx, commands) = mpsc::channel(1);
+        let (ready, ready_rx) = oneshot::channel();
+        let (done, done_rx) = oneshot::channel();
+        let mut writer = UringStaging {
+            buffer: Some(Vec::new()),
+            cmd_tx,
+            owner,
+            final_rx: Some(done_rx),
+            _slot: slot.clone(),
+        };
+        let payload = vec![0x39; WRITE_BATCH];
+        // Poll through the send but abandon the acknowledgement before scheduling the consumer.
+        assert!(writer.write_all(&payload).now_or_never().is_none());
+        assert_eq!(commands.len(), 1, "one full batch must be queued");
+        drop(writer);
+        assert!(slots.try_acquire().is_err());
+        assert!(watch.quiescent().now_or_never().is_none());
+        let file = crate::open_readonly_nofollow(&source).unwrap();
+        assert!(crate::try_lock_exclusive(&file).is_err());
+
+        let executor = UringExecutor {
+            staging_slots: slots,
+            ..executor().unwrap().clone()
+        };
+        let next_path = root.path().join("next");
+        let mut next = std::pin::pin!(UringStaging::create_on(
+            &executor,
+            AnchoredPath::fixture(&next_path),
+            crate::owned_file::test_lease(),
+        ));
+        assert!(next.as_mut().now_or_never().is_none());
+        assert!(!next_path.exists(), "next writer must wait for admission");
+
+        executor
+            .spawn_detached(move || async move {
+                let _slot = slot;
+                writer_task(staging, worker_owner, commands, ready, done).await;
+            })
+            .unwrap();
+        ready_rx.await.unwrap().unwrap();
+        let mut next = next.await.unwrap();
+        assert!(watch.quiescent().now_or_never().is_some());
+        crate::try_lock_exclusive(&file).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            0,
+            "abandoned batch reached disk"
+        );
+        next.write_all(&payload).await.unwrap();
+        let destination = root.path().join("published");
+        next.commit(AnchoredPath::fixture(&destination), false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), payload);
     }
 
     #[tokio::test]
