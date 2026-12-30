@@ -289,7 +289,12 @@ pub async fn serve(
 
     // Background subsystems: multipart sweeper, lifecycle scanner, WAL checkpointer, metrics, and
     // the replication worker pool (which takes the shutdown receiver).
-    let background = crate::background::spawn(state.stack.clone(), &config, shutdown_rx.clone());
+    let background = crate::background::spawn(
+        state.stack.clone(),
+        &config,
+        state.metrics.clone(),
+        shutdown_rx.clone(),
+    );
     tracing::info!(s3_api = %local, web_console = ?web_local, tls = tls_rx.is_some(), "cairn listening");
 
     // Run the API and optional console accept loops concurrently. Their roles are

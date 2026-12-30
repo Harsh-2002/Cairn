@@ -340,6 +340,7 @@ impl StoppedBackgroundTasks {
 pub(crate) fn spawn(
     stack: Arc<AppStack>,
     cfg: &Config,
+    metrics: metrics_exporter_prometheus::PrometheusHandle,
     shutdown: watch::Receiver<bool>,
 ) -> BackgroundTasks {
     let sweep_interval = Duration::from_secs(cfg.multipart_sweep_interval_secs);
@@ -642,8 +643,34 @@ pub(crate) fn spawn(
         },
     }
 
+    tasks.spawn(
+        "histogram upkeep",
+        histogram_upkeep(shutdown.clone(), move || metrics.run_upkeep()),
+    );
     tasks.spawn("metrics refresher", metrics_loop(stack, shutdown));
     tasks
+}
+
+// install_recorder does not start the exporter's maintenance task. Drain raw observations
+// at its normal five-second cadence even when no one scrapes or a store refresh stalls.
+async fn histogram_upkeep(
+    mut shutdown: watch::Receiver<bool>,
+    mut drain: impl FnMut() + Send + 'static,
+) {
+    while wait_for_interval_or_shutdown(Duration::from_secs(5), &mut shutdown).await {
+        // A cold distribution can take tens of milliseconds to aggregate. Keep this off
+        // request workers and wait for completion before scheduling another drain.
+        drain = match tokio::task::spawn_blocking(move || {
+            drain();
+            drain
+        })
+        .await
+        {
+            Ok(next) => next,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => return,
+        };
+    }
 }
 
 /// Wait for one periodic interval unless shutdown wins. The biased select is deliberate: if the
@@ -2916,6 +2943,39 @@ async fn webhook_loop(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn histograms_drain_without_scrapes_and_stop_on_shutdown() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let histogram =
+            metrics::with_local_recorder(&recorder, || metrics::histogram!("test_latency"));
+        let (stop, shutdown) = watch::channel(false);
+        let worker = handle.clone();
+        let request_thread = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut drains = 0;
+        let start = tokio::time::Instant::now();
+        histogram.record(1.0);
+        histogram_upkeep(shutdown, move || {
+            worker.run_upkeep();
+            tx.send(std::thread::current().id()).unwrap();
+            drains += 1;
+            if drains == 2 {
+                stop.send(true).unwrap();
+            } else {
+                histogram.record(2.0);
+            }
+        })
+        .await;
+        let threads: Vec<_> = rx.try_iter().collect();
+        assert_eq!(threads.len(), 2);
+        assert!(threads.iter().all(|id| *id != request_thread));
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        let scrape = handle.render();
+        assert!(scrape.lines().any(|line| line == "test_latency_count 2"));
+        assert!(scrape.lines().any(|line| line == "test_latency_sum 3"));
+    }
 
     /// Structural guard for NV-02: the webhook outbox has no claim fencing, so the server must
     /// keep exactly one delivery loop spawn site and keep the single-worker invariant documented.

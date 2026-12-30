@@ -108,7 +108,7 @@ nix = { version = "0.29", optional = true, default-features = false, features = 
 socket2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile.workspace = true
 futures-util.workspace = true
 cairn-types = { workspace = true, features = ["testing"] }
