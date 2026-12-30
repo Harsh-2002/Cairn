@@ -305,6 +305,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   Workers own private key namespaces (`w<N>/…`) so a self-inflicted 404 can never fire the
   zero-errors gate. Samples every second: RSS, fds, threads, summed WAL (shard-aware), CPU ticks,
   and — every `SOAK_HEAVY_EVERY` ticks — `.staging` bytes and the `session_credentials` row count.
+  `VmRSS`, `RssAnon`, `RssFile` and `RssShmem` must agree in each Linux process sample.
+  Report anonymous, file-backed and shared memory separately; keep the original total-RSS
+  thresholds so a component breakdown cannot turn a failed soak into a passing one.
   **GATED, correctness:** zero operation errors, every sampled read byte-exact, WORM unbroken for the
   whole soak, the lifecycle control prefix never touched (and expirations actually observed), a
   tampered session token refused on **every** mint, every completed/aborted upload retiring its
@@ -415,12 +418,20 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `goal_compare.py` — manual two-pair, ten-workload comparison against pinned RustFS and Warp.
   `--dry-run` prints the plan. Uses the host benchmark lock internally. Resume only with matching
   identities and limits. Compare strict settings and effective bucket state, not just version labels.
+- `check_readiness.py` — offline consistency check for the six promotion decisions and retained
+  benchmark inputs. Run it after updating performance evidence or the master tracker. Never
+  interpret evidence-check success as a release verdict.
 - `goal_reads.py` — manual fixed-rate, alternating direct HTTP, native TLS and Caddy comparisons.
   Use a private network namespace and the host benchmark lock. Include Caddy in CPU/GiB; reject
-  unsupported transport, unmatched rate and undersampled results. See `docs/io-archive-goal.md`.
+  unsupported transport, unmatched rate and undersampled results. Use `--object-mib 8` for
+  the distinct large-transfer workload. Never pool it with default 1 MiB or 4 KiB controls.
+  See `docs/io-archive-goal.md`.
 - `goal_tls.py --bin target/debug/cairn` — certificate rotation during an active transfer,
   interrupted handshake, aborted download and AES fallback on a `fast-io` build. Use
   `--require-ktls` on a qualified kernel to prevent fallback counting as engagement.
+- `goal_handshakes.py` — fresh-connection A/A and alternating TLS diagnostics in a
+  private namespace. Default runs require negotiated HTTP/1.1. `--allow-no-alpn`
+  is for historical diagnostics only and must not qualify negotiated handshakes.
 - `goal_transfer_pressure.py` — hold four blob-read slots with stalled readers, verify
   readiness and bounded shedding, reset them and check healthy recovery. `--require-ktls`
   exercises real kernel file sends in addition to plaintext. `kernel_tls_guest.sh` boots
@@ -429,6 +440,8 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   to a disk-backed directory. Every timed request needs zero resident bytes from `fincore`.
 - `goal_writes.py` — manual same-revision release builds, default vs `cairn-blob/io-uring`
   alone. Check the payload budget with `--dry-run` before launching the five-pair matrix.
+  `--profile attribution --pairs 2` isolates sampled 1 MiB write stages; it excludes
+  warm-up and exporter waits from timing and rejects missing or interrupted samples.
   Both manual drivers acquire the host performance lock internally.
 - `goal_ring_pressure.py --bin <ring-build> --work-dir <scratch>` — real Linux ring
   admission and cancellation. Occupy every slot with incomplete signed PUTs, retain

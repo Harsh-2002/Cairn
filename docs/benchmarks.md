@@ -2573,5 +2573,76 @@ executable hash for reproduction. This plaintext comparison does not qualify TLS
 [Retained six arms](performance-evidence/2026-12/mixed-pooling-2026-12-30.jsonl)
 SHA-256 `7af4b47d35ab622f323fbb37488e5be7b2404e2df44b53cc0829a257fa63503c`.
 
+## 33. Large HTTPS reads and fresh connections
+
+The 8 MiB follow-up used the same frozen binaries as §32 and the same
+Slate cgroup and private loopback protocol as §21. The driver used
+`--object-mib 8 --rps 1 --seconds 30 --pairs 5 --suite native --suite proxy`.
+Each arm transferred 240 MiB in its scored window, the same scheduled
+payload rate as §21. Do not combine the two object sizes or treat the
+different client request rates as interchangeable.
+
+All 25 arms matched rate and CPU resolution. All 750 GETs returned the
+correct 6,291,456,000 aggregate bytes, with zero request errors or scored
+TCP opens. Server plus proxy CPU samples ranged from 59 to 80 ticks. The
+initial one-minute load samples ranged from 0.04 to 0.82. Each experimental
+arm's transfer counter reconciled with its client completions.
+
+| 8 MiB case | Candidate / control CPU per verified GiB, pairs 1–5 | Median change |
+|---|---|---:|
+| Native kTLS streaming | 1.101, 1.087, 1.162, 1.111, 1.083 | +10.1% |
+| Native kTLS file send | 0.884, 0.870, 0.971, 0.861, 0.861 | −13.0% |
+| Caddy TLS termination + plaintext file send | 0.779, 0.779, 0.747, 0.766, 0.766 | −23.4% |
+
+**The proxy cleared the CPU threshold on this shape.** This measures a
+GET-first upstream pool, not a mixed connection after a non-GET handoff.
+Native file sends still missed the 15% threshold. There were only 30
+observations per arm, so this does not establish p99 or production capacity.
+The binaries predate the later kTLS socket-error and negotiation changes.
+
+[25 large-read arms](performance-evidence/2026-12/large-8m-2026-12-30.json)
+SHA-256 `f44b4886d47903257ca4efe7d4463b0ef76ce6b373f8591fb6c84e1a2328041c`.
+
+### 33.1 Fresh connections without ALPN
+
+The separate client opened 800 new TLS connections for 800 signed 4 KiB
+GETs. Two rustls controls preceded three alternating pairs. The 300 candidate
+connections produced exactly 300 offloads and 300 streamed GETs. This was a
+**no-ALPN diagnostic**: the older listener did not negotiate the offered
+HTTP/1.1 protocol, so inspecting the first request can move part of handoff
+cost into the first GET. The median of the three per-arm p50s was 2.410 /
+2.379 ms for the client TLS handshake, 1.147 / 1.047 ms for the first GET
+and 3.645 / 3.531 ms overall (rustls / kTLS). CPU was 22–25 ticks per
+100 transactions. No p99 or isolated handshake CPU claim.
+
+[Eight fresh-connection arms](performance-evidence/2026-12/handshakes-diagnostic-2026-12-30.json)
+SHA-256 `efdc14e78b8fdcd3db56e2dd11100b53b8413a881ae3ff1e026e2e9cbf8b085c`.
+
+## 34. Anonymous memory follow-up
+
+The same binary and 14-worker workload as §31 ran for 1,080.2 s in a fresh
+guest. This time each workload sample reconciled total RSS with anonymous,
+file-backed and shared memory. All 120,337 operations completed without
+reported errors or mismatches, 165,280 requests produced zero 5xx, all 1,050
+health probes succeeded and all 3,639 terminal multipart cleanups verified.
+The session expiry and abandoned-upload checks passed.
+
+| Mean KiB | Middle third | Last third |
+|---|---:|---:|
+| Total RSS | 156,211 | 177,342 |
+| Anonymous | 123,347 | 145,096 |
+| File-backed | 31,216 | 31,216 |
+| Shared | 1,647 | 1,029 |
+
+The configured gate passed, but total RSS rose 13.5% and anonymous RSS rose
+17.6% (+21,749 KiB). File-backed memory was flat. Mean thread count stayed at
+138 and open descriptors went from 68 to 67. This rules out growth in the
+file-backed component as the explanation for this observation, not allocator
+retention, application caches or a leak. The longer run measures six equal-count
+workload windows and samples idle memory separately; idle cannot improve load gates.
+
+[RSS component report](performance-evidence/2026-12/soak-rss-components-2026-12-30.json)
+SHA-256 `b6a21080e67ebbec19d8f7369d1d7525776aef354471a8327bfbb30d4f160957`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

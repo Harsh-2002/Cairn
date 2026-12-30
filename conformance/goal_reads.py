@@ -32,7 +32,6 @@ import sendfile_probe as probe
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SIZE = probe.MIB
 SEED = 42
 WARMUP = 8
 LATENCY_FLOORS = {"p50": 30, "p99": 10_000}
@@ -393,6 +392,8 @@ def main():
     parser.add_argument("--pairs", type=bounded_int(1, 5), default=5)
     parser.add_argument("--seconds", type=bounded_int(1, 1800), default=12, help="duration per primary arm")
     parser.add_argument("--rps", type=bounded_int(1, 500), default=8, help="primary target GETs/sec")
+    parser.add_argument("--object-mib", type=int, choices=(1, 8), default=1,
+                        help="primary GET payload; report the two sizes separately")
     parser.add_argument("--suite", choices=("native", "plain", "proxy"), action="append",
                         help="repeat to select a subset; defaults to all three")
     parser.add_argument("--guard-4k", action="store_true", help="add one direct c1 pair, 10,000 GETs per arm")
@@ -408,8 +409,8 @@ def main():
     cases = list(dict.fromkeys(args.suite or ("native", "plain", "proxy")))
     if args.guard_4k:
         cases.append("guard-4k")
-    if args.port == args.proxy_port or args.seconds * args.rps > 100_000:
-        parser.error("ports must differ and primary arms are capped at 100,000 requests")
+    if args.port == args.proxy_port or args.seconds * args.rps * args.object_mib > 100_000:
+        parser.error("ports must differ and primary arms are capped at 100,000 MiB")
     # ssl.create_default_context otherwise honors a caller's SSLKEYLOGFILE.
     os.environ.pop("SSLKEYLOGFILE", None)
     base_sha = binary_hash(args.baseline)
@@ -421,7 +422,8 @@ def main():
     with args.output.open("x", encoding="utf-8") as output:
         for case in cases:
             guard = case == "guard-4k"
-            size, rate, pairs = (4096, args.guard_rps, 1) if guard else (SIZE, args.rps, args.pairs)
+            size, rate, pairs = ((4096, args.guard_rps, 1) if guard else
+                                 (args.object_mib * probe.MIB, args.rps, args.pairs))
             slots = 10_000 if guard else args.seconds * rate
             payload = random.Random(SEED).randbytes(size)
             digest = hashlib.sha256(payload).digest()
