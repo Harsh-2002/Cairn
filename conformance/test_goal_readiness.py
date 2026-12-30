@@ -8,6 +8,31 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_cancelled_lane_requires_local_stop_and_no_success_credit(self):
+        trace = gate.evidence("rdma-teardown", "txt")
+        for broken in (trace.replace("stage=stop ", "stage=skip ", 1),
+                       trace.replace("PASS: 0 MiB", "PASS: 8 MiB", 1),
+                       trace.replace("SERVER_STOP complete", "SERVER_STOP timeout", 1)):
+            with self.assertRaises(ValueError):
+                gate.check_virtual_rdma(broken, teardown=True)
+
+    def test_live_archive_peer_requires_a_decoy_and_disconnected_recovery(self):
+        builds = {r["binary_sha256"] for r in gate.evidence("handshakes-negotiated")["arms"]}
+        for field in ("destination_versions", "offline_snapshot_restores_verified"):
+            report = gate.evidence("archive-peer")
+            report["arms"][1]["observations"][field] -= 1
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                gate.check_archive_peer(report, builds)
+
+    def test_virtual_pass_requires_wire_and_both_peer_witnesses(self):
+        trace = gate.evidence("rdma-pressure", "txt")
+        for broken in (trace.replace("0 guest TCP", "1 guest TCP", 1),
+                       trace.replace("send_cq=", "send_cq=9", 1),
+                       trace.replace("lane=1", "lane=0", 1),
+                       trace.replace("interrupted=True", "interrupted=False", 1)):
+            with self.assertRaises(ValueError):
+                gate.check_virtual_rdma(broken)
+
     def test_clean_summary_does_not_excuse_missing_cleanup_verification(self):
         report = gate.evidence("soak-load-idle")
         report["terminal_cleanup"]["registered"] -= 1

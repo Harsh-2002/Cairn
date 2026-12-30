@@ -1,10 +1,11 @@
 # S3 over RDMA: Cairn research and virtual implementation
 
-**2026-12-30 · Virtual implementation approved; hardware adoption gated.** RustFS and MinIO AIStor
+**2026-12-30 · Virtual RDMA acceptance passed.** RustFS and MinIO AIStor
 have documented client-to-server S3/RDMA paths. This is a credible option for large-object
 transfers from dedicated clients on an RDMA fabric. It does not accelerate existing AWS SDK
 clients by itself. The [I/O and archive goal](io-archive-goal.md) now includes a
-two-guest Software RoCE implementation for shared inference prefixes. Production integration
+two-guest Software RoCE implementation for shared inference prefixes. A physical NIC
+or GPU is outside the requested functional gate. Production integration
 requires a real workload, two qualified endpoints, and a security and packaging proposal
 approved under [CONTRACT](../CONTRACT.md). The empty `/sys/class/infiniband` means there is no
 enumerated RDMA device for qualification on the current host; it does not identify the NIC
@@ -12,6 +13,49 @@ or prove what its hardware could support with a different driver. The read-only 
 both the development host and Slate returned zero interfaces. The lab runs its own kernels.
 
 ## Virtual transport result
+
+The useful precedent from [RustFS's NIXL profile](https://github.com/rustfs/rustfs/blob/main/docs/operations/nixl-s3-over-rdma.md)
+is to distinguish a completed native transfer from a successful HTTP fallback.
+RustFS negotiates a separate buffer transfer and reports completion in the HTTP
+response. Cairn's virtual profile carries the full TLS stream over verbs instead.
+The verdict therefore requires three independent observations: the application
+verified the selected version and bytes, both peers reported matching completions,
+and the virtual wire carried RoCEv2 with no TCP fallback. A cancelled lane must
+not produce a success receipt. This is not a RustFS wire-compatibility claim.
+
+### Cancellation and queue-pair teardown
+
+Revalidation with optimized `044c4ae` first passed an 8 MiB read (8,941
+RoCEv2 packets, no TCP), then hit four server exit timeouts after killing
+the only reader. In one reproduction cleanup finished too late for server
+shutdown. Two timed reproductions left the transfer loop after 9.166 and
+8.971 seconds but entered `rdma_destroy_qp` without reaching the next marker
+before the controller's 45-second deadline. The eight-second inactivity
+check bounded the transfer loop, not destruction of the queue pair.
+
+After a failed transfer the relay now moves the queue pair to `IBV_QPS_ERR`
+locally before destroying it and releasing registered memory. Flushed work
+earns no delivery credit. A failed transition or deregistration returns a
+different status from an expected cancellation. The controller still requires
+the server to exit within 45 seconds of client exit.
+
+| Fresh boot | Verified MiB | RoCEv2 packets | HTTPS probes | Cancelled QP destruction |
+|---|---:|---:|---:|---:|
+| Only decoder interrupted | 0 | 1,052 | 41 | 4 ms |
+| Only decoder interrupted again | 0 | 156 | 25 | 6 ms |
+| First of two interrupted | 24 | 26,092 | 51 | 24 ms |
+| Two clean decoders | 48 | 53,771 | 74 | — |
+| One clean decoder | 8 | 8,752 | 36 | — |
+
+All five boots reported both guest verdicts, successful server shutdown and
+zero guest-wire TCP. The durations bracket queue-pair destruction on the
+server guest's monotonic clock; they exclude detection of the dead peer.
+These observations localize the stall without claiming a specific kernel defect.
+
+[Failed attempts, teardown timestamps and clean completions](performance-evidence/2026-12/rdma-teardown-2026-12-30.txt)
+SHA-256 `fed184514e5e1c94b3612a97d903e03a1fc5ba003cc8576931176158e64e95f1`.
+
+### Initial single-reader study
 
 **Passed on Software RoCE.** Two independent Debian 6.12.122 kernels in QEMU 10.0.13,
 with rdma-core 56.1 and `rxe0` on virtio Ethernet, exchanged a synthetic 512-token
@@ -221,6 +265,9 @@ durability ACK; never retry an ambiguous upload as a fresh HTTPS write automatic
   See the [verbs memory-region interface](https://www.man7.org/linux/man-pages/man3/ibv_reg_mr.3.html).
 
 ## Go/no-go gates and test matrix
+
+These are conditions for a **future production backend or hardware performance
+claim**. They do not block the two-kernel virtual correctness result above.
 
 | Gate | Required evidence before proceeding |
 |---|---|

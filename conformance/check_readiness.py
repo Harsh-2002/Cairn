@@ -29,7 +29,7 @@ def evidence(name, extension="json"):
     path = EVIDENCE / f"{name}-2026-12-30.{extension}"
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    doc = ROOT / "docs" / ("rdma-research.md" if name == "rdma-pressure" else "benchmarks.md")
+    doc = ROOT / "docs" / ("rdma-research.md" if name.startswith("rdma-") else "benchmarks.md")
     text = doc.read_text(encoding="utf-8")
     require(f"(performance-evidence/2026-12/{path.name})" in text and digest in text,
             f"{name}: missing link or evidence digest mismatch")
@@ -241,6 +241,79 @@ def check_handshakes(arms):
                 "fresh-connection count or engagement mismatch")
 
 
+def check_archive_peer(report, builds):
+    rows = report["arms"]
+    require([row["build"] for row in rows] == ["default", "fast"]
+            and len(builds) == 2 and {row["binary_sha256"] for row in rows} == builds,
+            "unmatched real archive peer builds")
+    for row in rows:
+        counts = row["observations"]
+        require(counts["distinct_nodes"] == counts["destination_versions"] == 2
+                and counts["cold_source_checks"] == 3 and counts["rejected_archive_configs"] == 2
+                and counts["transition_verified_bytes"] == counts["restore_verified_bytes"] == 262144
+                and counts["exact_read_range_bytes"] == 5533
+                and 0 < counts["source_stub_bytes"] < 262144 < counts["source_inline_file_bytes"],
+                "incomplete peer transition, version history or range")
+        required = ("passed", "binary_identity_verified", "transitions", "evictions", "pinned_receipts",
+                    "pending_restores_verified", "archive_restores_verified", "cold_backups_verified",
+                    "outage_backups_rejected", "offline_snapshot_restores_verified",
+                    "conditional_put_rejections", "hostname_mismatch_rejections",
+                    "invalid_signed_requests_rejected", "untrusted_ca_archive_attempt_rejected",
+                    "wrong_secret_archive_attempt_rejected")
+        require(all(counts[k] == 1 for k in required), "missing peer recovery or rejection evidence")
+
+
+def check_virtual_rdma(trace, *, teardown=False):
+    # (lanes, interrupted). A cancelled single reader must earn zero bytes.
+    runs = [(2, True), (2, False)]
+    if teardown:
+        previous, sep, trace = trace.partition("run=flush ")
+        require(sep and previous.count("FAIL: guest exit timeout 45 seconds") == 4
+                and "FAIL:" not in trace, "missing teardown failures or incomplete repair")
+        runs = [(1, True), (1, True), *runs, (1, False)]
+    trials = re.split(r"^PASS: ", trace, flags=re.MULTILINE)
+    require(len(trials) == len(runs) + 1, "missing RDMA cancellation or clean replay")
+    for i, (count, interrupted) in enumerate(runs):
+        lanes = range(int(interrupted), count)
+        mib = 24 if count == 2 else 8
+        workload = trials[i]
+        pattern = (r"^RDMA_OK role=(server|client) lane=(\d+) device=rxe0 tx=(\d+) rx=(\d+) "
+                   r"send_cq=(\d+) recv_cq=(\d+) cpu_us=[1-9]\d* rss_kib=[1-9]\d*$")
+        rows = re.findall(pattern, workload, re.MULTILINE)
+        peers = {(role, int(lane)): tuple(map(int, counts)) for role, lane, *counts in rows}
+        require(len(peers) == len(rows) == workload.count("RDMA_OK")
+                and set(peers) == {(role, lane) for lane in lanes for role in ("server", "client")},
+                "missing, duplicate or unexpected RDMA completion")
+        for lane in lanes:
+            tx, rx, sent, received = peers["server", lane]
+            require(tx > mib * 1024**2 and sent >= mib * 16 and min(rx, received) > 0
+                    and peers["client", lane] == (rx, tx, received, sent),
+                    "RDMA peer counts disagree")
+        require(re.search(rf"^HTTPS probes=[1-9]\d* interrupted={interrupted}$", workload, re.MULTILINE),
+                "missing concurrent HTTPS or cancellation evidence")
+        size = len(lanes) * mib
+        wire = re.fullmatch(rf"{size} MiB verified, (\d+) RoCEv2 packets, 0 guest TCP packets",
+                            trials[i + 1].splitlines()[0])
+        require(wire and int(wire[1]) >= max(1, size * 16), "invalid virtual wire evidence")
+        if teardown:
+            # The lab controller prints peer receipts before PASS, and the
+            # retained guest markers for that same boot immediately afterwards.
+            markers = trials[i + 1]
+            require(markers.count("server.log:SERVER_STOP complete") == 1
+                    and markers.count("server.log:GUEST_PASS server") == 1
+                    and markers.count("client.log:GUEST_PASS client") == 1
+                    and markers.count("client.log:CANCEL_OK incomplete=1") == int(interrupted)
+                    and markers.count("server.log:RDMA_FAIL role=server stage=transfer lane=0") == int(interrupted),
+                    "incomplete virtual teardown")
+            phases = re.findall(r"^server.log:RELAY_TIME lane=0 stage=(\w+) ms=(\d+)$",
+                                markers, re.MULTILINE)
+            expected = ["start", "finish", *(["stop"] if interrupted else []),
+                        "qp", "regions", "endpoint", "listener", "done"]
+            times = [int(t) for _, t in phases]
+            require([p for p, _ in phases] == expected and times == sorted(times),
+                    "incomplete queue-pair cleanup")
+
+
 def verdicts():
     arms = evidence("matched-reads")["arms"]
     direct_n, direct = read_ratio(arms, "plain", "baseline", "sendfile")
@@ -277,7 +350,9 @@ def verdicts():
     require(stream > 0.85 and large_stream > 0.85 and native > 0.85 and large_native > 0.85,
             "reassess the native TLS rejection")
     require(large_proxy <= 0.85, "large proxy CPU target is not supported")
-    check_handshakes(evidence("handshakes-negotiated")["arms"])
+    fresh = evidence("handshakes-negotiated")["arms"]
+    check_handshakes(fresh)
+    check_archive_peer(evidence("archive-peer"), {r["binary_sha256"] for r in fresh})
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
@@ -300,17 +375,17 @@ def verdicts():
             archive["archived_versions"] + archive["late_reservations"], "archive recovery evidence missing")
     check_soak(evidence("mixed-soak"))
     check_memory(evidence("soak-rss-components"))
-    trace = evidence("rdma-pressure", "txt")
-    require(re.findall(r"PASS: (\d+) MiB verified, [1-9]\d* RoCEv2 packets, 0 guest TCP packets", trace)
-            == ["24", "48"], "missing isolated RDMA cancellation or clean replay")
+    check_virtual_rdma(evidence("rdma-pressure", "txt"))
+    check_virtual_rdma(evidence("rdma-teardown", "txt"), teardown=True)
     return [
         ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; mixed file sends {sends}/{eligible}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
         ("Failed acceptance", f"negotiated 1 MiB streaming CPU/GiB {negotiated_stream-1:+.1%}"),
         ("Failed acceptance", f"negotiated 1 MiB native {negotiated_file-1:+.1%}; "
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
-        ("Externally blocked", f"{archive['archived_versions']} restored in fixture; provider and power-loss proof required"),
-        ("Externally blocked", "virtual cancellation and replay passed; no hardware adoption proof"),
+        ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "
+                               "production power-loss and sizing gates open"),
+        ("Passed — virtual scope", "Software RoCE: two single cancellations, 24 MiB survivor, 48/8 MiB clean"),
     ]
 
 
@@ -319,7 +394,12 @@ if __name__ == "__main__":
         check_scoreboard(evidence("slate-comparison"))
         check_matrix(TRACKER.read_text(encoding="utf-8"), verdicts())
         require(check_endurance(evidence("soak-load-idle")), "reassess the recorded memory trend")
-        print("Memory HOLD: anonymous RSS rose across all six load windows.")
+        limited = evidence("soak-cache-limit")
+        check_endurance(limited)
+        require(limited["rss_late_kib"] > evidence("soak-load-idle")["rss_late_kib"]
+                and limited["rss_shmem_late_kib"] > limited["rss_shmem_mid_kib"],
+                "reassess cache control and shared RSS")
+        print("Memory HOLD: default anonymous RSS kept rising; smaller cache had higher late total RSS.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:
         sys.exit(f"Readiness evidence failed: {error}")

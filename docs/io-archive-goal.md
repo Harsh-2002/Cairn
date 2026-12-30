@@ -30,8 +30,9 @@ not replace the deployment-specific gates below.
 
 ### Final readiness matrix
 
-**2026-12-30: 0 of 6 new paths approved for production.** This is a promotion
-decision, not a feature inventory. The **production-ready baseline** is the existing
+**2026-12-30: four performance rejections, one external deployment gate and
+one virtual transport pass.** No experimental path is promoted to the default
+release. The **production-ready baseline** is the existing
 [supported single-node release](support.md) with portable reads, blocking writes,
 ordinary TLS and local payloads. The PR is not a replacement for that release yet.
 
@@ -41,14 +42,16 @@ ordinary TLS and local payloads. The PR is not a replacement for that release ye
 | 2. Bounded io_uring staging | **Failed acceptance** | [Five pairs](benchmarks.md#23-local-write-qualification): median 1 MiB throughput −3.9% serial and +14.3% concurrent. Concurrent 8 MiB throughput −13.7%. [Attribution](benchmarks.md#35-staging-cost-attribution) found the largest difference in finalization. | Isolate batch handoff, writes and sync on representative storage. Require ≥20% at 1 MiB and no protected regression >10% under repeatable A/A controls. |
 | 3. Kernel TLS | **Failed acceptance** | [Negotiated 1 MiB streaming cost 12.8% more CPU/GiB](benchmarks.md#36-pooled-native-https-after-protocol-negotiation). [Fresh connections](benchmarks.md#332-fresh-connections-with-negotiated-http11) used 73 vs 67 CPU ticks. [Reset and rotation checks passed](benchmarks.md#30-stalled-transfers-and-kernel-tls). | Demonstrate an end-to-end gain including handshakes while preserving normal negotiation and fallback. |
 | 4. HTTPS file transfers | **Failed acceptance** | [Negotiated native CPU/GiB −11.7%](benchmarks.md#36-pooled-native-https-after-protocol-negotiation) at 1 MiB. [Earlier 8 MiB result](benchmarks.md#33-large-https-reads-and-fresh-connections): −13.0% native and −23.4% behind the GET-only proxy. | Meet the native CPU or equal-CPU throughput gate. Qualify mixed proxy traffic, small requests, p99 and reset accounting. |
-| 5. Remote archive and restore | **Externally blocked** | [Rename crash and expiry drills](benchmarks.md#22-archive-recovery-and-space), [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load), quota and disconnected backup passed. | Supply a disposable production-representative storage target for power-loss trials and a versioned test provider with retention policy, cost schedule, outage objective and workload distribution. Keep local originals until qualified. |
-| 6. S3 over RDMA | **Externally blocked** | [Two-tenant virtual trial](rdma-research.md#two-concurrent-decode-workers) verified 48 MiB and isolated an interrupted decoder. The TLS-over-verbs lab still makes CPU copies. | Identify a compatible inference client, two physical RDMA endpoints and approved packaging/security boundaries. Require independent NIC evidence, comparable HTTPS results, time to first token and ≥20% CPU or throughput benefit. |
+| 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability) in both builds. [Rename and expiry drills](benchmarks.md#22-archive-recovery-and-space), [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load) and disconnected backup passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
+| 6. S3 over RDMA | **Passed — virtual scope** | [Five live Software RoCE runs](rdma-research.md#cancellation-and-queue-pair-teardown) after the shutdown fix. Zero bytes credited to cancelled readers, 24 MiB on the survivor and 48/8 MiB clean. Independent capture saw no guest-wire TCP. | The requested two-kernel virtual transport is verified. Physical devices are unnecessary for this verdict; production packaging and hardware speedups are separate decisions. |
 
 **Decision rules.** Production-ready requires all applicable gates on the candidate,
 including required CI, rollback and workload evidence. Failed acceptance means a
 measured threshold was missed, even when some measurements were favorable. Externally
 blocked means a specified acceptance test requires resources or decisions outside this
-checkout. Neither status is a waiver. Revisit the affected rows after changes, preserve
+checkout. Passed — virtual scope means the requested software transport is verified;
+it does not imply production packaging or measured hardware acceleration.
+Revisit the affected rows after changes, preserve
 previous results and identify the exact binaries tested. Never average unmatched arms.
 Run `python3 -B conformance/check_readiness.py` to reconcile the six decisions
 against the retained evidence. The check fails on a missing arm, an unsubstantiated
@@ -127,6 +130,9 @@ disk-backed run and 72-hour release-candidate soak.
 | [40-minute memory follow-up](benchmarks.md#37-forty-minute-load-and-idle-memory) | 250,765 operations, no reported mismatches or 5xx, 7,523 cleanups confirmed. Anonymous RSS rose 18% between the middle and final thirds. It was still 192,492 KiB after two minutes idle. | Hold memory acceptance; isolate cache and allocator effects before changing defaults. |
 | Mixed HTTP/1.1 dispatch review | The current Hyper connection API does not return the transport at an ordinary request boundary. A bounded one-request view would need to distinguish a synthetic end of input from a real disconnect and retain all pipelined bytes. | Keep the [mixed replay](benchmarks.md#32-mixed-pooling-after-removing-forced-reconnects) rejection. Require normal routing, complete input and output, no duplicate dispatch, exact bytes after HEAD and PUT, and a successful file send for each eligible GET before adopting a replacement. |
 | `81518c2` SQLite batch cost | The default Writer now classifies a batch in one pass: only recoverable mutations may use NORMAL. Explicit NORMAL mode still checks every batch for archive receipts. Eleven focused Writer tests passed, one timing diagnostic skipped. A rejected receipt between cleanup-only batches changed the observed barrier from NORMAL to FULL and back in both modes. | Removing a redundant scan does not explain the [earlier small PUT regression](benchmarks.md#28-local-small-write-and-delete-control). Compare the two builds directly on XFS. |
+| [4 MiB page-cache control](benchmarks.md#38-sqlite-page-cache-control) | 266,271 operations, no reported errors. Anonymous growth fell to 2.2%, while shared RSS grew 14,633 KiB. Total final-third RSS exceeded the default run. | Keep the default pending allocation and database mapping evidence. |
+| `044c4ae` [real S3 peer](benchmarks.md#39-two-node-archive-interoperability) | Both builds restored the pinned version after an outage with a newer destination version present. Offline backup recovery succeeded without a provider connection. | Include the real peer in full CI alongside provider fault injection. |
+| `044c4ae` [virtual RDMA recovery](rdma-research.md#cancellation-and-queue-pair-teardown) | Four single-reader shutdown timeouts. Two timed runs stalled destroying the queue pair. Explicit local error transition before destruction fixed all three cancellation trials. Both clean replays passed. | Keep the 45-second server guest exit deadline and require both endpoint receipts, clean shutdown and independent packet capture. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
@@ -171,6 +177,9 @@ disk-backed run and 72-hour release-candidate soak.
 
 ### 5. Archive recovery and capacity
 
+- [x] Test a second versioned Cairn instance over HTTPS as an actual S3 destination.
+  Verify the original pinned generation after a same-length replacement, source restart,
+  provider outage, recovery and disconnected snapshot restore.
 - [x] One explicit `GLACIER` class and Standard retrieval. Authorize the selected version;
   preserve `403 InvalidObjectState`, `202`, `409`, `200`, HEAD status, renewal and UTC expiry.
 - [x] Guard outbound traffic, reserve an opaque remote key before upload, pin a non-null
@@ -215,23 +224,18 @@ disk-backed run and 72-hour release-candidate soak.
 - [x] **Updated decision: implement a virtual lab.** Start with signed cache reads over
   TLS on reliable connected verbs between two isolated Linux guests. The earlier research-only
   decision is superseded. This does not change the static release contract.
-- [ ] **Blocked — workload and hardware:** identify a real large-object client, a specific
-  supported wire profile, and two Linux endpoints on an isolated RDMA-capable fabric.
-  Verify active NICs, drivers, firmware, provider, MTU, congestion controls and NUMA topology.
-- [ ] **Production architecture:** approve transport packaging and a payload security model.
-  The virtual profile protects the entire stream with TLS. For a split-channel protocol,
-  HTTPS alone protects only control traffic. Bound pinned bytes per tenant and globally;
-  retain and revoke transfer permissions safely across disconnects, retries and shutdown.
+- [x] **Scope decision:** two independent Linux kernels with Software RoCE count as
+  RDMA endpoints. A physical adapter, GPU or paid hardware lab is not required for
+  functional acceptance. Keep the two-sided TLS profile distinct from RustFS NIXL.
 - [x] **Virtual lab:** verify full, plaintext-at-rest GETs, ordinary HTTPS, SigV4, exact
   versions, byte counts, fixture digests, RDMA completions and independent virtual-wire
   packet counts. Fail strict RDMA mode if it silently used TCP across the guest link.
-- [ ] **Hardware lab:** repeat with physical NIC counters and test real inference time
-  to first token against recomputation. Defer PUT and multipart until GET qualifies;
-  completion must never substitute for durable ACK.
-- [ ] **Conditional adoption:** run A/A then alternating pairs against the best qualified
-  HTTPS implementation and a compatible competitor. Propose ≥20% less combined client/server
-  CPU per verified GiB at matched throughput or ≥20% more throughput at equal CPU. Check
-  p99, cancellation, memory bounds and ordinary SDK performance before a shipping decision.
+- [x] **Isolation and recovery:** interrupt a reader during a transfer; count no
+  success for the interrupted lane. Verify the surviving tenant and a fresh clean replay.
+
+The [future deployment gates](rdma-research.md#gono-go-gates-and-test-matrix)
+apply to shipping a native backend or advertising hardware performance. They are
+separate from this virtual acceptance decision.
 
 ## Final comparison and delivery
 

@@ -53,6 +53,10 @@ python3 -B -m unittest discover -s conformance/rdma -p 'test_*.py'
 
 `run.py` requires both guest verdicts, cross-matched byte and completion counts,
 independent RoCEv2 packets and zero TCP packets **on the virtual wire**. The
+failed-transfer path moves the QP to the error state before destruction and
+deregistration. A cleanup error is distinct from expected cancellation. Guest
+`RELAY_TIME` and `SERVER_STOP` markers use local monotonic milliseconds;
+compare timestamps only within the same guest boot. The
 QEMU process uses a private socket to carry Ethernet frames. The peer profile
 is fixed to `192.0.2.1` and `192.0.2.2`. Each lane uses one QP, two 64 KiB local-only
 message registrations per endpoint, one outstanding operation in each direction,

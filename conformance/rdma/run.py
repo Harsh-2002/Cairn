@@ -49,19 +49,32 @@ def stop(proc):
     proc.wait(timeout=10)
 
 
-def summary(role, log, lanes, active):
-    check(f"GUEST_PASS {role}" in log, f"{role} did not pass; inspect {role}.log")
-    registered = re.findall(r"RDMA_REGISTERED lane=(\d+) bytes=131072\b", log)
-    check(sorted(map(int, registered)) == list(range(lanes)), "wrong registration count")
+def evidence(log):
+    # Group by record type, retaining malformed records for validation too.
+    records = {}
+    for line in log.splitlines():
+        fields = line.split(maxsplit=1)
+        if fields:
+            records.setdefault(fields[0], []).append(line)
+    return records
+
+
+def summary(role, records, lanes, active):
+    check(records.get("GUEST_PASS") == [f"GUEST_PASS {role}"] and "GUEST_FAILED" not in records,
+          f"{role} did not pass; inspect {role}.log")
+    registered = [f"RDMA_REGISTERED lane={lane} bytes=131072" for lane in range(lanes)]
+    check(sorted(records.get("RDMA_REGISTERED", [])) == registered, "wrong registration evidence")
     rows = {}
     pattern = (rf"RDMA_OK role={role} lane=(\d+) device=rxe0 tx=(\d+) rx=(\d+) "
                r"send_cq=(\d+) recv_cq=(\d+) cpu_us=(\d+) rss_kib=(\d+)")
-    for match in re.finditer(pattern, log):
+    for line in records.get("RDMA_OK", []):
+        match = re.fullmatch(pattern, line)
+        check(match is not None, f"invalid {role} completion receipt")
         lane, tx, rx, sends, receives, cpu, peak = map(int, match.groups())
         check(lane in active and lane not in rows, "unexpected completion receipt")
         check(cpu > 0 and peak > 0, "relay accounting unavailable")
         rows[lane] = (tx, rx, sends, receives)
-        print(match[0])
+        print(line)
     check(sorted(rows) == list(active), "missing strict completion proof")
     return rows
 
@@ -69,26 +82,38 @@ def summary(role, log, lanes, active):
 def validate(server_log, client_log, lanes, interrupted):
     active = range(int(interrupted), lanes)
     rounds = 3 if lanes == 2 else 1
-    if interrupted:
-        check("CANCEL_OK incomplete=1" in client_log and "KV_OK lane=0" not in client_log,
-              "no client cancellation proof")
-        check("RDMA_FAIL role=server stage=transfer lane=0" in server_log,
-              "missing failed server completion")
-    check(server_log.count("RDMA_FAIL") == int(interrupted) and "RDMA_FAIL" not in client_log,
-          "unexpected relay error")
-    server = summary("server", server_log, lanes, active)
-    client = summary("client", client_log, lanes, active)
+    server = evidence(server_log)
+    client = evidence(client_log)
+    cancelled = ["CANCEL_OK incomplete=1"] if interrupted else []
+    failed = ["RDMA_FAIL role=server stage=transfer lane=0"] if interrupted else []
+    check(client.get("CANCEL_OK", []) == cancelled and "CANCEL_OK" not in server,
+          "wrong client cancellation evidence")
+    check(server.get("RDMA_FAIL", []) == failed and "RDMA_FAIL" not in client,
+          "wrong relay failure evidence")
+    server_rows = summary("server", server, lanes, active)
+    client_rows = summary("client", client, lanes, active)
     for lane in active:
-        tx, rx, sends, receives = server[lane]
-        check(client[lane] == (rx, tx, receives, sends), "unmatched completion or byte counts")
-        check(tx > rounds * 8 * 1024 * 1024 and sends >= rounds * 128 and rx > 0, "missing payload")
-        check(client_log.count(f"KV_OK lane={lane} blocks=8 tokens=512 bytes=8388608") == rounds
-              and client_log.count(f"AUTH_OK lane={lane} tenant_denied=1 bad_signature=1 miss=1") == rounds,
-              "cache or authorization checks missing")
-    probes = re.search(r"HTTPS_OK probes=(\d+)", server_log)
-    check(probes and int(probes[1]) > 0, "ordinary HTTPS or readiness failed")
+        tx, rx, sends, receives = server_rows[lane]
+        check(client_rows[lane] == (rx, tx, receives, sends), "unmatched completion or byte counts")
+        check(tx > rounds * 8 * 1024 * 1024 and sends >= rounds * 128 and rx > 0 and receives > 0,
+              "missing payload or completions")
+    for kind, fields in [
+        ("KV_OK", "blocks=8 tokens=512 bytes=8388608"),
+        ("AUTH_OK", "tenant_denied=1 bad_signature=1 miss=1"),
+    ]:
+        expected = [f"{kind} lane={lane} {fields}" for lane in active for _ in range(rounds)]
+        check(sorted(client.get(kind, [])) == expected and kind not in server,
+              f"wrong {kind} evidence")
+    https = server.get("HTTPS_OK", [])
+    probes = re.fullmatch(r"HTTPS_OK probes=(\d+)", https[0]) if len(https) == 1 else None
+    check(probes and int(probes[1]) > 0 and "HTTPS_OK" not in client,
+          "ordinary HTTPS or readiness failed")
     print(f"HTTPS probes={probes[1]} interrupted={interrupted}")
     return len(active) * rounds * 8
+
+
+def validate_fabric(roce, tcp, verified):
+    check(roce > 0 and roce >= verified * 16 and tcp == 0, "fabric path was not exclusively RDMA")
 
 
 def main():
@@ -131,7 +156,7 @@ def main():
                                     capture_output=True, check=True, timeout=20)
             return len(result.stdout.splitlines())
         roce, tcp = packets("udp port 4791"), packets("tcp")
-        check(roce > 0 and roce >= verified * 16 and tcp == 0, "fabric path was not exclusively RDMA")
+        validate_fabric(roce, tcp, verified)
         print(f"PASS: {verified} MiB verified, {roce} RoCEv2 packets, {tcp} guest TCP packets")
 
 

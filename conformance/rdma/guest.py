@@ -158,6 +158,7 @@ def server():
             print(f"PREFILL_OK blocks={kv.MAX_BLOCKS * LANES}", flush=True)
             run_relays(members)
         finally:
+            print(f"SERVER_STOP requested ms={int(time.monotonic() * 1000)}", flush=True)
             process.terminate()
             try:
                 process.wait(timeout=20)
@@ -165,6 +166,7 @@ def server():
                 process.kill()
                 raise
         check(process.returncode == 0, "unclean Cairn shutdown")
+        print(f"SERVER_STOP complete ms={int(time.monotonic() * 1000)}", flush=True)
 
 
 def decode(conn, secret, lane):

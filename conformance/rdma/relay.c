@@ -138,6 +138,13 @@ static int relay(struct rdma_cm_id *id, struct ibv_mr *out, struct ibv_mr *in,
     return counts->sent && counts->received ? 0 : -1;
 }
 
+static void trace_phase(int lane, const char *stage) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+        fprintf(stderr, "RELAY_TIME lane=%d stage=%s ms=%ld\n", lane, stage,
+                now.tv_sec * 1000L + now.tv_nsec / 1000000L);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 || (strcmp(argv[1], "server") && strcmp(argv[1], "client")) ||
         (strcmp(argv[2], "0") && strcmp(argv[2], "1")))
@@ -188,27 +195,43 @@ int main(int argc, char **argv) {
         goto done;
     stage = "transfer";
     fd = server ? local_api() : STDIN_FILENO;
+    trace_phase(lane, "start");
     if (fd < 0 || relay(id, out, in, fd, &counts))
         goto done;
     result = 0;
 done:
+    trace_phase(lane, "finish");
     if (result)
         fprintf(stderr, "RDMA_FAIL role=%s stage=%s lane=%d\n", role, stage, lane);
     if (fd >= 0)
         close(fd);
     /* Destroy the QP before deregistering a posted receive, even on failure. */
-    if (id && id->qp)
+    if (id && id->qp) {
+        if (result && !strcmp(stage, "transfer")) {
+            /* A dead peer may never ACK a pending SEND. Stop work locally
+             * before destruction; flushed requests are not delivered bytes. */
+            struct ibv_qp_attr stop = {.qp_state = IBV_QPS_ERR};
+            trace_phase(lane, "stop");
+            if (ibv_modify_qp(id->qp, &stop, IBV_QP_STATE))
+                result = 2;
+        }
+        trace_phase(lane, "qp");
         rdma_destroy_qp(id);
+    }
+    trace_phase(lane, "regions");
     if (in && rdma_dereg_mr(in))
-        result = 1;
+        result = 2;
     if (out && rdma_dereg_mr(out))
-        result = 1;
+        result = 2;
+    trace_phase(lane, "endpoint");
     if (id)
         rdma_destroy_ep(id);
+    trace_phase(lane, "listener");
     if (listener)
         rdma_destroy_ep(listener);
     if (addr)
         rdma_freeaddrinfo(addr);
+    trace_phase(lane, "done");
     if (!result) {
         struct rusage usage;
         if (getrusage(RUSAGE_SELF, &usage))

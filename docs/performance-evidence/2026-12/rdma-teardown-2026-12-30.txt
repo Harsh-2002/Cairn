@@ -1,0 +1,169 @@
+run=accept raw_sha256=5af51e9daf693074d1d166bed7bca164e3f7a7350629732c4750478c7e56e31f
+38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b  cairn
+e93c1fc70c0425a3cd479233f7d3bea6f7a41fe5429d6da321389bce028e03b5  relay
+RDMA_OK role=server lane=0 device=rxe0 tx=8410936 rx=8609 send_cq=147 recv_cq=17 cpu_us=1159588 rss_kib=30112
+RDMA_OK role=client lane=0 device=rxe0 tx=8609 rx=8410936 send_cq=17 recv_cq=147 cpu_us=1167199 rss_kib=26172
+HTTPS probes=40 interrupted=False
+PASS: 8 MiB verified, 8941 RoCEv2 packets, 0 guest TCP packets
+FAIL: guest exit timeout 45 seconds
+run=trace raw_sha256=44392eb98e6fbb9caf8ffcd6c73d47dde48d09a8a756a3dc35e0cebe22d8e352
+38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b  cairn
+5b56dd251e4150c56a37ddf629ac8fed796470d412c751478259d11943acaabd  relay
+server.log:RDMA_FAIL role=server stage=transfer lane=0
+server.log:RDMA_CLEANUP lane=0 stage=qp
+server.log:RDMA_CLEANUP lane=0 stage=regions
+server.log:RDMA_CLEANUP lane=0 stage=endpoint
+server.log:RDMA_CLEANUP lane=0 stage=done
+server.log:SERVER_STOP requested
+client.log:CANCEL_OK incomplete=1
+client.log:GUEST_PASS client
+FAIL: guest exit timeout 45 seconds
+run=times raw_sha256=f124fd39468f0fc65d7f3daa2eb9ba108804431fd40b7cbcf605b14b3ad2ab74
+38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b  cairn
+3033ac09d61e56ef4676cafd64e95b0247cb9900b30c03ceb3fc56bb55565b2b  relay
+server.log:RELAY_TIME lane=0 stage=start ms=31835
+server.log:RELAY_TIME lane=0 stage=finish ms=41001
+server.log:RDMA_FAIL role=server stage=transfer lane=0
+server.log:RELAY_TIME lane=0 stage=qp ms=41003
+client.log:RELAY_TIME lane=0 stage=start ms=12114
+client.log:CANCEL_OK incomplete=1
+client.log:GUEST_PASS client
+server.log:RELAY_TIME lane=0 stage=start ms=35029
+server.log:RELAY_TIME lane=0 stage=finish ms=44000
+server.log:RDMA_FAIL role=server stage=transfer lane=0
+server.log:RELAY_TIME lane=0 stage=qp ms=44001
+client.log:RELAY_TIME lane=0 stage=start ms=14126
+client.log:CANCEL_OK incomplete=1
+client.log:GUEST_PASS client
+FAIL: guest exit timeout 45 seconds
+FAIL: guest exit timeout 45 seconds
+run=flush raw_sha256=ad1d54841c120815faabc3508e2833f5536218d9e7e36ff8c0ffaf53eeaea4ea
+38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b  cairn
+388833fe05009ed16a55bf2f0a16a302f67c0ca06eb9e77b99de522551f2782c  relay
+HTTPS probes=41 interrupted=True
+PASS: 0 MiB verified, 1052 RoCEv2 packets, 0 guest TCP packets
+server.log:RELAY_TIME lane=0 stage=start ms=29561
+server.log:RELAY_TIME lane=0 stage=finish ms=38001
+server.log:RDMA_FAIL role=server stage=transfer lane=0
+server.log:RELAY_TIME lane=0 stage=stop ms=38003
+server.log:RELAY_TIME lane=0 stage=qp ms=38004
+server.log:RELAY_TIME lane=0 stage=regions ms=38008
+server.log:RELAY_TIME lane=0 stage=endpoint ms=38010
+server.log:RELAY_TIME lane=0 stage=listener ms=38013
+server.log:RELAY_TIME lane=0 stage=done ms=38014
+server.log:SERVER_STOP requested ms=38501
+server.log:SERVER_STOP complete ms=38577
+server.log:GUEST_PASS server
+client.log:RELAY_TIME lane=0 stage=start ms=12200
+client.log:CANCEL_OK incomplete=1
+client.log:GUEST_PASS client
+HTTPS probes=25 interrupted=True
+PASS: 0 MiB verified, 156 RoCEv2 packets, 0 guest TCP packets
+server.log:RELAY_TIME lane=0 stage=start ms=28906
+server.log:RELAY_TIME lane=0 stage=finish ms=29197
+server.log:RDMA_FAIL role=server stage=transfer lane=0
+server.log:RELAY_TIME lane=0 stage=stop ms=29203
+server.log:RELAY_TIME lane=0 stage=qp ms=29207
+server.log:RELAY_TIME lane=0 stage=regions ms=29213
+server.log:RELAY_TIME lane=0 stage=endpoint ms=29215
+server.log:RELAY_TIME lane=0 stage=listener ms=29219
+server.log:RELAY_TIME lane=0 stage=done ms=29221
+server.log:SERVER_STOP requested ms=29370
+server.log:SERVER_STOP complete ms=29508
+server.log:GUEST_PASS server
+client.log:RELAY_TIME lane=0 stage=start ms=11680
+client.log:CANCEL_OK incomplete=1
+client.log:GUEST_PASS client
+RDMA_OK role=server lane=1 device=rxe0 tx=25227654 rx=22657 send_cq=452 recv_cq=43 cpu_us=2125731 rss_kib=30592
+RDMA_OK role=client lane=1 device=rxe0 tx=22657 rx=25227654 send_cq=43 recv_cq=452 cpu_us=2012606 rss_kib=26616
+HTTPS probes=51 interrupted=True
+PASS: 24 MiB verified, 26092 RoCEv2 packets, 0 guest TCP packets
+server.log:RELAY_TIME lane=0 stage=start ms=31228
+server.log:RELAY_TIME lane=1 stage=start ms=31237
+server.log:RELAY_TIME lane=0 stage=finish ms=31782
+server.log:RDMA_FAIL role=server stage=transfer lane=0
+server.log:RELAY_TIME lane=0 stage=stop ms=31789
+server.log:RELAY_TIME lane=0 stage=qp ms=31791
+server.log:RELAY_TIME lane=0 stage=regions ms=31815
+server.log:RELAY_TIME lane=0 stage=endpoint ms=31823
+server.log:RELAY_TIME lane=0 stage=listener ms=31829
+server.log:RELAY_TIME lane=0 stage=done ms=31832
+server.log:RELAY_TIME lane=1 stage=finish ms=46301
+server.log:RELAY_TIME lane=1 stage=qp ms=46301
+server.log:RELAY_TIME lane=1 stage=regions ms=46303
+server.log:RELAY_TIME lane=1 stage=endpoint ms=46303
+server.log:RELAY_TIME lane=1 stage=listener ms=46309
+server.log:RELAY_TIME lane=1 stage=done ms=46309
+server.log:SERVER_STOP requested ms=46561
+server.log:SERVER_STOP complete ms=46754
+server.log:GUEST_PASS server
+client.log:RELAY_TIME lane=0 stage=start ms=12234
+client.log:RELAY_TIME lane=1 stage=start ms=12256
+client.log:CANCEL_OK incomplete=1
+client.log:RELAY_TIME lane=1 stage=finish ms=27311
+client.log:RELAY_TIME lane=1 stage=qp ms=27312
+client.log:RELAY_TIME lane=1 stage=regions ms=27314
+client.log:RELAY_TIME lane=1 stage=endpoint ms=27315
+client.log:RELAY_TIME lane=1 stage=listener ms=27318
+client.log:RELAY_TIME lane=1 stage=done ms=27318
+client.log:GUEST_PASS client
+RDMA_OK role=server lane=1 device=rxe0 tx=25227654 rx=22657 send_cq=444 recv_cq=43 cpu_us=3025157 rss_kib=29988
+RDMA_OK role=server lane=0 device=rxe0 tx=25227654 rx=22657 send_cq=448 recv_cq=43 cpu_us=3552137 rss_kib=29988
+RDMA_OK role=client lane=1 device=rxe0 tx=22657 rx=25227654 send_cq=43 recv_cq=444 cpu_us=3300252 rss_kib=26192
+RDMA_OK role=client lane=0 device=rxe0 tx=22657 rx=25227654 send_cq=43 recv_cq=448 cpu_us=3807315 rss_kib=26112
+HTTPS probes=74 interrupted=False
+PASS: 48 MiB verified, 53771 RoCEv2 packets, 0 guest TCP packets
+server.log:RELAY_TIME lane=0 stage=start ms=32003
+server.log:RELAY_TIME lane=1 stage=start ms=32165
+server.log:RELAY_TIME lane=1 stage=finish ms=58705
+server.log:RELAY_TIME lane=1 stage=qp ms=58706
+server.log:RELAY_TIME lane=1 stage=regions ms=58713
+server.log:RELAY_TIME lane=1 stage=endpoint ms=58716
+server.log:RELAY_TIME lane=1 stage=listener ms=58718
+server.log:RELAY_TIME lane=1 stage=done ms=58719
+server.log:RELAY_TIME lane=0 stage=finish ms=62195
+server.log:RELAY_TIME lane=0 stage=qp ms=62197
+server.log:RELAY_TIME lane=0 stage=regions ms=62198
+server.log:RELAY_TIME lane=0 stage=endpoint ms=62198
+server.log:RELAY_TIME lane=0 stage=listener ms=62205
+server.log:RELAY_TIME lane=0 stage=done ms=62206
+server.log:SERVER_STOP requested ms=62436
+server.log:SERVER_STOP complete ms=62576
+server.log:GUEST_PASS server
+client.log:RELAY_TIME lane=0 stage=start ms=11640
+client.log:RELAY_TIME lane=1 stage=start ms=11802
+client.log:RELAY_TIME lane=1 stage=finish ms=38338
+client.log:RELAY_TIME lane=1 stage=qp ms=38339
+client.log:RELAY_TIME lane=1 stage=regions ms=38350
+client.log:RELAY_TIME lane=1 stage=endpoint ms=38353
+client.log:RELAY_TIME lane=1 stage=listener ms=38357
+client.log:RELAY_TIME lane=1 stage=done ms=38357
+client.log:RELAY_TIME lane=0 stage=finish ms=41833
+client.log:RELAY_TIME lane=0 stage=qp ms=41833
+client.log:RELAY_TIME lane=0 stage=regions ms=41834
+client.log:RELAY_TIME lane=0 stage=endpoint ms=41835
+client.log:RELAY_TIME lane=0 stage=listener ms=41838
+client.log:RELAY_TIME lane=0 stage=done ms=41839
+client.log:GUEST_PASS client
+RDMA_OK role=server lane=0 device=rxe0 tx=8410936 rx=8609 send_cq=151 recv_cq=17 cpu_us=1059003 rss_kib=30184
+RDMA_OK role=client lane=0 device=rxe0 tx=8609 rx=8410936 send_cq=17 recv_cq=151 cpu_us=1012905 rss_kib=26752
+HTTPS probes=36 interrupted=False
+PASS: 8 MiB verified, 8752 RoCEv2 packets, 0 guest TCP packets
+server.log:RELAY_TIME lane=0 stage=start ms=28981
+server.log:RELAY_TIME lane=0 stage=finish ms=35761
+server.log:RELAY_TIME lane=0 stage=qp ms=35762
+server.log:RELAY_TIME lane=0 stage=regions ms=35770
+server.log:RELAY_TIME lane=0 stage=endpoint ms=35774
+server.log:RELAY_TIME lane=0 stage=listener ms=35780
+server.log:RELAY_TIME lane=0 stage=done ms=35785
+server.log:SERVER_STOP requested ms=35983
+server.log:SERVER_STOP complete ms=36181
+server.log:GUEST_PASS server
+client.log:RELAY_TIME lane=0 stage=start ms=11767
+client.log:RELAY_TIME lane=0 stage=finish ms=18556
+client.log:RELAY_TIME lane=0 stage=qp ms=18557
+client.log:RELAY_TIME lane=0 stage=regions ms=18564
+client.log:RELAY_TIME lane=0 stage=endpoint ms=18566
+client.log:RELAY_TIME lane=0 stage=listener ms=18577
+client.log:RELAY_TIME lane=0 stage=done ms=18578
+client.log:GUEST_PASS client
