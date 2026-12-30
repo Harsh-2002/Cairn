@@ -200,12 +200,14 @@ disk-backed run and 72-hour release-candidate soak.
 - [x] Test both Linux server architectures
   and static release builds. Separate software record offload, file-to-socket transfer and
   proven NIC offload. A skipped positive test is not evidence of engagement.
-- [ ] **Equal-CPU revalidation — Slate selected.** The [first Slate comparison](benchmarks.md#441-slate-result-no-eligible-comparison-pairs)
-  supplied zero eligible pairs. Test the revised pacing and CPU-window
-  accounting on Slate. Its two guest-visible logical CPUs are siblings on
+- [x] **Shared-core diagnostic.** The [first Slate comparison](benchmarks.md#441-slate-result-no-eligible-comparison-pairs)
+  and [revised pacing](benchmarks.md#442-shared-core-pacing-diagnostic) both
+  supplied zero eligible pairs. The second verified 10,437 GETs with 45
+  missed comparison windows. Its two guest-visible logical CPUs are siblings on
   one core, so pinning the client and server to different logical CPUs
   cannot establish physical isolation. Keep shared-unit results distinct
-  from dedicated-core qualification. The local development host has no isolated
+  from dedicated-core qualification.
+- [ ] **Dedicated-core revalidation.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace
   and a host-wide benchmark lock. Reserve two physical cores for the server

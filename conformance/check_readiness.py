@@ -152,6 +152,40 @@ def check_equal_cpu_attempt(rows):
             "reassess equal-CPU window evidence")
 
 
+def check_shared_pacing(arms, builds):
+    expected = [(0, "rustls")] * 2
+    for pair in range(1, 6):
+        paths = ["rustls", "ktls-stream", "ktls-sendfile"]
+        expected.extend((pair, p) for p in (paths if pair % 2 else paths[::-1]))
+    require([(a["pair"], a["arm"]) for a in arms] == expected, "missing shared pacing arm")
+    misses = crossings = throttles = 0
+    for arm in arms:
+        require(arm["diagnostic_only"] is True and arm["dedicated_cpu_eligible"] is False
+                and arm["accounting_mode"] == "shared-unit-diagnostic",
+                "shared unit cannot qualify dedicated CPU")
+        native = arm["arm"] != "rustls"
+        windows, bounds = arm["cpu_windows"], arm["cpu_boundaries"]
+        require(len(windows) == 6 and len(bounds) == 7 and arm["cpu_ticks_hz"] == 100
+                and arm["binary_sha256"] == builds["ktls" if native else "rustls"]
+                and arm["offloads"] == int(native) and arm["tls_alpn"] == "http/1.1"
+                and arm["scored_request_errors"] == arm["scored_netns_active_opens"] == 0
+                and sum(w["gets"] for w in windows) == arm["verified_gets"] > 0
+                and arm["verified_bytes"] == 1048576 * arm["verified_gets"], "incomplete shared pacing arm")
+        failed = sum(not (0 < w["gets"] < 800 and not w["crossing_gets"]
+                         and w["min_ticks"] is not None and w["max_ticks"] is not None
+                         and w["ends_before_ns"] <= 0 <= w["ends_after_ns"]
+                         and 95 <= w["min_ticks"] <= w["ticks"] <= w["max_ticks"] <= 105)
+                     for w in windows)
+        delta = bounds[-1]["throttles"] - bounds[0]["throttles"]
+        require((failed == 0) == (delta == 0) == arm["cpu_budget_valid"] == (arm["pair"] == 0)
+                and delta >= 0, "reassess shared pacing window results")
+        misses += failed
+        crossings += sum(w["crossing_gets"] for w in windows)
+        throttles += delta
+    require((misses, crossings, throttles) == (45, 6, 753)
+            and sum(a["verified_gets"] for a in arms) == 10437, "incorrect shared diagnostic counts")
+
+
 def write_ratio(arms, workload):
     ratios = []
     for pair in range(1, 6):
@@ -924,6 +958,7 @@ def verdicts():
     plain_cpu, stream_cpu, file_cpu = check_cpu_split(evidence("transport-attribution")["arms"], builds)
     _, bulk_stream, bulk_file = check_cpu_split(evidence("transport-attribution-8m")["arms"], builds, mib=8)
     check_equal_cpu_attempt(evidence("equal-cpu")["arms"])
+    check_shared_pacing(evidence("slate-pacing")["arms"], builds)
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),

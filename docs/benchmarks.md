@@ -3013,6 +3013,29 @@ using this alternative adoption criterion.
 [Every attempted arm, six windows and unit deltas](performance-evidence/2026-12/equal-cpu-2026-12-30.json)
 SHA-256 `db0ae52297cdeab4a85c331e2d77bd1026b9fdbb8a8d2ef38d23006eb50eebf2`.
 
+### 44.2 Shared-core pacing diagnostic
+
+The requested Slate replay retained the same `044c4ae` binaries, 17-arm
+order, 60 s duration, signed 1 MiB bodies, verified HTTP/1.1 ALPN and private
+loopback network. It used higher-resolution process time for pacing, reset
+feedback at each window and measured CPU on both sides of each window
+boundary. A GET crossing the boundary or a tick bracket outside the original
+window budget disqualifies the window. Client and server process counters
+are separate, but their shared unit is still capped at 1.25 CPUs. The two
+guest-visible logical CPUs share one core. This is a shared-host diagnostic,
+not an isolated-core qualification.
+
+All 10,437 scored bodies verified: 5,661 rustls, 2,344 kTLS stream and
+2,432 kTLS file sends. There were no scored request errors or TCP opens.
+Both rustls controls met the budget (1,612 and 1,593 GETs). All 15 comparison
+arms missed it: 45 of 90 comparison windows failed, six with a GET crossing
+the boundary. The shared unit reported 753 throttled periods across the
+comparison arms and none for the controls. As in §44.1 this does not
+attribute throttling to either process. No comparison pair qualifies.
+
+[All arms and process CPU boundaries](performance-evidence/2026-12/slate-pacing-2026-12-30.json)
+SHA-256 `847e38b4a1094c5de4cfa2c2283af8a5b933f2dbc1e4b2896a92e58b74ae65b0`.
+
 ## 45. SQLite Writer classification control
 
 **Rejected and reverted.** `81518c2` avoided a separate archive-receipt scan

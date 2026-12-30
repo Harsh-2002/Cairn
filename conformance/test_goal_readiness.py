@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_shared_diagnostic_cannot_be_reported_as_dedicated_cpu(self):
+        rows = gate.evidence("slate-pacing")["arms"]
+        rows[0]["dedicated_cpu_eligible"] = True
+        with self.assertRaisesRegex(ValueError, "shared unit"):
+            gate.check_shared_pacing(rows, {})
+
     def test_scheduler_coverage_does_not_excuse_excessive_measurement_time(self):
         report = gate.evidence("scheduler-control")
         report["result"]["verdict"] = "gross_runnable_wait_observed"
