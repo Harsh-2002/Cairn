@@ -196,6 +196,21 @@ def verdicts():
             "reassess the native TLS rejection")
     require(large_proxy <= 0.85, "large proxy CPU target is not supported")
     check_handshakes(evidence("handshakes-negotiated")["arms"])
+    replay = evidence("native-negotiated")["arms"]
+    require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
+            r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
+            "incorrect negotiated transport or reconnect")
+    for row in replay:
+        if row["arm"] != "rustls":
+            expected = ("cairn_sendfile_get_total" if row["arm"] == "ktls-sendfile"
+                        else "cairn_fastio_stream_get_total")
+            require(sum(t["delta"] for t in row["transfers"] if t["metric"] == expected
+                        and t["labels"]["result"] == "ok") == row["verified_gets"],
+                    "negotiated transfers did not engage")
+    sn, negotiated_stream = read_ratio(replay, "native", "rustls", "ktls-stream")
+    fn, negotiated_file = read_ratio(replay, "native", "rustls", "ktls-sendfile")
+    require(sn == fn == 5 and min(negotiated_stream, negotiated_file) > 0.85,
+            "reassess negotiated transfer decisions")
     archive = evidence("archive-pressure")
     require(archive["result"] == "pass" and archive["crossed_archive_scan_page"]
             and archive["outage_attempts_per_restore"]["beyond_first_page_min"] >= 2
@@ -215,8 +230,8 @@ def verdicts():
     return [
         ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; mixed file sends {sends}/{eligible}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
-        ("Failed acceptance", f"stream CPU/GiB: 1 MiB {stream-1:+.1%}, 8 MiB {large_stream-1:+.1%}"),
-        ("Failed acceptance", f"native {native-1:+.1%}/{large_native-1:+.1%}; "
+        ("Failed acceptance", f"negotiated 1 MiB streaming CPU/GiB {negotiated_stream-1:+.1%}"),
+        ("Failed acceptance", f"negotiated 1 MiB native {negotiated_file-1:+.1%}; "
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
         ("Externally blocked", f"{archive['archived_versions']} restored in fixture; provider and power-loss proof required"),
         ("Externally blocked", "virtual cancellation and replay passed; no hardware adoption proof"),

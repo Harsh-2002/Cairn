@@ -1,12 +1,39 @@
 """Offline checks for the manual matched-rate GET driver."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import goal_reads as reads
 
 
 class GoalReadsTest(unittest.TestCase):
+    def test_native_alpn_is_recorded_and_required_only_when_requested(self):
+        peer = Mock()
+        peer.version.return_value = "TLSv1.2"
+        peer.cipher.return_value = (reads.probe.TLS12_CHACHA[0],)
+        for alpn in (None, "h2", "http/1.1"):
+            with self.subTest(alpn=alpn):
+                peer.selected_alpn_protocol.return_value = alpn
+                record = {}
+                reads.record_tls_peer(peer, record, native=True, require_http11_alpn=False)
+                self.assertEqual(record["tls_alpn"], alpn)
+                if alpn == "http/1.1":
+                    reads.record_tls_peer(peer, record, native=True, require_http11_alpn=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "did not negotiate http/1.1 ALPN"):
+                        reads.record_tls_peer(peer, record, native=True, require_http11_alpn=True)
+
+    def test_http11_alpn_does_not_replace_native_tls_version_or_cipher_checks(self):
+        peer = Mock()
+        peer.selected_alpn_protocol.return_value = "http/1.1"
+        peer.version.return_value = "TLSv1.3"
+        peer.cipher.return_value = ("ECDHE-RSA-AES128-GCM-SHA256",)
+        with self.assertRaisesRegex(RuntimeError, "unexpected TLS version"):
+            reads.record_tls_peer(peer, {}, native=True, require_http11_alpn=True)
+        peer.version.return_value = "TLSv1.2"
+        with self.assertRaisesRegex(RuntimeError, "unexpected native TLS cipher"):
+            reads.record_tls_peer(peer, {}, native=True, require_http11_alpn=True)
+
     def test_native_arms_need_the_exact_handoff_and_body_path(self):
         probe = reads.probe
         ktls_ok = (probe.KTLS, (("result", "ok"),))

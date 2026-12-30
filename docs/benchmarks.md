@@ -2698,5 +2698,29 @@ cannot separate its flush, handoff, sync and rename. Use the new
 [Per-arm timing, CPU and memory](performance-evidence/2026-12/put-stages-2026-12-30.json)
 SHA-256 `0e3b8752c9a1d20fe384000108587e64e2a5db33a6c9c14a42a497c3343c032a`.
 
+## 36. Pooled native HTTPS after protocol negotiation
+
+Repeat §21's 1 MiB native read load with the two `044c4ae` builds from §33.2,
+`--suite native --require-http11-alpn --pairs 5 --rps 8 --seconds 30`.
+All 15 arms matched the requested rate and CPU resolution floor on Slate.
+One-minute load at arm start was 0.04–0.46. The 3,600 scored transfers had
+zero errors and no scored TCP opens. All connections negotiated HTTP/1.1.
+Warm-up accounted for 120 additional GETs and all ten kTLS handoffs. Both
+candidate paths matched all 1,200 respective client completions to their
+server counters.
+
+| 1 MiB native path | CPU/GiB ratio to rustls by pair | Median difference |
+|---|---|---:|
+| kTLS streaming | 1.167, 1.097, 1.138, 1.117, 1.128 | +12.8% |
+| kTLS file send | 0.889, 0.860, 0.883, 0.883, 0.840 | −11.7% |
+
+The default release path remains preferable to kTLS streaming for this
+workload. The file-send arm saved CPU in every pair, but missed the 15%
+median target. With 240 observations per arm there is no p99 claim. This
+is not an equal-CPU throughput test and does not qualify NIC offload.
+
+[Per-arm measurements and negotiated protocol](performance-evidence/2026-12/native-negotiated-2026-12-30.json)
+SHA-256 `8db014aa82e09e69683d599154b62f5d46541f4e0a0a055cc12a8bb9cfca5368`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

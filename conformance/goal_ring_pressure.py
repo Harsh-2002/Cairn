@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from delete_single_key import signed_headers, signed_request
 from goal_compare import benchmark_lock
 import goal_writes as writes
+from rustfs_compare import cpu_rss
 import sendfile_probe as probe
 
 
@@ -58,7 +59,13 @@ def run(node, staging):
                 probe.require(node.infra("/readyz")[0] == 200, "stalled uploads starved readiness")
                 node.request(hot, "GET", "control", 200, size=len(data), digest=digest.digest())
                 probe.require(saturated(), "stalled uploads did not retain their slots")
-                peaks.append(writes.observation(node.process.pid)["server_hwm_bytes"])
+                # This is a process-lifetime test, not a throughput comparison.
+                # Read the actual high-water mark even when an isolated guest
+                # does not expose its enclosing hypervisor's cgroup controls.
+                sample = cpu_rss(node.process.pid)
+                probe.require(sample is not None and sample[2] >= sample[1] > 0,
+                              "missing or inconsistent server RSS observation")
+                peaks.append(sample[2])
             wait_until(lambda: not any(staging.glob("*.tmp")), "cancelled staging aliases survived", 30)
             writes.require_ring(node.process.pid, "candidate")
             # After saturation the same store must accept and publish a complete object.

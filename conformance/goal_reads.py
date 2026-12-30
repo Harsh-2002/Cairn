@@ -268,6 +268,21 @@ def latency_percentiles(samples, rate_valid):
     return results
 
 
+def record_tls_peer(sock, record, *, native, require_http11_alpn):
+    version = sock.version()
+    cipher = sock.cipher()[0]
+    probe.require(version == ("TLSv1.2" if native else "TLSv1.3"),
+                  f"unexpected TLS version: {version}")
+    probe.require(not native or cipher in probe.TLS12_CHACHA,
+                  f"unexpected native TLS cipher: {cipher}")
+    record.update(tls_version=version, tls_cipher=cipher)
+    if native:
+        alpn = sock.selected_alpn_protocol()
+        record["tls_alpn"] = alpn
+        probe.require(not require_http11_alpn or alpn == "http/1.1",
+                      "native TLS did not negotiate http/1.1 ALPN")
+
+
 def run_arm(args, record, payload, digest, slots, rate, name, path, work):
     case = record["case"]
     native = case == "native"
@@ -285,6 +300,8 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
         with proxy_context as (caddy, client_tls):
             if native:
                 client_tls = probe.tls_client_context(args.cert, ssl.TLSVersion.TLSv1_2)
+                if args.require_http11_alpn:
+                    client_tls.set_alpn_protocols(["http/1.1"])
             client_port = args.proxy_port if proxy else args.port
             with probe.PooledConnection(client_port, client_tls) as conn:
                 def get():
@@ -297,13 +314,8 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
                 conn.connect()
                 try:
                     if client_tls:
-                        version = conn.sock.version()
-                        cipher = conn.sock.cipher()[0]
-                        probe.require(version == ("TLSv1.2" if native else "TLSv1.3"),
-                                      f"unexpected TLS version: {version}")
-                        probe.require(not native or cipher in probe.TLS12_CHACHA,
-                                      f"unexpected native TLS cipher: {cipher}")
-                        record.update(tls_version=version, tls_cipher=cipher)
+                        record_tls_peer(conn.sock, record, native=native,
+                                        require_http11_alpn=args.require_http11_alpn)
                     for _ in range(WARMUP):
                         get()
                     record["warmup_netns_active_opens"] = tcp_active_opens() - warm_opens
@@ -396,6 +408,8 @@ def main():
                         help="primary GET payload; report the two sizes separately")
     parser.add_argument("--suite", choices=("native", "plain", "proxy"), action="append",
                         help="repeat to select a subset; defaults to all three")
+    parser.add_argument("--require-http11-alpn", action="store_true",
+                        help="offer and require negotiated http/1.1 on native TLS workload sockets")
     parser.add_argument("--guard-4k", action="store_true", help="add one direct c1 pair, 10,000 GETs per arm")
     parser.add_argument("--guard-rps", type=bounded_int(10, 1000), default=100)
     parser.add_argument("--netns-accounting", action="store_true",
@@ -407,6 +421,8 @@ def main():
     args.cert = (args.cert_dir / "tls_a.crt").resolve()
     args.key = (args.cert_dir / "tls_a.key").resolve()
     cases = list(dict.fromkeys(args.suite or ("native", "plain", "proxy")))
+    if args.require_http11_alpn and "native" not in cases:
+        parser.error("--require-http11-alpn requires the native TLS suite")
     if args.guard_4k:
         cases.append("guard-4k")
     if args.port == args.proxy_port or args.seconds * args.rps * args.object_mib > 100_000:
