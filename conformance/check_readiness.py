@@ -459,6 +459,34 @@ def check_handshakes(arms):
                 "fresh-connection count or engagement mismatch")
 
 
+def check_archive_accounting(report):
+    provider = report["provider"]
+    recovery = report["archive_file_space_and_drain"]
+    payload = report["bytes_each"]
+    restored = report["archived_versions"]
+    retained = restored + report["late_reservations"]
+    requests = provider["requests"]
+    replies = provider["completed_replies"]
+    require(not provider["interrupted_replies"] and all(
+        requests.get(name) == sum(replies.get(f"{name} {status}", 0) for status in (200, 503))
+        for name in requests) and sum(requests.values()) == sum(replies.values()),
+        "archive replies do not reconcile")
+    counts = {op: sum(n for key, n in requests.items() if key.endswith(f" {op}"))
+              for op in ("PUT", "GET", "HEAD")}
+    require(counts == {"PUT": 280, "GET": 1229, "HEAD": 16}
+            and sum(n for key, n in replies.items() if key.endswith(" 503")) == 693,
+            "archive cost inputs changed")
+    require(sum(provider["put_bodies_consumed_bytes"].values()) ==
+            provider["retained_payload_bytes"] == retained * payload == 36700440
+            and recovery["recovery_restore_metrics"]["verified_bytes"] == restored * payload
+            and sum(provider["get_bodies_written_bytes"].values()) ==
+            (retained + restored) * payload == 72352296, "archive readback or restore bytes missing")
+    require(recovery["before_eviction"]["allocated_bytes"] - recovery["initial_cold"]["allocated_bytes"]
+            == recovery["observed_blob_allocation_reduction_bytes"] > 0
+            and recovery["before_eviction"] == recovery["restored"],
+            "archive allocation does not reconcile")
+
+
 def check_archive_peer(report, builds):
     rows = report["arms"]
     require([row["build"] for row in rows] == ["default", "fast"]
@@ -613,6 +641,7 @@ def verdicts():
     require(sn == fn == 5 and min(negotiated_stream, negotiated_file) > 0.85,
             "reassess negotiated transfer decisions")
     archive = evidence("archive-pressure")
+    check_archive_accounting(archive)
     require(archive["result"] == "pass" and archive["crossed_archive_scan_page"]
             and archive["outage_attempts_per_restore"]["beyond_first_page_min"] >= 2
             and archive["provider"]["retained_versions"] ==

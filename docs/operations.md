@@ -13,6 +13,36 @@ full readbacks, storage duration, restored copies, egress, offline export and re
 An expired temporary grant does not delete remote objects. There is no automatic remote purge;
 retain orphaned versions for reconciliation and do not use a prefix-wide cleanup policy.
 
+### Sizing a versioned archive destination
+
+Obtain the size distribution of eligible **versions**, their retention periods,
+expected restore frequency and the number of cold backups per billing period.
+Account for the following separately:
+
+1. **Storage:** sum billable bytes × billable duration per retained remote
+   generation, including previous versions and abandoned uploads. Apply the
+   destination's minimum size and minimum duration per object before summing.
+   A local expiry or deletion is not a remote cost reduction.
+2. **Requests and transfer:** each successful transition sends the object once
+   and reads the complete pinned version back. Add full remote reads for each
+   cold restore and cold backup, plus retry GETs, recovery HEADs and ambiguous
+   PUTs. Use the provider's rates for each operation, response class, retrieval
+   and network direction. Do not count a client range request as a range-sized
+   remote restore. A second self-hosted node also consumes local disk and I/O.
+3. **Recovery:** divide the payload bytes due by the available transfer time
+   *after* outage detection, queueing and retries to find the minimum verified
+   goodput. Measure through the first byte-verified client read, not just an
+   empty queue. Include space for replacement files, old inodes held by readers,
+   temporary restored copies and a self-contained backup.
+
+For example, the [bounded outage drill](benchmarks.md#29-archive-backlog-under-foreground-load)
+retained 36,700,440 payload bytes but downloaded 72,352,296 bytes: one complete
+readback for each of 280 versions and a second read for each of 272 restores.
+It recorded 280 PUTs, 1,229 GETs and 16 HEADs, including 693 responses with
+status 503. Use these as an accounting cross-check, not a forecast or a bill.
+
+### Rotation and recovery
+
 Rotate destination credentials without changing the endpoint, region or bucket. Verify the new
 identity can read the same pinned versions before retiring the prior credential. A target mismatch
 is not permission to redirect a restore. Preserve the original files and receipt database when

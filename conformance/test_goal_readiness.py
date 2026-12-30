@@ -8,6 +8,18 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_archive_download_budget_cannot_omit_mandatory_verification(self):
+        report = gate.evidence("archive-pressure")
+        report["provider"]["get_bodies_written_bytes"]["initial"] = 0
+        with self.assertRaisesRegex(ValueError, "readback or restore"):
+            gate.check_archive_accounting(report)
+
+    def test_outage_head_retries_are_not_successful_free_reads(self):
+        report = gate.evidence("archive-pressure")
+        del report["provider"]["completed_replies"]["outage HEAD 503"]
+        with self.assertRaisesRegex(ValueError, "archive replies"):
+            gate.check_archive_accounting(report)
+
     def test_bucket_flush_cannot_substitute_for_the_object_barrier(self):
         report = gate.evidence("sync-split")
         row = report["intervals"][0]
