@@ -2765,5 +2765,58 @@ usage or prove that all server-side state was reclaimed.
 [Six workload windows, idle samples and verification counts](performance-evidence/2026-12/soak-load-idle-2026-12-30.json)
 SHA-256 `587c09b5b4f2b7962df13d4d3550bc592dc4ad03e14454812c22db3611a0bd28`.
 
+## 38. SQLite page-cache control
+
+Repeat §37 with the same executable, worker count, guest size, tmpfs and
+idle interval, setting only `CAIRN_META_CACHE_BYTES_PER_CONN=4194304`.
+The 2,400.8 s run verified 266,271 operations, 365,704 requests, 2,334
+health probes and 8,028 terminal cleanups. No 5xx, reported operation errors
+or byte mismatches occurred. Host activity varied, including virtual lab work
+near the end; these runs do not establish a throughput difference.
+
+| Mean KiB, middle → last third | Default 64 MiB per connection | 4 MiB per connection |
+|---|---:|---:|
+| Anonymous | 148,581 → 175,383 | 143,207 → 146,333 |
+| File-backed | 31,032 → 31,032 | 31,076 → 31,076 |
+| Shared | 1,044 → 1,305 | 22,945 → 37,578 |
+| Total | 180,657 → 207,720 | 197,228 → 214,987 |
+| Anonymous after 120 s idle | 192,492 | 141,912 |
+
+The smaller cache reduced anonymous growth from 18.0% to 2.2%, but final-third
+**total** RSS was 7,267 KiB higher. Shared pages accounted for 14,633 KiB
+of the 17,759 KiB total increase within that run. A tmpfs-backed mapping may
+appear as shared memory. A smaller anonymous component alone is insufficient
+evidence to lower the default. Account for database growth and allocator
+retention before selecting a cache budget.
+
+[Cache control report](performance-evidence/2026-12/soak-cache-limit-2026-12-30.json)
+SHA-256 `deb8fa6c7fec2550cf120f4961bc3f4a9965149932374ae0129943a9199a8da5`.
+
+## 39. Two-node archive interoperability
+
+[`goal_archive_peer.py`](../conformance/goal_archive_peer.py) ran twice with
+`044c4ae`, once with the default release-profile binary on both ends and once
+with the `fast-io` build on both ends. Each run used two distinct processes,
+separate stores and a versioned destination over verified HTTPS. No external
+S3 account or fault-emulating provider participated.
+
+Both runs verified 262,144 bytes at transition. Local eviction replaced a
+263,057-byte inline file with a 1,230-byte stub. The destination then accepted
+a different, same-size generation at the same key. With that peer stopped,
+the source restarted, continued serving cold metadata, left restore pending
+and refused to publish a backup manifest. When the destination returned,
+restore selected the original generation: the whole body and a 5,533-byte
+range matched. Both remote versions remained. A cold backup taken while
+online restored as `STANDARD` in a fresh store with the peer offline.
+
+This establishes end-to-end compatibility with a real immediately readable
+S3 target. The size difference is a logical file length, not a measurement
+of physical blocks reclaimed. [Archive semantics](s3-api.md#195-transition-to-a-remote-cold-tier)
+and [site-specific deployment checks](operations.md#experimental-archive-qualification)
+remain distinct.
+
+[Paired binary identities and per-run checks](performance-evidence/2026-12/archive-peer-2026-12-30.json)
+SHA-256 `01249517be54e932bcb54c05a0ca93161b49f6ee0f49a8577154e1ee558deef5`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

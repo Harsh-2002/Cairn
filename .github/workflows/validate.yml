@@ -828,6 +828,8 @@ jobs:
       run: python3 -B -m unittest discover -s conformance/rdma -p 'test_*.py'
     - name: Archive version, restore and offline recovery
       run: python3 -B conformance/archive_restore.py --bin target/debug/cairn
+    - name: Archive and restore against a second versioned Cairn node
+      run: python3 -B conformance/goal_archive_peer.py --bin target/debug/cairn --sha256 "$(sha256sum target/debug/cairn | cut -d ' ' -f1)" --output "$RUNNER_TEMP/archive-peer.json"
     - name: Archive conflicts during provider readback
       run: python3 -B conformance/goal_archive_races.py --bin target/debug/cairn
     - name: Pending restore recovery after SIGKILL

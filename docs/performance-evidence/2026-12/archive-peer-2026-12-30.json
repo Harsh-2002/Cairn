@@ -1,0 +1,65 @@
+{
+  "arms": [
+    {
+      "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+      "build": "default",
+      "observations": {
+        "archive_restores_verified": 1,
+        "binary_identity_verified": 1,
+        "cold_backups_verified": 1,
+        "cold_source_checks": 3,
+        "conditional_put_rejections": 1,
+        "destination_versions": 2,
+        "distinct_nodes": 2,
+        "evictions": 1,
+        "exact_read_range_bytes": 5533,
+        "hostname_mismatch_rejections": 1,
+        "invalid_signed_requests_rejected": 1,
+        "offline_snapshot_restores_verified": 1,
+        "outage_backups_rejected": 1,
+        "passed": 1,
+        "pending_restores_verified": 1,
+        "pinned_receipts": 1,
+        "rejected_archive_configs": 2,
+        "restore_verified_bytes": 262144,
+        "source_inline_file_bytes": 263057,
+        "source_stub_bytes": 1230,
+        "transition_verified_bytes": 262144,
+        "transitions": 1,
+        "untrusted_ca_archive_attempt_rejected": 1,
+        "wrong_secret_archive_attempt_rejected": 1
+      }
+    },
+    {
+      "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+      "build": "fast",
+      "observations": {
+        "archive_restores_verified": 1,
+        "binary_identity_verified": 1,
+        "cold_backups_verified": 1,
+        "cold_source_checks": 3,
+        "conditional_put_rejections": 1,
+        "destination_versions": 2,
+        "distinct_nodes": 2,
+        "evictions": 1,
+        "exact_read_range_bytes": 5533,
+        "hostname_mismatch_rejections": 1,
+        "invalid_signed_requests_rejected": 1,
+        "offline_snapshot_restores_verified": 1,
+        "outage_backups_rejected": 1,
+        "passed": 1,
+        "pending_restores_verified": 1,
+        "pinned_receipts": 1,
+        "rejected_archive_configs": 2,
+        "restore_verified_bytes": 262144,
+        "source_inline_file_bytes": 263057,
+        "source_stub_bytes": 1230,
+        "transition_verified_bytes": 262144,
+        "transitions": 1,
+        "untrusted_ca_archive_attempt_rejected": 1,
+        "wrong_secret_archive_attempt_rejected": 1
+      }
+    }
+  ],
+  "revision": "044c4ae167a8d4e9513b8339c4fca8ef1e72d1f7"
+}

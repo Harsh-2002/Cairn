@@ -129,6 +129,15 @@ retains local bytes. Experimental `evict_local: true` on a single FULL-synchrono
 permits a verified archive to replace the local payload with a smaller `CRNA` record. This
 does not delete remote versions. Budget for remote retention, verification and backup reads.
 
+A second Cairn node or another compatible versioned S3 service can serve as the
+destination. It must return a non-null version ID and support immediate reads of
+that exact version. The worker verifies the PUT by GET before publishing the
+receipt. It does not request a provider storage class or issue a downstream
+`RestoreObject`. [S3 Glacier Instant Retrieval](https://docs.aws.amazon.com/AmazonS3/latest/userguide/restoring-objects-retrieval-options.html)
+permits immediate GETs; Glacier Flexible Retrieval and Deep Archive require
+provider-side restoration. Do not transition the destination versions to tiers
+that would prevent immediate verification, restore or backup reads.
+
 The source must have versioning enabled and no replication or Object Lock configuration.
 The scanner considers current, named, non-TTL, single-part plaintext versions with an internal
 BLAKE3 digest, up to 16 MiB. Compressed, encrypted, replicated and older unsupported versions

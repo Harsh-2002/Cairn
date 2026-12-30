@@ -456,6 +456,11 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   The driver refuses fallback to a blocking writer and holds the performance lock.
 - `goal_mixed.py` — manual closed-loop c1 guard for alternating PUT, GET, HEAD and GET.
   One short control pair and two full alternating pairs; use disk-backed `TMPDIR`.
+- `goal_archive_peer.py --bin <binary> --sha256 <digest> --output <new-report>` —
+  two actual Cairn nodes on separate loopback ports with private, disposable roots.
+  Prove that replacing the destination's current version does not redirect restore,
+  and that a self-contained cold backup survives a disconnected recovery. Use the
+  synthetic provider fixtures for faults that cannot be injected into a real peer.
 - `goal_archive_queue.py --bin target/debug/cairn` — private retry drill with 16 distinct
   versions, corrupt responses, SIGKILL, restart and byte-verified queue drain. Like the mixed
   guard, this acquires the performance lock itself.
