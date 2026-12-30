@@ -3373,5 +3373,40 @@ a provider SLA or tail percentile.
 [Per-size file, version, quota and timing checks](performance-evidence/2026-12/archive-sizes-2026-12-30.json)
 SHA-256 `422d719a313c5f8062fc4c9aa30bb0dae36e25c8de9a6445342a147a3fbff300`.
 
+## 49. Metadata finalization CPU control
+
+**Rejected before the disk trial.** The isolated draft reused a validated
+immutable write plan and encoded the committed record once. It preserved
+the existing anchored opens, job and lease boundaries, file sync, rename,
+directory sync and committed-trailer sync. The canonical-byte regression
+passed in both blocking and ring-enabled integration suites. The measured
+pair used default blocking staging in **both** builds. Source: `6a42db8`
+and experimental patch SHA-256
+`74120c049654663c8b08bbaea3f456c626f9d694e24e55c14d8a33f6273bad9c`.
+
+To isolate software overhead, each arm used a fresh tmpfs directory, eight
+clients, one warm-up and 10,000 signed 4 KiB PUTs. Subsequent GETs verified
+every body outside the PUT timing window. Across 12 arms, 120,000 PUTs and
+120,000 GETs reconciled (491,520,000 verified bytes). The host performance
+lock was held; one-minute load at arm start was 4.35–6.89. Ratios are second
+over first for A/A and draft over control for the five alternating pairs.
+
+| Metric | A/A | Comparison pairs | Paired median |
+|---|---:|---|---:|
+| Server CPU | 1.007 | 0.946, 0.988, 0.970, 0.984, 0.987 | 0.984 |
+| Objects/s | 1.020 | 0.886, 0.850, 1.096, 0.973, 0.984 | 0.973 |
+| Peak RSS | 0.980 | 1.006, 1.018, 1.003, 1.094, 0.969 | 1.006 |
+| PUT p50 | 1.016 | 1.015, 1.168, 0.922, 1.020, 1.006 | 1.015 |
+| PUT p99 | 0.834 | 1.562, 1.098, 0.893, 1.100, 1.041 | 1.098 |
+
+Server CPU fell in every pair, but the median saving was only 1.6% against
+a 5% screening target. Median throughput fell 2.7%. Three pairs exceeded
+the 5% tail limit, and even identical builds differed by 16.6% on p99.
+The evidence does not establish a stable latency effect or justify adopting
+the change. The draft is excluded. This is not an io_uring qualification.
+
+[All arms, binary identities, counters and latency](performance-evidence/2026-12/metadata-cpu-2026-12-30.jsonl)
+SHA-256 `5f2df1636f1273bc90c43c28de53571624642553f94637d93ecc9288bdb0fe1a`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

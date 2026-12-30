@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_full_write_counts_do_not_excuse_a_missing_verification_read(self):
+        rows = gate.evidence("metadata-cpu", "jsonl")
+        rows[3]["reconciled_s3_requests"]["GET 200"] -= 1
+        with self.assertRaisesRegex(ValueError, "incomplete metadata CPU"):
+            gate.check_metadata_screen(rows)
+
     def test_large_peer_trial_must_distinguish_limit_from_one_byte_over(self):
         report = gate.evidence("archive-sizes")
         report["cases"][-1]["peer_versions"] = 2

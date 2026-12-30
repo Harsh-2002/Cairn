@@ -266,6 +266,27 @@ def check_attribution(report, *, detailed=False):
                 require(sync / total > 0.96, "reassess sampled file sync attribution")
 
 
+def check_metadata_screen(rows):
+    order = [(0, 0), (0, 0)] + [(pair, b) for pair in range(1, 6)
+                              for b in ((0, 1) if pair % 2 else (1, 0))]
+    require([(r["pair"], r["build"]) for r in rows] == order, "wrong metadata control order")
+    builds = [rows[0]["sha256"], rows[3]["sha256"]]
+    require(builds[0] != builds[1] and len({r["fixture"] for r in rows}) == 1,
+            "invalid metadata build or payload control")
+    for r in rows:
+        require(r["sha256"] == builds[r["build"]] and r["server_cpu_ticks"] >= 20
+                and r["verified_objects"] == r["latency"]["put"]["count"] == 10000
+                and r["verified_bytes"] == 40960000
+                and r["reconciled_s3_requests"] == {"PUT 200": 10000, "GET 200": 10000},
+                "incomplete metadata CPU arm")
+    pairs = [sorted(rows[i:i+2], key=lambda r: r["build"]) for i in range(2, 12, 2)]
+    cpu = median(b["server_cpu_s"] / a["server_cpu_s"] for a, b in pairs)
+    throughput = median(b["objects_s"] / a["objects_s"] for a, b in pairs)
+    tails = [b["latency"]["put"]["p99_ms"] / a["latency"]["put"]["p99_ms"] for a, b in pairs]
+    require(0.95 < cpu < 1 and throughput < 1 and sum(t > 1.05 for t in tails) == 3,
+            "reassess metadata screening rejection")
+
+
 def check_writer_replay(rows, baseline):
     expected = [(0, 0), (0, 0)] + [(pair, b) for pair in range(1, 6)
                                  for b in ((0, 1) if pair % 2 else (1, 0))]
@@ -677,6 +698,7 @@ def verdicts():
     stages = evidence("put-finalize")
     check_attribution(stages, detailed=True)
     check_writer_replay(evidence("writer-replay", "jsonl"), stages["plan"]["builds"]["baseline"]["sha256"])
+    check_metadata_screen(evidence("metadata-cpu", "jsonl"))
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")
