@@ -3881,5 +3881,33 @@ Compare recorder maintenance separately before attributing the difference.
 [Worker totals, server deltas, 39 samples and seven boundary checks](performance-evidence/2026-12/fixed-memory-2026-12-31.json)
 SHA-256 `e2c7a89d1884926af3e08265d4ec60307f9dcd596acc65af4ee0a7d6160dec4f`.
 
+## 62. Private small-read latency guard
+
+**Passed for 4 KiB streamed reads.** A fresh pair in `asia-south1-c`
+used the same machine types and `044c4ae` binaries as §59. A separate
+eight-GET kTLS preflight passed. Each arm then warmed one verified private
+TLS 1.2 ChaCha20-Poly1305 HTTP/1.1 connection with eight GETs and served
+10,000 scheduled, signed 4 KiB reads at 100/s. All 60,000 scored bodies
+verified with no missed slots, request errors or TCP retransmissions.
+The two kTLS arms each had 10,000 fast-stream completions. All six arms
+reported zero file sends, as required below the 256 KiB floor.
+
+| Order | First p99 ms | Second p99 ms | Change |
+|---|---:|---:|---:|
+| rustls → rustls | 1.088207 | 1.077688 | −0.97% |
+| rustls → kTLS stream | 1.045768 | 1.077456 | +3.03% |
+| kTLS stream → rustls | 1.067068 | 1.130074 | −5.58% |
+
+The control compares second to first. Both comparison rows divide kTLS
+by rustls. Each p99 is the 9,900th sorted observation in that arm.
+Controls stayed within ±5%; neither comparison exceeded the +5% limit.
+The opposite directions do not establish a latency improvement. CPU
+varied by −16.5% between identical controls, so this run does not support
+a small-read CPU claim. The result does not qualify large file-send tails,
+mixed traffic, proxy traffic or fresh handshakes.
+
+[Ordered nanosecond samples, transport counters and all six arms](performance-evidence/2026-12/mumbai-small-2026-12-31.json)
+SHA-256 `d53ed42c7be3f1241313aa383376bc0eb7e53ec142d65abe9da12e6a2b96d741`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

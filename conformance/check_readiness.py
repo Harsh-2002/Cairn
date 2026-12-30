@@ -299,18 +299,34 @@ def check_private_control(report, builds):
             "unstable private controls")
 
 
-def check_private_campaign(report, builds):
-    from goal_reads import SUITES, probe
+def check_private_preflight(preflight):
+    from goal_reads import probe
 
-    preflight, arms, summary = report["preflight"], report["arms"], report["summary"]
     client = preflight["client"]
-    require(report["scope"] == "private_network_fixed_rate" and report["zone"] == "asia-south1-c"
-            and report["server"] == "c3-highcpu-4" and report["client"] == "custom-1-1024"
-            and summary["verdict"] == "network_screen_only", "wrong private screen scope")
     require(preflight["warmup_gets"] == 8 and client["private_peer_verified"] and client["one_socket"]
             and client["tls_alpn"] == "http/1.1" and client["tls_version"] == "TLSv1.2"
             and client["tls_cipher"] in probe.TLS12_CHACHA, "missing private kTLS preflight")
     check_private_counters(preflight["warmup_counters"], 8, "ktls-stream", warmup=True)
+
+
+def check_private_small(report, builds):
+    require(report["zone"] == "asia-south1-c" and report["object_bytes"] == 4096
+            and report["slots"] == 10_000 and report["rate"] == 100, "wrong private small-read profile")
+    check_private_preflight(report["preflight"])
+    tails, verdict = private_small_tails(report["arms"], builds)
+    require(verdict == report["verdict"] == "passed" and tails == report["p99_ns"]
+            and all(r["retransmits"] == 0 for r in report["arms"]), "reassess private small-read p99")
+    return tails[3] / tails[2], tails[4] / tails[5]
+
+
+def check_private_campaign(report, builds):
+    from goal_reads import SUITES
+
+    arms, summary = report["arms"], report["summary"]
+    require(report["scope"] == "private_network_fixed_rate" and report["zone"] == "asia-south1-c"
+            and report["server"] == "c3-highcpu-4" and report["client"] == "custom-1-1024"
+            and summary["verdict"] == "network_screen_only", "wrong private screen scope")
+    check_private_preflight(report["preflight"])
     paths = [name for name, _ in SUITES["native"]]
     expected = [(0, "rustls")] * 2
     for pair in range(1, 6):
@@ -1350,6 +1366,7 @@ def verdicts():
     check_shared_pacing(evidence("slate-pacing")["arms"], builds)
     check_private_control(evidence("mumbai-warmup"), builds)
     wire_stream, wire_send = check_private_campaign(evidence("mumbai-fixed"), builds)
+    tail_ab, tail_ba = check_private_small(evidence("mumbai-small", date="2026-12-31"), builds)
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
@@ -1380,7 +1397,7 @@ def verdicts():
                               f"mixed sends {sends} → {recovered}/{eligible}, prototype PUT p99 {put_tail-1:+.1%}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
         ("Failed acceptance", f"streaming CPU/GiB: 1 MiB {stream_cpu-1:+.1%}, 8 MiB {bulk_stream-1:+.1%}; "
-                              f"private 1 MiB {wire_stream-1:+.2%}"),
+                              f"private 1 MiB {wire_stream-1:+.2%}; 4 KiB p99 {tail_ab-1:+.2%}/{tail_ba-1:+.2%}"),
         ("Failed acceptance", f"private 1 MiB {wire_send-1:+.2%} (5/5); loopback 1/8 MiB {file_cpu-1:+.1%}/{bulk_file-1:+.1%}; "
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
         ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "

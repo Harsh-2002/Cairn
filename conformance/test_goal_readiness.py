@@ -15,17 +15,10 @@ class ReadinessTests(unittest.TestCase):
             gate.check_fixed_memory(report, report["binary_sha256"])
 
     def test_private_tail_guard_rejects_one_bad_order_and_an_incomplete_control(self):
-        from copy import deepcopy
-
-        sources = gate.evidence("mumbai-fixed")["arms"]
-        rows = [deepcopy(sources[i]) for i in (0, 1, 2, 3, 6, 7)]
+        rows = gate.evidence("mumbai-small", date="2026-12-31")["arms"]
         builds = {"rustls": rows[0]["binary_sha256"], "ktls": rows[3]["binary_sha256"]}
-        for index, row in enumerate(rows):
-            row.update(index=index, elapsed_s=100, verified_gets=10_000, verified_bytes=40_960_000,
-                       latency_ns=[1000] * 10_000)
-            for counter in row["scored_counters"]:
-                if counter["labels"].get("route") == "s3" or counter["metric"] == "cairn_fastio_stream_get_total":
-                    counter["delta"] = 10_000
+        for row in rows:
+            row["latency_ns"] = [1000] * 10_000
         rows[3]["latency_ns"][-100:] = [9999] * 100
         self.assertEqual(gate.private_small_tails(rows, builds)[1], "passed")
         rows[4]["latency_ns"][:101] = [1051] * 101
