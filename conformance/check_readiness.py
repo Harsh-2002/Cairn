@@ -286,6 +286,51 @@ def check_put_observer(report):
             "PUT wall attribution does not reconcile")
 
 
+def check_put_boundary(report):
+    modes, blocks = report["blocks"], report["put_ns_by_block"]
+    require(report["schema"] == 2 and report["scored_puts_per_mode"] == 10000
+            and report["verified_gets"] == 60000 and report["verified_heads"] == report["scored_puts"] == 30000
+            and len(modes) == len(blocks) == 300 and all(len(b) == 100 and min(b) > 0 for b in blocks),
+            "incomplete PUT boundary trial")
+    groups = [modes[i:i+3] for i in range(0, 300, 3)]
+    require(all(sorted(g) == [0, 1, 2] for g in groups)
+            and all(32 <= modes[pos::3].count(m) <= 34 for pos in range(3) for m in range(3))
+            and all(sum(g.index(i) < g.index(j) for g in groups) == 50
+                    for i, j in ((0, 1), (0, 2), (1, 2))), "unbalanced PUT capture order")
+    result = report["result"]
+    tails = []
+    for mode, name in enumerate(("off_a", "off_b", "capture")):
+        samples = sorted(v for m, block in zip(modes, blocks, strict=True) if m == mode for v in block)
+        require(result["latency_ns"][name] == {"p50": samples[4999], "p99": samples[9899]},
+                "incorrect PUT boundary percentiles")
+        tails.append(samples[9899])
+    require(all(100 * abs(tails[j] - tails[i]) <= 5 * tails[i] for i, j in ((0, 1), (0, 2), (1, 2)))
+            and result["all_p99_gates_passed"] is True, "PUT boundary control missed 5% guard")
+    totals = [v for b in blocks for v in b]
+    rows = report["joined"]
+    require([r[0] for r in rows] == [i for i in range(30000) if modes[i // 100] == 2],
+            "missing or duplicate PUT trace ordinal")
+    parts = {}
+    for i, handler, pre, received in rows:
+        require(0 < pre < received <= totals[i] and 0 < handler <= received - pre,
+                "handler outside PUT interval")
+        parts[i] = (totals[i], handler, pre + totals[i] - received, received - pre - handler)
+    slow = sorted(parts, key=lambda i: (-totals[i], i))[:100]
+    centers = {b: sorted(range(b*100, (b+1)*100), key=lambda i: (totals[i], i))[25:75]
+               for b in {i // 100 for i in slow}}
+    require(result["tail_blocks"] == len(centers) and result["tail_puts"] == len(slow),
+            "incorrect PUT tail population")
+    excess = result["tail_mean_excess_ns"]
+    for n, name in enumerate(("total", "handler", "client_edges", "unassigned")):
+        diff = sum(50 * parts[i][n] - sum(parts[j][n] for j in centers[i // 100]) for i in slow)
+        require(math.isclose(diff / 5000, excess[name]), "incorrect joined PUT wall time")
+    share = excess["handler"] / excess["total"]
+    require(excess["total"] > 0 and share >= 0.70 and excess["client_edges"] < 0.70 * excess["total"]
+            and math.isclose(share, result["excess_fraction"]["handler"])
+            and result["verdict"] == "handler_wall", "reassess PUT boundary attribution")
+    return share
+
+
 def check_headers(records):
     plan, *rows, result = records
     require(plan["kind"] == "plan" and plan["fixture"]["wide_extra_headers"] == 24
@@ -864,6 +909,8 @@ if __name__ == "__main__":
     try:
         check_scoreboard(evidence("slate-comparison"))
         check_matrix(TRACKER.read_text(encoding="utf-8"), verdicts())
+        share = check_put_boundary(evidence("put-boundary"))
+        print(f"PUT diagnostic: {share:.1%} of tail excess inside handler, including scheduling.")
         require(check_endurance(evidence("soak-load-idle")), "reassess the recorded memory trend")
         limited = evidence("soak-cache-limit")
         check_endurance(limited)

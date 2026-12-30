@@ -3551,5 +3551,37 @@ it does not establish the absence of observer cost or waive the failed gate.
 [Block assignments, all PUT durations and joined summary](performance-evidence/2026-12/put-wall-2026-12-30.json)
 SHA-256 `d05c7b3c1f809ffecc29a78bbe936bc7fd946e8a02e397a164095db25d2ac62a`.
 
+### 53.1 Lower-overhead handler boundary
+
+The second scratch build reused the ordinary request timer, recording one
+elapsed duration per captured PUT. It removed the per-stage timers, task-local
+instrumentation and recorder mutex from §53. With one warmed connection on
+tmpfs, each randomized triplet contained two identical capture-off blocks
+and one capture-on block. Each mode ran 100 blocks of 100 cycles. All
+30,000 PUTs, 30,000 HEADs and 60,000 byte-verified GETs completed without
+reconnecting. All 10,000 captured PUTs joined exactly by request ordinal.
+
+| Mode | p50 ms | p99 ms |
+|---|---:|---:|
+| Off A | 1.290 | 4.437 |
+| Off B | 1.291 | 4.226 |
+| Capture | 1.292 | 4.399 |
+
+All three absolute p99 differences passed the 5% guard: B vs A −4.76%,
+capture vs A −0.85%, capture vs B +4.10%. The identical controls were
+close to the limit, so this does not precisely estimate observer cost.
+
+The slowest 100 captured PUTs spanned 31 blocks. Relative to the middle
+50 requests in each corresponding block, they averaged 5.573 ms of excess
+wall time. Of this, 5.145 ms (92.32%) was **inside the server handler**,
+0.012 ms (0.22%) was at the measured client edges and 0.416 ms (7.46%)
+was unassigned. The handler crossed the 70% attribution threshold. It
+includes task scheduling and wakeups. This locates the delay within
+the request lifetime but does not validate the earlier stage breakdown,
+identify a specific queue or qualify any transport change.
+
+[All client durations, joined handler intervals and block order](performance-evidence/2026-12/put-boundary-2026-12-30.json)
+SHA-256 `b3be5610ebce5861a7eb810ec209a1a403aabab6fb41eb8a95fbddfe4b286e49`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

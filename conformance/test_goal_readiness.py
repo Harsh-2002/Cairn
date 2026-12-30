@@ -8,6 +8,18 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_equal_trace_count_cannot_hide_a_duplicate_ordinal(self):
+        report = gate.evidence("put-boundary")
+        report["joined"][1][0] = report["joined"][0][0]
+        with self.assertRaisesRegex(ValueError, "duplicate PUT trace ordinal"):
+            gate.check_put_boundary(report)
+
+    def test_correct_percentiles_cannot_hide_misattributed_handler_time(self):
+        report = gate.evidence("put-boundary")
+        report["result"]["tail_mean_excess_ns"]["handler"] += 100_000
+        with self.assertRaisesRegex(ValueError, "joined PUT wall time"):
+            gate.check_put_boundary(report)
+
     def test_dominant_server_share_cannot_override_observer_failure(self):
         report = gate.evidence("put-wall")
         report["result"]["verdict"] = "server_stage_wall"
