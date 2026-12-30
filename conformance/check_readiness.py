@@ -266,6 +266,39 @@ def check_attribution(report, *, detailed=False):
                 require(sync / total > 0.96, "reassess sampled file sync attribution")
 
 
+def check_headers(records):
+    plan, *rows, result = records
+    require(plan["kind"] == "plan" and plan["fixture"]["wide_extra_headers"] == 24
+            and plan["sha256"]["A"] != plan["sha256"]["B"] and len(rows) == 18,
+            "invalid header comparison plan")
+    comparisons = set()
+    failures = []
+    for i in range(0, len(rows), 3):
+        a, b, pair = rows[i:i+3]
+        shape, order = pair["shape"], pair["order"]
+        require(pair["kind"] == "pair" and a["build"] + b["build"] == order
+                and shape in ("minimal", "wide") and order in ("AA", "AB", "BA"),
+                "incorrect header pair")
+        comparisons.add((shape, order))
+        for arm in (a, b):
+            paths = arm["paths"]
+            require(arm["kind"] == "arm" and arm["shape"] == shape and arm["order"] == order
+                    and arm["pair"] == pair["pair"] and arm["server_lifetime"]["returncode"] == arm["reconnects"] == 0
+                    and arm["heads_verified"] == paths["head_handbacks"] == paths["method_handoffs"] == 10000
+                    and paths["get_control_sendfile"] == 1 and paths["get_control_verified_bytes"] == 1048576
+                    and arm["latency"]["p99"]["valid"] and arm["cpu_active"]["ticks"] >= 20,
+                    "incomplete header handback or control GET")
+        if order == "BA":
+            a, b = b, a
+        ratio = b["latency"]["p99"]["ms"] / a["latency"]["p99"]["ms"]
+        require(math.isclose(pair["head_p99_ratio"], ratio), "incorrect header p99 ratio")
+        if order != "AA" and ratio > 1.05:
+            failures.append((shape, order))
+    require(len(comparisons) == 6 and failures == [("wide", "BA")]
+            and result["kind"] == "complete" and result["all_head_p99_guards_pass"] is False,
+            "reassess wide header rejection")
+
+
 def check_metadata_screen(rows):
     order = [(0, 0), (0, 0)] + [(pair, b) for pair in range(1, 6)
                               for b in ((0, 1) if pair % 2 else (1, 0))]
@@ -699,6 +732,7 @@ def verdicts():
     check_attribution(stages, detailed=True)
     check_writer_replay(evidence("writer-replay", "jsonl"), stages["plan"]["builds"]["baseline"]["sha256"])
     check_metadata_screen(evidence("metadata-cpu", "jsonl"))
+    check_headers(evidence("headers", "jsonl"))
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")

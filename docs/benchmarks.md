@@ -3408,5 +3408,40 @@ the change. The draft is excluded. This is not an io_uring qualification.
 [All arms, binary identities, counters and latency](performance-evidence/2026-12/metadata-cpu-2026-12-30.jsonl)
 SHA-256 `5f2df1636f1273bc90c43c28de53571624642553f94637d93ecc9288bdb0fe1a`.
 
+## 50. Mixed dispatch header-copy control
+
+**Rejected.** The §46 prototype copied every normalized header before
+passing the original HEAD or PUT to Hyper. The experimental change retained
+only Host values for that preflight and classified the other names during
+validation. GET retained its complete header list. Both builds were based
+on `10cd5a9` plus the §46 draft; incremental patch SHA-256
+`b3af454d6ef595f4bc62d27c99b508c41fbb92b939eabc631ef579392783ad05`.
+
+The minimal request occupied 431 wire bytes. The wide request added 24
+fields for a total of 1,122 bytes. Each arm completed 100 blocks of 100
+HEADs, alternating client traffic between instances. All 120,000 HEADs
+and handbacks reconciled, no client reconnected, and each arm ended with
+a byte-exact 1 MiB sendfile GET on the same socket. One-minute host load
+ranged from 4.00 to 5.30. CPU is the sum of server ticks during active
+blocks, not an instruction count. Paired columns show control → draft
+even when the draft ran first; A/A shows first → second.
+
+| Shape and order | Active CPU ticks | HEAD p99 ms | p99 change |
+|---|---:|---:|---:|
+| Minimal A/A | 174 → 171 | 0.479 → 0.497 | +3.78% |
+| Minimal A/B | 176 → 177 | 0.805 → 0.817 | +1.47% |
+| Minimal B/A | 171 → 170 | 0.479 → 0.482 | +0.51% |
+| Wide A/A | 204 → 205 | 0.894 → 0.903 | +0.97% |
+| Wide A/B | 199 → 191 | 0.665 → 0.590 | −11.26% |
+| Wide B/A | 203 → 192 | 0.614 → 0.801 | +30.55% |
+
+Wide-request CPU fell 4.02% and 5.42%. The one-tick changes on minimal
+requests were smaller than the A/A variation. The reversed wide comparison
+missed the 5% tail guard. Header copying is measurable with more fields,
+but removing it did not qualify this path or settle the PUT tail question.
+
+[Wire sizes, per-arm measurements and controls](performance-evidence/2026-12/headers-2026-12-30.jsonl)
+SHA-256 `89dfc676011473655b414a3672a9a665c3d23fc63db40193401231fde405405a`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

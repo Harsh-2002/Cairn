@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_header_handbacks_require_a_successful_following_file_send(self):
+        rows = gate.evidence("headers", "jsonl")
+        rows[1]["paths"]["get_control_sendfile"] = 0
+        with self.assertRaisesRegex(ValueError, "control GET"):
+            gate.check_headers(rows)
+
     def test_full_write_counts_do_not_excuse_a_missing_verification_read(self):
         rows = gate.evidence("metadata-cpu", "jsonl")
         rows[3]["reconciled_s3_requests"]["GET 200"] -= 1
