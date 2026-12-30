@@ -113,6 +113,26 @@ def check_scoreboard(data):
                 f"{case}: frozen two-order win not supported")
 
 
+def mixed_evidence(rows):
+    require([(r["pair"], r["fast"]) for r in rows] ==
+            [(0, False), (0, False), (1, False), (1, True), (2, True), (2, False)],
+            "incomplete or reordered mixed-pool replay")
+    for row in rows:
+        require(row["verified_gets"] == row["cycles"] * 2 and not row["errors"]
+                and row["connections"] == row["response_closes"] == row["ceded"] == 0
+                and row["verified_gets"] == row["portable_gets"] + row["fast_stream_gets"] + row["sendfile"],
+                "mixed pool accounting failed")
+    candidates = [r for r in rows if r["fast"]]
+    eligible = sum(r["eligible_gets"] for r in candidates)
+    sends = sum(r["sendfile"] for r in candidates)
+    for row in rows[2:]:
+        require(row["cycles"] >= 10000 and row["eligible_gets"] == row["cycles"]
+                and all(row["latency"][op]["p99"]["valid"] for op in ("small", "large", "head", "put")),
+                "undersampled mixed-pool replay")
+    require(0 <= sends < eligible, "reassess mixed-pool engagement rejection")
+    return sends, eligible
+
+
 def verdicts():
     arms = evidence("matched-reads")["arms"]
     direct_n, direct = read_ratio(arms, "plain", "baseline", "sendfile")
@@ -133,6 +153,7 @@ def verdicts():
             require(a["valid"] and b["valid"], "invalid mixed p99")
             regressions.append(b["ms"] / a["ms"])
     require(max(regressions) > 1.05, "reassess the recorded mixed p99 rejection")
+    sends, eligible = mixed_evidence(evidence("mixed-pooling", "jsonl"))
     writes = evidence("writes-full")["arms"]
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
@@ -154,7 +175,7 @@ def verdicts():
     require(re.findall(r"PASS: (\d+) MiB verified, [1-9]\d* RoCEv2 packets, 0 guest TCP packets", trace)
             == ["24", "48"], "missing isolated RDMA cancellation or clean replay")
     return [
-        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; prior mixed GET p99 up to {max(regressions)-1:+.1%}"),
+        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; mixed file sends {sends}/{eligible}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
         ("Failed acceptance", f"streaming CPU/GiB {stream-1:+.1%}"),
         ("Failed acceptance", f"native {native-1:+.1%}; proxy {proxy-1:+.1%} in {proxy_n}/5 pairs"),

@@ -2538,5 +2538,40 @@ Binary SHA-256 `984149263234a7e221dc2c5337c702628a27090efeeeebf2dadb89b46d4b66cf
 [Driver and resource report](performance-evidence/2026-12/mixed-soak-2026-12-30.json)
 SHA-256 `de95a5f1c0bccfbef75eeb0a85d9cf8ab3fb773df7ee6cf7d1539f189ebb5abc`.
 
+## 32. Mixed pooling after removing forced reconnects
+
+The [same closed-loop sequence](#26-mixed-connection-and-latency-guard) now
+retains the warmed socket in every arm. All 84,000 GETs across six arms matched
+their expected bytes, including alternating overwrites. **The promotion guard
+failed.** Hyper served all 20,000 eligible large candidate GETs through portable
+streaming after the initial PUT. No scored candidate GET used sendfile. A
+separate fresh GET-only pool passed 20/20 file transfers.
+
+| Metric | Pair 1: unchanged / candidate | Pair 2: unchanged / candidate |
+|---|---:|---:|
+| Throughput (ops/s) | 141.76 / 155.93 | 145.54 / 150.64 |
+| Server CPU (s) | 34.92 / 34.96 | 34.14 / 33.82 |
+| New sockets after warm-up | 0 / 0 | 0 / 0 |
+| PUT 4 KiB p99 (ms) | 121.846 / 56.183 | 86.808 / 75.572 |
+| GET 4 KiB p99 (ms) | 3.215 / 2.886 | 1.706 / 1.625 |
+| HEAD p99 (ms) | 2.583 / 2.297 | 1.163 / 1.260 |
+| GET 1 MiB p99 (ms) | 11.436 / 11.017 | 5.972 / 5.857 |
+
+The two unchanged 1,000-cycle control arms measured 155.75 and 161.34 ops/s.
+Each scored arm completed 10,000 cycles and pair 2 reversed the order. Both
+GET p99s decreased in both pairs, but pair 2 HEAD p99 increased 8.35% before
+rounding. One-minute load at sample boundaries ranged from 1.79 to 6.49;
+the initial control overlapped other validation. Do not interpret the throughput
+change as a sendfile improvement. The zero handoff count **inside** each scored
+arm reflects the permanent handoff **during warm-up**.
+
+The local GNU release-profile executables were the §26 `59d1fd4` control and
+the `527d17f` pooling candidate (SHA-256
+`755fddda26b94437774095c9ef9f17b0e3df84d23107a9e27caf2ddc113abfc8`).
+The latter reported a development version without a commit suffix; use the
+executable hash for reproduction. This plaintext comparison does not qualify TLS.
+[Retained six arms](performance-evidence/2026-12/mixed-pooling-2026-12-30.jsonl)
+SHA-256 `7af4b47d35ab622f323fbb37488e5be7b2404e2df44b53cc0829a257fa63503c`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

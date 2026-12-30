@@ -45,3 +45,11 @@ class ReadinessTests(unittest.TestCase):
         candidate["ring_fds_after"] = 0
         with self.assertRaisesRegex(ValueError, "unverified ring"):
             gate.write_ratio(rows, candidate["arm"]["workload"])
+
+    def test_mixed_connection_reuse_does_not_prove_engagement(self):
+        rows = gate.evidence("mixed-pooling", "jsonl")
+        self.assertEqual(gate.mixed_evidence(rows), (0, 20_000))
+        candidate = next(row for row in rows if row["fast"])
+        candidate["sendfile"] = candidate["eligible_gets"]
+        with self.assertRaisesRegex(ValueError, "accounting failed"):
+            gate.mixed_evidence(rows)
