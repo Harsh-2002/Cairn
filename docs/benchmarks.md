@@ -2489,5 +2489,25 @@ and request-count observations, not a provider bill or power-loss test.
 [Counts, readbacks, accounting, resource samples and binary identity](performance-evidence/2026-12/archive-pressure-2026-12-30.json)
 SHA-256: `c0cb85a0b828a50d05e29f26ebcbad501f3b0a6879c3c8fa29247e0146587bc0`.
 
+## 30. Stalled transfers and kernel TLS
+
+`conformance/kernel_tls_guest.sh` booted an offline Debian Linux 6.12.122 guest,
+loaded the software TLS modules there and required positive offloads. In each
+wave, four clients held 16 MiB downloads open with small receive windows. The
+driver verified that none had completed, that readiness still responded and
+that a fifth GET hit the two-second deadline waiting for a blob read slot. It
+then reset all four sockets and verified recovery with a 4 KiB streamed range
+and a 1 MiB file range on one connection. Setup PUTs ran before the short
+deadline was enabled. Request admission and blob-read admission are distinct.
+
+Before the socket check, `d7689bc7…` reported four successful kernel TLS sends
+after the first four clients reset. The corrected `fast-io` debug executable
+`e1c8a8c9928f86a717c8b7a6fdc21ce56dd61d5a840d4bd43a21e06df24e2bf0`
+passed three waves in both modes: 24 reset sends reported as errors, six
+expected `503 RequestTimeout` responses and 12 byte-verified recovery ranges.
+The same boot passed certificate rotation, handshake interruption and AES
+fallback. Kernel counters reported 25 software TX and 25 software RX sessions.
+The test measures behavior under pressure, not emulated throughput.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

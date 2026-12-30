@@ -33,6 +33,9 @@ The `ok` count is a connection count, not a count of GETs. `cairn_sendfile_get_t
 counts file transfers by `plain` or `ktls`, and `cairn_fastio_stream_get_total{result}` counts
 resolved portable bodies written from the same loop. A fallback is a connection handoff; one
 handoff can precede many requests. For engagement use client-confirmed eligible responses.
+The plaintext non-GET handoff preserves the connection and no longer emits forced-close
+increments. A local send completion never proves receipt by the remote application:
+verify authenticated body length and digest at the client before scoring a transfer.
 
 `cairn_archive_operations_total{result}` distinguishes `transition`, `restore`, `evicted` and `error`.
 `cairn_archive_verified_bytes_total{action}` records logical bytes only after a verified

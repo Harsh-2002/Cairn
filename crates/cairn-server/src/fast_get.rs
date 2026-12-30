@@ -644,6 +644,15 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
                     length,
                 )?;
                 s.flush()?;
+                // Linux software kTLS can finish accepting a blocked sendfile
+                // while TCP has already recorded the peer's reset. Do not count
+                // or reuse a known-failed connection on that local byte count.
+                if S::SECURE {
+                    if let Some(error) = s.take_error()? {
+                        return Err(error);
+                    }
+                    s.peer_addr()?;
+                }
                 s.set_nonblocking(true)
             },
         )

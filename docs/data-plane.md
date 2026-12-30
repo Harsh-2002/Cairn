@@ -105,6 +105,9 @@ The optional `fast-io` feature supplies two distinct optimizations on supported 
   extraction terminates that connection. A successful handoff uses the same file-span loop as
   plaintext, with secure request context and TLS-aware closure. A non-GET handoff on TLS keeps
   hyper's ordinary keep-alive policy to avoid extra handshakes.
+  After a kernel TLS send, check the socket for a pending error and a connected peer before
+  counting success or reusing it. This detects resets visible to the kernel at completion;
+  remote receipt still requires verification at the client.
 
 This avoids moving eligible file payloads through a userspace TLS buffer. Software kTLS may
 still copy and encrypt on the host CPU. It does not establish NIC offload or device zero-copy.
