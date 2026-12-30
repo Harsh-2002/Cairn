@@ -3969,5 +3969,28 @@ prove a memory ceiling, or explain §60's growth with frequent scrapes.
 [Process samples, cadence, counts and sums](performance-evidence/2026-12/recorder-upkeep-2026-12-31.json)
 SHA-256 `397ea937a52f5f5d2638fcf320b0e7934c4f714c88177baeaf03e515a40d6753`.
 
+## 65. Private file-send latency attempt
+
+**No qualified p99.** The same Mumbai machine types, internal IPv4 path
+and §59 binaries completed an independent eight-GET file-send preflight.
+Each of six arms (rustls A/A, A/B and B/A against kTLS sendfile) then
+verified 9,999 of 10,000 scheduled 1 MiB reads at 80/s. Each experimental
+arm recorded 9,999 successful kTLS file sends and zero fast streams.
+There were no scored request errors or TCP retransmissions. Each arm
+missed one dispatch slot. No arm can borrow a warm-up, an observation
+from another arm or a replacement sample.
+
+The client enforced both 12.5 ms absolute slots and at most 80 actual
+launches per rolling second. Each group of 80 inherited the preceding
+group's wake-up delay. With constant 5 ms synthetic service and 100 µs
+excess per sleep, the original pacing function also skipped one slot
+over 125 s. This reproduces the pattern without server stalls; it does
+not establish the cause of each live miss. The original client recorded
+maximum dispatch lag (10.889–12.488 ms) but not individual start times.
+Any follow-up must retain those times and enforce both limits.
+
+[All six incomplete arms and 59,994 ordered samples](performance-evidence/2026-12/mumbai-file-2026-12-31.json)
+SHA-256 `440f9073b63f4a0b19382b82911ed7921fb021bf94b2bad194de90e65fe3ee1a`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

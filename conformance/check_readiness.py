@@ -321,6 +321,18 @@ def check_private_small(report, builds):
     return tails[3] / tails[2], tails[4] / tails[5]
 
 
+def check_private_file_misses(report, builds):
+    require(report["zone"] == "asia-south1-c" and report["object_bytes"] == 1048576
+            and report["slots"] == 10_000 and report["rate"] == 80, "wrong private file-send profile")
+    check_private_preflight(report["preflight"], "ktls-sendfile")
+    rows = report["arms"]
+    tails, verdict = private_read_tails(rows, builds, file_send=True)
+    require(verdict == report["verdict"] == "unmatched" and tails == report["p99_ns"] == [None] * 6
+            and all(r["missed_slots"] == 1 and r["scored_request_errors"] == r["retransmits"] == 0 for r in rows),
+            "undersampled file-send arms cannot qualify p99")
+    return sum(r["verified_gets"] for r in rows)
+
+
 def check_private_campaign(report, builds):
     from goal_reads import SUITES
 
@@ -1426,6 +1438,7 @@ def verdicts():
     check_private_control(evidence("mumbai-warmup"), builds)
     wire_stream, wire_send = check_private_campaign(evidence("mumbai-fixed"), builds)
     tail_ab, tail_ba = check_private_small(evidence("mumbai-small", date="2026-12-31"), builds)
+    missed_run = check_private_file_misses(evidence("mumbai-file", date="2026-12-31"), builds)
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
@@ -1458,7 +1471,8 @@ def verdicts():
         ("Failed acceptance", f"streaming CPU/GiB: 1 MiB {stream_cpu-1:+.1%}, 8 MiB {bulk_stream-1:+.1%}; "
                               f"private 1 MiB {wire_stream-1:+.2%}; 4 KiB p99 {tail_ab-1:+.2%}/{tail_ba-1:+.2%}"),
         ("Failed acceptance", f"private 1 MiB {wire_send-1:+.2%} (5/5); loopback 1/8 MiB {file_cpu-1:+.1%}/{bulk_file-1:+.1%}; "
-                              f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
+                              f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5); "
+                              f"file p99 unqualified ({missed_run}/60000)"),
         ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "
                                "production power-loss and sizing gates open"),
         ("Passed — virtual scope", "Software RoCE: two single cancellations, 24 MiB survivor, 48/8 MiB clean"),

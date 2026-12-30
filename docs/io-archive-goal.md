@@ -255,6 +255,8 @@ disk-backed run and 72-hour release-candidate soak.
   for 125 s per arm. No retries or pooling: a single missed slot prevents
   that arm from reaching the 10,000-observation minimum. This fixed-rate
   guard cannot establish saturation throughput or mixed-operation safety.
+  [First attempt](benchmarks.md#65-private-file-send-latency-attempt):
+  59,994 verified reads with one missed slot in every arm. No p99 verdict.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace

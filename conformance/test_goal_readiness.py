@@ -8,6 +8,13 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_one_miss_per_file_arm_cannot_be_rounded_up_to_a_tail(self):
+        report = gate.evidence("mumbai-file", date="2026-12-31")
+        builds = {a["arm"]: a["binary_sha256"] for a in gate.evidence("handshakes-negotiated")["arms"]}
+        report["p99_ns"][0] = sorted(report["arms"][0]["latency_ns"])[9899]
+        with self.assertRaisesRegex(ValueError, "undersampled file-send"):
+            gate.check_private_file_misses(report, builds)
+
     def test_lower_recorder_rss_cannot_come_from_dropped_observations(self):
         report = gate.evidence("recorder-upkeep", date="2026-12-31")
         report["arms"][1]["fixture_duration_seconds_count"] -= 90_000
