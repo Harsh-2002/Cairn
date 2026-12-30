@@ -2754,6 +2754,14 @@ of anonymous RSS returned in those two minutes. This does not distinguish
 live heap growth from retained allocator pages or a bounded cache. Do not
 call the existing threshold pass a plateau.
 
+The driver counters also bound several sources of workload growth. At the
+end of each of the three runs (§§31, 34 and 37), successful versioned writes
+minus version deletions left 96 data versions, marker creation minus removal
+left 16 markers, and locked versions minus bypass deletes left 64 versions.
+In §37, session rows averaged 44 in both thirds. The driver observed expiry
+for 10,206 of 10,212 expiring PUTs. These counts do not measure allocator
+usage or prove that all server-side state was reclaimed.
+
 [Six workload windows, idle samples and verification counts](performance-evidence/2026-12/soak-load-idle-2026-12-30.json)
 SHA-256 `587c09b5b4f2b7962df13d4d3550bc592dc4ad03e14454812c22db3611a0bd28`.
 

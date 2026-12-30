@@ -31,7 +31,8 @@ def evidence(name, extension="json"):
     digest = hashlib.sha256(data).hexdigest()
     doc = ROOT / "docs" / ("rdma-research.md" if name == "rdma-pressure" else "benchmarks.md")
     text = doc.read_text(encoding="utf-8")
-    require(path.name in text and digest in text, f"{name}: missing link or evidence digest mismatch")
+    require(f"(performance-evidence/2026-12/{path.name})" in text and digest in text,
+            f"{name}: missing link or evidence digest mismatch")
     if extension == "txt":
         return data.decode()
     if extension == "jsonl":
@@ -57,12 +58,14 @@ def read_ratio(arms, case, control, candidate):
                 and r["arm"] in (control, candidate)]
         require(len(rows) == 2 and {r["arm"] for r in rows} == {control, candidate},
                 f"{case} pair {pair}: missing or duplicate arm")
-        if not all(r["rate_valid"] and r["cpu_resolution_ok"] for r in rows):
-            continue
         for row in rows:
-            require(row["verified_gets"] == row["scheduled_gets"] > 0 and row["missed_slots"] == 0
+            require(0 < row["verified_gets"] <= row["scheduled_gets"]
+                    and row["verified_gets"] + row["missed_slots"] == row["scheduled_gets"]
+                    and (not row["rate_valid"] or row["missed_slots"] == 0)
                     and row["verified_bytes"] == row["object_bytes"] * row["verified_gets"]
                     and row["scored_request_errors"] == 0, "incomplete scored read arm")
+        if not all(r["rate_valid"] and r["cpu_resolution_ok"] for r in rows):
+            continue
         values = {r["arm"]: r["server_plus_proxy_cpu_seconds_per_verified_gib"] for r in rows}
         require(all(math.isfinite(v) and v > 0 for v in values.values()), "invalid CPU/GiB")
         ratios.append(values[candidate] / values[control])
@@ -127,10 +130,43 @@ def mixed_evidence(rows):
     sends = sum(r["sendfile"] for r in candidates)
     for row in rows[2:]:
         require(row["cycles"] >= 10000 and row["eligible_gets"] == row["cycles"]
-                and all(row["latency"][op]["p99"]["valid"] for op in ("small", "large", "head", "put")),
+                and all(t["valid"] and t["ms"] > 0 and math.isfinite(t["ms"])
+                        for t in (row["latency"][op]["p99"] for op in ("small", "large", "head", "put"))),
                 "undersampled mixed-pool replay")
+    require(all(r["eligible_sendfile_misses"] == r["eligible_gets"] - r["sendfile"]
+                for r in candidates), "mixed pool misses do not reconcile")
+    head_ratio = rows[4]["latency"]["head"]["p99"]["ms"] / rows[5]["latency"]["head"]["p99"]["ms"]
+    require(head_ratio > 1.05, "reassess mixed-pool HEAD tail rejection")
     require(0 <= sends < eligible, "reassess mixed-pool engagement rejection")
     return sends, eligible
+
+
+def check_attribution(report, *, detailed=False):
+    """Timing runs explain costs but cannot replace the five-pair throughput gate."""
+    plan = report["plan"]
+    rows = report["arms"]
+    require(plan["profile"] == "attribution" and plan["pairs"] == 2 and len(rows) == 12,
+            "incomplete attribution campaign")
+    stages = {"permit_wait", "namespace", "staging_create", "body", "body_input_wait",
+              "body_hash", "body_sink", "finalize", "directory_sync"}
+    if detailed:
+        stages.update(("finalize_flush", "finalize_queue", "finalize_sync", "finalize_rename"))
+    for workload in ("put-1m-c1", "put-1m-c16"):
+        group = [row for row in rows if row["arm"]["workload"] == workload]
+        builds = ("baseline", "baseline", "baseline", "candidate", "candidate", "baseline")
+        require(len(group) == 6 and len({r["fixture_sha256"] for r in group}) == 1,
+                "missing attribution arm or unequal fixture")
+        for i, (row, build) in enumerate(zip(group, builds, strict=True)):
+            arm = row["arm"]
+            require(arm["pair"] == i // 2 and arm["order"] == i % 2 + 1 and arm["build"] == build
+                    and arm["comparison"] == ("aa" if i < 2 else "ab"), "wrong attribution order")
+            require(row["status"] == "ok" and row["verified_objects"] == 224
+                    and row["verified_bytes"] == 224 * 1024**2
+                    and row["ring_fds_before"] == row["ring_fds_after"] == int(build == "candidate"),
+                    "incomplete attribution arm")
+            times = row["blob_stage_delta"]
+            require(stages <= times.keys() and all(t["samples"] == 7 and t["mean_ms"] >= 0
+                    and math.isfinite(t["mean_ms"]) for t in times.values()), "incomplete stage timing")
 
 
 def check_soak(report):
@@ -234,6 +270,7 @@ def verdicts():
     require(max(regressions) > 1.05, "reassess the recorded mixed p99 rejection")
     sends, eligible = mixed_evidence(evidence("mixed-pooling", "jsonl"))
     writes = evidence("writes-full")["arms"]
+    check_attribution(evidence("put-stages"))
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")

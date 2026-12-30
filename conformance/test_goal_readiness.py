@@ -69,6 +69,18 @@ class ReadinessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing or duplicate"):
             gate.read_ratio(rows, "proxy", "baseline", "sendfile")
 
+    def test_a_rate_miss_does_not_hide_a_failed_read(self):
+        rows = gate.evidence("matched-reads")["arms"]
+        missed = next(row for row in rows if row["case"] == "proxy" and not row["rate_valid"])
+        missed["scored_request_errors"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete scored read"):
+            gate.read_ratio(rows, "proxy", "baseline", "sendfile")
+
+    def test_inclusive_finalize_cannot_be_used_as_a_sync_measurement(self):
+        report = gate.evidence("put-stages")
+        with self.assertRaisesRegex(ValueError, "incomplete stage timing"):
+            gate.check_attribution(report, detailed=True)
+
     def test_ring_fallback_is_not_valid_write_evidence(self):
         rows = gate.evidence("writes-full")["arms"]
         candidate = next(row for row in rows if row["arm"]["build"] == "candidate")
