@@ -8,6 +8,13 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_small_get_cannot_borrow_samples_from_another_arm_or_rate(self):
+        rows = gate.evidence("dev-small-guard")["arms"]
+        self.assertIsNone(gate.check_small_guard(rows, 100))
+        rows[-2]["latency"]["p99"] = dict(rows[-1]["latency"]["p99"])
+        with self.assertRaisesRegex(ValueError, "unearned small GET p99"):
+            gate.check_small_guard(rows, 100)
+
     def test_competitor_win_cannot_mask_unmatched_unchanged_build(self):
         local = gate.evidence("xfs-stability", "jsonl")
         local[3]["sha256"] = local[2]["sha256"]

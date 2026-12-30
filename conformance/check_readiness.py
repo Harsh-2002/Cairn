@@ -73,6 +73,28 @@ def read_ratio(arms, case, control, candidate):
     return len(ratios), median(ratios)
 
 
+def check_small_guard(arms, rate):
+    """A complete candidate arm cannot make an undersampled baseline comparable."""
+    rows = [r for r in arms if r["case"] == "guard-4k"]
+    require([r["arm"] for r in rows] == ["baseline", "fast-small-read"], "missing small GET control")
+    for row in rows:
+        count = row["verified_gets"]
+        require(row["offered_rps"] == rate and row["object_bytes"] == 4096
+                and 0 < count <= 10_000 and count + row["missed_slots"] == row["scheduled_gets"] == 10_000
+                and row["verified_bytes"] == count * 4096 and row["scored_request_errors"] == 0,
+                "incorrect small GET accounting")
+        expected = [] if row["arm"] == "baseline" else [
+            {"metric": "cairn_fastio_stream_get_total", "labels": {"result": "ok"}, "delta": count}]
+        require(row["transfers"] == expected, "wrong small GET path")
+        p99 = row["latency"]["p99"]
+        valid = count == 10_000 and abs(count / row["elapsed_s"] / rate - 1) <= 0.02
+        require(p99["minimum_samples"] == 10_000 and p99["valid"] == row["rate_valid"] == valid
+                and (p99["ms"] > 0 if valid else p99["ms"] is None), "unearned small GET p99")
+    if not all(row["rate_valid"] for row in rows):
+        return None
+    return rows[1]["latency"]["p99"]["ms"] / rows[0]["latency"]["p99"]["ms"]
+
+
 def check_cpu_split(arms, builds, *, mib=1):
     require(len(arms) == 30, "missing CPU attribution arm")
     count = 240 // mib
@@ -1175,6 +1197,10 @@ def check_virtual_rdma(trace, *, teardown=False):
 
 def verdicts():
     arms = evidence("matched-reads")["arms"]
+    require(check_small_guard(arms, 100) is None
+            and check_small_guard(evidence("dev-small-guard")["arms"], 100) is None
+            and check_small_guard(evidence("dev-guard-50rps")["arms"], 50) <= 1.05,
+            "reassess the separate plaintext small GET controls")
     direct_n, direct = read_ratio(arms, "plain", "baseline", "sendfile")
     stream_n, stream = read_ratio(arms, "native", "rustls", "ktls-stream")
     native_n, native = read_ratio(arms, "native", "rustls", "ktls-sendfile")

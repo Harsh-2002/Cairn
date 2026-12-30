@@ -234,6 +234,15 @@ disk-backed run and 72-hour release-candidate soak.
   [The corrected run](benchmarks.md#59-mumbai-private-network-fixed-rate-comparison)
   verified 4,080 MiB in 17 arms; file sends passed this CPU screen but
   streaming did not. Do not pool the earlier partial measurements.
+- [ ] **Private small-read p99 guard.** Use the same pair of frozen binaries,
+  server and client shapes, one TLS 1.2 HTTP/1.1 connection per arm, 4 KiB
+  signed GETs below the file-send floor, 100 requests/s and 10,000 slots.
+  Start with two rustls controls, then alternate rustls/fast stream and
+  fast stream/rustls. Require one successful offload on each fast arm and
+  exactly one verified fast stream per GET. Reject missed slots, reconnects
+  or an incomplete arm. Score nearest-rank p99 separately per arm. Require
+  A/A within ±5% and each paired fast p99 at most 1.05× its control.
+  This measures the small-response path, not large file-send tail latency.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace
