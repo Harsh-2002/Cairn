@@ -417,6 +417,13 @@ that root. Do not change the namespace or use unsupported older writers behind C
 Upgrade offline with a verified backup and fresh restore drill; rollback uses the pre-upgrade
 snapshot into a fresh directory, not an older binary pointed at protocol-2 state.
 
+Check `openat2` **inside the serving unit**. On affected systemd versions,
+[`RestrictSUIDSGID=yes`](https://github.com/systemd/systemd/issues/38711)
+can return `ENOSYS` for `openat2`, even on a recent kernel. `DynamicUser=yes`
+also implies this restriction. A successful bootstrap does not establish
+that `serve` can initialize the blob namespace. Verify readiness in the
+actual service sandbox before sending traffic.
+
 ### Startup index rebuild
 
 Startup walks every bucket directory, reads each inline trailer or `<uuid>.meta` sidecar — including the sidecar written for completed multipart objects (v2 carries the part layout) — verifies it against its data file, and inserts missing index rows before readiness. Staged/uncommitted records (`"staged":true`, left by an interrupted or rejected pre-commit write) are expected skips: they are counted as skipped, never inserted, and never treated as failures or protected; a live row that references a staged sidecar keeps both row and file intact. Corrupt or mismatched metadata is logged as failed, counted in `cairn_index_rebuild_rows_total{result="failed"}`, and its exact data ownership path (the `.meta` alias normalized to its data file) is protected from startup reconciliation: startup continues to serve, logs a warning, exposes `cairn_index_rebuild_protected_paths`, and preserves the data/sidecar bytes exactly rather than reclaiming them. Unrelated orphans and cleanup debt remain reclaimable. Metadata backend read/write errors abort startup rather than silently skipping. Subsequent startups re-derive the protected set from the files still present, so repairing or removing a bad file allows normal rebuild/reclaim. `cairn integrity` and `cairn restore` derive and apply the same protection before their reconciliation; other offline namespace operations such as `storage-baseline` do not run rebuild and classify the namespace independently. The rebuild never invents or deletes a row. It runs in addition to the mandatory full reconciliation scan, and it creates no buckets, users or policies — a lost database still loses the namespace.

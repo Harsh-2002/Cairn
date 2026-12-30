@@ -207,13 +207,18 @@ disk-backed run and 72-hour release-candidate soak.
   one core, so pinning the client and server to different logical CPUs
   cannot establish physical isolation. Keep shared-unit results distinct
   from dedicated-core qualification.
-- [ ] **Two-core Spot screen.** Use a `c3-highcpu-4` with 8 GiB RAM and one
-  thread per core. Require two distinct guest-visible cores before scoring:
-  one for the server, the other for the driver and guest housekeeping.
-  Preserve separate CPU accounting, a private loopback namespace and the
-  [original measurement and acceptance thresholds](benchmarks.md#44-equal-cpu-native-read-protocol).
-  A preempted or partial comparison is incomplete. This is a separate
-  workload shape from the three-core reference below.
+- [ ] **Two-VM private-network screen.** Use a `c3-highcpu-4` server with
+  8 GiB and one thread per core, and a separate 1-vCPU, 1 GiB Python client
+  in the same Mumbai zone and VPC. Reproduce the [§40 native fixed-rate
+  comparison](benchmarks.md#40-where-the-https-cpu-cost-moved) over internal
+  IPv4 with two additional rustls controls. Charge all server process CPU
+  between the start and end signals, including the coordination interval.
+  Reject partial runs, unstable controls, missed slots and incorrect paths.
+  This does not replace the [equal-CPU protocol](benchmarks.md#44-equal-cpu-native-read-protocol)
+  or qualify p99.
+  The first Mumbai launch reached both guests, but `044c4ae` stopped during
+  blob-store initialization before readiness. **0/17 arms ran.** Resolve
+  the serving unit's `openat2` compatibility before repeating the workload.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace
@@ -268,6 +273,10 @@ disk-backed run and 72-hour release-candidate soak.
 
 ### 6. S3 over RDMA
 
+- [ ] **Separate hardware trial — externally blocked.** The [Mumbai catalog
+  check](rdma-research.md#deployment-and-alternatives) found no supported
+  two-node hardware placement within the project's CPU quota. Virtual
+  acceptance does not establish hardware throughput.
 - [x] [Compare the available protocols and products](rdma-research.md): NVIDIA cuObject/SCADA,
   MinIO AIStor, RustFS 1.1.0 NIXL/UCX and cuObject options, IBM Storage Scale and AWS S3.
   An RDMA-capable Warp executable over HTTP is not an RDMA workload.
