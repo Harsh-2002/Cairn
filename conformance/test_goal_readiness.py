@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_a_deferred_wipe_cannot_count_as_a_cleanup_saving(self):
+        report = gate.evidence("cleanup-batches")
+        report["arms"][3]["debt_after_drain"] = 1
+        with self.assertRaisesRegex(ValueError, "outstanding debt"):
+            gate.check_cleanup_batches(report, report["arms"][0]["binary_sha256"])
+
     def test_header_handbacks_require_a_successful_following_file_send(self):
         rows = gate.evidence("headers", "jsonl")
         rows[1]["paths"]["get_control_sendfile"] = 0

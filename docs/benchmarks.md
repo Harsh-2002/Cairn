@@ -3443,5 +3443,46 @@ but removing it did not qualify this path or settle the PUT tail question.
 [Wire sizes, per-arm measurements and controls](performance-evidence/2026-12/headers-2026-12-30.jsonl)
 SHA-256 `89dfc676011473655b414a3672a9a665c3d23fc63db40193401231fde405405a`.
 
+## 51. Grouped cleanup barriers
+
+**Fewer directory syncs, no repeatable latency win. Draft excluded.**
+The §47.6 control already coalesces syncs that reach its shared coordinator
+together. The draft grouped up to 64 cleanup claims by held directory
+device and inode after completing their unlink or absence checks. It no
+longer shared that group with foreground publication. Per-claim admission
+remained held across blocking jobs, including after cancellation. The
+candidate retained both staged-file and committed-object syncs.
+
+The first comparison stopped in its reducer: the §47.6 helper still
+required 1,024 cycles instead of the 512 specified here. After verifying
+that the corrected reducer accepted 512 and rejected 511 and 513, the
+whole comparison restarted. Both static musl builds used `d3a0419` and
+the §47.2 build recipe. Candidate patch SHA-256:
+`8b8da47c9b2f7230eb3f709df18a6c87d8adf993a3584dd14f688d59246e7f76`.
+
+Each arm used fresh data, two fixed read targets, 20 warm-up cycles and
+512 scored cycles on ext4. Across six arms the client verified 3,072 PUTs
+and 6,144 GETs. Each arm recorded 265 successful old-file unlinks and zero
+remaining cleanup debt after drain. Counts include setup and drain; PUT
+timings exclude them. Every arm recorded 534 staged-file syncs, 534 final
+object syncs, 537 root syncs and 267 fresh-bucket syncs.
+
+| Metric | A/A first → second | Pair 1 control → draft | Pair 2 control → draft |
+|---|---:|---:|---:|
+| Overwrite bucket syncs | 367 → 364 | 345 → 325 | 360 → 327 |
+| Total bucket syncs | 634 → 631 | 612 → 592 | 627 → 594 |
+| Excess hot-bucket syncs in PUT intervals | 110 → 111 | 89 → 74 | 100 → 71 |
+| PUT median ms | 115.81 → 96.56 | 95.89 → 100.82 | 100.00 → 101.40 |
+| PUT mean ms | 119.27 → 104.96 | 103.86 → 111.23 | 120.93 → 111.55 |
+
+The draft reduced total bucket syncs 3.27% and 5.26%. But median PUT time
+increased 5.13% and 1.39%, and mean PUT time changed +7.10% and −7.76%.
+Median latency differed by 16.63% between identical controls. These are
+traced intervals, not clean throughput or p99 measurements. The smaller
+sync count alone does not justify a separate cleanup path.
+
+[All intervals, per-arm sync counts and build digests](performance-evidence/2026-12/cleanup-batches-2026-12-30.json)
+SHA-256 `8fb8498f4ef1bc4c19321b2806189489cc1cf1c89e059af36b067bc8a47ad3a8`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

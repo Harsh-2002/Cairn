@@ -472,6 +472,31 @@ def check_sync_split(report, binary_sha):
             "bucket synchronization counts changed")
 
 
+def check_cleanup_batches(report, baseline):
+    rows = report["arms"]
+    require([(r["pair"], r["position"], r["build"]) for r in rows] ==
+            [(0, 1, "control"), (0, 2, "control"), (1, 1, "control"), (1, 2, "candidate"),
+             (2, 1, "candidate"), (2, 2, "control")], "wrong grouped cleanup order")
+    builds = {"control": baseline, "candidate": rows[3]["binary_sha256"]}
+    require(builds["candidate"] != baseline, "duplicate cleanup binaries")
+    for row in rows:
+        calls = row["sync_counts"]
+        samples = row["put_us"]
+        require(row["binary_sha256"] == builds[row["build"]] and row["verified_puts"] == len(samples) == 512
+                and row["verified_gets"] == 1024 and row["unlinks"] == 265 and row["debt_after_drain"] == 0,
+                "incomplete cleanup trial or outstanding debt")
+        require(calls["staged"] == calls["object"] == 534 and calls["root"] == 537
+                and calls["fresh"] == 267 and calls["hot"] + calls["fresh"] == row["total_dir_syncs"]
+                and calls["hot"] - calls["fresh"] == row["excess_hot_all"] >= 0,
+                "missing or inconsistent cleanup barriers")
+        require(min(samples) > 0 and median(samples) == row["median_us"]
+                and abs(sum(samples) / len(samples) - row["mean_us"]) <= 0.0051,
+                "cleanup timings do not reconcile")
+    for control, draft in ((rows[2], rows[3]), (rows[5], rows[4])):
+        require(draft["total_dir_syncs"] < control["total_dir_syncs"]
+                and draft["median_us"] > control["median_us"], "reassess grouped cleanup rejection")
+
+
 def check_disk_cache_control(default, limited):
     check_disk_activity(limited)
     require(limited["backing"]["binary_sha256"] == default["backing"]["binary_sha256"]
@@ -803,6 +828,7 @@ if __name__ == "__main__":
         check_disk_activity(disk)
         check_sync_split(evidence("sync-split"), disk["backing"]["binary_sha256"])
         check_bucket_isolation(evidence("bucket-isolation"), disk["backing"]["binary_sha256"])
+        check_cleanup_batches(evidence("cleanup-batches"), disk["backing"]["binary_sha256"])
         require(disk["backing"]["binary_sha256"] == evidence("sync-overlap")["binary_sha256"]
                 and "cache_bytes_per_conn" not in disk, "disk release build or cache changed")
         growth = disk["rss_anon_late_kib"] / disk["rss_anon_mid_kib"] - 1
