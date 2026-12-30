@@ -355,6 +355,49 @@ def check_scoreboard(data):
                 f"{case}: frozen two-order win not supported")
 
 
+def check_unchanged_controls(report, local):
+    """A competitor win cannot stand in for the unchanged-Cairn comparison."""
+    rows, builds = report["arms"], report["builds"]
+    require(len(rows) == 60 and len(set(builds)) == 2, "incomplete unchanged control")
+    order = [(0, 0), (0, 0), (1, 0), (1, 1), (2, 1), (2, 0)]
+    losses = set()
+    for name in CASES:
+        group = [r for r in rows if r["case"] == name]
+        require([(r["pair"], r["build"]) for r in group] == order
+                and len({r["unit"] for r in group}) == 1, f"{name}: incorrect control order or units")
+        for row in group:
+            require(row["status"] == "PASS" and row["total_operation_errors"] == 0
+                    and row["memory.events"]["oom_kill"] == 0
+                    and row["payload_canary_after"] == rows[0]["payload_canary_after"]
+                    and row["payload_canary_after"]["bytes"] == 4096
+                    and 0 < row["scored_cpu_sample"]["seconds_covered"] <= row["scored_seconds"]
+                    and math.isfinite(row["score"]) and row["score"] > 0, f"{name}: invalid control arm")
+            require(all("p99" not in latency or row["requests_by_operation"][op] >= 10_000
+                        for op, latency in row["latency_ms"].items()), "undersampled unchanged-control p99")
+        if group[3]["score"] < group[2]["score"] and group[4]["score"] < group[5]["score"]:
+            losses.add(name)
+    require(sum(sum(r["requests_by_operation"].values()) for r in rows) == 61855
+            and losses == {"put_4k", "multipart_put_5m", "delete_4k"}, "reassess unchanged-Cairn losses")
+    require([(r["pair"], r["build"]) for r in local] == order + [(3, 0), (3, 1), (4, 1), (4, 0), (5, 0), (5, 1)],
+            "incomplete XFS controls")
+    for row in local:
+        require(row["filesystem"] == "xfs" and not row["smoke"] and row["verified"] == 2000
+                and row["sha256"] == builds[row["build"]], "XFS control does not match frozen builds")
+        for phase, requests in (("put", 2000), ("delete", 20)):
+            data = row[phase]
+            require(data["requests"] == requests and data["dropped"] == 0 and data["seconds"] > 0
+                    and math.isclose(data["objects_s"] * data["seconds"], row["verified"]),
+                    "XFS request, object or timing mismatch")
+    for phase, expected in (("put", 0.964), ("delete", 0.947)):
+        ratios = []
+        for first, second in zip(local[2::2], local[3::2], strict=True):
+            base, candidate = sorted((first, second), key=lambda r: r["build"])
+            ratios.append(candidate[phase]["objects_s"] / base[phase]["objects_s"])
+        require(round(median(ratios), 3) == expected and (all(r < 1 for r in ratios) == (phase == "put")),
+                "reassess XFS control losses")
+    return sorted(losses)
+
+
 def mixed_evidence(rows, *, finite=False):
     require([(r["pair"], r["fast"]) for r in rows] ==
             [(0, False), (0, False), (1, False), (1, True), (2, True), (2, False)],
@@ -1242,6 +1285,8 @@ def verdicts():
 if __name__ == "__main__":
     try:
         check_scoreboard(evidence("slate-comparison"))
+        losses = check_unchanged_controls(evidence("slate-control"), evidence("xfs-stability", "jsonl"))
+        print("Both run orders trailed unchanged Cairn:", ", ".join(losses))
         check_matrix(TRACKER.read_text(encoding="utf-8"), verdicts())
         share = check_put_boundary(evidence("put-boundary"))
         print(f"PUT diagnostic: {share:.1%} of tail excess inside handler, including scheduling.")

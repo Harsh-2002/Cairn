@@ -8,6 +8,18 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_competitor_win_cannot_mask_unmatched_unchanged_build(self):
+        local = gate.evidence("xfs-stability", "jsonl")
+        local[3]["sha256"] = local[2]["sha256"]
+        with self.assertRaisesRegex(ValueError, "does not match frozen builds"):
+            gate.check_unchanged_controls(gate.evidence("slate-control"), local)
+
+    def test_control_distinguishes_batch_requests_from_deleted_objects(self):
+        local = gate.evidence("xfs-stability", "jsonl")
+        local[0]["delete"]["requests"] = local[0]["verified"]
+        with self.assertRaisesRegex(ValueError, "XFS request"):
+            gate.check_unchanged_controls(gate.evidence("slate-control"), local)
+
     def test_reuse_requires_same_process_not_just_same_pid(self):
         report = gate.evidence("reuse-phases")
         report["phases"][1]["server_before"][1] += 1
