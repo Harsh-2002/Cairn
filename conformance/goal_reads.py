@@ -29,6 +29,7 @@ import time
 # This standalone fixture must not create import caches in the checkout.
 sys.dont_write_bytecode = True
 import sendfile_probe as probe
+from rustfs_compare import process_io_delta, process_io_snapshot
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +43,7 @@ SEND = "sendfile"
 SUITES = {
     "native": (("rustls", BARE), ("ktls-stream", STREAM), ("ktls-sendfile", SEND)),
     "plain": (("baseline", BARE), ("sendfile", SEND)),
+    "plain-stages": (("baseline", BARE), ("fast-stream", STREAM), ("sendfile", SEND)),
     "proxy": (("baseline", BARE), ("sendfile", SEND)),
     "guard-4k": (("baseline", BARE), ("fast-small-read", STREAM)),
 }
@@ -283,11 +285,25 @@ def record_tls_peer(sock, record, *, native, require_http11_alpn):
                       "native TLS did not negotiate http/1.1 ALPN")
 
 
+def cpu_snapshot(pid):
+    # comm can contain spaces and ')'. Include starttime to detect PID reuse.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[-1].split()
+    probe.require(len(fields) >= 20, "short process stat")
+    return int(fields[19]), int(fields[11]), int(fields[12])
+
+
+def cpu_delta(before, after):
+    probe.require(before[0] == after[0], "process changed during scored window")
+    user, system = after[1] - before[1], after[2] - before[2]
+    probe.require(min(user, system) >= 0, "CPU counters moved backwards")
+    return {"user": user, "system": system}
+
+
 def run_arm(args, record, payload, digest, slots, rate, name, path, work):
     case = record["case"]
     native = case == "native"
     proxy = case == "proxy"
-    floor = len(payload) + 1 if native and path == STREAM else probe.READ_FLOOR
+    floor = len(payload) + 1 if path == STREAM and case != "guard-4k" else probe.READ_FLOOR
     binary = args.baseline if path == BARE else args.experimental
     record["sendfile_min_bytes"] = floor
     record["expected_path"] = path
@@ -329,13 +345,17 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
                     opens_before = tcp_active_opens()
                     cg_before = cgroup_sample()
                     processes = {"cairn": node.process, "caddy": caddy}
-                    ticks_before = {key: probe.process_ticks(p.pid) if p else 0
-                                    for key, p in processes.items()}
+                    io_before = process_io_snapshot(node.process.pid)
+                    ticks_before = {k: cpu_snapshot(p.pid) for k, p in processes.items() if p}
                     client_begin = time.process_time()
                     samples = paced_reads(get, slots, rate, record)
                     client_cpu = time.process_time() - client_begin
-                    ticks = {key: (probe.process_ticks(p.pid) if p else 0) - ticks_before[key]
-                             for key, p in processes.items()}
+                    breakdown = {k: cpu_delta(ticks_before[k], cpu_snapshot(p.pid))
+                                 for k, p in processes.items() if p}
+                    ticks = {k: sum(breakdown[k].values()) if p else 0 for k, p in processes.items()}
+                    record["cpu_ticks_by_mode"] = breakdown
+                    record["cairn_process_io"] = process_io_delta(
+                        io_before, process_io_snapshot(node.process.pid))
                     record["scored_netns_active_opens"] = tcp_active_opens() - opens_before
                     cg_after = cgroup_sample()
                     record["cgroup_before"] = cg_before
@@ -406,7 +426,7 @@ def main():
     parser.add_argument("--rps", type=bounded_int(1, 500), default=8, help="primary target GETs/sec")
     parser.add_argument("--object-mib", type=int, choices=(1, 8), default=1,
                         help="primary GET payload; report the two sizes separately")
-    parser.add_argument("--suite", choices=("native", "plain", "proxy"), action="append",
+    parser.add_argument("--suite", choices=("native", "plain", "plain-stages", "proxy"), action="append",
                         help="repeat to select a subset; defaults to all three")
     parser.add_argument("--require-http11-alpn", action="store_true",
                         help="offer and require negotiated http/1.1 on native TLS workload sockets")

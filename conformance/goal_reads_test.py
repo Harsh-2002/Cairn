@@ -7,6 +7,15 @@ import goal_reads as reads
 
 
 class GoalReadsTest(unittest.TestCase):
+    def test_cpu_breakdown_preserves_identity_and_checks_each_counter(self):
+        with patch.object(reads.Path, "read_text", return_value=(
+                "87 (worker) part) S " + "0 " * 10 + "13 29 " + "0 " * 6 + "9401")):
+            start = reads.cpu_snapshot(87)
+        self.assertEqual(reads.cpu_delta(start, (9401, 17, 50)), {"user": 4, "system": 21})
+        for end in [(9402, 17, 50), (9401, 12, 50), (9401, 17, 28)]:
+            with self.subTest(end=end), self.assertRaises(RuntimeError):
+                reads.cpu_delta(start, end)
+
     def test_native_alpn_is_recorded_and_required_only_when_requested(self):
         peer = Mock()
         peer.version.return_value = "TLSv1.2"

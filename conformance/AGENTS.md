@@ -425,6 +425,10 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   benchmark inputs. Run it after updating performance evidence or the master tracker. Never
   interpret evidence-check success as a release verdict.
 - `goal_reads.py` — manual fixed-rate, alternating direct HTTP, native TLS and Caddy comparisons.
+  `--suite plain-stages` adds a plaintext fast-stream arm at the same payload size
+  as the ordinary and sendfile arms. Compare with `--suite native` to isolate
+  dispatch from transport costs. Per-process user/system ticks sum to the scored
+  CPU total. Unavailable process I/O is null; it is not evidence of zero syscalls.
   Use a private network namespace and the host benchmark lock. Include Caddy in CPU/GiB; reject
   unsupported transport, unmatched rate and undersampled results. Use `--object-mib 8` for
   the distinct large-transfer workload. Never pool it with default 1 MiB or 4 KiB controls.
