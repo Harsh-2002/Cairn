@@ -1,4 +1,4 @@
-"""Deterministic coverage; no sockets, daemons, CPU quotas or wall-clock sleeps."""
+"""Equal-CPU goal coverage; no sockets, daemons, CPU quotas or wall-clock sleeps."""
 
 from contextlib import redirect_stdout
 import io
