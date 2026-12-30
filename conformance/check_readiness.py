@@ -1153,6 +1153,42 @@ def check_server_recorder(report):
             "reassess server recorder result")
 
 
+def check_body_accounting(report):
+    from statistics import linear_regression
+
+    arms, protocol = report["arms"], report["protocol"]
+    require([a["variant"] for a in arms] == ["a", "b", "b", "a"]
+            and report["builds"]["a"] != report["builds"]["b"]
+            and protocol["payload_bytes"] == 4096 and protocol["requests_per_arm"] == 240_000
+            and protocol["warmup_per_arm"] == 1, "invalid body accounting comparison")
+    slopes = []
+    for arm in arms:
+        count = arm["verified"] + 1
+        metrics = arm["metrics"]
+        require(arm["phase"] == "verified" and arm["verified"] == arm["attempted"] == 240_000
+                and arm["bytes_verified"] == 240_000 * 4096 and arm["scrape_status"] == 200
+                and arm["scrapes"] == arm["load_sockets"] == 1
+                and arm["server_exit"] == arm["retries"] == arm["mismatches"] == 0,
+                "unverified body accounting workload")
+        require(metrics["requests"] == metrics["bodies"] == {"GET": count, "PUT": 2}
+                and metrics["statuses"] == {"GET:200": count, "PUT:200": 2}
+                and metrics["outcomes"] == {"GET:complete": count, "PUT:complete": 2}
+                and metrics["bytes"] == {"GET": count * 4096, "PUT": 0},
+                "body counters do not match verified responses")
+        samples = arm["samples"]
+        require(samples[0]["verified"] == 0 and samples[-1]["verified"] == arm["verified"]
+                and all(s["identity"] == samples[0]["identity"] and s["swap_kib"] == 0 for s in samples)
+                and all(a["elapsed_s"] < b["elapsed_s"] and a["verified"] <= b["verified"]
+                        for a, b in zip(samples, samples[1:])), "broken server memory timeline")
+        mature = [s for s in samples if s["elapsed_s"] >= 60]
+        require(len(mature) >= 3 and mature[-1]["elapsed_s"] - mature[0]["elapsed_s"] >= 60,
+                "insufficient mature samples")
+        slopes.append(linear_regression([s["elapsed_s"] / 60 for s in mature],
+                                        [s["rss_kib"] for s in mature]).slope)
+    require(slopes[1] < slopes[0] and slopes[2] > slopes[3], "reassess recorder memory order reversal")
+    return sum(a["verified"] + 1 for a in arms)
+
+
 def check_live_pager_timeout(report):
     check_disk_activity(report)
     require(report["probe_eligible"] is False and report["server_exit_code"] == 0
@@ -1598,7 +1634,8 @@ if __name__ == "__main__":
         saving = check_recorder_upkeep(evidence("recorder-upkeep", date="2026-12-31"))
         print(f"Standalone recorder, no scrapes: pre-scrape RSS savings at least {saving:.1%} across two pairs.")
         check_server_recorder(evidence("server-upkeep", date="2026-12-31"))
-        print("Real server: incomplete A/B, B/A; no memory saving established.")
+        corrected = check_body_accounting(evidence("body-accounting", date="2026-12-31"))
+        print(f"Real server: {corrected} complete GET bodies including warm-ups; RSS slope changed direction by order.")
         print(f"Memory HOLD: glibc trim reclaimed {reclaimed} KiB in a separate run; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

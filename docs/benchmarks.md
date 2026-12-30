@@ -4061,5 +4061,39 @@ production of bytes, not remote acknowledgement.
 [All attempts, counter snapshots and build identities](performance-evidence/2026-12/server-upkeep-2026-12-31.json)
 SHA-256 `d2472a3274af33e1967d2fb10ba9c915fb3d24427187899f7ffaa659995f58b0`.
 
+## 68. Corrected response accounting on live servers
+
+**Completion counters passed; memory benefit not established.** Both
+Rust 1.101.0 release builds used the `ea85b6c` HTTP body wrapper. A omitted
+only the histogram maintenance task registration; B used it. This distinct
+diagnostic started its measurement after readiness and the warm-up GET.
+It does not qualify startup time, latency or matched throughput. The §67
+startup failure remains recorded.
+
+Four new processes served 240,000 measured, signed 4 KiB GETs each on
+one connection. Each final scrape included one additional warm-up GET.
+Every body matched. Each server reported 240,001 complete GETs, 983,044,096
+GET body bytes and two complete, empty PUT responses. Request and body
+histogram counts agreed. No retries, incorrect drops or body errors were
+recorded. These are default-transport HTTP/1.1 results, not evidence for
+the separate sendfile counters or a network delivery guarantee.
+
+| Arm | Load seconds | Pre-scrape RSS KiB | RSS slope KiB/min | Guest steal CPU s |
+|---|---:|---:|---:|---:|
+| A1 | 267.63 | 30,064 | 1,860 | 67.90 |
+| B1 | 282.48 | 30,892 | 980 | 98.39 |
+| B2 | 240.79 | 34,040 | 2,477 | 6.54 |
+| A2 | 243.66 | 29,716 | 2,042 | 12.04 |
+
+The least-squares slope uses samples from 60 seconds into load through
+the last observation before the only scrape. The paired differences were
+−880 and +435 KiB/min. Normalizing by completed requests also reversed
+direction. B ended higher in both pairs. Guest steal and observed rates
+varied, so the standalone recorder saving in §64 is not a measured server
+RSS saving. Long-running mixed-load stability remains unresolved.
+
+[All four server timelines, response counters and build identities](performance-evidence/2026-12/body-accounting-2026-12-31.json)
+SHA-256 `2a2154c4a76da4a13967c43cb01868ffe7693a030cdd2fd5b03b6742fb8e2b02`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

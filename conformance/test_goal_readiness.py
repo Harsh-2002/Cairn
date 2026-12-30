@@ -8,6 +8,14 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_successful_response_heads_cannot_hide_dropped_bodies(self):
+        report = gate.evidence("body-accounting", date="2026-12-31")
+        outcomes = report["arms"][0]["metrics"]["outcomes"]
+        outcomes["GET:dropped"] = 1
+        outcomes["GET:complete"] -= 1
+        with self.assertRaisesRegex(ValueError, "body counters"):
+            gate.check_body_accounting(report)
+
     def test_recorder_fixture_saving_cannot_replace_missing_server_control(self):
         report = gate.evidence("server-upkeep", date="2026-12-31")
         report["paired_memory_eligible"] = True
