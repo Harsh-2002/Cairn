@@ -3110,5 +3110,33 @@ variance separately from the per-request dispatcher cost.
 [All six memory-backed arms](performance-evidence/2026-12/mixed-tmpfs-2026-12-30.jsonl)
 SHA-256 `2a0b8ac54efa9c17baba915057a4165f8c9a36476b9d038af1416d32eb195bf4`.
 
+### 46.2 Short interleaved blocks
+
+To reduce drift between whole arms, two fresh instances stayed up per pair
+on tmpfs. The same closed-loop sequence alternated between them in 100
+blocks of 100 cycles per instance. Only one instance received client traffic
+at a time. The first instance changed every block; the comparison pairs
+also reversed which instance ran the draft. Each arm contributed 10,000
+observations per operation, including both identical-build controls. The
+process CPU observations include peer-idle time and are not single-arm CPU
+scores. One-minute load at arm boundaries was 2.36–2.93.
+
+| Request p99 (ms) | A/A first / second | Pair 1 control / draft | Pair 2 control / draft |
+|---|---:|---:|---:|
+| PUT 4 KiB | 3.448 / 2.951 | 3.679 / 3.471 | 3.419 / 3.660 |
+| GET 4 KiB | 1.213 / 1.201 | 1.405 / 1.198 | 1.320 / 1.351 |
+| HEAD | 0.944 / 0.946 | 1.061 / 1.030 | 1.052 / 1.047 |
+| GET 1 MiB | 5.090 / 4.957 | 5.283 / 4.880 | 5.186 / 4.922 |
+
+All 120,000 reads verified, with 20,000 eligible file sends in the draft,
+all expected handbacks and no reconnects. Pair 2 PUT p99 still exceeded
+the guard (+7.04%). The same metric moved −14.43% even across identical
+controls. This is insufficiently repeatable to attribute the regression
+to the implementation, and insufficient to approve it. No control
+adjustment or averaging was applied to the 5% limit.
+
+[Full-sized control and comparison arms](performance-evidence/2026-12/mixed-blocks-2026-12-30.jsonl)
+SHA-256 `a7c50b6ba153fd2cb61075f6558c9f7c6c31123abdf48ab7effc803d78ebbf18`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

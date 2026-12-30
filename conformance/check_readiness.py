@@ -494,6 +494,14 @@ def verdicts():
     require(all(memory_backed[4]["latency"][op]["p99"]["ms"] >
                 1.05 * memory_backed[5]["latency"][op]["p99"]["ms"]
                 for op in ("put", "small", "head")), "reassess tmpfs tail comparison")
+    blocks = evidence("mixed-blocks", "jsonl")
+    mixed_evidence(blocks, finite=True)
+    require(all(r["blocks"] == r["cycles_per_block"] == 100 and r["cycles"] == 10000
+                and r["sha256"] == old["sha256"] and r["latency"]["put"]["p99"]["valid"]
+                for r, old in zip(blocks, finite, strict=True)), "invalid interleaved controls")
+    tails = [r["latency"]["put"]["p99"]["ms"] for r in blocks]
+    require(tails[4] > 1.05 * tails[5] and abs(tails[1] / tails[0] - 1) > 0.05,
+            "reassess interleaved PUT variance")
     writes = evidence("writes-full")["arms"]
     check_attribution(evidence("put-stages"))
     stages = evidence("put-finalize")
