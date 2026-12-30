@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_handoff_control_must_itself_use_the_ring(self):
+        report = gate.evidence("ring-handoff", date="2026-12-31")
+        report["arms"][0]["ring_before_after"] = [0, 0]
+        with self.assertRaisesRegex(ValueError, "unverified ring handoff arm"):
+            gate.check_ring_handoff(report, gate.evidence("writes-full"))
+
     def test_small_stream_cannot_stand_in_for_large_file_send_tail(self):
         rows = gate.evidence("mumbai-small", date="2026-12-31")["arms"]
         with self.assertRaisesRegex(ValueError, "private latency order"):

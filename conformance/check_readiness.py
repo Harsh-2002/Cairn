@@ -412,6 +412,37 @@ def check_write_qualification(report):
     return ratios
 
 
+def check_ring_handoff(report, qualification):
+    rows = report["arms"]
+    require(report["filesystem"] == "xfs" and report["cpu_ticks_per_s"] == 100
+            and report["settings"]["CAIRN_META_SYNCHRONOUS"] == "full"
+            and report["source_identity"]["source_changes"] == ["crates/cairn-blob/src/uring.rs"]
+            and report["builds"]["baseline"]["sha256"] != report["builds"]["candidate"]["sha256"]
+            and len(rows) == 24, "invalid ring handoff study")
+    previous_end = 0
+    for row, reference in zip(rows, qualification["arms"][:24], strict=True):
+        shape, arm = reference["shape"], reference["arm"]
+        require(row["workers"] == shape["workers"] and shape["sizes"] == [4096]
+                and all(row[k] == arm[k] for k in ("pair", "order", "build"))
+                and row["fixture_sha256"] == reference["fixture_sha256"], "handoff workload mismatch")
+        require(row["ring_before_after"] == [1, 1] and row["error_count"] == 0
+                and row["objects"] == row["put_200"] == row["get_200"] == shape["objects"]
+                and row["bytes"] == row["objects"] * 4096, "unverified ring handoff arm")
+        require(row["start_offset_s"] >= previous_end and 0 < row["score_elapsed_s"] <= row["total_elapsed_s"]
+                and math.isclose(row["objects_s"] * row["score_elapsed_s"], row["objects"])
+                and row["server_cpu_ticks"] >= 20
+                and math.isclose(row["cpu_s_gib"], row["server_cpu_ticks"] / 100 * 1024**3 / row["bytes"]),
+                "invalid ring handoff timing")
+        previous_end = row["start_offset_s"] + row["total_elapsed_s"]
+    for group in (rows[:12], rows[12:]):
+        control = group[1]["cpu_s_gib"] / group[0]["cpu_s_gib"]
+        ratios = []
+        for a, b in zip(group[2::2], group[3::2], strict=True):
+            base, draft = sorted((a, b), key=lambda r: r["build"])
+            ratios.append(draft["cpu_s_gib"] / base["cpu_s_gib"])
+        require(abs(control - 1) <= 0.05 and median(ratios) > 0.95, "reassess ring handoff rejection")
+
+
 def check_scoreboard(data):
     rows = data["arms"]
     require(len(rows) == 40, "expected exactly two pairs per workload")
@@ -1354,6 +1385,7 @@ def verdicts():
     check_headers(evidence("headers", "jsonl"))
     check_put_observer(evidence("put-wall"))
     serial, concurrent, large = check_write_qualification(writes)
+    check_ring_handoff(evidence("ring-handoff", date="2026-12-31"), writes)
     require(stream > 0.85 and large_stream > 0.85 and native > 0.85 and large_native > 0.85,
             "reassess the native TLS rejection")
     require(large_proxy <= 0.85, "large proxy CPU target is not supported")

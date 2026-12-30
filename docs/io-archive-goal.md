@@ -198,8 +198,8 @@ disk-backed run and 72-hour release-candidate soak.
   no protected performance/resource regression >10%, and no integrity, fairness or durability
   regression. Do not remove a barrier to meet the target.
   [All ten 4 KiB comparisons](benchmarks.md#231-small-write-cpu-cost) used more
-  server CPU on the ring path. Isolate the per-object handoff cost with the
-  same buffering, sync sequence and cancellation guarantees.
+  server CPU on the ring path. [Removing the readiness handoff](benchmarks.md#63-ring-staging-handoff-control)
+  missed the 5% CPU screen at both concurrency levels. Draft excluded.
 
 ### 3–4. TLS qualification
 

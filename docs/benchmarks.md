@@ -3909,5 +3909,34 @@ mixed traffic, proxy traffic or fresh handshakes.
 [Ordered nanosecond samples, transport counters and all six arms](performance-evidence/2026-12/mumbai-small-2026-12-31.json)
 SHA-256 `d53ed42c7be3f1241313aa383376bc0eb7e53ec142d65abe9da12e6a2b96d741`.
 
+## 63. Ring staging handoff control
+
+**Rejected; draft excluded.** The isolated `1a0a123` draft moved the
+fallible descriptor clone into the existing leased creation job and
+removed the per-file worker-ready acknowledgement. Both builds used
+io_uring, Rust 1.99.1 release mode, SQLite FULL and the original §23
+4 KiB fixtures on XFS. Patch SHA-256:
+`99f5971471dd96b9270189a93bdc13b0fdde3b739820b857b09d09f03689e6f3`.
+This was an early screen, not release-toolchain qualification.
+
+All 24 arms showed a live ring before and after scoring. All 18,432 PUTs
+and subsequent body checks verified 72 MiB with zero operation errors.
+The CPU screen required A/A within ±5% and at least 5% median CPU/GiB
+savings at both concurrency levels. Values below are second/first for
+A/A, otherwise the median draft/control ratio over five alternating pairs.
+
+| 4 KiB PUT | A/A CPU | CPU/GiB | Objects/s | p50 | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| c1 | 0.977 | 0.977 | 0.947 | 1.038 | 1.007 |
+| c16 | 0.973 | 1.007 | 0.921 | 1.097 | 0.991 |
+
+Neither CPU median cleared the threshold. Throughput was noisy even
+between identical builds (A/A 1.134 and 1.135); the one-minute host load
+ranged from 2.16 to 11.13. Do not attribute the wall-time differences
+solely to the patch. This does not change the §23 1 MiB rejection.
+
+[Build identities, timings and all attempts](performance-evidence/2026-12/ring-handoff-2026-12-31.json)
+SHA-256 `c84dabd8075ac16a34d90ea1a77767de4e57cae4de7c4e1917103707322c5a95`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
