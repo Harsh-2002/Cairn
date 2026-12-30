@@ -3515,5 +3515,41 @@ allocations separately from resident pages before changing memory policy.
 [Load, idle, per-handle samples and build provenance](performance-evidence/2026-12/sqlite-release-2026-12-30.json)
 SHA-256 `113d478546b010116021a8e8fcb248c559c5396f37cc1c88faeb4f96dae91028`.
 
+## 53. PUT tail attribution and observer control
+
+**Inconclusive.** An ordinary default-feature `d3a0419` release-profile
+build with a lab-only timing patch ran the §46 mixed sequence on tmpfs.
+One warmed socket served 20,000 scored PUTs, 20,000 HEADs and 40,000
+byte-verified GETs without reconnecting. Each adjacent pair of 100-cycle
+blocks had one traced and one untraced block, balanced by run order.
+All 10,000 traced PUTs matched their server records by ordinal.
+
+| Client PUT | Capture off | Capture on |
+|---|---:|---:|
+| Median | 1.267 ms | 1.272 ms |
+| p99 | 3.893 ms | 4.223 ms |
+
+The p99 difference was +8.49%, outside the ±5% observer control. For the
+100 slowest captured PUTs, compare each with the middle 50 requests of
+its own block. Mean excess was 5.016 ms: 2.802 ms inside blob staging,
+1.820 ms inside publication through finalization, 0.010 ms at measured
+client edges and 0.384 ms unassigned. The 92.15% combined server-stage
+share clears the 70% attribution threshold **only numerically**. Because
+the observer control failed, it cannot select an optimization. These are
+wall times, including scheduling, not measurements of a specific queue.
+
+Slow requests clustered: the slowest 100 occupied 32 of 100 untraced
+blocks and 36 of 100 traced blocks. The last quarter contained 43 and 42
+of those requests respectively. As an exploratory sensitivity check, hold
+all measured durations fixed, randomly permute the 50 on-first and 50
+off-first labels across adjacent pairs (`random.Random(187)`, fresh
+`[0, 1] * 50` per shuffle) and recompute both nearest-rank p99s. In
+32,390 of 50,000 shuffles the absolute change versus the relabelled
+control exceeded 5%. This demonstrates sensitivity to block assignment;
+it does not establish the absence of observer cost or waive the failed gate.
+
+[Block assignments, all PUT durations and joined summary](performance-evidence/2026-12/put-wall-2026-12-30.json)
+SHA-256 `d05c7b3c1f809ffecc29a78bbe936bc7fd946e8a02e397a164095db25d2ac62a`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

@@ -266,6 +266,26 @@ def check_attribution(report, *, detailed=False):
                 require(sync / total > 0.96, "reassess sampled file sync attribution")
 
 
+def check_put_observer(report):
+    blocks, timings = report["blocks"], report["put_ns_by_block"]
+    require(len(timings) == len(blocks) == 200 and blocks.count(0) == blocks.count(1) == 100
+            and sum(blocks[::2]) == 50 and all(a != b for a, b in zip(blocks[::2], blocks[1::2]))
+            and all(len(block) == 100 and min(block) > 0 for block in timings),
+            "incomplete or unbalanced observer control")
+    tails = [sorted(t for flag, group in zip(blocks, timings, strict=True) if flag == arm
+                    for t in group)[9899] for arm in (0, 1)]
+    result = report["result"]
+    require(tails == [result["p99_ns"]["off"], result["p99_ns"]["on"]]
+            and 100 * abs(tails[1] - tails[0]) > 5 * tails[0] and not result["overhead_gate_passed"]
+            and result["verdict"] == "inconclusive", "reassess PUT observer overhead")
+    parts = result["tail_mean_excess_ns"]
+    require(result["tail_puts"] == 100 and parts["total"] > 0
+            and math.isclose(sum(v for k, v in parts.items() if k != "total"), parts["total"])
+            and math.isclose((parts["blob_stage"] + parts["publication"]) / parts["total"],
+                             result["excess_fraction"]["server_stages"]),
+            "PUT wall attribution does not reconcile")
+
+
 def check_headers(records):
     plan, *rows, result = records
     require(plan["kind"] == "plan" and plan["fixture"]["wide_extra_headers"] == 24
@@ -787,6 +807,7 @@ def verdicts():
     check_writer_replay(evidence("writer-replay", "jsonl"), stages["plan"]["builds"]["baseline"]["sha256"])
     check_metadata_screen(evidence("metadata-cpu", "jsonl"))
     check_headers(evidence("headers", "jsonl"))
+    check_put_observer(evidence("put-wall"))
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")

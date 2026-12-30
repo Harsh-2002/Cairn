@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_dominant_server_share_cannot_override_observer_failure(self):
+        report = gate.evidence("put-wall")
+        report["result"]["verdict"] = "server_stage_wall"
+        with self.assertRaisesRegex(ValueError, "observer overhead"):
+            gate.check_put_observer(report)
+
     def test_repeated_reader_cannot_stand_in_for_the_full_pool(self):
         report = gate.evidence("sqlite-release")
         rows = report["terminal"]["sample"]["releases"]
