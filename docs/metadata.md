@@ -12,6 +12,13 @@ The metadata store is the source of truth for every fact about the system that i
 
 The store opens one write connection, owned by the single group-committing writer task (Section 7.2), and a pool of read-only connections for concurrent snapshot reads (Section 7.3). On open, each connection is configured for write-ahead logging, foreign-key enforcement, the chosen synchronous level, a busy timeout as defense in depth even though the single-writer design makes contention rare, and memory-mapping and cache sizing tuned to the working set so that reads touch the kernel as little as possible. Migrations run on the write connection at startup, before any request is served, and are recorded so they apply exactly once and in order. The WAL checkpointer (Section 8.4) runs against the write connection on its schedule.
 
+The SQLite Writer chooses the barrier once per batch, before the first savepoint.
+In the default FULL mode, only batches consisting entirely of rebuildable object
+publications, abandonments, storage-journal mutations and cleanup claims may use
+NORMAL. In explicit NORMAL mode, any `SetArchive` forces FULL for the entire batch.
+The next batch is classified independently. A failure to set the requested barrier
+fails the batch before `BEGIN`.
+
 Before changing connection PRAGMAs or performing application mutations, startup validates the
 highest applied schema and storage-protocol state. Migrations beyond this binary's ceiling are
 rejected. Schema v35 introduced reader/writer protocol 1; v36 raises both floors to 2 while

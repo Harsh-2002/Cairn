@@ -551,33 +551,23 @@ fn commit_batch(
     for (_, _, enqueued) in &batch {
         record_stage(stage_samples, "queue", *enqueued, true);
     }
-    // Object publications are backed by the durable object metadata file: a power loss may drop the
-    // index tail, and startup rebuild restores it from those files. A batch made only of such
-    // publications therefore does not need a per-commit WAL fsync; control-plane and every mixed
-    // batch keep the full barrier. (Prototype: measure before making this permanent.)
-    // `synchronous=normal` is an opt-in mode except for archive receipts. With the
-    // default `full`, only a batch made entirely of overlay-backed publications may use NORMAL;
-    // every control-plane or mixed batch keeps the full barrier. This is the documented config
-    // contract, and the previous unconditional FULL for non-relaxed batches silently ignored it.
-    let archive_fence = batch.iter().any(|(mutation, _, _)| {
-        matches!(
-            mutation.as_ref(),
-            cairn_types::meta::Mutation::SetArchive(_)
-        )
-    });
-    let relaxed = !archive_fence
-        && (!synchronous_full
-            || batch.iter().all(|(mutation, _, _)| {
-                matches!(
-                    mutation.as_ref(),
-                    cairn_types::meta::Mutation::PublishObjectWrite { .. }
-                | cairn_types::meta::Mutation::AbandonObjectWrite { .. }
-                // The storage journal and its cleanup debt are recovered by the mandatory full
-                // scan; losing their WAL tail never loses an acknowledged object.
-                | cairn_types::meta::Mutation::Storage { .. }
-                | cairn_types::meta::Mutation::ClaimStorageCleanup { .. }
-                )
-            }));
+    // In FULL mode the recoverable-only allowlist already excludes archive receipts.
+    // Only explicit NORMAL mode needs to look for a receipt in an otherwise relaxed batch.
+    let relaxed = if synchronous_full {
+        batch.iter().all(|(mutation, _, _)| {
+            matches!(
+                mutation.as_ref(),
+                Mutation::PublishObjectWrite { .. }
+                    | Mutation::AbandonObjectWrite { .. }
+                    | Mutation::Storage { .. }
+                    | Mutation::ClaimStorageCleanup { .. }
+            )
+        })
+    } else {
+        !batch
+            .iter()
+            .any(|(mutation, _, _)| matches!(mutation.as_ref(), Mutation::SetArchive(_)))
+    };
     let configure = conn.execute_batch(if relaxed {
         "PRAGMA synchronous=NORMAL"
     } else {
@@ -1000,6 +990,54 @@ mod tests {
             2,
             "the default full mode keeps the full barrier for a non-relaxed batch"
         );
+    }
+
+    #[tokio::test]
+    async fn archive_receipt_forces_full_for_the_whole_batch_in_either_mode() {
+        use cairn_types::archive::ArchiveUpdate;
+
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&conn).unwrap();
+        let stages = Mutex::new(StageBuffer::default());
+        let commits = Mutex::new(VecDeque::new());
+        let cleanup = Arc::new(Mutation::ClaimStorageCleanup {
+            generation: cairn_types::storage::StorageToken::generate(),
+            limit: 1,
+            now: cairn_types::Timestamp::EPOCH,
+            lease_secs: 60,
+        });
+        // The barrier is chosen before applying any savepoint, even if a stale
+        // or malformed receipt is rejected. Its batch-mates must still commit.
+        let receipt = Arc::new(Mutation::SetArchive(Box::new(ArchiveUpdate {
+            bucket: cairn_types::BucketName::parse("absent").unwrap(),
+            incarnation: cairn_types::BucketIncarnationId::from_string("a".repeat(32)),
+            key: cairn_types::ObjectKey::parse("key").unwrap(),
+            version_id: cairn_types::VersionId::from_string("v1".to_owned()),
+            row_id: "missing".to_owned(),
+            expected: None,
+            next: String::new(),
+            lifecycle: None,
+            reclaim_at: None,
+        })));
+        for full in [true, false] {
+            for include_receipt in [false, true, false] {
+                let (ack, result) = oneshot::channel();
+                let mut batch = vec![(cleanup.clone(), ack, Instant::now())];
+                let (archive_ack, archive_result) = oneshot::channel();
+                if include_receipt {
+                    batch.push((receipt.clone(), archive_ack, Instant::now()));
+                }
+                commit_batch(&conn, batch, &commits, &stages, full);
+                result.await.unwrap().unwrap();
+                if include_receipt {
+                    assert!(archive_result.await.unwrap().is_err());
+                }
+                let level: i64 = conn
+                    .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(level, if include_receipt { 2 } else { 1 });
+            }
+        }
     }
 
     #[tokio::test]
