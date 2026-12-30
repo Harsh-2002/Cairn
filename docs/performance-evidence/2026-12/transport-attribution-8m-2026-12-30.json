@@ -1,0 +1,2290 @@
+{
+ "arms": [
+  {
+   "arm": "baseline",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251724256,
+    "read_bytes": 0,
+    "syscr": 3886,
+    "syscw": 2436,
+    "wchar": 251713496,
+    "write_bytes": 28672
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.228251394,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 29
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 24,
+     "user": 5
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000144428,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 43.051819,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.22314453125,
+    0.1611328125,
+    0.17529296875
+   ],
+   "load_before": [
+    0.20263671875,
+    0.14697265625,
+    0.17041015625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 1,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.2373333333333332,
+   "status": "ok",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999951857565105,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "fast-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 820,
+    "wchar": 22976,
+    "write_bytes": 28672
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2436512510000002,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 27
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 21,
+     "user": 6
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000162938,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 42.921442,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.13427734375,
+    0.14404296875,
+    0.16943359375
+   ],
+   "load_before": [
+    0.22314453125,
+    0.1611328125,
+    0.17529296875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 2,
+   "pair": 1,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.1520000000000001,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999945687628319,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251720164,
+    "read_bytes": 0,
+    "syscr": 76,
+    "syscw": 221,
+    "wchar": 251684392,
+    "write_bytes": 36864
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2097262209999995,
+   "cpu_resolution_ok": false,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 9
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 3,
+     "user": 6
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000111441,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 40.940342,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.267578125,
+    0.1767578125,
+    0.1796875
+   ],
+   "load_before": [
+    0.13427734375,
+    0.14404296875,
+    0.16943359375
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 1,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 0.384,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "plain"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999962853137989,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251703780,
+    "read_bytes": 131072,
+    "syscr": 72,
+    "syscw": 217,
+    "wchar": 251676152,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.20405783,
+   "cpu_resolution_ok": false,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 9
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 4,
+     "user": 5
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000159898,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 40.56283,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.2236328125,
+    0.17431640625,
+    0.17919921875
+   ],
+   "load_before": [
+    0.267578125,
+    0.1767578125,
+    0.1796875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 2,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 0.384,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "plain"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999946700950747,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "fast-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251699684,
+    "read_bytes": 0,
+    "syscr": 3881,
+    "syscw": 770,
+    "wchar": 30784,
+    "write_bytes": 28672
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2240977179999994,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 26
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 22,
+     "user": 4
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000143213,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 42.21267,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.8486328125,
+    0.31982421875,
+    0.2265625
+   ],
+   "load_before": [
+    0.2236328125,
+    0.17431640625,
+    0.17919921875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 2,
+   "pair": 2,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.1093333333333333,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.999995226256122,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "baseline",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 2367,
+    "wchar": 251705592,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.241783740999999,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 28
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 18,
+     "user": 10
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000182982,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 43.243921,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.7275390625,
+    0.3603515625,
+    0.24462890625
+   ],
+   "load_before": [
+    0.8486328125,
+    0.31982421875,
+    0.2265625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 2,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.1946666666666668,
+   "status": "ok",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999939006372025,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "baseline",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251720160,
+    "read_bytes": 0,
+    "syscr": 3885,
+    "syscw": 2701,
+    "wchar": 251714440,
+    "write_bytes": 28672
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.208451427,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 31
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 27,
+     "user": 4
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000115446,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 42.571249,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.43994140625,
+    0.32421875,
+    0.23583984375
+   ],
+   "load_before": [
+    0.7275390625,
+    0.3603515625,
+    0.24462890625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 3,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.3226666666666667,
+   "status": "ok",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999961518148086,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "fast-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707880,
+    "read_bytes": 0,
+    "syscr": 3884,
+    "syscw": 693,
+    "wchar": 21960,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2244197749999994,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 26
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 24,
+     "user": 2
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000185217,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 42.600846,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.3857421875,
+    0.32373046875,
+    0.23876953125
+   ],
+   "load_before": [
+    0.43994140625,
+    0.32421875,
+    0.23583984375
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 2,
+   "pair": 3,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.1093333333333333,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999938261381168,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707876,
+    "read_bytes": 0,
+    "syscr": 73,
+    "syscw": 212,
+    "wchar": 251684320,
+    "write_bytes": 36864
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2117759900000014,
+   "cpu_resolution_ok": false,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 10
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 3,
+     "user": 7
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.00015889,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 40.885486,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.212890625,
+    0.2861328125,
+    0.228515625
+   ],
+   "load_before": [
+    0.3857421875,
+    0.32373046875,
+    0.23876953125
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 3,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 0.4266666666666667,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "plain"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999947036947177,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251724256,
+    "read_bytes": 0,
+    "syscr": 76,
+    "syscw": 211,
+    "wchar": 251676104,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2043234789999993,
+   "cpu_resolution_ok": false,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 10
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 4,
+     "user": 6
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000217146,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 40.49049,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.26953125,
+    0.29052734375,
+    0.2314453125
+   ],
+   "load_before": [
+    0.212890625,
+    0.2861328125,
+    0.228515625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 4,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 0.4266666666666667,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "plain"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999927618523912,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "fast-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 904,
+    "wchar": 23648,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2248378660000014,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 28
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 18,
+     "user": 10
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000142391,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 42.538927,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.162109375,
+    0.26123046875,
+    0.22265625
+   ],
+   "load_before": [
+    0.26953125,
+    0.29052734375,
+    0.2314453125
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 2,
+   "pair": 4,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.1946666666666668,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999952536558612,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "baseline",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 3033,
+    "wchar": 251706717,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2069914440000034,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 30
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 26,
+     "user": 4
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.00015619,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 42.906136,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.09716796875,
+    0.23486328125,
+    0.2138671875
+   ],
+   "load_before": [
+    0.162109375,
+    0.26123046875,
+    0.22265625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 4,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.28,
+   "status": "ok",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999947936937725,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "baseline",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 2892,
+    "wchar": 251706501,
+    "write_bytes": 20480
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.223854843999998,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 30
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 22,
+     "user": 8
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000141405,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 43.175586,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.201171875,
+    0.24462890625,
+    0.216796875
+   ],
+   "load_before": [
+    0.09716796875,
+    0.23486328125,
+    0.2138671875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 5,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.28,
+   "status": "ok",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999952865222169,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "fast-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 808,
+    "wchar": 22880,
+    "write_bytes": 28672
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.2232155949999992,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 28
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 19,
+     "user": 9
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000139369,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 43.021056,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.15966796875,
+    0.23095703125,
+    0.21240234375
+   ],
+   "load_before": [
+    0.201171875,
+    0.24462890625,
+    0.216796875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 2,
+   "pair": 5,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 1.1946666666666668,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999953543882485,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251711968,
+    "read_bytes": 0,
+    "syscr": 73,
+    "syscw": 210,
+    "wchar": 251676096,
+    "write_bytes": 28672
+   },
+   "case": "plain-stages",
+   "client_cpu_seconds": 1.221933454000002,
+   "cpu_resolution_ok": false,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 10
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 7,
+     "user": 3
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.00014749,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 41.350575,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.09521484375,
+    0.20751953125,
+    0.20361328125
+   ],
+   "load_before": [
+    0.15966796875,
+    0.23095703125,
+    0.21240234375
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 5,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 0.4266666666666667,
+   "status": "ok",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "plain"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999950836908369,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251720160,
+    "read_bytes": 0,
+    "syscr": 3885,
+    "syscw": 4379,
+    "wchar": 252024403,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7268238349999976,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 68
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 19,
+     "user": 49
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000142836,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 60.451863,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.234375,
+    0.23388671875,
+    0.2119140625
+   ],
+   "load_before": [
+    0.09521484375,
+    0.20751953125,
+    0.20361328125
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 1,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.9013333333333335,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999952388226689,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251732452,
+    "read_bytes": 0,
+    "syscr": 3889,
+    "syscw": 250,
+    "wchar": 18416,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7719703970000005,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 78
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 71,
+     "user": 7
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000188606,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 62.678328,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.208984375,
+    0.22705078125,
+    0.208984375
+   ],
+   "load_before": [
+    0.234375,
+    0.23388671875,
+    0.2119140625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 2,
+   "pair": 1,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 3.3280000000000003,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999937131728578,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707876,
+    "read_bytes": 0,
+    "syscr": 73,
+    "syscw": 218,
+    "wchar": 251676160,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7371205500000002,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 60
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 59,
+     "user": 1
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000144027,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 58.710899,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.23828125,
+    0.232421875,
+    0.21044921875
+   ],
+   "load_before": [
+    0.208984375,
+    0.22705078125,
+    0.208984375
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 3,
+   "pair": 1,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.56,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999951991230485,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 72,
+    "syscw": 214,
+    "wchar": 251676128,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7717977590000018,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 62
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 60,
+     "user": 2
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000124079,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 59.602788,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.1435546875,
+    0.208984375,
+    0.20166015625
+   ],
+   "load_before": [
+    0.23828125,
+    0.232421875,
+    0.21044921875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 1,
+   "pair": 2,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.6453333333333333,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999958640504395,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251711968,
+    "read_bytes": 0,
+    "syscr": 3883,
+    "syscw": 271,
+    "wchar": 18584,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7688252760000012,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 79
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 75,
+     "user": 4
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000174441,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 62.794712,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.0859375,
+    0.18798828125,
+    0.19287109375
+   ],
+   "load_before": [
+    0.1435546875,
+    0.208984375,
+    0.20166015625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 2,
+   "pair": 2,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 3.3706666666666667,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999941853338106,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251695584,
+    "read_bytes": 0,
+    "syscr": 3879,
+    "syscw": 4541,
+    "wchar": 252025667,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.726019486999995,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 69
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 18,
+     "user": 51
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.0001701,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 60.174467,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.05078125,
+    0.16845703125,
+    0.18408203125
+   ],
+   "load_before": [
+    0.0859375,
+    0.18798828125,
+    0.19287109375
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 2,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.944,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999943300321488,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251720160,
+    "read_bytes": 0,
+    "syscr": 3885,
+    "syscw": 4375,
+    "wchar": 252032602,
+    "write_bytes": 28672
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7127414310000049,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 68
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 25,
+     "user": 43
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000124589,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 60.821032,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.2392578125,
+    0.21044921875,
+    0.1962890625
+   ],
+   "load_before": [
+    0.05078125,
+    0.16845703125,
+    0.18408203125
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 3,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.9013333333333335,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999958470505804,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707876,
+    "read_bytes": 0,
+    "syscr": 3883,
+    "syscw": 243,
+    "wchar": 18360,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7494665199999986,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 79
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 73,
+     "user": 6
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.00017002,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 62.412096,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.1435546875,
+    0.18896484375,
+    0.1875
+   ],
+   "load_before": [
+    0.2392578125,
+    0.21044921875,
+    0.1962890625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 2,
+   "pair": 3,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 3.3706666666666667,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999943326987852,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 72,
+    "syscw": 226,
+    "wchar": 251684432,
+    "write_bytes": 28672
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7490950369999965,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 61
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 53,
+     "user": 8
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000191884,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 59.17011,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.154296875,
+    0.185546875,
+    0.1845703125
+   ],
+   "load_before": [
+    0.1435546875,
+    0.18896484375,
+    0.1875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 3,
+   "pair": 3,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.6026666666666665,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.999993603907577,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251711976,
+    "read_bytes": 0,
+    "syscr": 75,
+    "syscw": 208,
+    "wchar": 251676080,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.824040943,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 63
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 61,
+     "user": 2
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000125182,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 60.355045,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.14990234375,
+    0.18212890625,
+    0.181640625
+   ],
+   "load_before": [
+    0.154296875,
+    0.185546875,
+    0.1845703125
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 1,
+   "pair": 4,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.688,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999958272840782,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251716064,
+    "read_bytes": 0,
+    "syscr": 3884,
+    "syscw": 290,
+    "wchar": 26944,
+    "write_bytes": 28672
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7447507720000033,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 78
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 73,
+     "user": 5
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.00015282,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 61.685156,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.2275390625,
+    0.20556640625,
+    0.1884765625
+   ],
+   "load_before": [
+    0.14990234375,
+    0.18212890625,
+    0.181640625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 2,
+   "pair": 4,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 3.3280000000000003,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999949060259486,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 4432,
+    "wchar": 252024864,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.7118404200000015,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 69
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 20,
+     "user": 49
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000160757,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 60.246644,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.13671875,
+    0.18505859375,
+    0.18017578125
+   ],
+   "load_before": [
+    0.2275390625,
+    0.20556640625,
+    0.1884765625
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 3,
+   "pair": 4,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.944,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999946414620474,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 3882,
+    "syscw": 4383,
+    "wchar": 252032633,
+    "write_bytes": 28672
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.707516941999998,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 69
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 23,
+     "user": 46
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000147018,
+   "expected_path": "portable",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 60.204613,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.14453125,
+    0.181640625,
+    0.1796875
+   ],
+   "load_before": [
+    0.13671875,
+    0.18505859375,
+    0.18017578125
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 0,
+   "order": 1,
+   "pair": 5,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.944,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999950994240158,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251695584,
+    "read_bytes": 0,
+    "syscr": 3879,
+    "syscw": 266,
+    "wchar": 18544,
+    "write_bytes": 20480
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.766208576000004,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 81
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 77,
+     "user": 4
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000158694,
+   "expected_path": "fast_stream",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 62.492686,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.29638671875,
+    0.22265625,
+    0.19287109375
+   ],
+   "load_before": [
+    0.14453125,
+    0.181640625,
+    0.1796875
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 2,
+   "pair": 5,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 8388609,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 3.4560000000000004,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999947102279818,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "cairn_process_io": {
+    "rchar": 251707872,
+    "read_bytes": 0,
+    "syscr": 72,
+    "syscw": 212,
+    "wchar": 251684320,
+    "write_bytes": 36864
+   },
+   "case": "native",
+   "client_cpu_seconds": 1.746201646000003,
+   "cpu_resolution_ok": true,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 62
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 59,
+     "user": 3
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "elapsed_s": 30.000125505,
+   "expected_path": "sendfile",
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 59.177624,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.1787109375,
+    0.19970703125,
+    0.18408203125
+   ],
+   "load_before": [
+    0.29638671875,
+    0.22265625,
+    0.19287109375
+   ],
+   "missed_slots": 0,
+   "object_bytes": 8388608,
+   "offered_rps": 1,
+   "offloads": 1,
+   "order": 3,
+   "pair": 5,
+   "rate_valid": true,
+   "scheduled_gets": 30,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "sendfile_min_bytes": 262144,
+   "server_plus_proxy_cpu_seconds_per_verified_gib": 2.6453333333333333,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 30,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "verified_bytes": 251658240,
+   "verified_gets": 30,
+   "verified_rps": 0.9999958165175016,
+   "warmup_gets": 8
+  }
+ ],
+ "raw_sha256": "27238659f6b2bc5fe50466b3e1a7418759b650469724cdda5518cbdc2881c2c6"
+}

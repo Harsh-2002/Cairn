@@ -2853,8 +2853,90 @@ counts; in particular, the streaming socket writes are not all reflected in
 but cannot identify a specific kernel function. The 240 requests per arm
 do not support a p99 claim. The earlier §36 result remains separate.
 
+**Next discriminator.** Subtracting the corresponding plaintext system ticks
+leaves 276 ticks for streaming and 268 ticks for file sends across five arms.
+Repeat at the same 240 MiB per arm with 30 × 8 MiB instead of 240 × 1 MiB.
+A fixed per-GET cost predicts about 7 extra system ticks per arm, whereas
+a cost proportional to bytes or full records predicts about 54. Include
+unchanged rustls controls in the repeat; the earlier §33 builds differ.
+
 [Per-arm CPU split, I/O deltas, path counters and rates](performance-evidence/2026-12/transport-attribution-2026-12-30.json)
 SHA-256 `01a8efcda654f02bd4841b653ae7fa6f35739fbd52c31e75d5d2a64171176a2d`.
+
+## 41. Database and heap attribution
+
+The §37 binary ran again with the default page-cache budget. A diagnostic
+thread in the disposable GNU/Linux guest sampled allocator counters every 30 s.
+Five independent read-only observations used SQLite `dbstat` for B-tree
+allocation and `/proc` for resident database mappings. All measurements used
+synthetic data; only counts and sizes were retained. Concurrent host builds and
+functional lab work preclude using this as a throughput comparison.
+
+| Process age (s) | Activity rows | Activity and indexes (KiB) | All B-trees (KiB) | Resident main DB mapping (KiB) |
+|---|---:|---:|---:|---:|
+| 138.47 | 14,299 | 2,376 | 3,104 | 1,656 |
+| 891.78 | 93,057 | 15,688 | 16,440 | 492 |
+| 1,114.77 | 117,232 | 19,736 | 20,512 | 684 |
+| 1,704.73 | 180,671 | 30,456 | 31,244 | 748 |
+| 1,979.29 | 209,481 | 35,316 | 36,160 | 876 |
+
+Keeping object counts bounded did **not** bound database size. The activity
+table and its indexes accounted for 32,940 of the 33,056 KiB increase in B-tree
+allocation (99.65%). In contrast, the main database mapping was less than
+2 MiB resident at each observation. Storage allocated to a B-tree is not a
+measurement of its heap-resident page cache.
+
+The 2,400.4 s run completed 257,150 operations, 353,166 requests, 2,329
+health probes and 7,770 terminal cleanups without reported errors, mismatches
+or 5xx. The middle and final thirds averaged 145,067 and 168,621 KiB of
+anonymous RSS (+16.2%) at the same mean thread count (145).
+
+| Observation | Anonymous RSS (KiB) | glibc in-use arena bytes | Main DB file bytes |
+|---|---:|---:|---:|
+| Last allocator sample under load | 176,348 | 105,184,320 | 44,478,464 |
+| After 120 s idle | 170,128 | 89,070,256 | 44,584,960 |
+| Two seconds after one diagnostic trim | 126,352 | 89,073,552 | 44,584,960 |
+
+The glibc 2.36 observer recorded `mallinfo2` in-process, then called
+`malloc_trim(0)` **only after** the last idle measurement. Anonymous RSS
+fell 43,776 KiB (42.75 MiB) while allocated arena bytes changed by only
+3,296 bytes. This demonstrates substantial reclaimable allocator retention. It
+does not attribute all growth to free pages: allocated arena space also
+increased during load. The trim is a diagnostic intervention, not a server
+change, and these numbers do not characterize the static musl build. Keep
+the endurance hold until a disk-backed release run reaches steady state.
+
+[Heap, database, load and idle observations](performance-evidence/2026-12/soak-heap-2026-12-30.json)
+SHA-256 `b5b10e6d0b3640285a233a680d62831911a2c2bcfff23f60f9c1b4d0df6168d3`.
+
+## 42. Fixed bytes versus fixed requests
+
+Repeat §40 on the same `044c4ae` binaries with 30 signed 8 MiB GETs per
+arm at 1/s. All 30 arms matched rate, 900 scored GETs verified, and there
+were no missed slots, scored reconnects or request errors. One-minute load
+at arm start was 0.05–0.85. The only disk-read charge was 128 KiB in the
+second plaintext sendfile arm.
+
+| Path | User ticks | System ticks | Median paired CPU/GiB vs ordinary path |
+|---|---:|---:|---:|
+| Plain HTTP, ordinary | 31 | 117 | Reference |
+| Plain HTTP, fast stream | 31 | 104 | −6.9% |
+| Plain HTTP, sendfile | 27 | 21 | Not scored: 9–10 ticks per arm |
+| Native HTTPS, rustls | 238 | 105 | Reference |
+| Native HTTPS, kTLS stream | 26 | 369 | +14.7% |
+| Native HTTPS, kTLS sendfile | 16 | 292 | −10.1% |
+
+At the same 240 MiB per arm, the mean extra system ticks for kTLS streaming
+over plaintext streaming changed from 55.2 to 53.0 despite eight times fewer
+requests. All ten streaming arms cleared the CPU floor. This supports the
+bulk or per-record explanation, not a predominantly fixed cost per GET.
+The corresponding raw sendfile differences were 53.6 and 54.2 ticks; the
+latter is descriptive only because all five plaintext sendfile arms missed
+the resolution floor. Both native comparisons cleared the floor in all five
+pairs. These measurements do not identify a specific kernel function.
+
+[All 30 arms including the low-resolution controls](performance-evidence/2026-12/transport-attribution-8m-2026-12-30.json)
+SHA-256 `4d842a5583e1015893250441d7a7cf6ff4985235aae8be3b8e593172d659db62`.
 
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

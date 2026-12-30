@@ -8,6 +8,20 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_idle_must_end_before_allocator_intervention(self):
+        report = gate.evidence("soak-heap")
+        report["glibc_heap"][-3]["trim_result"] = 1
+        with self.assertRaisesRegex(ValueError, "trim contaminated"):
+            gate.check_heap(report)
+
+    def test_low_resolution_control_cannot_be_credited_as_a_cpu_win(self):
+        builds = {r["arm"]: r["binary_sha256"] for r in gate.evidence("handshakes-negotiated")["arms"]}
+        rows = gate.evidence("transport-attribution-8m")["arms"]
+        self.assertIsNone(gate.check_cpu_split(rows, builds, mib=8)[0])
+        next(r for r in rows if r["arm"] == "sendfile")["cpu_resolution_ok"] = True
+        with self.assertRaisesRegex(ValueError, "attribution counters"):
+            gate.check_cpu_split(rows, builds, mib=8)
+
     def test_attribution_cannot_hide_kernel_ticks_or_use_wrong_path(self):
         builds = {r["arm"]: r["binary_sha256"] for r in gate.evidence("handshakes-negotiated")["arms"]}
         rows = gate.evidence("transport-attribution")["arms"]
