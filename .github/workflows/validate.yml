@@ -816,6 +816,8 @@ jobs:
       run: BIN=target/debug/cairn bash conformance/sendfile_keepalive.sh
     - name: TLS rotation and interrupted transfer recovery
       run: python3 -B conformance/goal_tls.py --bin target/debug/cairn
+    - name: Hold read slots and recover from reset file transfers
+      run: python3 -B conformance/goal_transfer_pressure.py --bin target/debug/cairn
     - name: Check transfer accounting
       run: python3 -B conformance/sendfile_probe_test.py
     - name: Verify comparison scoring without benchmark load
@@ -828,6 +830,8 @@ jobs:
       run: python3 -B conformance/goal_archive_races.py --bin target/debug/cairn
     - name: Pending restore recovery after SIGKILL
       run: python3 -B conformance/goal_archive_queue.py --bin target/debug/cairn
+    - name: Archive outage, foreground traffic and lost acknowledgements
+      run: python3 -B conformance/goal_archive_pressure.py --smoke --bin target/debug/cairn
     if: ${{ inputs.profile == 'full' }}
     needs:
     - web-bundle

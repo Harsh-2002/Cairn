@@ -134,6 +134,64 @@ async fn seed_archive(h: &mut Harness, payload: &[u8]) -> VersionId {
 }
 
 #[tokio::test]
+async fn a_hot_read_waiting_to_open_cannot_serve_a_newly_archived_version() {
+    let mut h = harness().await;
+    h.svc = h.svc.with_archive_target(Some(TARGET.to_owned()));
+    nv07_create_bucket(&h, BUCKET).await;
+    enable_versioning(&h).await;
+    assert_eq!(
+        put_transition(&h.svc, BUCKET).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let put = send(
+        &h.svc,
+        request(Method::PUT, Some(KEY), &[], &[], b"retained hot bytes"),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK);
+    let version =
+        VersionId::from_string(header(&put.headers, "x-amz-version-id").unwrap().to_owned());
+    let bucket = h
+        .meta
+        .get_bucket(&BucketName::parse(BUCKET).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let key = ObjectKey::parse(KEY).unwrap();
+    let exchange = h.svc.fence_archive_reclamation(&bucket.name).await.unwrap();
+    let mut delayed = std::pin::pin!(send(&h.svc, request(Method::GET, Some(KEY), &[], &[], b"")));
+    assert!(
+        delayed
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    for remote_version in [None, Some("pinned".to_owned())] {
+        let state = ArchiveState {
+            target: TARGET.to_owned(),
+            remote_key: format!("cairn-archive/v1/{}", "a".repeat(32)),
+            remote_version,
+            restore: RestoreState::None,
+        };
+        let row = h
+            .meta
+            .get_version(&bucket.name, &key, &version)
+            .await
+            .unwrap()
+            .unwrap();
+        let update = state
+            .update(&bucket, &row, Some(LIFECYCLE_XML.to_owned()))
+            .unwrap();
+        assert!(matches!(
+            h.meta.submit(update).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+    }
+    drop(exchange);
+    assert_error(delayed.await, StatusCode::FORBIDDEN, "InvalidObjectState").await;
+}
+
+#[tokio::test]
 async fn transition_config_requires_qualified_target_and_compatible_bucket() {
     let mut h = harness().await;
     nv07_create_bucket(&h, BUCKET).await;

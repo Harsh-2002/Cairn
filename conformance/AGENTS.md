@@ -408,7 +408,8 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `blob_limits.sh` (+`.py`) — out-of-space 507 on a small tmpfs, huge object, many objects paginated.
 - `load_profile.sh` (+`.py`) — throughput methodology, **NOT a gate**; see `../docs/benchmarks.md`.
 - `sendfile_keepalive.sh` — Python 3 pooled HTTP/1.1 and native HTTPS checks for a Linux `fast-io`
-  build. Verify response bytes, TCP reuse, non-GET reconnects and per-transport counters. Set
+  build. Verify response bytes, TCP reuse across non-GET handoff, client-directed close and
+  per-transport counters. Set
   `REQUIRE_KTLS=1` on a capable host to require actual encrypted file transfers.
 - `sendfile_bench.sh` — `fast-io` plaintext sendfile A/B (CPU/GiB + engage rate); **NOT a gate.**
 - `goal_compare.py` — manual two-pair, ten-workload comparison against pinned RustFS and Warp.
@@ -420,16 +421,27 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `goal_tls.py --bin target/debug/cairn` — certificate rotation during an active transfer,
   interrupted handshake, aborted download and AES fallback on a `fast-io` build. Use
   `--require-ktls` on a qualified kernel to prevent fallback counting as engagement.
+- `goal_transfer_pressure.py` — hold four blob-read slots with stalled readers, verify
+  readiness and bounded shedding, reset them and check healthy recovery. `--require-ktls`
+  exercises real kernel file sends in addition to plaintext. `kernel_tls_guest.sh` boots
+  an offline guest in the disposable Debian RDMA test environment.
 - `goal_cold.py` — manual Linux page-cache screen with four private fixtures. Set `TMPDIR`
   to a disk-backed directory. Every timed request needs zero resident bytes from `fincore`.
 - `goal_writes.py` — manual same-revision release builds, default vs `cairn-blob/io-uring`
   alone. Check the payload budget with `--dry-run` before launching the five-pair matrix.
   Both manual drivers acquire the host performance lock internally.
+- `goal_ring_pressure.py --bin <ring-build> --work-dir <scratch>` — real Linux ring
+  admission and cancellation. Occupy every slot with incomplete signed PUTs, retain
+  responsive GETs and readiness, then require cleanup and a successful next publication.
+  The driver refuses fallback to a blocking writer and holds the performance lock.
 - `goal_mixed.py` — manual closed-loop c1 guard for alternating PUT, GET, HEAD and GET.
   One short control pair and two full alternating pairs; use disk-backed `TMPDIR`.
 - `goal_archive_queue.py --bin target/debug/cairn` — private retry drill with 16 distinct
   versions, corrupt responses, SIGKILL, restart and byte-verified queue drain. Like the mixed
   guard, this acquires the performance lock itself.
+- `goal_archive_pressure.py --bin target/debug/cairn` — crosses a 256-entry archive scan
+  page with a provider outage, lost replies, SIGKILL, foreground traffic, exact versions,
+  resource observations and quota verification. `--smoke` is a small CI check only.
 - `goal_archive_races.py --bin target/debug/cairn` — hold a pinned GET open while deleting
   and recreating a bucket during transition or restore, or adding a due expiration tag.
   Verify version identity and access after restart.
