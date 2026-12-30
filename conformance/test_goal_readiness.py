@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_timed_out_pager_sample_cannot_be_replaced_by_zero(self):
+        report = gate.evidence("live-pager-timeout")
+        report["observations"][13]["sample"] = 0
+        with self.assertRaisesRegex(ValueError, "fabricated sample"):
+            gate.check_live_pager_timeout(report)
+
     def test_trailer_timings_cannot_override_a_failed_null_control(self):
         report = gate.evidence("put-trailer")
         report["result"]["trailer_verdict"] = "trailer_job_wall"

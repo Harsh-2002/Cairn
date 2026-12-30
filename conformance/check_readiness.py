@@ -612,6 +612,23 @@ def check_bucket_isolation(report, binary_sha):
             and sum(row[-1] for row in report["intervals"]) == 500, "reassess deferred cleanup attribution")
 
 
+def check_live_pager_timeout(report):
+    check_disk_activity(report)
+    require(report["probe_eligible"] is False and report["server_exit_code"] == 0
+            and report["lab_build"]["sqlite_providers"] == 1
+            and report["lab_build"]["binary_sha256"] == report["backing"]["binary_sha256"],
+            "unverified live pager trial")
+    rows = report["observations"]
+    plan = [tuple(map(int, step.split(":"))) for step in report["probe_schedule"].split(",")]
+    require([mode for _, mode in plan] == [1] * 19 + [2]
+            and [(r["target_us"], r["mode"]) for r in rows] == [*plan, (0, 3)],
+            "missing scheduled pager observation")
+    require([(i, r["status"]) for i, r in enumerate(rows) if r["status"]] == [(13, 3)]
+            and [i for i, r in enumerate(rows) if r["sample"] is None] == [13]
+            and rows[13]["epoch_us"] - rows[13]["target_us"] == 1417,
+            "missing pager timeout or fabricated sample")
+
+
 def check_terminal_release(report):
     check_disk_activity(report)
     require(report["lab_build"]["binary_sha256"] == report["backing"]["binary_sha256"]
@@ -955,6 +972,7 @@ if __name__ == "__main__":
         disk_control = check_disk_cache_control(disk, evidence("disk-limited"))
         print(f"4 MiB cache: anonymous RSS {disk_control:+.1%}; peak and idle total RSS above default.")
         require(check_terminal_release(evidence("sqlite-release")) == 792, "reassess SQLite resident drop")
+        check_live_pager_timeout(evidence("live-pager-timeout"))
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

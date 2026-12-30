@@ -3611,5 +3611,27 @@ control or an independent timing source.
 [Three arms, client timings and nested job boundaries](performance-evidence/2026-12/put-trailer-2026-12-30.json)
 SHA-256 `43606a1b34421e5823dcfd28ef0f017c5bff255244677238561775967b70875c`.
 
+## 54. Live SQLite allocation probe
+
+**Workload passed; allocation trial rejected.** The non-shipping musl build
+used a single verified SQLite provider. Its ext4 preflight verified 96 GETs,
+one Writer, eight distinct readers and the memory-counter calibration.
+The 2,400.6 s disk workload then completed 78,281 operations, 110,317
+requests and 2,425 verified terminal cleanups without reported errors or
+5xx. The process exited cleanly. Anonymous RSS rose from 69,503 to 97,396
+KiB between the middle and final thirds.
+
+The schedule required 18 SQLite-wide load samples, two idle samples and
+a terminal release census. Observation 14 began 1.417 ms after its target,
+about 1,798.5 s into the workload. The request for a snapshot through the
+Writer missed its 250 ms budget (status 3, no sample). This distinguishes
+an execution timeout from a missed launch, but not a queue delay from a
+delay while running or returning the work. All 21 records are retained,
+including the null observation. No interpolation, zero substitution or
+partial allocation verdict is permitted.
+
+[Workload, schedule, failure record and build identity](performance-evidence/2026-12/live-pager-timeout-2026-12-30.json)
+SHA-256 `182da99a9921e166be78118655c4413113664e9362b133979f648f38fea207d2`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
