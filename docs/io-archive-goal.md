@@ -192,6 +192,9 @@ disk-backed run and 72-hour release-candidate soak.
 - [ ] **Rejected for this implementation.** Adopt only with ≥20% median 1 MiB throughput improvement across five interleaved pairs,
   no protected performance/resource regression >10%, and no integrity, fairness or durability
   regression. Do not remove a barrier to meet the target.
+  [All ten 4 KiB comparisons](benchmarks.md#231-small-write-cpu-cost) used more
+  server CPU on the ring path. Isolate the per-object handoff cost with the
+  same buffering, sync sequence and cancellation guarantees.
 
 ### 3–4. TLS qualification
 

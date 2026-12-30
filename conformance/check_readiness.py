@@ -263,6 +263,11 @@ def check_write_qualification(report):
         require(row["elapsed_s"] > 0
                 and math.isclose(row["mib_s"], row["verified_bytes"] / 1048576 / row["elapsed_s"]),
                 "invalid write throughput")
+        seconds = row["resources_after"]["server_cpu_s"] - row["resources_before"]["server_cpu_s"]
+        require(seconds > 0 and math.isclose(row["server_cpu_s"], seconds)
+                and row["server_cpu_ticks"] == round(seconds * 100)
+                and math.isclose(row["server_cpu_s_per_gib"], seconds * 1024**3 / row["verified_bytes"]),
+                "write CPU does not reconcile with process clocks")
         for operation, count in dict(expected, object_cycle=n).items():
             latency = row["latency"][operation]
             require(latency["count"] == count and latency["p50_ms"] > 0 and latency["p99_ms"] is None,
@@ -274,6 +279,10 @@ def check_write_qualification(report):
             completion.append(values["candidate"] / values["baseline"])
     summary = summarize(arms)
     require(summary == report["summary"], "write summary does not match observations")
+    for shape in ("put-4k-c1", "put-4k-c16"):
+        control, *comparisons = (p["server_cpu_per_gib_ratio"] for p in summary[shape]["pairs"])
+        require(control is not None and abs(control - 1) < 0.02
+                and all(v is not None and v > 1 for v in comparisons), "reassess small-write CPU cost")
     ratios = [summary[name]["ab_medians"]["throughput_ratio"]["median"]
               for name in ("put-1m-c1", "put-1m-c16", "put-8m-c16")]
     require(max(ratios[:2]) < 1.20 and ratios[2] < 0.90 and median(completion) > 1.10,

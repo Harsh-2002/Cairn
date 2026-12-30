@@ -320,6 +320,12 @@ class ReadinessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid PUT evidence"):
             gate.check_write_qualification(report)
 
+    def test_write_cpu_requires_original_clock_delta(self):
+        report = gate.evidence("writes-full")
+        report["arms"][0]["resources_after"]["server_cpu_s"] += 0.1
+        with self.assertRaisesRegex(ValueError, "write CPU does not reconcile"):
+            gate.check_write_qualification(report)
+
     def test_mixed_connection_reuse_does_not_prove_engagement(self):
         rows = gate.evidence("mixed-pooling", "jsonl")
         self.assertEqual(gate.mixed_evidence(rows), (0, 20_000))

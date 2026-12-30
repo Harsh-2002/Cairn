@@ -2258,6 +2258,24 @@ pairs met the CPU resolution floor, and no arm had enough samples for p99.
 [Per-arm counts, latencies, CPU, RSS, I/O and ratios](performance-evidence/2026-12/writes-full-2026-12-30.json)
 SHA-256: `ca850ccbc8829eb72a9ead9e141cea74df4094a6420fbf3673aeb686336e907f`.
 
+### 23.1 Small-write CPU cost
+
+Recomputing CPU/GiB from each arm's process-clock delta and verified bytes
+reveals a consistent cost that the variable wall times obscure. All ten
+4 KiB comparison pairs used more process CPU on the ring path. Each arm
+had at least 83 ticks at 100 Hz. A/A uses the second blocking run divided
+by the first; the remaining columns use ring divided by blocking.
+
+| 4 KiB PUT | A/A CPU | A/B CPU, chronological pairs | Paired median |
+|---|---:|---|---:|
+| c1 | 0.989 | 1.080, 1.056, 1.022, 1.072, 1.096 | 1.072 |
+| c16 | 0.993 | 1.090, 1.058, 1.090, 1.067, 1.044 | 1.067 |
+
+Median additional CPU per verified object was 117 µs at c1 and 88 µs
+at c16. These are whole-arm estimates, not measured syscall durations.
+The same comparison at 1 MiB gave ratios of 0.971 and 0.981. Investigate
+fixed per-object staging handoffs before changing the buffer size.
+
 ## 24. Page-cache-cold GETs
 
 `conformance/goal_cold.py` on the same development host compared `59d1fd4`
