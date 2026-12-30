@@ -198,6 +198,17 @@ disk-backed run and 72-hour release-candidate soak.
 - [x] Test both Linux server architectures
   and static release builds. Separate software record offload, file-to-socket transfer and
   proven NIC offload. A skipped positive test is not evidence of engagement.
+- [ ] **Equal-CPU revalidation — independent host required.** The [Slate comparison](benchmarks.md#441-slate-result-no-eligible-comparison-pairs)
+  supplied zero eligible pairs. The local development host has no isolated
+  CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
+  Use a quiet Linux host with kTLS active, a private loopback network namespace
+  and a host-wide benchmark lock. Reserve two physical cores for the server
+  and one for the driver, including their SMT siblings. Provide separate empty
+  sibling cgroup-v2 leaves with CPU, cpuset and memory accounting, uncapped
+  CPU ancestry and permission to place the server child in its own leaf.
+  Recheck one A/A and five alternating triplets; retain failed arms.
+  This prerequisite is specific to the throughput alternative. It does not
+  replace the measured fixed-rate rejections or affect virtual RDMA acceptance.
 
 ### 5. Archive recovery and capacity
 
