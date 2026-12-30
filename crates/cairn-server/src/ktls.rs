@@ -2,7 +2,9 @@
 //!
 //! Rustls owns negotiation. Until the record boundary is proven, the same rustls stream can
 //! continue in userspace. After secret extraction starts, any failure is terminal for that socket.
-//! TLS 1.3 stays in rustls, which owns its post-handshake protocol and traffic-key updates.
+//! HTTP/2 stays in rustls. TLS 1.3 also stays in rustls for post-handshake traffic-key updates.
+
+use crate::tls::HttpProtocol;
 
 use std::fmt;
 use std::io::{self, IoSlice, IoSliceMut};
@@ -104,7 +106,7 @@ async fn probe_pair() -> io::Result<()> {
 #[derive(Debug)]
 pub(crate) enum Accepted {
     Kernel(KtlsIo),
-    Userspace(UserspaceIo),
+    Userspace(UserspaceIo, HttpProtocol),
 }
 
 /// Negotiate using the unchanged server configuration, then attempt a qualified kTLS handoff.
@@ -126,7 +128,7 @@ async fn accept_with_install(
     .await
     .map_err(|_| io::ErrorKind::TimedOut)??;
     let session = tls.get_ref().1;
-    let alpn = session.alpn_protocol();
+    let protocol = HttpProtocol::from_alpn(session.alpn_protocol())?;
     let mut prefix = Vec::new();
     if !eligible_config
         || session.protocol_version() != Some(ProtocolVersion::TLSv1_2)
@@ -137,17 +139,17 @@ async fn accept_with_install(
                     | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
             )
         })
-        || alpn.is_some_and(|protocol| protocol != b"http/1.1")
+        || protocol == HttpProtocol::Http2
     {
-        return Ok(userspace(tls, prefix));
+        return Ok(userspace(tls, prefix, protocol));
     }
 
     // Cairn does not require ALPN. The connection may carry an HTTP/2 preface, so without
     // explicit HTTP/1.1 ALPN require a bounded HTTP/1.1 request line before committing.
-    if alpn.is_none() {
+    if protocol == HttpProtocol::Auto {
         match timeout(INSPECT_TIMEOUT, inspect_http1(&mut tls, &mut prefix)).await {
             Ok(Ok(true)) => {}
-            Ok(Ok(false)) | Err(_) => return Ok(userspace(tls, prefix)),
+            Ok(Ok(false)) | Err(_) => return Ok(userspace(tls, prefix, protocol)),
             Ok(Err(error)) => return Err(error),
         }
     }
@@ -161,7 +163,7 @@ async fn accept_with_install(
         || session.wants_write()
         || prefix.len() + queued > MAX_REPLAY
     {
-        return Ok(userspace(tls, prefix));
+        return Ok(userspace(tls, prefix, protocol));
     }
 
     // Drain only Rustls's already-decoded bytes; no extra socket read may cross the boundary.
@@ -203,12 +205,15 @@ async fn inspect_http1(tls: &mut TlsStream<RecordIo>, prefix: &mut Vec<u8>) -> i
     Ok(false)
 }
 
-fn userspace(mut tls: TlsStream<RecordIo>, prefix: Vec<u8>) -> Accepted {
+fn userspace(mut tls: TlsStream<RecordIo>, prefix: Vec<u8>, protocol: HttpProtocol) -> Accepted {
     tls.get_mut().0.fenced = false;
-    Accepted::Userspace(UserspaceIo {
-        tls: Box::new(tls),
-        prefix: prefix.into(),
-    })
+    Accepted::Userspace(
+        UserspaceIo {
+            tls: Box::new(tls),
+            prefix: prefix.into(),
+        },
+        protocol,
+    )
 }
 
 fn replay(prefix: &mut Bytes, buf: &mut ReadBuf<'_>) -> bool {
@@ -813,10 +818,9 @@ fn send_alert(tcp: &TcpStream, bytes: &[u8; 2]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::WebPkiSupportedAlgorithms;
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme, SupportedProtocolVersion};
+    use crate::tls::tests::fixture_client;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, SupportedProtocolVersion};
     use tokio_rustls::{TlsConnector, client::TlsStream as ClientStream};
 
     const CERT: &[u8] = include_bytes!("../testdata/tls_a.crt");
@@ -826,51 +830,6 @@ mod tests {
     const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-    #[derive(Debug)]
-    struct PinFixture {
-        cert: CertificateDer<'static>,
-        algorithms: WebPkiSupportedAlgorithms,
-    }
-
-    impl ServerCertVerifier for PinFixture {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            if self.cert == *end_entity {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(rustls::Error::General("incorrect test certificate".into()))
-            }
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.algorithms.supported_schemes()
-        }
-    }
 
     fn configs(
         version: &'static SupportedProtocolVersion,
@@ -890,10 +849,6 @@ mod tests {
             )
         });
         let provider = Arc::new(provider);
-        let verifier = PinFixture {
-            cert: certs[0].clone(),
-            algorithms: provider.signature_verification_algorithms,
-        };
         let mut server = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[version])
             .unwrap()
@@ -901,12 +856,7 @@ mod tests {
             .with_single_cert(certs, key)
             .unwrap();
         server.enable_secret_extraction = enable_extraction;
-        let client = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[version])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
+        let client = fixture_client(provider, &[version]);
         (Arc::new(server), Arc::new(client))
     }
 
@@ -940,7 +890,9 @@ mod tests {
         let (server_config, client_config) = configs(&rustls::version::TLS12, false);
         let (client, server) = tcp_pair().await;
         let server = async {
-            let Accepted::Userspace(mut io) = accept(server, server_config).await.unwrap() else {
+            let Accepted::Userspace(mut io, HttpProtocol::Auto) =
+                accept(server, server_config).await.unwrap()
+            else {
                 panic!("an ineligible connection must stay in rustls");
             };
             read_exact(&mut io, REQUEST).await;
@@ -1004,7 +956,9 @@ mod tests {
         let (server_config, client_config) = configs(&rustls::version::TLS12, true);
         let (client, server) = tcp_pair().await;
         let server = async {
-            let Accepted::Userspace(mut io) = accept(server, server_config).await.unwrap() else {
+            let Accepted::Userspace(mut io, HttpProtocol::Auto) =
+                accept(server, server_config).await.unwrap()
+            else {
                 panic!("the HTTP/2 preface must stay in rustls");
             };
             read_exact(&mut io, H2_PREFACE).await;
@@ -1023,11 +977,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h2_alpn_bypasses_ktls_for_eligible_cipher() {
+        let (mut server_config, mut client_config) = configs(&rustls::version::TLS12, true);
+        Arc::get_mut(&mut server_config).unwrap().alpn_protocols = vec![b"h2".to_vec()];
+        Arc::get_mut(&mut client_config).unwrap().alpn_protocols = vec![b"h2".to_vec()];
+        let (client, server) = tcp_pair().await;
+        let server = async {
+            let accepted = accept_with_install(server, server_config, |_, _, _| {
+                panic!("HTTP/2 must bypass kTLS installation");
+            })
+            .await
+            .expect("accept negotiated HTTP/2 without a kernel handoff");
+            let Accepted::Userspace(mut io, HttpProtocol::Http2) = accepted else {
+                panic!("negotiated HTTP/2 must reach the userspace parser as HTTP/2");
+            };
+            read_exact(&mut io, H2_PREFACE).await;
+            io.shutdown().await.unwrap();
+        };
+        let client = async {
+            let mut io = connect(client, client_config).await;
+            assert_eq!(io.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            io.write_all(H2_PREFACE).await.unwrap();
+            assert_eq!(io.read(&mut [0]).await.unwrap(), 0);
+        };
+        timeout(TEST_TIMEOUT, async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http1_alpn_attempts_ktls_before_receiving_http() {
+        const INSTALL_FAILURE: &str = "injected kTLS installation failure";
+        let (mut server_config, mut client_config) = configs(&rustls::version::TLS12, true);
+        Arc::get_mut(&mut server_config).unwrap().alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::get_mut(&mut client_config).unwrap().alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (client, server) = tcp_pair().await;
+        let server = async {
+            let error = accept_with_install(server, server_config, |_, _, _| {
+                Err(io::Error::other(INSTALL_FAILURE))
+            })
+            .await
+            .expect_err("HTTP/1.1 ALPN must try installation without waiting for a request");
+            assert_eq!(error.to_string(), INSTALL_FAILURE);
+        };
+        let client = async {
+            let io = connect(client, client_config).await;
+            assert_eq!(io.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
+            // Send no HTTP bytes. A failed installation must close the socket.
+            let (mut tcp, _) = io.into_inner();
+            match tcp.read(&mut [0]).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                result => panic!("expected EOF or reset after failed kTLS install, got {result:?}"),
+            }
+        };
+        timeout(TEST_TIMEOUT, async { tokio::join!(server, client) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn tls13_stays_in_rustls_across_key_updates() {
         let (server_config, client_config) = configs(&rustls::version::TLS13, true);
         let (client, server) = tcp_pair().await;
         let server = async {
-            let Accepted::Userspace(mut io) = accept(server, server_config).await.unwrap() else {
+            let Accepted::Userspace(mut io, HttpProtocol::Auto) =
+                accept(server, server_config).await.unwrap()
+            else {
                 panic!("TLS 1.3 must stay in rustls");
             };
             read_exact(&mut io, REQUEST).await;

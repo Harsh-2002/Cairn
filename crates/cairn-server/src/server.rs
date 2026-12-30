@@ -6,6 +6,7 @@ use crate::adapter;
 use crate::adapter::{ListenerRole, ResponseBody, full_body};
 use crate::config::Config;
 use crate::stack::AppStack;
+use crate::tls::HttpProtocol;
 use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -615,11 +616,11 @@ async fn serve_tls(
         {
             Ok(Ok(crate::ktls::Accepted::Kernel(io))) => {
                 metrics::counter!("cairn_ktls_offload_total", "result" => "ok").increment(1);
-                serve_fast(io, state, peer, conn_shutdown).await;
+                serve_fast(io, state, peer, HttpProtocol::Http1, conn_shutdown).await;
             }
-            Ok(Ok(crate::ktls::Accepted::Userspace(io))) => {
+            Ok(Ok(crate::ktls::Accepted::Userspace(io, protocol))) => {
                 metrics::counter!("cairn_ktls_offload_total", "result" => "fallback").increment(1);
-                serve_io(io, state, peer, true, role, conn_shutdown).await;
+                serve_io(io, state, peer, true, role, protocol, conn_shutdown).await;
             }
             Ok(Err(_)) | Err(_) => {
                 metrics::counter!("cairn_ktls_offload_total", "result" => "error").increment(1);
@@ -633,7 +634,10 @@ async fn serve_tls(
     let _ = ktls_ready;
     let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
     match acceptor.accept(stream).await {
-        Ok(tls) => serve_io(tls, state, peer, true, role, conn_shutdown).await,
+        Ok(tls) => match HttpProtocol::from_alpn(tls.get_ref().1.alpn_protocol()) {
+            Ok(protocol) => serve_io(tls, state, peer, true, role, protocol, conn_shutdown).await,
+            Err(error) => tracing::debug!(%peer, %error, "TLS protocol dispatch rejected"),
+        },
         Err(e) => tracing::debug!(error = %e, "TLS handshake failed"),
     }
 }
@@ -769,10 +773,19 @@ async fn serve_plaintext(
     // assets at paths that must be matched before S3 routing, so it always goes straight to hyper.
     #[cfg(all(feature = "fast-io", target_os = "linux"))]
     if role.is_api() {
-        serve_fast(stream, state, peer, conn_shutdown).await;
+        serve_fast(stream, state, peer, HttpProtocol::Auto, conn_shutdown).await;
         return;
     }
-    serve_io(stream, state, peer, false, role, conn_shutdown).await;
+    serve_io(
+        stream,
+        state,
+        peer,
+        false,
+        role,
+        HttpProtocol::Auto,
+        conn_shutdown,
+    )
+    .await;
 }
 
 #[cfg(all(feature = "fast-io", target_os = "linux"))]
@@ -780,6 +793,7 @@ async fn serve_fast<S: crate::fast_get::FileTransport>(
     stream: S,
     state: Arc<AppState>,
     peer: std::net::SocketAddr,
+    protocol: HttpProtocol,
     conn_shutdown: watch::Receiver<bool>,
 ) {
     let mut fast_shutdown = conn_shutdown.clone();
@@ -801,12 +815,14 @@ async fn serve_fast<S: crate::fast_get::FileTransport>(
     {
         crate::fast_get::Fast::Handled => {}
         crate::fast_get::Fast::Fallback(stream) => {
+            // Ceding a request must not renegotiate the protocol (including on a kTLS socket).
             serve_io(
                 stream,
                 state,
                 peer,
                 S::SECURE,
                 ListenerRole::Api,
+                protocol,
                 conn_shutdown,
             )
             .await;
@@ -820,6 +836,7 @@ async fn serve_io<S>(
     peer: std::net::SocketAddr,
     secure: bool,
     role: ListenerRole,
+    protocol: HttpProtocol,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -830,7 +847,11 @@ async fn serve_io<S>(
     let header_read_timeout = state.header_read_timeout;
     let svc =
         service_fn(move |req| handle(state.clone(), peer, secure, role, req, svc_shutdown.clone()));
-    let mut builder = auto::Builder::new(TokioExecutor::new());
+    let mut builder = match protocol {
+        HttpProtocol::Auto => auto::Builder::new(TokioExecutor::new()),
+        HttpProtocol::Http1 => auto::Builder::new(TokioExecutor::new()).http1_only(),
+        HttpProtocol::Http2 => auto::Builder::new(TokioExecutor::new()).http2_only(),
+    };
     // Install a timer and a header-read timeout so a connection that dribbles or never finishes its
     // request head is dropped instead of pinning a task/FD forever (slowloris; audit 2026-07). The
     // per-request timeout only starts after the head is parsed, so this is the only bound on the
@@ -1642,57 +1663,233 @@ async fn wait_for_signal() {
 // The infra endpoints and S3 dispatch are exercised by the live smoke test and the
 // cairn-protocol real-stack integration tests.
 
+#[cfg(test)]
+mod alpn_tests {
+    use super::*;
+    use crate::tls::tests::fixture_client;
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Version;
+    use rustls::pki_types::ServerName;
+    use rustls::{CipherSuite, SupportedProtocolVersion, version};
+    use std::net::SocketAddr;
+    use tokio::net::TcpStream;
+    use tokio_rustls::{TlsConnector, client::TlsStream};
+
+    async fn connect(
+        addr: SocketAddr,
+        tls_version: &'static SupportedProtocolVersion,
+        offers: &[&[u8]],
+    ) -> std::io::Result<TlsStream<TcpStream>> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        if tls_version == &version::TLS12 {
+            // Exercise the eligible HTTPS path when this host's kTLS probe succeeds.
+            provider.cipher_suites.retain(|suite| {
+                matches!(
+                    suite.suite(),
+                    CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                        | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            });
+        }
+        let mut config = fixture_client(Arc::new(provider), &[tls_version]);
+        config.alpn_protocols = offers.iter().map(|protocol| protocol.to_vec()).collect();
+        TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from("cairn-test-a").unwrap(),
+                TcpStream::connect(addr).await?,
+            )
+            .await
+    }
+
+    async fn responses(
+        tls: TlsStream<TcpStream>,
+        wire: Version,
+        paths: &[&str],
+    ) -> Result<Vec<(Version, StatusCode)>, hyper::Error> {
+        let mut results = Vec::new();
+        let mut drivers = tokio::task::JoinSet::new();
+        let io = TokioIo::new(tls);
+        if wire == Version::HTTP_2 {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await?;
+            drivers.spawn(connection);
+            for path in paths {
+                let request = Request::get(format!("https://cairn-test-a{path}"))
+                    .version(wire)
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let response = sender.send_request(request).await?;
+                results.push((response.version(), response.status()));
+                response.into_body().collect().await?;
+            }
+        } else {
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+            drivers.spawn(connection);
+            for path in paths {
+                let request = Request::get(*path)
+                    .header("host", "cairn-test-a")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let response = sender.send_request(request).await?;
+                results.push((response.version(), response.status()));
+                response.into_body().collect().await?;
+            }
+        }
+        Ok(results)
+    }
+
+    fn routed_requests(metrics: &PrometheusHandle) -> Vec<String> {
+        let mut series: Vec<_> = metrics
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("cairn_requests_total{"))
+            .map(str::to_owned)
+            .collect();
+        series.sort_unstable();
+        series
+    }
+
+    #[tokio::test]
+    async fn native_alpn_binds_both_listeners_and_preserves_legacy_routes() {
+        tokio::time::timeout(Duration::from_secs(20), check_listeners())
+            .await
+            .expect("native ALPN listener regression exceeded its deadline");
+    }
+
+    async fn check_listeners() {
+        let storage = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: storage.path().join("data"),
+            db_path: storage.path().join("data/cairn.db"),
+            ..Config::default()
+        };
+        let node = crate::node_lock::NodeLock::acquire(&cfg.data_dir, &cfg.db_path).unwrap();
+        let stack = Arc::new(crate::stack::build(&cfg, Arc::new(node)).await.unwrap());
+        // Current-thread test: observe just this fixture's routing counters.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let state = Arc::new(AppState {
+            ready: Arc::new(AtomicBool::new(true)),
+            budgets: RequestBudgets::new(cfg.concurrency_limit),
+            request_timeout: Duration::from_secs(cfg.request_timeout_secs),
+            header_read_timeout: Duration::from_secs(cfg.header_read_timeout_secs),
+            connection_limiter: Arc::new(Semaphore::new(cfg.max_connections)),
+            metrics: recorder.handle(),
+            request_metrics_enabled: false,
+            trusted_proxies: cfg.trusted_proxy_allowlist().unwrap(),
+            fastio_min_bytes: cfg.fastio_min_bytes,
+            stack,
+        });
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        let config = crate::tls::load_server_config(
+            &fixtures.join("tls_a.crt"),
+            &fixtures.join("tls_a.key"),
+        )
+        .unwrap();
+        let ktls_ready = ktls_available().await;
+        let (_tls_guard, tls_rx) = watch::channel(config);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let mut listeners = Vec::new();
+        for role in [ListenerRole::Api, ListenerRole::Console] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(accept_loop(
+                listener,
+                state.clone(),
+                Some(tls_rx.clone()),
+                ktls_ready,
+                role,
+                shutdown_rx.clone(),
+            ));
+            listeners.push((role, addr, task));
+        }
+
+        let paths = ["/healthz", crate::oidc::STATUS_PATH];
+        for (role, addr, _) in &listeners {
+            let expected = if role.is_api() {
+                [StatusCode::OK, StatusCode::NOT_FOUND]
+            } else {
+                [StatusCode::NOT_FOUND, StatusCode::OK]
+            };
+            for tls_version in [&version::TLS12, &version::TLS13] {
+                for (offers, selected, wire) in [
+                    (
+                        &[b"http/1.1".as_slice()][..],
+                        Some(b"http/1.1".as_slice()),
+                        Version::HTTP_11,
+                    ),
+                    (
+                        &[b"http/1.1".as_slice(), b"h2"][..],
+                        Some(b"h2".as_slice()),
+                        Version::HTTP_2,
+                    ),
+                    (&[][..], None, Version::HTTP_11),
+                    (&[][..], None, Version::HTTP_2),
+                ] {
+                    let tls = connect(*addr, tls_version, offers).await.unwrap();
+                    assert_eq!(tls.get_ref().1.alpn_protocol(), selected);
+                    assert_eq!(
+                        responses(tls, wire, &paths).await.unwrap(),
+                        expected.map(|status| (wire, status)),
+                        "role={role:?}, TLS={tls_version:?}, ALPN={selected:?}"
+                    );
+                }
+
+                for (selected, wrong_wire) in [
+                    (b"h2".as_slice(), Version::HTTP_11),
+                    (b"http/1.1".as_slice(), Version::HTTP_2),
+                ] {
+                    let before = routed_requests(&state.metrics);
+                    assert!(!before.is_empty(), "routing counters must be observable");
+                    let tls = connect(*addr, tls_version, &[selected]).await.unwrap();
+                    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(selected));
+                    assert!(
+                        responses(tls, wrong_wire, &paths).await.is_err(),
+                        "role={role:?}, TLS={tls_version:?}, ALPN={selected:?}, wire={wrong_wire:?}"
+                    );
+                    assert_eq!(
+                        routed_requests(&state.metrics),
+                        before,
+                        "mismatch reached routing"
+                    );
+                }
+
+                let error = connect(*addr, tls_version, &[b"unsupported"])
+                    .await
+                    .expect_err("unsupported ALPN must fail the handshake");
+                assert!(
+                    matches!(
+                        error
+                            .get_ref()
+                            .and_then(|source| source.downcast_ref::<rustls::Error>()),
+                        Some(rustls::Error::AlertReceived(
+                            rustls::AlertDescription::NoApplicationProtocol
+                        ))
+                    ),
+                    "unexpected TLS error: {error:?}"
+                );
+            }
+        }
+
+        shutdown.send(true).unwrap();
+        for (_, _, listener) in listeners {
+            assert!(listener.await.unwrap().is_complete());
+        }
+    }
+}
+
 /// Real TLS handshake and HTTP response tests. The dedicated kTLS tests and conformance driver
 /// separately require positive offload on supported hosts.
 #[cfg(all(test, feature = "fast-io", target_os = "linux"))]
 mod fast_io_tests {
     use super::*;
+    use crate::tls::tests::fixture_client;
     use http_body_util::BodyExt;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const CERT: &str = include_str!("../testdata/tls_a.crt");
     const KEY: &str = include_str!("../testdata/tls_a.key");
-
-    /// A rustls client verifier that accepts any server certificate. The test uses a self-signed
-    /// cert with no SAN, so real verification is neither possible nor the point; we are testing the
-    /// kTLS serving path, not PKI.
-    #[derive(Debug)]
-    struct AcceptAny;
-
-    impl rustls::client::danger::ServerCertVerifier for AcceptAny {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &rustls::pki_types::CertificateDer<'_>,
-            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-            _server_name: &rustls::pki_types::ServerName<'_>,
-            _ocsp: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::aws_lc_rs::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
 
     /// Serve exactly one HTTP/1.1 request over the given accepted TLS connection, mirroring
     /// [`serve_tls`]: attempt the kTLS offload, fall back to userspace TLS if it fails, and answer
@@ -1717,7 +1914,7 @@ mod fast_io_tests {
                         .await;
                     return true;
                 }
-                crate::ktls::Accepted::Userspace(tls) => {
+                crate::ktls::Accepted::Userspace(tls, _) => {
                     hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(tls), svc)
                         .await
@@ -1759,10 +1956,10 @@ mod fast_io_tests {
             serve_one(sock, server_cfg, ktls_ready).await
         });
 
-        let client_cfg = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAny))
-            .with_no_client_auth();
+        let client_cfg = fixture_client(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            rustls::DEFAULT_VERSIONS,
+        );
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
         let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();

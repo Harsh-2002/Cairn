@@ -12,10 +12,35 @@
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
+
+const HTTP1_ALPN: &[u8] = b"http/1.1";
+const HTTP2_ALPN: &[u8] = b"h2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpProtocol {
+    Auto,
+    Http1,
+    Http2,
+}
+
+impl HttpProtocol {
+    /// An explicit ALPN result binds the HTTP parser for the connection's entire lifetime.
+    pub(crate) fn from_alpn(alpn: Option<&[u8]>) -> io::Result<Self> {
+        match alpn {
+            None => Ok(Self::Auto),
+            Some(HTTP1_ALPN) => Ok(Self::Http1),
+            Some(HTTP2_ALPN) => Ok(Self::Http2),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported negotiated HTTP protocol",
+            )),
+        }
+    }
+}
 
 /// Load a rustls server configuration from PEM certificate and key files.
 ///
@@ -27,11 +52,12 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<Serve
 
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
-    #[cfg_attr(not(feature = "fast-io"), allow(unused_mut))]
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("invalid certificate/key: {e}"))?;
+    // Prefer h2 when offered. Clients that omit ALPN keep the legacy HTTP auto-detection path.
+    config.alpn_protocols = vec![HTTP2_ALPN.to_vec(), HTTP1_ALPN.to_vec()];
     // kTLS offload (feature `fast-io`): the kernel can only perform the record crypto if rustls is
     // allowed to hand out the negotiated traffic secrets after the handshake, so opt in to secret
     // extraction here. This is the *only* TLS-config difference the feature introduces; with the
@@ -85,8 +111,12 @@ pub fn reload_into(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme, SupportedProtocolVersion};
 
     // Two distinct self-signed cert/key pairs (generated offline with openssl) so the reload
     // test can rotate from one identity to another and observe the served config change. Using
@@ -95,6 +125,74 @@ mod tests {
     const KEY_A: &str = include_str!("../testdata/tls_a.key");
     const CERT_B: &str = include_str!("../testdata/tls_b.crt");
     const KEY_B: &str = include_str!("../testdata/tls_b.key");
+
+    // The existing fixture lacks a DNS SAN. Pin its leaf and verify TLS signatures so these
+    // tests can exercise protocol negotiation without a generated certificate or a trust bypass.
+    #[derive(Debug)]
+    struct PinFixture {
+        cert: CertificateDer<'static>,
+        algorithms: WebPkiSupportedAlgorithms,
+    }
+
+    impl ServerCertVerifier for PinFixture {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            if self.cert == *end_entity {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.algorithms.supported_schemes()
+        }
+    }
+
+    pub(crate) fn fixture_client(
+        provider: Arc<CryptoProvider>,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> ClientConfig {
+        let verifier = PinFixture {
+            cert: rustls_pemfile::certs(&mut CERT_A.as_bytes())
+                .next()
+                .expect("fixture certificate")
+                .expect("valid fixture PEM"),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .expect("fixture TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
+    }
 
     /// Write a cert/key pair into `dir` under `stem`, returning their paths.
     fn write_pair(
@@ -158,6 +256,7 @@ mod tests {
         // picks it up without the listener being touched.
         assert!(!Arc::ptr_eq(&reloaded, &initial));
         assert!(Arc::ptr_eq(&rx.borrow(), &reloaded));
+        assert_eq!(reloaded.alpn_protocols, initial.alpn_protocols);
     }
 
     #[test]
