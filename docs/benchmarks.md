@@ -3992,5 +3992,41 @@ Any follow-up must retain those times and enforce both limits.
 [All six incomplete arms and 59,994 ordered samples](performance-evidence/2026-12/mumbai-file-2026-12-31.json)
 SHA-256 `440f9073b63f4a0b19382b82911ed7921fb021bf94b2bad194de90e65fe3ee1a`.
 
+## 66. File-send guard with dispatch timestamps
+
+**Control incomplete; no paired qualification.** The §65 client now slept
+until 250 µs before the earliest legal launch and checked the monotonic
+clock for the remainder. With the same fixed 100 µs excess per sleep and
+5 ms synthetic service it started all 10,000 requests. A 40 ms first GET
+still skipped the next two slots. The rate, 125 s duration, single socket,
+payload, executable pair and 10,000-sample minimum were unchanged.
+
+On fresh Mumbai guests the separate eight-GET kTLS file preflight passed.
+The six arms had zero request errors or retransmissions. Each completed
+candidate GET had exactly one kTLS file send and zero fast streams. All
+59,999 recorded dispatches were in their slots, never overlapped and
+satisfied the rolling 80/s limit.
+
+| Arm | Verified 1 MiB reads | Per-arm p99 ms |
+|---|---:|---:|
+| rustls control A | 10,000 | 6.915307 |
+| rustls control B | 9,999 | Unscored |
+| Pair 1 rustls | 10,000 | 5.401574 |
+| Pair 1 kTLS sendfile | 10,000 | 5.468754 |
+| Pair 2 kTLS sendfile | 10,000 | 5.397411 |
+| Pair 2 rustls | 10,000 | 5.482187 |
+
+In control B, zero-based slot 8,953 started 11.441013 ms late. The rolling
+limit held it back only about 0.005 ms; the previous GET was already done.
+That request took 16.478488 ms through body verification and finished
+2.919501 ms after slot 8,954 expired. The client correctly skipped that
+slot without a retry. These clocks establish the sequence, not whether
+the delay came from scheduling, the network or server execution. Successful
+comparison arms cannot replace the missing A/A control. Do not rerun the
+same setup until a change addresses the source of variability.
+
+[All launch offsets, slot indices, ordered durations and counters](performance-evidence/2026-12/mumbai-timed-2026-12-31.json)
+SHA-256 `474a8d3c6a5123b09baa50121d45c3d65d33f1360a56b3ec1c24495471ec484f`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

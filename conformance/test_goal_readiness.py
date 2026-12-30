@@ -8,6 +8,24 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_private_control_miss_must_match_the_preceding_completion(self):
+        row = gate.evidence("mumbai-timed", date="2026-12-31")["arms"][1]
+        row["skipped_slots"][0][2] += 1
+        with self.assertRaisesRegex(ValueError, "overrun witness"):
+            gate.check_private_dispatch(row)
+
+    def test_private_rolling_cap_checks_real_launches_not_only_slot_numbers(self):
+        row = dict(dispatch_slot_indices=list(range(10_000)), verified_gets=10_000,
+                   dispatch_offsets_ns=[i * 12_500_000 for i in range(10_000)],
+                   skipped_slots=[], latency_ns=[5_000_000] * 10_000, missed_slots=0,
+                   max_dispatch_lag_ms=0, elapsed_s=125, scored_request_errors=0)
+        gate.check_private_dispatch(row)
+        # All timestamps still lie inside their assigned slots, but 81 launches
+        # now fit in the first rolling second.
+        row["dispatch_offsets_ns"][0] += 1
+        with self.assertRaisesRegex(ValueError, "rolling cap breach"):
+            gate.check_private_dispatch(row)
+
     def test_one_miss_per_file_arm_cannot_be_rounded_up_to_a_tail(self):
         report = gate.evidence("mumbai-file", date="2026-12-31")
         builds = {a["arm"]: a["binary_sha256"] for a in gate.evidence("handshakes-negotiated")["arms"]}

@@ -321,6 +321,39 @@ def check_private_small(report, builds):
     return tails[3] / tails[2], tails[4] / tails[5]
 
 
+def check_private_dispatch(row):
+    """Replay serial launches against absolute slots and a rolling 80-start limit."""
+    slots, offsets = row["dispatch_slot_indices"], row["dispatch_offsets_ns"]
+    skipped, samples = row["skipped_slots"], row["latency_ns"]
+    require(len(slots) == len(offsets) == len(samples) == row["verified_gets"]
+            and len(skipped) == row["missed_slots"] == 10_000 - len(slots)
+            and row["scored_request_errors"] == 0, "missing dispatch evidence")
+    launch = miss = finished = max_lag = 0
+    for slot in range(10_000):
+        due = slot * 12_500_000
+        expires = due + 12_500_000
+        fence = offsets[launch - 80] + 1_000_000_000 if launch >= 80 else 0
+        if launch < len(slots) and slots[launch] == slot:
+            stamp = offsets[launch]
+            require(max(due, finished, fence) <= stamp < expires, "overlap, expired launch or rolling cap breach")
+            finished = stamp + samples[launch]
+            max_lag = max(max_lag, stamp - due)
+            launch += 1
+        else:
+            require(miss < len(skipped) and skipped[miss][0] == slot, "unaccounted launch slot")
+            _, reason, stamp = skipped[miss]
+            if finished >= expires:
+                require(reason == 2 and stamp == finished, "incorrect GET overrun witness")
+            elif fence >= expires:
+                require(reason == 3 and stamp == fence, "incorrect rolling-cap witness")
+            else:
+                require(reason == 1 and stamp >= expires, "incorrect late-wake witness")
+            miss += 1
+    require(launch == len(slots) and miss == len(skipped)
+            and max_lag / 1e6 == row["max_dispatch_lag_ms"]
+            and finished <= round(row["elapsed_s"] * 1e9), "dispatch window does not reconcile")
+
+
 def check_private_file_misses(report, builds):
     require(report["zone"] == "asia-south1-c" and report["object_bytes"] == 1048576
             and report["slots"] == 10_000 and report["rate"] == 80, "wrong private file-send profile")
@@ -330,6 +363,24 @@ def check_private_file_misses(report, builds):
     require(verdict == report["verdict"] == "unmatched" and tails == report["p99_ns"] == [None] * 6
             and all(r["missed_slots"] == 1 and r["scored_request_errors"] == r["retransmits"] == 0 for r in rows),
             "undersampled file-send arms cannot qualify p99")
+    return sum(r["verified_gets"] for r in rows)
+
+
+def check_timed_file_guard(report, builds):
+    require(report["zone"] == "asia-south1-c" and report["object_bytes"] == 1048576
+            and report["slots"] == 10_000 and report["rate"] == 80, "wrong timed file-send profile")
+    check_private_preflight(report["preflight"], "ktls-sendfile")
+    rows = report["arms"]
+    tails, verdict = private_read_tails(rows, builds, file_send=True)
+    for row in rows:
+        check_private_dispatch(row)
+    require(verdict == report["verdict"] == "unmatched" and tails == report["p99_ns"]
+            and [r["missed_slots"] for r in rows] == [0, 1, 0, 0, 0, 0]
+            and all(r["retransmits"] == 0 for r in rows), "missing timed control cannot qualify p99")
+    control = rows[1]
+    require(control["skipped_slots"] == [[8954, 2, 111940419501]]
+            and control["dispatch_offsets_ns"][8953] - 8953 * 12_500_000 == 11_441_013
+            and control["latency_ns"][8953] == 16_478_488, "reassess timed control overrun")
     return sum(r["verified_gets"] for r in rows)
 
 
@@ -1439,6 +1490,7 @@ def verdicts():
     wire_stream, wire_send = check_private_campaign(evidence("mumbai-fixed"), builds)
     tail_ab, tail_ba = check_private_small(evidence("mumbai-small", date="2026-12-31"), builds)
     missed_run = check_private_file_misses(evidence("mumbai-file", date="2026-12-31"), builds)
+    timed_run = check_timed_file_guard(evidence("mumbai-timed", date="2026-12-31"), builds)
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
@@ -1472,7 +1524,7 @@ def verdicts():
                               f"private 1 MiB {wire_stream-1:+.2%}; 4 KiB p99 {tail_ab-1:+.2%}/{tail_ba-1:+.2%}"),
         ("Failed acceptance", f"private 1 MiB {wire_send-1:+.2%} (5/5); loopback 1/8 MiB {file_cpu-1:+.1%}/{bulk_file-1:+.1%}; "
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5); "
-                              f"file p99 unqualified ({missed_run}/60000)"),
+                              f"file p99 unqualified ({missed_run} then {timed_run} of 60000)"),
         ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "
                                "production power-loss and sizing gates open"),
         ("Passed — virtual scope", "Software RoCE: two single cancellations, 24 MiB survivor, 48/8 MiB clean"),
