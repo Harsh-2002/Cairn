@@ -7,6 +7,56 @@ import goal_reads as reads
 
 
 class GoalReadsTest(unittest.TestCase):
+    def test_equal_cpu_can_credit_more_completed_work_at_same_process_time(self):
+        for cost, expected in ((1, 600), (2, 300)):
+            now = 0
+            ticks = 0
+            record = {"verified_gets": 0, "verified_bytes": 0, "scored_request_errors": 0}
+
+            def wait_until(deadline):
+                nonlocal now
+                now = max(now, deadline)
+
+            def get():
+                nonlocal now, ticks
+                now += cost * 10_000_000
+                ticks += cost
+                return 1048576
+
+            with patch.object(reads.time, "monotonic_ns", lambda: now), patch.object(reads, "wait_until", wait_until):
+                samples = reads.cpu_budget_reads(get, lambda: ticks, 100, record)
+            self.assertTrue(reads.cpu_budget_valid(record, ticks, 100))
+            self.assertEqual(record["verified_bytes"], expected * 1048576)
+            self.assertEqual(len(samples), expected)
+            self.assertEqual(now, 60_000_000_000)
+
+    def test_equal_cpu_refuses_bursts_that_hide_starved_windows(self):
+        record = {"verified_gets": 600, "elapsed_s": 60,
+                  "cpu_windows": [{"ticks": n, "gets": n} for n in (80, 120, 100, 100, 100, 100)]}
+        self.assertFalse(reads.cpu_budget_valid(record, 600, 100))
+
+    def test_equal_cpu_rejects_unstable_controls_before_comparing_throughput(self):
+        def arm(pair, name, gets):
+            return dict(case="native", pair=pair, arm=name, elapsed_s=60, status="ok",
+                        cpu_budget_valid=True, verified_bytes=gets * 1048576, verified_gets=gets,
+                        object_bytes=1048576, cpu_ticks_hz=100, cpu_ticks={"cairn": 600},
+                        cpu_windows=[{"gets": gets // 6, "ticks": 100}] * 6,
+                        tls_alpn="http/1.1", scored_request_errors=0, scored_netns_active_opens=0)
+
+        rows = [arm(0, "rustls", 600), arm(0, "rustls", 660)]
+        for pair in range(1, 6):
+            group = [arm(pair, "rustls", 600), arm(pair, "ktls-stream", 540), arm(pair, "ktls-sendfile", 720)]
+            rows.extend(group if pair % 2 else group[::-1])
+        with self.assertRaisesRegex(RuntimeError, "unstable"):
+            reads.equal_cpu_results(rows)
+        rows[1] = arm(0, "rustls", 600)
+        control, ratios = reads.equal_cpu_results(rows)
+        self.assertEqual(control, 1.0)
+        self.assertEqual(ratios["ktls-sendfile"], [1.2] * 5)
+        self.assertEqual(ratios["ktls-stream"], [0.9] * 5)
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            reads.equal_cpu_results(rows[:-1])
+
     def test_cpu_breakdown_preserves_identity_and_checks_each_counter(self):
         with patch.object(reads.Path, "read_text", return_value=(
                 "87 (worker) part) S " + "0 " * 10 + "13 29 " + "0 " * 6 + "9401")):

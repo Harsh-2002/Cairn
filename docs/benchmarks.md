@@ -2972,5 +2972,24 @@ batching design needs comparable storage and a repeatable control first.
 [Per-arm finalization and transport evidence](performance-evidence/2026-12/put-finalize-2026-12-30.json)
 SHA-256 `9a746f57ae75da3b900235c2f1b609b8d8b1fa13ca3bcff92ba995e150c5d8ad`.
 
+## 44. Equal-CPU native read protocol
+
+The alternative throughput criterion needs an independent run. Inverting the
+fixed-rate CPU ratios is insufficient. Use the §40 pair with `goal_reads.py
+--equal-cpu --suite native --pairs 5 --netns-accounting --require-http11-alpn`.
+Two rustls controls precede five triplets of rustls, kTLS stream and kTLS
+sendfile, reversing the triplet on even pairs. Use a single warm socket,
+1 MiB objects and the same byte and transport checks as §40.
+
+Pace against server process time at 10% of one CPU for 60 seconds per arm.
+The client launches at most 80 GETs/s and receives no timing credit for idle
+windows. Require 60–60.6 s elapsed, six nonempty 10 s windows each within
+5% of one CPU-second and overall utilization within 1% of target. Reject
+any pair differing in utilization by more than 2% of target, an A/A throughput
+ratio outside 0.95–1.05, or incomplete pairs. Retain every attempted arm.
+Require at least 10% higher median paired verified MiB/s than rustls,
+with the other [adoption gates](io-archive-goal.md#1-get-paths) still applicable.
+This is process-CPU matching, not a kernel-enforced quota or a p99 test.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

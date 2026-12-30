@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matched-rate Cairn GET comparison; run manually in a dedicated Linux cgroup/netns.
+"""Matched-rate or matched-CPU GET comparison in a dedicated Linux cgroup/netns.
 
 Use optimized default-feature and fast-io builds. The native TLS arms force TLS 1.2
 ChaCha20-Poly1305; the proxy terminates TLS 1.3 and forwards HTTP/1.1 on loopback.
@@ -257,6 +257,86 @@ def paced_reads(get, slots, rate, tally):
     return samples
 
 
+def cpu_budget_reads(get, read_ticks, hz, tally):
+    """Pace against measured server time, not an inferred per-request cost.
+
+    Six 10 s windows, each targeting one second of process CPU. No more than
+    one launch per 12.5 ms; no credit for unused ticks after the arm ends.
+    """
+    samples = []
+    start = time.monotonic_ns()
+    last_ticks = 0
+    windows = []
+    next_launch = start
+    for window in range(1, 7):
+        end = start + window * 10_000_000_000
+        first = len(samples)
+        spent = last_ticks
+        while True:
+            due = max(next_launch, start + spent * 10_000_000_000 // hz)
+            wait_until(min(due, end))
+            now = time.monotonic_ns()
+            if now >= end:
+                break
+            next_launch = now + 12_500_000
+            try:
+                tally["verified_bytes"] += get()
+            except ERRORS:
+                tally["scored_request_errors"] += 1
+                raise
+            tally["verified_gets"] += 1
+            samples.append(time.monotonic_ns() - now)
+            spent = read_ticks()
+        spent = read_ticks()
+        windows.append({"gets": len(samples) - first, "ticks": spent - last_ticks})
+        last_ticks = spent
+    tally.update(cpu_windows=windows, elapsed_s=(time.monotonic_ns() - start) / 1e9)
+    return samples
+
+
+def cpu_budget_valid(record, ticks, hz):
+    windows = record["cpu_windows"]
+    return (len(windows) == 6 and 60 <= record["elapsed_s"] <= 60.6
+            and all(0 < w["gets"] < 800 and abs(w["ticks"] - hz) <= hz * 0.05 for w in windows)
+            and sum(w["gets"] for w in windows) == record["verified_gets"]
+            and abs(sum(w["ticks"] for w in windows) - ticks) <= 1
+            and abs(ticks / hz / record["elapsed_s"] - 0.10) <= 0.001)
+
+
+def equal_cpu_results(rows):
+    """Return control and paired throughput ratios only after the entire run matches."""
+    expected = [(0, "rustls")] * 2
+    for pair in range(1, 6):
+        triplet = SUITES["native"]
+        expected.extend((pair, name) for name, _ in (triplet if pair % 2 else reversed(triplet)))
+    probe.require([(r["pair"], r["arm"]) for r in rows] == expected, "missing or reordered CPU arm")
+    for r in rows:
+        hz, ticks = r["cpu_ticks_hz"], r["cpu_ticks"]["cairn"]
+        probe.require(r["case"] == "native" and r["status"] == "ok" and r["cpu_budget_valid"]
+                      and cpu_budget_valid(r, ticks, hz), "unmatched server CPU budget")
+        probe.require(r["object_bytes"] == probe.MIB and r["verified_gets"] * probe.MIB == r["verified_bytes"]
+                      and r["scored_request_errors"] == r["scored_netns_active_opens"] == 0
+                      and r["tls_alpn"] == "http/1.1", "incomplete CPU workload")
+
+    def rate(row):
+        return row["verified_gets"] / row["elapsed_s"]
+
+    def cpu(row):
+        return row["cpu_ticks"]["cairn"] / row["cpu_ticks_hz"] / row["elapsed_s"]
+
+    control = rate(rows[1]) / rate(rows[0])
+    probe.require(0.95 <= control <= 1.05 and abs(cpu(rows[1]) - cpu(rows[0])) <= 0.002,
+                  "unstable equal-CPU controls")
+    ratios = {"ktls-stream": [], "ktls-sendfile": []}
+    for pair in range(1, 6):
+        group = {r["arm"]: r for r in rows if r["pair"] == pair}
+        for path, values in ratios.items():
+            probe.require(abs(cpu(group[path]) - cpu(group["rustls"])) <= 0.002,
+                          "unequal server CPU across paired arms")
+            values.append(rate(group[path]) / rate(group["rustls"]))
+    return control, ratios
+
+
 def latency_percentiles(samples, rate_valid):
     ordered = sorted(samples)
     results = {}
@@ -348,7 +428,13 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
                     io_before = process_io_snapshot(node.process.pid)
                     ticks_before = {k: cpu_snapshot(p.pid) for k, p in processes.items() if p}
                     client_begin = time.process_time()
-                    samples = paced_reads(get, slots, rate, record)
+                    if args.equal_cpu:
+                        def server_ticks():
+                            return sum(cpu_delta(ticks_before["cairn"], cpu_snapshot(node.process.pid)).values())
+
+                        samples = cpu_budget_reads(get, server_ticks, os.sysconf("SC_CLK_TCK"), record)
+                    else:
+                        samples = paced_reads(get, slots, rate, record)
                     client_cpu = time.process_time() - client_begin
                     breakdown = {k: cpu_delta(ticks_before[k], cpu_snapshot(p.pid))
                                  for k, p in processes.items() if p}
@@ -381,16 +467,21 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
                 if caddy:
                     probe.require(caddy.poll() is None, "Caddy exited during the arm")
     rate_actual = count / record["elapsed_s"]
-    rate_valid = count == slots and abs(rate_actual / rate - 1) <= WALL_RATE_TOLERANCE
     gib = record["verified_bytes"] / probe.GIB
     hz = os.sysconf("SC_CLK_TCK")
+    if args.equal_cpu:
+        valid = cpu_budget_valid(record, ticks["cairn"], hz)
+        record["cpu_budget_valid"] = valid
+    else:
+        valid = count == slots and abs(rate_actual / rate - 1) <= WALL_RATE_TOLERANCE
+        record["rate_valid"] = valid
     seconds = {key: value / hz for key, value in ticks.items()}
     total = sum(seconds.values())
     per_gib = {key: value / gib if gib else None for key, value in seconds.items()}
     record.update(
-        rate_valid=rate_valid, verified_rps=rate_actual,
+        verified_rps=rate_actual,
         verified_mib_s=(record["verified_bytes"] / probe.MIB) / record["elapsed_s"],
-        latency_samples=count, latency=latency_percentiles(samples, rate_valid),
+        latency_samples=count, latency=latency_percentiles(samples, valid),
         cpu_ticks_hz=hz, cpu_ticks=ticks, cpu_seconds=seconds, client_cpu_seconds=client_cpu,
         cpu_seconds_per_verified_gib=per_gib,
         server_plus_proxy_cpu_seconds_per_verified_gib=total / gib if gib else None,
@@ -422,8 +513,10 @@ def main():
     parser.add_argument("--port", type=bounded_int(1024, 65535), default=31494)
     parser.add_argument("--proxy-port", type=bounded_int(1024, 65535), default=31495)
     parser.add_argument("--pairs", type=bounded_int(1, 5), default=5)
-    parser.add_argument("--seconds", type=bounded_int(1, 1800), default=12, help="duration per primary arm")
-    parser.add_argument("--rps", type=bounded_int(1, 500), default=8, help="primary target GETs/sec")
+    parser.add_argument("--seconds", type=bounded_int(1, 1800), help="duration per primary arm (default 12)")
+    parser.add_argument("--rps", type=bounded_int(1, 500), help="primary target GETs/sec (default 8)")
+    parser.add_argument("--equal-cpu", action="store_true",
+                        help="native 1 MiB only: A/A then five alternating triplets, 60 s at 10%% server CPU")
     parser.add_argument("--object-mib", type=int, choices=(1, 8), default=1,
                         help="primary GET payload; report the two sizes separately")
     parser.add_argument("--suite", choices=("native", "plain", "plain-stages", "proxy"), action="append",
@@ -441,6 +534,13 @@ def main():
     args.cert = (args.cert_dir / "tls_a.crt").resolve()
     args.key = (args.cert_dir / "tls_a.key").resolve()
     cases = list(dict.fromkeys(args.suite or ("native", "plain", "proxy")))
+    if args.equal_cpu:
+        if (cases != ["native"] or not args.require_http11_alpn or not args.netns_accounting
+                or args.object_mib != 1 or args.guard_4k or args.pairs != 5 or args.rps or args.seconds):
+            parser.error("--equal-cpu requires --suite native --pairs 5 --require-http11-alpn "
+                         "--netns-accounting and no size, rate, duration or guard override")
+    args.rps = args.rps or 8
+    args.seconds = args.seconds or 12
     if args.require_http11_alpn and "native" not in cases:
         parser.error("--require-http11-alpn requires the native TLS suite")
     if args.guard_4k:
@@ -463,8 +563,10 @@ def main():
             slots = 10_000 if guard else args.seconds * rate
             payload = random.Random(SEED).randbytes(size)
             digest = hashlib.sha256(payload).digest()
-            for pair in range(1, pairs + 1):
+            for pair in range(0 if args.equal_cpu else 1, pairs + 1):
                 arms = SUITES[case] if pair % 2 else tuple(reversed(SUITES[case]))
+                if pair == 0:
+                    arms = (SUITES[case][0],) * 2
                 for order, (name, path) in enumerate(arms, start=1):
                     record = {
                         "schema_version": 1, "case": case, "pair": pair, "order": order, "arm": name,
@@ -477,11 +579,16 @@ def main():
                         "started_unix_s": time.time(),
                         "load_before": os.getloadavg(), "status": "error",
                     }
+                    if args.equal_cpu:
+                        record.pop("offered_rps")
+                        record.pop("scheduled_gets")
+                        record.update(schema_version=2, cpu_target_fraction=0.10)
                     try:
                         with tempfile.TemporaryDirectory(prefix="cairn-goal-reads-", dir=args.work_dir) as scratch:
                             run_arm(args, record, payload, digest, slots, rate, name, path, Path(scratch).resolve())
-                        matching &= record["rate_valid"]
-                        record["status"] = "ok" if record["rate_valid"] else "rate_unmatched"
+                        valid = record["cpu_budget_valid" if args.equal_cpu else "rate_valid"]
+                        matching &= valid
+                        record["status"] = "ok" if valid else ("cpu_unmatched" if args.equal_cpu else "rate_unmatched")
                     except ERRORS as err:
                         record["error"] = str(err)
                         raise
@@ -490,7 +597,14 @@ def main():
                         output.write(json.dumps(record, allow_nan=False) + "\n")
                         output.flush()
                         os.fsync(output.fileno())
-    probe.require(matching, "one or more arms missed the fixed-rate gate; see the JSONL")
+    probe.require(matching, "one or more arms missed the requested load gate; see the JSONL")
+    if args.equal_cpu:
+        rows = [json.loads(line) for line in args.output.read_text(encoding="utf-8").splitlines()]
+        control, ratios = equal_cpu_results(rows)
+        print(f"rustls A/A: {control:.3f}")
+        for name, values in ratios.items():
+            print(f"{name} / rustls: median {sorted(values)[2]:.3f}, pairs",
+                  " ".join(f"{v:.3f}" for v in values))
 
 
 if __name__ == "__main__":

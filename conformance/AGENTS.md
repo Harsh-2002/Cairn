@@ -429,6 +429,10 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   as the ordinary and sendfile arms. Compare with `--suite native` to isolate
   dispatch from transport costs. Per-process user/system ticks sum to the scored
   CPU total. Unavailable process I/O is null; it is not evidence of zero syscalls.
+  `--equal-cpu --suite native --pairs 5 --netns-accounting --require-http11-alpn`
+  is a separate 1 MiB throughput screen. It runs a rustls A/A pair, then five
+  alternating triplets. Each 60 s arm targets 10% of one CPU by pacing against
+  the server's cumulative ticks. Compare delivered MiB/s only at matched CPU.
   Use a private network namespace and the host benchmark lock. Include Caddy in CPU/GiB; reject
   unsupported transport, unmatched rate and undersampled results. Use `--object-mib 8` for
   the distinct large-transfer workload. Never pool it with default 1 MiB or 4 KiB controls.
