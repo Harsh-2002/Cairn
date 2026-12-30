@@ -133,15 +133,60 @@ def mixed_evidence(rows):
     return sends, eligible
 
 
-def check_memory(report):
-    require(report["driver_rc"] == report["http_5xx"] == 0 and report["gates"] == "none"
+def check_soak(report):
+    require(report["driver_rc"] == report["http_5xx"] == report["declared_5xx"] == 0
+            and report["gates"] == "none" and report["workers"] == 14
+            and report["elapsed_secs"] >= 1080 and report["healthz_probes"] > 0
+            and report["sweeper"] == "ok" and report["sts_expiry"].startswith("ok")
             and not report["failures"] and not report["mismatches"] and not report["errors_sample"],
-            "incomplete memory follow-up")
+            "missing or incomplete soak evidence")
+    cleanup = report["terminal_cleanup"]
+    require(cleanup["pending"] == cleanup["failed"] == 0 and
+            cleanup["registered"] == cleanup["verified"] == report["mp_completes"] + report["mp_aborts"]
+            and report["mp_completes"] == report["mp_composite_ok"] > 0 and report["mp_aborts"] > 0,
+            "multipart cleanup counts do not reconcile")
+    operations = sum(v for k, v in report.items() if k.endswith(
+        ("_puts", "_deletes", "_completes", "_aborts", "_verified", "_delete_markers")))
+    require(report["total_ops"] == operations > 0 and report["lc_expirations_observed"] > 0
+            and report["worm_delete_attempts"] == report["worm_delete_refused"] > 0,
+            "mixed workload counts do not reconcile")
+
+
+def check_memory(report):
+    check_soak(report)
     for window in ("mid", "late"):
         parts = [report[f"rss_{part}_{window}_kib"] for part in ("anon", "file", "shmem")]
         # Component and total averages are rounded separately to whole KiB.
         require(parts[0] > 0 and min(parts) >= 0 and
                 abs(report[f"rss_{window}_kib"] - sum(parts)) <= 2, "inconsistent RSS components")
+
+
+def check_endurance(report):
+    check_memory(report)
+    windows, idle = report["load_windows"], report["post_load"]
+    require(len(windows) == 6 and report["elapsed_secs"] >= 2400 and report["samples"] >= 12,
+            "incomplete load interval")
+    require(len(idle) == 13 and idle[0]["elapsed_s"] == 0 and idle[-1]["elapsed_s"] >= 120,
+            "incomplete idle interval")
+    for i, sample in enumerate(idle):
+        require(0 <= sample["elapsed_s"] - 10 * i < 10, "missing idle sampling interval")
+        require(sample["VmRSS"] == sample["RssAnon"] + sample["RssFile"] + sample["RssShmem"]
+                and sample["RssAnon"] > 0 and min(sample["RssFile"], sample["RssShmem"]) >= 0,
+                "invalid idle RSS")
+    for sample in windows:
+        parts = [sample[k] for k in ("anonymous_kib", "file_kib", "shared_kib")]
+        require(abs(sum(parts) - sample["rss_kib"]) <= 2 and parts[0] > 0 and min(parts) >= 0,
+                "invalid load RSS")
+    # Each third combines two slices, potentially of different lengths. The
+    # independent roundings of the slice and third means can differ by one KiB.
+    for start, window in ((2, "mid"), (4, "late")):
+        a, b, c = (i * report["samples"] // 6 for i in range(start, start + 3))
+        for field, prefix in (("rss_kib", "rss"), ("anonymous_kib", "rss_anon"),
+                              ("file_kib", "rss_file"), ("shared_kib", "rss_shmem")):
+            weighted = (b - a) * windows[start][field] + (c - b) * windows[start + 1][field]
+            require(abs(weighted - (c - a) * report[f"{prefix}_{window}_kib"]) <= c - a,
+                    "load windows disagree with measured thirds")
+    return all(a["anonymous_kib"] < b["anonymous_kib"] for a, b in zip(windows, windows[1:]))
 
 
 def check_handshakes(arms):
@@ -216,13 +261,7 @@ def verdicts():
             and archive["outage_attempts_per_restore"]["beyond_first_page_min"] >= 2
             and archive["provider"]["retained_versions"] ==
             archive["archived_versions"] + archive["late_reservations"], "archive recovery evidence missing")
-    soak = evidence("mixed-soak")
-    require(soak["gates"] == "none" and soak["driver_rc"] == soak["http_5xx"] == 0
-            and not soak["failures"] and not soak["mismatches"] and not soak["errors_sample"]
-            and soak["elapsed_secs"] >= 1080 and soak["sweeper"] == "ok"
-            and soak["sts_expiry"].startswith("ok") and soak["terminal_cleanup"]["pending"] == 0
-            and soak["terminal_cleanup"]["registered"] == soak["terminal_cleanup"]["verified"] > 0,
-            "missing or incomplete soak evidence")
+    check_soak(evidence("mixed-soak"))
     check_memory(evidence("soak-rss-components"))
     trace = evidence("rdma-pressure", "txt")
     require(re.findall(r"PASS: (\d+) MiB verified, [1-9]\d* RoCEv2 packets, 0 guest TCP packets", trace)
@@ -242,6 +281,8 @@ if __name__ == "__main__":
     try:
         check_scoreboard(evidence("slate-comparison"))
         check_matrix(TRACKER.read_text(encoding="utf-8"), verdicts())
+        require(check_endurance(evidence("soak-load-idle")), "reassess the recorded memory trend")
+        print("Memory HOLD: anonymous RSS rose across all six load windows.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:
         sys.exit(f"Readiness evidence failed: {error}")

@@ -2722,5 +2722,40 @@ is not an equal-CPU throughput test and does not qualify NIC offload.
 [Per-arm measurements and negotiated protocol](performance-evidence/2026-12/native-negotiated-2026-12-30.json)
 SHA-256 `8db014aa82e09e69683d599154b62f5d46541f4e0a0a055cc12a8bb9cfca5368`.
 
+## 37. Forty-minute load and idle memory
+
+The same Rust 1.101 default-feature debug executable as §31 ran for
+2,400.7 s with 14 workers, followed by 120 s idle. The dedicated guest had
+two virtual CPUs and 3 GiB RAM, with synthetic data on tmpfs. Load samples
+stop before terminal cleanup and idle. This measures application behavior;
+it does not test persistent media or the static musl release allocator.
+
+**Correctness passed; memory stability is unresolved.** There were 250,765
+operations, 344,172 HTTP requests, zero 5xx or reported byte mismatches,
+2,331 successful health probes (worst 123 ms) and 7,523 verified multipart
+cleanups with none left pending. All 27,038 protected deletes were refused.
+Abandoned-upload cleanup and expired-session refusal passed.
+
+| Six consecutive equal-count load windows | Anonymous KiB | File-backed KiB | Threads | Open FDs |
+|---|---:|---:|---:|---:|
+| 1 | 92,496 | 31,020 | 115 | 72 |
+| 2 | 124,150 | 31,032 | 141 | 69 |
+| 3 | 144,281 | 31,032 | 164 | 68 |
+| 4 | 152,881 | 31,032 | 164 | 70 |
+| 5 | 162,724 | 31,032 | 164 | 68 |
+| 6 | 188,042 | 31,032 | 164 | 72 |
+
+Mean anonymous RSS grew from 148,581 to 175,383 KiB between the middle and
+last thirds (+18.0%). Total RSS grew by 27,063 KiB, below the existing
+64 MiB absolute leak threshold. Anonymous memory kept growing for the last
+four windows after the thread count stabilized. It dropped from 198,472 to
+192,492 KiB during idle, while threads fell from 164 to 63. Only 5,980 KiB
+of anonymous RSS returned in those two minutes. This does not distinguish
+live heap growth from retained allocator pages or a bounded cache. Do not
+call the existing threshold pass a plateau.
+
+[Six workload windows, idle samples and verification counts](performance-evidence/2026-12/soak-load-idle-2026-12-30.json)
+SHA-256 `587c09b5b4f2b7962df13d4d3550bc592dc4ad03e14454812c22db3611a0bd28`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

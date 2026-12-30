@@ -8,6 +8,26 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_clean_summary_does_not_excuse_missing_cleanup_verification(self):
+        report = gate.evidence("soak-load-idle")
+        report["terminal_cleanup"]["registered"] -= 1
+        report["terminal_cleanup"]["verified"] -= 1
+        with self.assertRaisesRegex(ValueError, "cleanup counts"):
+            gate.check_endurance(report)
+
+    def test_consistent_components_do_not_excuse_wrong_workload_windows(self):
+        report = gate.evidence("soak-load-idle")
+        report["load_windows"][-1]["rss_kib"] -= 4096
+        report["load_windows"][-1]["anonymous_kib"] -= 4096
+        with self.assertRaisesRegex(ValueError, "measured thirds"):
+            gate.check_endurance(report)
+
+    def test_shortened_idle_period_cannot_be_reported_as_two_minutes(self):
+        report = gate.evidence("soak-load-idle")
+        report["post_load"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete idle"):
+            gate.check_endurance(report)
+
     def test_a_missing_memory_component_cannot_be_reported_as_a_plateau(self):
         report = gate.evidence("soak-rss-components")
         report["rss_anon_late_kib"] = 0

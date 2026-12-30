@@ -57,9 +57,10 @@ not the suitability of any feature for production.
 
 **Cross-cutting release blockers:** reproduce the [small-write and delete findings](benchmarks.md#27-unchanged-cairn-control)
 under repeatable load, investigate [XFS small PUT cost](benchmarks.md#28-local-small-write-and-delete-control),
-and qualify the [memory trend](benchmarks.md#31-extended-constant-load-soak) on a
-disk-backed endurance run. Keep the earlier 18-minute pass distinct from the proposed
-24-hour qualification and 72-hour release-candidate soak.
+and resolve the [anonymous-memory trend](benchmarks.md#37-forty-minute-load-and-idle-memory).
+The existing absolute leak threshold passed but anonymous RSS grew through all six
+windows. The 18- and 40-minute tmpfs runs do not qualify the proposed 24-hour
+disk-backed run and 72-hour release-candidate soak.
 
 ### Milestone log
 
@@ -122,6 +123,8 @@ disk-backed endurance run. Keep the earlier 18-minute pass distinct from the pro
 | `044c4ae` fresh TLS | [Strict ALPN](benchmarks.md#332-fresh-connections-with-negotiated-http11) passed all 800 scored requests and 64 warm-ups. The three paired candidate arms recorded 300/300 handoffs and verified 300 streamed responses. | Paired CPU was 67 vs 73 ticks. No CPU improvement established or p99 claim. |
 | `044c4ae` pinned gate | Rust 1.101 formatting, both workspace Clippy profiles and doctests passed. 200 ring-enabled blob tests and 1,694 other tests passed (eight skips). The separate `fast-io` server suite passed 412 tests (three skips), including negotiated protocol dispatch on both listeners. Armed rename crashes, slow readers and pooled HTTP/2 fallback passed. | Server feature runs overlap the workspace suite; do not add their counts. The ordinary guest used rustls; positive kernel results used the separate lab. |
 | [Stage attribution](benchmarks.md#35-staging-cost-attribution) | Verified 2,688 objects, 12 arms and seven timing samples per arm. Serial finalize averaged 8.975 ms blocking vs 14.982 ms ring; c16 reversed direction. Added sampled ring flush, queue, sync and rename timers. Nine ring tests passed, including a failed rename after successful sync. | Preserve the five-pair rejection. Do not infer kernel time from inclusive finalization. |
+| Ring timing export | The real-ring debug server `68e13402…` verified 64 MiB and exported exactly two samples each for flush, queue, sync, rename and directory sync. | This checks instrumentation, not a speed improvement. |
+| [40-minute memory follow-up](benchmarks.md#37-forty-minute-load-and-idle-memory) | 250,765 operations, no reported mismatches or 5xx, 7,523 cleanups confirmed. Anonymous RSS rose 18% between the middle and final thirds. It was still 192,492 KiB after two minutes idle. | Hold memory acceptance; isolate cache and allocator effects before changing defaults. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |

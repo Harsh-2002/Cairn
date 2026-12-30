@@ -306,6 +306,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   zero-errors gate. Samples every second: RSS, fds, threads, summed WAL (shard-aware), CPU ticks,
   and — every `SOAK_HEAVY_EVERY` ticks — `.staging` bytes and the `session_credentials` row count.
   `VmRSS`, `RssAnon`, `RssFile` and `RssShmem` must agree in each Linux process sample.
+  With `SOAK_OUT` set, `SOAK_IDLE_SECS=120` adds six consecutive workload slices
+  and thirteen idle samples through the two-minute mark. The idle period follows
+  terminal cleanup and never contributes to the load thresholds.
   Report anonymous, file-backed and shared memory separately; keep the original total-RSS
   thresholds so a component breakdown cannot turn a failed soak into a passing one.
   **GATED, correctness:** zero operation errors, every sampled read byte-exact, WORM unbroken for the
