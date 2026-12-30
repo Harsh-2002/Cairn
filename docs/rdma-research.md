@@ -180,6 +180,18 @@ also need explicit noncurrent-version expiry and a budget for abandoned manifest
 
 ## Deployment and alternatives
 
+- **Mumbai cloud hardware check (2026-12-30): blocked by CPU quota.** The
+  [Cloud RDMA configuration](https://docs.cloud.google.com/compute/docs/instances/create-vm-with-rdma)
+  uses a regular interface plus an IRDMA interface on a separate
+  [Falcon VPC](https://docs.cloud.google.com/vpc/docs/rdma-network-profiles).
+  In Mumbai the machine catalog returned `h4d-standard-192` in `asia-south1-c`
+  and no smaller Z4M option. Two such endpoints need 384 vCPUs; the checked
+  project has a 32-vCPU global limit. The small C3 and N1 test machines
+  cannot supply that transport. No hardware trial ran. A future trial must
+  establish `rdma_cm` connection setup and RC SEND/RECV compatibility with
+  the driver, verify the bytes and completion counters in both directions,
+  and exercise cancellation. Falcon results would not establish RoCEv2
+  hardware performance.
 - **Prefer bare-metal Linux for a first hardware trial.** Use one unchanged Cairn storage
   node and one separate Linux client. Both need supported NICs, firmware, kernel drivers,
   userspace providers and active, reachable RDMA ports. Match the provider and fabric to the
