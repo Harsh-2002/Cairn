@@ -341,6 +341,35 @@ def check_endurance(report):
     return all(a["anonymous_kib"] < b["anonymous_kib"] for a, b in zip(windows, windows[1:]))
 
 
+def check_disk_activity(report, *, pilot=False):
+    """Require work at each layer. A directory name or one final sync is not a disk witness."""
+    backing = report["backing"]
+    require(backing["filesystem"] == "ext4" and backing["vm_disk"] == "virtio"
+            and backing["uuid_match"] is True and backing["capacity_bytes"] == 6 * 1024**3
+            and backing["written_sectors"] > 0 and backing["flushes"] > 0,
+            "unverified disk backing")
+    if pilot:
+        require(180 <= report["elapsed_secs"] < 900 and report["sts_expiry"].startswith("SKIPPED:")
+                and report["sweeper"] == "ok" and report["gates"] == "none"
+                and report["driver_rc"] == report["http_5xx"] == 0 and not report["failures"]
+                and not report["mismatches"] and not report["errors_sample"]
+                and report["terminal_cleanup"]["verified"] == report["terminal_cleanup"]["registered"] > 0
+                and report["terminal_cleanup"]["pending"] == report["terminal_cleanup"]["failed"] == 0,
+                "invalid disk pilot")
+    else:
+        check_endurance(report)
+    points = report["disk_observations"]
+    require(len(points) == 6, "incomplete disk observations")
+    for i, point in enumerate(points):
+        require(i <= 6 * point["elapsed_s"] / report["elapsed_secs"] < i + 1
+                and 0 < point["activity_bytes"] <= point["btree_bytes"] <= point["logical_bytes"],
+                "missing disk interval or inconsistent database allocation")
+    for a, b in zip(points, points[1:]):
+        for layer, counter in (("loop", "written_sectors"), ("guest_disk", "written_sectors"),
+                               ("guest_disk", "flushes"), ("process_io", "write_bytes")):
+            require(0 < a[layer][counter] < b[layer][counter], f"missing disk progress: {layer}/{counter}")
+
+
 def check_heap(report):
     require(check_endurance(report), "reassess default heap trend")
     heap = report["glibc_heap"]
@@ -569,6 +598,8 @@ if __name__ == "__main__":
                 "reassess cache control and shared RSS")
         reclaimed = check_heap(evidence("soak-heap"))
         require(reclaimed == 43776, "reassess allocator retention")
+        check_disk_activity(evidence("disk-pilot"), pilot=True)
+        print("Disk pilot: six ext4 intervals with process writes, device writes and guest flushes.")
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

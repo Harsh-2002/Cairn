@@ -3138,5 +3138,34 @@ adjustment or averaging was applied to the 5% limit.
 [Full-sized control and comparison arms](performance-evidence/2026-12/mixed-blocks-2026-12-30.jsonl)
 SHA-256 `a7c50b6ba153fd2cb61075f6558c9f7c6c31123abdf48ab7effc803d78ebbf18`.
 
+## 47. Disk-backed mixed workload
+
+### 47.1 Fixture verification
+
+The first host-built GNU executable required glibc 2.38 and failed before
+bootstrap in the Debian 12 guest. The pilot instead used the same GNU debug
+binary as §37, SHA-256 `984149263234a7e221dc2c5337c702628a27090efeeeebf2dadb89b46d4b66cf`.
+The workload came from `d3a0419`. The disposable two-vCPU, 3 GiB guest used
+a 6 GiB ext4 filesystem on a loop device backed by the guest's virtio disk.
+The launcher checked the filesystem type, backing file and matching UUIDs.
+Six load observations recorded process writes, both block devices, database
+size, activity allocation and mapped RSS. No trim ran in this test.
+
+The 181.0 s pilot completed **5,600 operations and 8,080 HTTP requests**.
+There were zero 5xx, reported errors or byte mismatches. All 176 terminal
+cleanups verified; the sweeper passed and 180 health probes succeeded
+(worst 40 ms). The guest disk reported 5,150,544 sectors written and
+22,035 flushes between the outer sync points. Both devices recorded writes
+between every pair of samples. These counters include filesystem overhead
+and other guest work. They establish guest disk activity, not physical
+power-loss safety.
+
+Middle-to-last-third anonymous RSS increased from 64,399 to 76,164 KiB
+(+18.3%). It measured 76,904 KiB after 120 s idle. The pilot did not run
+long enough for session expiry, a steady-state verdict or a release claim.
+
+[Pilot observations](performance-evidence/2026-12/disk-pilot-2026-12-30.json)
+SHA-256 `5dcc3694aaf2ce09949ae2288de2212d440a207c98c3319d2c36c8ab9132359e`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

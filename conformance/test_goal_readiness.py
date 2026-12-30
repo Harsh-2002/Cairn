@@ -8,6 +8,17 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_final_sync_cannot_mask_a_stalled_backing_device(self):
+        report = gate.evidence("disk-pilot")
+        points = report["disk_observations"]
+        points[3]["guest_disk"]["written_sectors"] = points[2]["guest_disk"]["written_sectors"]
+        with self.assertRaisesRegex(ValueError, "missing disk progress: guest_disk"):
+            gate.check_disk_activity(report, pilot=True)
+
+    def test_disk_pilot_is_not_an_endurance_result(self):
+        with self.assertRaisesRegex(ValueError, "soak evidence"):
+            gate.check_disk_activity(gate.evidence("disk-pilot"))
+
     def test_file_send_count_cannot_substitute_for_method_handbacks(self):
         rows = gate.evidence("mixed-finite", "jsonl")
         rows[3]["handbacks"]["PUT"] -= 1
