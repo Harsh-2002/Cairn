@@ -2991,5 +2991,34 @@ Require at least 10% higher median paired verified MiB/s than rustls,
 with the other [adoption gates](io-archive-goal.md#1-get-paths) still applicable.
 This is process-CPU matching, not a kernel-enforced quota or a p99 test.
 
+## 45. SQLite Writer classification control
+
+**Rejected and reverted.** `81518c2` avoided a separate archive-receipt scan
+in default FULL mode. Only the Writer source changed in the build inputs
+relative to `01d4361`. The [§28 workload](#28-local-small-write-and-delete-control)
+repeated on local XFS with both optimized default builds under the host lock:
+12 arms, 24,000 verified 4 KiB objects and 240 checked 100-key deletes.
+One-minute load ranged from 1.06 to 2.39 at PUT start and 1.80 to 3.14 at
+DELETE start. The five comparison pairs alternated order after A/A.
+
+| Candidate / control | PUT 4 KiB | Batch DELETE |
+|---|---:|---:|
+| A/A throughput | 0.993 | 0.937 |
+| Throughput ratios, chronological | 0.966, 0.973, 1.026, 0.997, 0.980 | 1.101, 0.947, 0.759, 0.998, 1.011 |
+| Median paired throughput | 0.980 | 0.998 |
+| Median paired p50 | 1.034 | 0.983 |
+| Median paired CPU | 0.997 | 1.053 |
+
+PUT throughput fell in four of five pairs, with no convincing CPU saving.
+Median process `write_bytes` per uploaded object was 53,537 vs 53,613 bytes
+(13.07× vs 13.09× the payload). These counters include other server writes
+and are neither per-file nor physical-device accounting. They show a high
+common cost, not evidence that the new classifier caused the earlier §28
+regression. Keep the original independent archive check and the new regression
+covering mixed batches and the following cleanup-only transaction.
+
+[All arms, CPU, I/O and Writer stages](performance-evidence/2026-12/writer-replay-2026-12-30.jsonl)
+SHA-256 `bda485509d9106b6767c96fdc5b8028219547885629099c9e1856888ee939f18`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

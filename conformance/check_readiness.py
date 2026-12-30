@@ -234,6 +234,25 @@ def check_attribution(report, *, detailed=False):
                 require(sync / total > 0.96, "reassess sampled file sync attribution")
 
 
+def check_writer_replay(rows, baseline):
+    expected = [(0, 0), (0, 0)] + [(pair, b) for pair in range(1, 6)
+                                 for b in ((0, 1) if pair % 2 else (1, 0))]
+    require([(r["pair"], r["build"]) for r in rows] == expected, "invalid Writer control order")
+    builds = [baseline, rows[3]["sha256"]]
+    require(builds[0] != builds[1], "duplicate Writer build")
+    for row in rows:
+        require(row["sha256"] == builds[row["build"]] and row["filesystem"] == "xfs"
+                and not row["smoke"] and row["verified"] == row["put"]["requests"] == 2000
+                and row["delete"]["requests"] == 20 and row["put"]["dropped"] == row["delete"]["dropped"] == 0,
+                "incomplete Writer replay")
+    for op, recorded in (("put", 0.980), ("delete", 0.998)):
+        ratios = []
+        for i in range(2, len(rows), 2):
+            base, candidate = sorted(rows[i:i+2], key=lambda r: r["build"])
+            ratios.append(candidate[op]["objects_s"] / base[op]["objects_s"])
+        require(round(median(ratios), 3) == recorded, "reassess Writer classification decision")
+
+
 def check_soak(report):
     require(report["driver_rc"] == report["http_5xx"] == report["declared_5xx"] == 0
             and report["gates"] == "none" and report["workers"] == 14
@@ -434,7 +453,9 @@ def verdicts():
     sends, eligible = mixed_evidence(evidence("mixed-pooling", "jsonl"))
     writes = evidence("writes-full")["arms"]
     check_attribution(evidence("put-stages"))
-    check_attribution(evidence("put-finalize"), detailed=True)
+    stages = evidence("put-finalize")
+    check_attribution(stages, detailed=True)
+    check_writer_replay(evidence("writer-replay", "jsonl"), stages["plan"]["builds"]["baseline"]["sha256"])
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")

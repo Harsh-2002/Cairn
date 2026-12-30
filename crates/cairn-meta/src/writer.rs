@@ -551,23 +551,22 @@ fn commit_batch(
     for (_, _, enqueued) in &batch {
         record_stage(stage_samples, "queue", *enqueued, true);
     }
-    // In FULL mode the recoverable-only allowlist already excludes archive receipts.
-    // Only explicit NORMAL mode needs to look for a receipt in an otherwise relaxed batch.
-    let relaxed = if synchronous_full {
-        batch.iter().all(|(mutation, _, _)| {
-            matches!(
-                mutation.as_ref(),
-                Mutation::PublishObjectWrite { .. }
-                    | Mutation::AbandonObjectWrite { .. }
-                    | Mutation::Storage { .. }
-                    | Mutation::ClaimStorageCleanup { .. }
-            )
-        })
-    } else {
-        !batch
-            .iter()
-            .any(|(mutation, _, _)| matches!(mutation.as_ref(), Mutation::SetArchive(_)))
-    };
+    // Keep the archive fence independent of both the configured mode and the
+    // recoverable-only allowlist. A mixed receipt batch always requires FULL.
+    let archive_fence = batch
+        .iter()
+        .any(|(mutation, _, _)| matches!(mutation.as_ref(), Mutation::SetArchive(_)));
+    let relaxed = !archive_fence
+        && (!synchronous_full
+            || batch.iter().all(|(mutation, _, _)| {
+                matches!(
+                    mutation.as_ref(),
+                    Mutation::PublishObjectWrite { .. }
+                        | Mutation::AbandonObjectWrite { .. }
+                        | Mutation::Storage { .. }
+                        | Mutation::ClaimStorageCleanup { .. }
+                )
+            }));
     let configure = conn.execute_batch(if relaxed {
         "PRAGMA synchronous=NORMAL"
     } else {
