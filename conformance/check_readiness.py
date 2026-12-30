@@ -394,6 +394,30 @@ def check_disk_activity(report, *, pilot=False):
             require(0 < a[layer][counter] < b[layer][counter], f"missing disk progress: {layer}/{counter}")
 
 
+def check_sync_split(report, binary_sha):
+    require(report["binary_sha256"] == binary_sha and report["cycle_order"] ==
+            ["fresh", "overwrite", "overwrite", "fresh"], "wrong sync control build or workload")
+    names = ("root", "staged", "object", "bucket", "sqlite", "namespace", "other")
+    columns = ["request_us", "sync_union_us"] + [f"{name}_{suffix}" for suffix in ("us", "calls")
+                                                for name in names]
+    rows = report["intervals"]
+    require(report["columns"] == columns and len(rows) == 1024, "incomplete sync split")
+    buckets = []
+    for row in rows:
+        require(len(row) == len(columns) and all(type(v) is int and v >= 0 for v in row),
+                "invalid split interval")
+        point = dict(zip(columns, row, strict=True))
+        require(0 < point["sync_union_us"] <= point["request_us"]
+                and point["sync_union_us"] <= sum(point[f"{k}_us"] for k in names) + 4
+                and point["root_calls"] == point["staged_calls"] == point["object_calls"] == 1
+                and point["namespace_calls"] == point["other_calls"] == 0,
+                "missing file barrier or unclassified sync")
+        buckets.append(point["bucket_calls"])
+    require([buckets.count(k) for k in (1, 2, 3)] == [825, 119, 80]
+            and sum(v > 1 for i, v in enumerate(buckets) if i % 4 in (0, 3)) == 110,
+            "bucket synchronization counts changed")
+
+
 def check_heap(report):
     require(check_endurance(report), "reassess default heap trend")
     heap = report["glibc_heap"]
@@ -626,6 +650,7 @@ if __name__ == "__main__":
         check_sync_overlap(evidence("sync-overlap"))
         disk = evidence("disk-release")
         check_disk_activity(disk)
+        check_sync_split(evidence("sync-split"), disk["backing"]["binary_sha256"])
         require(disk["backing"]["binary_sha256"] == evidence("sync-overlap")["binary_sha256"]
                 and "cache_bytes_per_conn" not in disk, "disk release build or cache changed")
         growth = disk["rss_anon_late_kib"] / disk["rss_anon_mid_kib"] - 1

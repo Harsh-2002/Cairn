@@ -3242,5 +3242,43 @@ the disk-backed 24-hour and 72-hour requirements separate.
 [Disk counters, load windows, lifecycle and idle evidence](performance-evidence/2026-12/disk-release-2026-12-30.json)
 SHA-256 `c58217f650b9ee15de9b08c2746269bea78a9d717a17e9989d884fcbdc138616`.
 
+### 47.4 Separating object and directory syncs
+
+Use the same §47.2 musl binary and ext4 setup but distinguish `fsync` on
+the bucket descriptor from `fsync` on the final object. Each four-cycle
+block wrote a fresh key, overwrote one hot key twice with different bytes,
+then wrote another fresh key. Key lengths were equal. After 20 warm-ups,
+1,024 measured PUTs and 2,048 measured GETs verified on one connection.
+Each row below is a mean over 512 PUTs, in milliseconds. Syscall times
+are clipped to the request window and may overlap across threads.
+
+| Observation | Fresh key | Overwrite |
+|---|---:|---:|
+| Client PUT | 150.81 | 149.03 |
+| Data-root directory sync | 33.54 | 33.30 |
+| Staged-file data sync | 36.39 | 35.49 |
+| Final object sync | 34.56 | 34.85 |
+| All bucket-directory syncs | 45.11 | 41.18 |
+| SQLite syncs | 1.04 | 0.67 |
+| Outside all observed sync calls | 11.02 | 10.94 |
+
+Every request overlapped exactly one root sync, one staged-file sync, one
+final object sync and at least one bucket sync. The final object sync is
+consistent with the required committed inline metadata write in §17.1.
+There were 1,303 bucket syncs in total. Requests overlapping one, two
+or three bucket syncs numbered 825, 119 and 80 respectively, averaging
+142.70, 169.16 and 195.74 ms. Extra syncs also occurred during fresh PUTs:
+110 of 512 fresh intervals versus 89 of 512 overwrite intervals.
+
+The shared directory prevents assigning these extra calls to individual
+requests. Supersession [enqueues cleanup](../crates/cairn-meta/src/storage.rs)
+for the old data and possible sidecar; the [background loop](../crates/cairn-server/src/background.rs)
+can sync their absence while a later PUT is running. Separate directories
+are needed to test that explanation. Do not infer a removable barrier
+from these timings. This diagnostic is under the p99 sample floor.
+
+[Ordered per-request sync intervals and counts](performance-evidence/2026-12/sync-split-2026-12-30.json)
+SHA-256 `0786dac5b0cbaedffa07ece7ee01a3268daf1a47a5246dff7716e894a4ec4c78`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

@@ -8,6 +8,14 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_bucket_flush_cannot_substitute_for_the_object_barrier(self):
+        report = gate.evidence("sync-split")
+        row = report["intervals"][0]
+        row[report["columns"].index("object_calls")] -= 1
+        row[report["columns"].index("bucket_calls")] += 1
+        with self.assertRaisesRegex(ValueError, "missing file barrier"):
+            gate.check_sync_split(report, report["binary_sha256"])
+
     def test_concurrent_sync_time_cannot_exceed_the_client_interval(self):
         report = gate.evidence("sync-overlap")
         row = next(row for row in report["intervals"] if sum(row[2:6]) > row[0])
