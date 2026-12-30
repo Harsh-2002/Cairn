@@ -189,6 +189,9 @@ pub struct ArchiveUpdate {
     pub expected: Option<String>,
     pub next: String,
     pub lifecycle: Option<String>,
+    /// Only physical reclamation may revoke an expired grant. A startup check of
+    /// an already cold file is not a reclamation attempt, even on the same receipt.
+    pub reclaim_at: Option<Timestamp>,
 }
 
 impl ArchiveState {
@@ -264,6 +267,28 @@ impl ArchiveState {
         row: &ObjectVersionRow,
         lifecycle: Option<String>,
     ) -> Result<Mutation, MetaError> {
+        self.checked_update(bucket, row, lifecycle, None)
+    }
+
+    /// Fence both first-time expiry and a retry after an interrupted exchange.
+    pub fn claim_expiry(
+        &self,
+        bucket: &Bucket,
+        row: &ObjectVersionRow,
+        now: Timestamp,
+    ) -> Result<Mutation, MetaError> {
+        let mut next = self.clone();
+        next.restore = RestoreState::Expired;
+        next.checked_update(bucket, row, None, Some(now))
+    }
+
+    fn checked_update(
+        &self,
+        bucket: &Bucket,
+        row: &ObjectVersionRow,
+        lifecycle: Option<String>,
+        reclaim_at: Option<Timestamp>,
+    ) -> Result<Mutation, MetaError> {
         if row.bucket != bucket.name || row.is_delete_marker {
             return Err(MetaError::Integrity);
         }
@@ -277,6 +302,7 @@ impl ArchiveState {
             expected: row.cold_locator.clone(),
             next: serde_json::to_string(self).map_err(|_| MetaError::Integrity)?,
             lifecycle,
+            reclaim_at,
         };
         change.validate()?;
         Ok(Mutation::SetArchive(Box::new(change)))
@@ -297,6 +323,25 @@ impl ArchiveUpdate {
             .as_deref()
             .map(ArchiveState::decode)
             .transpose()?;
+        if let Some(now) = self.reclaim_at {
+            let old = previous.ok_or(MetaError::Integrity)?;
+            let due = match old.restore {
+                RestoreState::Ready { until } => until <= now,
+                RestoreState::Expired => true,
+                RestoreState::None | RestoreState::Pending { .. } => false,
+            };
+            if !due
+                || self.lifecycle.is_some()
+                || next
+                    != (ArchiveState {
+                        restore: RestoreState::Expired,
+                        ..old
+                    })
+            {
+                return Err(MetaError::Integrity);
+            }
+            return Ok(next.class());
+        }
         let allowed = match previous {
             None => self.lifecycle.is_some() && next.remote_version.is_none(),
             Some(old) if old.target != next.target || old.remote_key != next.remote_key => false,
@@ -314,16 +359,17 @@ impl ArchiveUpdate {
                     && old.remote_version == next.remote_version
                     && matches!(
                         (old.restore, next.restore),
-                        (
-                            RestoreState::Ready { .. },
-                            RestoreState::None | RestoreState::Expired
-                        ) | (
-                            RestoreState::None | RestoreState::Expired | RestoreState::Ready { .. },
-                            RestoreState::Pending { .. }
-                        ) | (
-                            RestoreState::Pending { .. } | RestoreState::Ready { .. },
-                            RestoreState::Ready { .. }
-                        )
+                        (RestoreState::Ready { .. }, RestoreState::None)
+                            | (
+                                RestoreState::None
+                                    | RestoreState::Expired
+                                    | RestoreState::Ready { .. },
+                                RestoreState::Pending { .. }
+                            )
+                            | (
+                                RestoreState::Pending { .. } | RestoreState::Ready { .. },
+                                RestoreState::Ready { .. }
+                            )
                     )
             }
         };

@@ -2418,3 +2418,35 @@ Neither optional transport nor ring staging was enabled in this comparison.
 
 [All control arms and identities](performance-evidence/2026-12/slate-control-2026-12-30.json)
 SHA-256: `ba099a7f4a3d219f14e15d1ebaf140fa2bd46a17410277160c13ce0da7ca83da`.
+
+## 28. Local small-write and delete control
+
+To follow up §27, `conformance/goal_stability.py` used the same frozen default
+builds on local XFS: unchanged `59d1fd4` and candidate `cd5fb13`. Archive was
+unconfigured. The exclusive benchmark lock covered one unchanged pair and five
+alternating comparison pairs. Each arm started a fresh single-shard FULL SQLite
+store with two runtime threads and zero group-commit linger. It uploaded 2,000
+distinct 4 KiB objects at c8, checked every body, then deleted all keys with 20
+100-key requests at c4. All 24,000 PUTs, byte checks and per-key DELETE results
+matched. Each final listing was empty. Metrics refresh waits were outside the
+timers. No Writer samples were dropped; no arm met the per-operation p99 floor.
+
+| Metric | PUT 4 KiB | Batch DELETE |
+|---|---:|---:|
+| A/A throughput ratio | 0.970 | 1.379 |
+| Candidate / unchanged, chronological pairs | 0.960, 0.890, 0.964, 0.992, 0.969 | 1.319, 0.762, 0.947, 1.126, 0.810 |
+| Median paired throughput ratio | 0.964 | 0.947 |
+| Median paired request p50 ratio | 1.030 | 1.030 |
+| Median paired server CPU ratio | 1.010 | 1.077 |
+| Median paired Writer apply-time ratio | 1.053 | 1.039 |
+| Median paired Writer commit-time ratio | 0.931 | 1.134 |
+
+One-minute load at phase start ranged from 1.30 to 3.49 on six logical CPUs.
+The slower PUT result was consistent in direction but small relative to run
+variation. Apply time is for the aggregate Writer window including background
+work. It does not explain the whole elapsed difference. Batch DELETE did not
+reproduce a consistent loss. This is a diagnostic of the frozen builds,
+not the performance of the subsequent archive fences.
+
+[Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
+SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

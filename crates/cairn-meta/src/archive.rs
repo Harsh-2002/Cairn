@@ -25,13 +25,16 @@ WHERE bucket_name=?1 AND key=?3 AND version_id=?4 AND id=?5
   ) IS ?6
   AND EXISTS (
       SELECT 1 FROM buckets WHERE name=?1 AND incarnation_id=?2
-      AND (versioning_state='enabled' OR (?9 IS NULL AND versioning_state='suspended'))
+      AND (versioning_state='enabled' OR (?9 IS NULL AND ?11=0 AND versioning_state='suspended'))
   )
   AND (?9 IS NULL OR (
-      is_latest=1 AND expire_at IS NULL AND replication_status IS NULL AND replicated_at IS NULL
+      is_latest=1
       AND EXISTS (
           SELECT 1 FROM bucket_config WHERE bucket_name=?1 AND aspect='lifecycle' AND doc=?9
       )
+  ))
+  AND ((?9 IS NULL AND ?11=0) OR (
+      expire_at IS NULL AND replication_status IS NULL AND replicated_at IS NULL
       AND NOT EXISTS (
           SELECT 1 FROM bucket_config WHERE bucket_name=?1
           AND aspect IN ('object_lock', 'replication', 'replication_targets')
@@ -96,6 +99,7 @@ pub(crate) fn set(conn: &Connection, update: &ArchiveUpdate) -> Result<MutationO
                 storage_class_str(next_class),
                 update.lifecycle,
                 storage_class_str(old_class),
+                update.reclaim_at.is_some(),
             ],
         )
         .map_err(engine_err)?;
@@ -292,6 +296,7 @@ pub(crate) fn reset_rebuilt_restore(
                     expected: row.cold_locator.clone(),
                     next: state.encode()?,
                     lifecycle: None,
+                    reclaim_at: None,
                 }
             )?,
             MutationOutcome::StorageUpdated { applied: true }

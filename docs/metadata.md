@@ -203,11 +203,25 @@ are mirrored through the cache/shard wrappers and in-memory double.
 Migration v50 (SQLite; v47 in libSQL/Turso) adds `archive_receipts` on the bucket shard.
 The Writer compares the bucket incarnation, key, version, row identity and prior locator in
 one transaction. Transition additionally checks the lifecycle document and source eligibility.
+Expiry reclamation carries the worker's observation time and the exact previous receipt;
+the Writer accepts only a due `Ready` grant or a retry of `Expired`. It rechecks versioning,
+TTL, replication state, replication outbox, Object Lock and bucket protections at the same
+savepoint. Unlike a lifecycle transition, reclamation may target a historical version after
+the rule was removed. An unchanged receipt check at startup does not authorize reclamation.
 The receipt survives loss of the rebuildable object row. Rebuild accepts a match only for the
 original generation, storage path, size and digests. See [ARCH 19.5](s3-api.md#195-transition-to-a-remote-cold-tier).
 SQLite v51 and libSQL/Turso v48 establish a schema compatibility floor so a pre-stub reader
 cannot mistake `CRNA` for a local payload. Opt-in physical eviction is limited to a single
 SQLite shard with full metadata synchronization.
+
+Only an eviction-enabled store installs the 256 bucket stripes used to order configuration
+changes against physical exchange. Changes to lifecycle, replication and lock eligibility
+enter a shared stripe before Writer admission. The archive worker takes the exclusive side
+without waiting, after remote verification and before its final local checks. It probes
+the Writer to drain earlier submissions, including cancelled waiters, and defers a busy
+stripe. The physical I/O lease retains exclusivity through directory sync, even if the
+async caller is cancelled. Buckets hashing to the same stripe may delay each other's
+eligibility changes. No SQLite transaction spans a network request or file exchange.
 
 `PublishStorageWrite` validates the original mutation against that plan, then checks the current
 generation, exact persisted intent and normalized ownership index, and the cancellation flag.

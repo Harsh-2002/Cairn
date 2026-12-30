@@ -29,6 +29,11 @@ An interrupted exchange leaves the original generation or its complete replaceme
 checks the independent placement receipt. The reverse exchange verifies the pinned payload
 before writing `CRNI` and does not publish a ready grant until after the durability barriers.
 Temporary expiry gates new reads at the deadline, even if physical reclamation is delayed.
+An archive exchange that removes local bytes holds the [eligibility fence](metadata.md)
+from the final reread through the physical I/O lease. If an operator enables a conflicting
+policy first, the Writer refuses the claim. If the exchange wins, that change waits until
+the file job has finished. Restoring bytes and verifying an existing stub do not use the
+reclamation permission.
 
 Every physical object or part write starts with a bounded, immutable storage plan: attempt and
 server-generation tokens, the exact target identity, the authorized bucket owner, creation time and

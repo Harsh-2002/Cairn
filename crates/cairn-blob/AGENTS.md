@@ -225,6 +225,8 @@ SQLite index remains `cairn-meta`'s.
 - Failpoint seams (`--features failpoints`): `blob_after_durable`, `blob_after_assemble`,
   `blob_after_multipart_session_dir` — exercised by crate tests,
   `conformance/crash_consistency.sh`, and `crash_multipoint.sh`. CRNB-reader fuzz target in `fuzz/`.
+  `archive_before_replace` and `archive_after_replace` let `conformance/goal_archive_crash.py`
+  stop a locked eviction or restore after staging sync or immediately after rename.
 - New `StagedBlob` values always carry `internal_sha256`, computed over logical plaintext in the
   same ingest/assembly pass. It never adds an unrequested S3 checksum. `hash::Hashers` is shared with
   the scrubber so full-object supplementary checksum algorithms use the ingest implementations.

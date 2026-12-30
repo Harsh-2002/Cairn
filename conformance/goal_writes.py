@@ -267,11 +267,11 @@ def check_transport(delta):
 
 
 @contextmanager
-def running_node(binary, port, directory, lock_fd):
+def running_node(binary, port, directory, lock_fd, *, settings=LOCKED_SETTINGS):
     check_port(port)
     env = child_env(directory)
     secret = secrets.token_hex(32)
-    env.update(LOCKED_SETTINGS, CAIRN_API_ADDR=f"127.0.0.1:{port}",
+    env.update(settings, CAIRN_API_ADDR=f"127.0.0.1:{port}",
                CAIRN_DATA_DIR=str(directory / "data"), CAIRN_DB_PATH=str(directory / "data/cairn.db"),
                CAIRN_MASTER_KEY=secrets.token_hex(32), CAIRN_ROOT_ACCESS_KEY=probe.ACCESS,
                CAIRN_ROOT_SECRET_KEY=secret)

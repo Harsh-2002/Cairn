@@ -573,6 +573,15 @@ pub async fn build(
     let meta: Arc<dyn MetadataStore> = meta_cache.clone();
     let storage_lifetime: Arc<dyn Send + Sync> = node_lock;
     let archive = crate::archive::Archive::open(cfg)?;
+    if archive
+        .as_ref()
+        .is_some_and(crate::archive::Archive::evicts_local)
+    {
+        let [sqlite] = store.as_slice() else {
+            return Err("archive eviction requires one SQLite Writer".into());
+        };
+        sqlite.enable_archive_fences();
+    }
     let storage_generation = begin_storage_generation(&*meta).await?;
 
     // Protocol-3 object publications acknowledge after the data and metadata files are durable,

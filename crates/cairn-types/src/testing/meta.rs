@@ -167,15 +167,22 @@ impl State {
                 StorageClass::Standard
             };
             if row.storage_class != old_class
-                || bucket.versioning != VersioningState::Enabled
                 || !row.is_latest
-                || row.expire_at.is_some()
-                || row.replication_status.is_some()
-                || row.replicated_at.is_some()
                 || self
                     .config
                     .get(&(bucket_name.to_owned(), ConfigAspect::Lifecycle))
                     .is_none_or(|doc| doc.0 != *lifecycle)
+            {
+                return Ok(not_applied);
+            }
+        } else if row.storage_class != StorageClass::ColdTier {
+            return Ok(not_applied);
+        }
+        if (update.lifecycle.is_some() || update.reclaim_at.is_some())
+            && (bucket.versioning != VersioningState::Enabled
+                || row.expire_at.is_some()
+                || row.replication_status.is_some()
+                || row.replicated_at.is_some()
                 || [
                     ConfigAspect::ObjectLock,
                     ConfigAspect::Replication,
@@ -189,11 +196,8 @@ impl State {
                     entry.bucket == update.bucket
                         && entry.key == update.key
                         && entry.version_id == update.version_id
-                })
-            {
-                return Ok(not_applied);
-            }
-        } else if row.storage_class != StorageClass::ColdTier {
+                }))
+        {
             return Ok(not_applied);
         }
         let identity = (

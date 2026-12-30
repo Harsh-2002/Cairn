@@ -25,7 +25,10 @@ use cairn_types::traits::MetadataStore;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+
+type ExchangeStripes = Box<[Arc<RwLock<()>>]>;
 
 const LIST_BATCH: usize = 1024;
 /// Constant-row query used by readiness to exercise a real read-pool connection without touching
@@ -82,6 +85,7 @@ const REPLICATION_LEASE_SECS: i64 = 300;
 #[derive(Clone)]
 pub struct SqliteMetadataStore {
     pub(crate) writer: Writer,
+    pub(crate) exchange_stripes: Arc<OnceLock<ExchangeStripes>>,
     pub(crate) pool: Pool<SqliteConnectionManager>,
     /// Async checkout budget matching the read pool size. Acquired before `spawn_blocking` so a
     /// burst of metadata reads waits on a worker future rather than occupying the shared blocking
@@ -99,6 +103,67 @@ impl std::fmt::Debug for SqliteMetadataStore {
 }
 
 impl SqliteMetadataStore {
+    /// Enable bounded bucket fences before admitting requests on an eviction-capable node.
+    pub fn enable_archive_fences(&self) {
+        self.exchange_stripes
+            .get_or_init(|| (0..256).map(|_| Arc::new(RwLock::new(()))).collect());
+    }
+
+    /// Exclude changes to archive eligibility from the last check through directory sync.
+    /// A busy stripe defers the scanner, never a queued Writer transaction. Move the
+    /// returned guard into the physical I/O lease so cancellation cannot release it early.
+    ///
+    /// # Errors
+    /// Returns an error if fencing is disabled or the Writer cannot drain earlier changes.
+    pub async fn try_archive_exchange(
+        &self,
+        bucket: &BucketName,
+    ) -> Result<Option<OwnedRwLockWriteGuard<()>>, MetaError> {
+        let stripes = self
+            .exchange_stripes
+            .get()
+            .ok_or(MetaError::InvalidBucketState)?;
+        let index = crate::shard_for_bucket(bucket.as_str(), stripes.len());
+        let Ok(guard) = stripes[index].clone().try_write_owned() else {
+            return Ok(None);
+        };
+        // A cancelled submitter may have dropped its read guard *after* enqueue.
+        // This FIFO probe makes those writes visible before re-reading eligibility.
+        self.writer.probe().await?;
+        Ok(Some(guard))
+    }
+
+    fn eligibility_stripe(&self, mutation: &Mutation) -> Option<&RwLock<()>> {
+        let stripes = self.exchange_stripes.get()?;
+        let bucket = match mutation {
+            Mutation::SetBucketConfig { bucket, aspect, .. }
+            | Mutation::SetBucketConfigCas { bucket, aspect, .. }
+            | Mutation::CompareAndSetBucketConfig { bucket, aspect, .. }
+                if matches!(
+                    aspect,
+                    ConfigAspect::Lifecycle
+                        | ConfigAspect::Replication
+                        | ConfigAspect::ReplicationTargets
+                        | ConfigAspect::ObjectLock
+                ) =>
+            {
+                bucket
+            }
+            Mutation::SetVersioning { bucket, .. }
+            | Mutation::UpdateObjectLockConfiguration { bucket, .. }
+            | Mutation::GuardObjectVersion { bucket, .. }
+            | Mutation::SetObjectRetention { bucket, .. }
+            | Mutation::SetObjectLegalHold { bucket, .. }
+            | Mutation::PutObjectTags { bucket, .. }
+            | Mutation::DeleteObjectTags { bucket, .. }
+            | Mutation::RequeueReplicationVersions { bucket, .. }
+            | Mutation::DeleteBucket(bucket) => bucket,
+            Mutation::EnqueueReplication(entry) => &entry.bucket,
+            _ => return None,
+        };
+        Some(&stripes[crate::shard_for_bucket(bucket.as_str(), stripes.len())])
+    }
+
     /// Run a truncating WAL checkpoint on the writer thread (ARCH 8.4/11.2).
     ///
     /// The writer owns the only write connection, so the checkpoint is submitted to it as a
@@ -123,6 +188,7 @@ impl SqliteMetadataStore {
     pub async fn checkpoint_and_close(self) -> Result<WalCheckpointStats, MetaError> {
         let Self {
             writer,
+            exchange_stripes: _,
             pool,
             db_path: _,
             read_permits: _,
@@ -1044,6 +1110,10 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn submit(&self, mutation: Mutation) -> Result<MutationOutcome, MetaError> {
+        let _guard = match self.eligibility_stripe(&mutation) {
+            Some(stripe) => Some(stripe.read().await),
+            None => None,
+        };
         self.writer.submit(mutation).await
     }
 
@@ -1051,6 +1121,10 @@ impl MetadataStore for SqliteMetadataStore {
         &self,
         mutation: std::sync::Arc<Mutation>,
     ) -> Result<MutationOutcome, MetaError> {
+        let _guard = match self.eligibility_stripe(&mutation) {
+            Some(stripe) => Some(stripe.read().await),
+            None => None,
+        };
         self.writer.submit_shared(mutation).await
     }
 
@@ -2491,6 +2565,87 @@ impl MetadataStore for SqliteMetadataStore {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod archive_fence_tests {
+    use super::*;
+    use cairn_types::authz::OwnershipMode;
+    use cairn_types::bucket::VersioningState;
+    use cairn_types::storage::{StorageToken, io::StorageIoWatch};
+    use std::task::{Context, Waker};
+
+    #[tokio::test]
+    async fn archive_exchange_fences_policy_changes_until_detached_io_finishes() {
+        let store = crate::open_in_memory().unwrap();
+        let peer = store.clone();
+        let name = BucketName::parse("archive-fence").unwrap();
+        let bucket = Bucket::new(
+            name.clone(),
+            UserId::generate(),
+            Timestamp(1),
+            VersioningState::Enabled,
+            OwnershipMode::BucketOwnerEnforced,
+            "us-east-1",
+            None,
+        );
+        store
+            .submit(Mutation::CreateBucket(Box::new(bucket)))
+            .await
+            .unwrap();
+        assert!(store.try_archive_exchange(&name).await.is_err());
+        store.enable_archive_fences();
+        let guard = store.try_archive_exchange(&name).await.unwrap().unwrap();
+        let (_, owner) = StorageIoWatch::new(
+            StorageToken::generate(),
+            StorageToken::generate(),
+            Arc::new(guard),
+        );
+        let physical_io = owner.try_child().unwrap();
+        drop(owner);
+        assert!(peer.try_archive_exchange(&name).await.unwrap().is_none());
+
+        let config = |aspect| Mutation::SetBucketConfig {
+            bucket: name.clone(),
+            aspect,
+            doc: Some(ConfigDoc("{}".into())),
+        };
+        let mut replication = peer.submit_shared(Arc::new(config(ConfigAspect::Replication)));
+        let mut suspend = store.submit(Mutation::SetVersioning {
+            bucket: name.clone(),
+            state: VersioningState::Suspended,
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(replication.as_mut().poll(&mut cx).is_pending());
+        assert!(suspend.as_mut().poll(&mut cx).is_pending());
+        // The Writer itself must remain usable while an exchange has stalled.
+        store.submit(config(ConfigAspect::Cors)).await.unwrap();
+        assert!(
+            store
+                .get_bucket_config(&name, ConfigAspect::Replication)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.get_bucket(&name).await.unwrap().unwrap().versioning,
+            VersioningState::Enabled
+        );
+        drop(physical_io);
+        replication.await.unwrap();
+        suspend.await.unwrap();
+        assert!(
+            store
+                .get_bucket_config(&name, ConfigAspect::Replication)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.get_bucket(&name).await.unwrap().unwrap().versioning,
+            VersioningState::Suspended
+        );
     }
 }
 

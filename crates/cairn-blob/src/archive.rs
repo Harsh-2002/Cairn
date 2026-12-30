@@ -256,10 +256,12 @@ fn exchange(
         new.write_all(&bytes).map_err(io_err)?;
         new.sync_data().map_err(io_err)?;
         checkpoint(Barrier::FileSynced)?;
+        fail::fail_point!("archive_before_replace");
         staging.require_link(&new).map_err(io_err)?;
         object.require_link(&old).map_err(io_err)?;
         staging.replace_to(&object).map_err(io_err)?;
         checkpoint(Barrier::Renamed)?;
+        fail::fail_point!("archive_after_replace");
         Some(new)
     } else {
         None

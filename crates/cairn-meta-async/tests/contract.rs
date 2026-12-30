@@ -193,6 +193,85 @@ async fn archive_writer_parity() {
             MutationOutcome::StorageUpdated { applied: true }
         ));
         let restored = read().await.unwrap().unwrap();
+        assert!(
+            state
+                .claim_expiry(&bucket, &restored, Timestamp(86_399_999))
+                .is_err()
+        );
+        let claim = state
+            .claim_expiry(&bucket, &restored, Timestamp(86_400_000))
+            .unwrap();
+        let replication = |doc| Mutation::SetBucketConfig {
+            bucket: bucket.name.clone(),
+            aspect: ConfigAspect::Replication,
+            doc,
+        };
+        // A change after the worker's network read but before its savepoint must
+        // fence both the original claim and a replay of an interrupted exchange.
+        store
+            .submit(replication(Some(ConfigDoc("{}".into()))))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.submit(claim.clone()).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: false }
+        ));
+        assert_eq!(
+            read().await.unwrap().unwrap().cold_locator,
+            restored.cold_locator
+        );
+        store.submit(replication(None)).await.unwrap();
+        assert!(matches!(
+            store.submit(claim).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let expired = read().await.unwrap().unwrap();
+        let mut state = ArchiveState::from_row(&expired).unwrap().unwrap();
+        assert_eq!(state.restore, RestoreState::Expired);
+        let retry = state
+            .claim_expiry(&bucket, &expired, Timestamp(86_400_001))
+            .unwrap();
+        store
+            .submit(replication(Some(ConfigDoc("{}".into()))))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.submit(retry.clone()).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: false }
+        ));
+        // Existing stubs still have to pass their startup receipt check.
+        assert!(matches!(
+            store
+                .submit(state.update(&bucket, &expired, None).unwrap())
+                .await
+                .unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        store.submit(replication(None)).await.unwrap();
+        assert!(matches!(
+            store.submit(retry).await.unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        state.restore = RestoreState::Pending { days: 1 };
+        assert!(matches!(
+            store
+                .submit(state.update(&bucket, &expired, None).unwrap())
+                .await
+                .unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let pending = read().await.unwrap().unwrap();
+        state.restore = RestoreState::Ready {
+            until: Timestamp(172_800_000),
+        };
+        assert!(matches!(
+            store
+                .submit(state.update(&bucket, &pending, None).unwrap())
+                .await
+                .unwrap(),
+            MutationOutcome::StorageUpdated { applied: true }
+        ));
+        let restored = read().await.unwrap().unwrap();
         state.restore = RestoreState::None;
         let reset = state.update(&bucket, &restored, None).unwrap();
         assert!(matches!(

@@ -215,6 +215,7 @@ pub fn open(db_path: &Path, opts: &OpenOptions) -> Result<SqliteMetadataStore, M
 
     Ok(SqliteMetadataStore {
         writer,
+        exchange_stripes: Arc::default(),
         pool,
         read_permits: Arc::new(tokio::sync::Semaphore::new(
             opts.read_pool_size.max(1) as usize
@@ -284,6 +285,7 @@ pub fn open_in_memory() -> Result<SqliteMetadataStore, MetaError> {
         .map_err(|e| MetaError::Engine(e.to_string()))?;
     Ok(SqliteMetadataStore {
         writer,
+        exchange_stripes: Arc::default(),
         pool,
         read_permits: Arc::new(tokio::sync::Semaphore::new(4)),
         db_path: None,

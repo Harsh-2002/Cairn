@@ -210,6 +210,10 @@ impl From<cairn_types::ReplicationError> for Failure {
 }
 
 impl Archive {
+    pub(crate) fn evicts_local(&self) -> bool {
+        self.evict_local
+    }
+
     pub(crate) fn open(config: &Config) -> Result<Option<Self>, String> {
         let Some(settings) = settings(config).map_err(|e| e.to_string())? else {
             return Ok(None);
@@ -548,6 +552,13 @@ impl Archive {
         } else {
             None
         };
+        let [sqlite] = stack.store.as_slice() else {
+            return Err(Failure::Metadata);
+        };
+        let exchange = sqlite
+            .try_archive_exchange(&bucket.name)
+            .await?
+            .ok_or(Failure::Superseded)?;
         let live = stack
             .meta
             .get_bucket(&row.bucket)
@@ -593,10 +604,11 @@ impl Archive {
                 return Err(Failure::Superseded);
             }
         }
-        let mut placement = ArchiveState::from_row(&current)?.ok_or(Failure::Metadata)?;
+        let placement = ArchiveState::from_row(&current)?.ok_or(Failure::Metadata)?;
+        let now = clock.now();
         let authorized = match (rule, placement.restore) {
             (Some(_), RestoreState::None) => true,
-            (None, RestoreState::Ready { until }) => until <= clock.now(),
+            (None, RestoreState::Ready { until }) => until <= now,
             (None, RestoreState::Expired) => true,
             _ => false,
         };
@@ -616,21 +628,23 @@ impl Archive {
         // Revoke the exact old Ready receipt *before* the file exchange. A renewal
         // prepared before expiry must lose its CAS if this claim wins, and vice versa.
         // Keep the claim after an I/O failure so a later pass can retry safely.
-        if rule.is_none() {
-            placement.restore = RestoreState::Expired;
-        }
+        let claim = match rule {
+            Some((xml, _)) => placement.update(&live, &current, Some(xml.to_owned()))?,
+            None => placement.claim_expiry(&live, &current, now)?,
+        };
         if !matches!(
-            stack
-                .meta
-                .submit(placement.update(&live, &current, rule.map(|(xml, _)| xml.to_owned()))?)
-                .await?,
+            stack.meta.submit(claim).await?,
             MutationOutcome::StorageUpdated { applied: true }
         ) {
             return Err(Failure::Superseded);
         }
+        let lease = crate::stack::maintenance_lease(
+            &stack.storage_generation,
+            std::sync::Arc::new((stack.storage_lifetime.clone(), exchange)),
+        );
         if stack
             .blob_local
-            .exchange_archive(&live, &current, None, archive_lease(stack))
+            .exchange_archive(&live, &current, None, lease)
             .await
             .map_err(|_| Failure::Source)?
         {

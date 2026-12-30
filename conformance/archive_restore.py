@@ -265,10 +265,10 @@ def serving(binary, env, port, *, crash_on_exit=False):
             wait_for("local node readiness", ready, process, 20)
             yield process
             require(process.poll() is None, f"Cairn exited unexpectedly: {process.returncode}")
-            if crash_on_exit:
+        finally:
+            if crash_on_exit and process.poll() is None:
                 process.kill()
                 require(process.wait(timeout=10) == -signal.SIGKILL, "fixture did not die by SIGKILL")
-        finally:
             if process.poll() is None:
                 process.terminate()
                 try:

@@ -195,3 +195,7 @@ The offline SQLite restore validates the live projection and detaches receipts a
 has verified the local payloads in the backup. The receipt never authorizes eviction on its own.
 Schema v51 fences incompatible readers and persists archive owner, ACL, visibility and
 roll-up recovery generation. SetArchive forces FULL and a failed durability setting fails the batch.
+Physical eviction is single-shard SQLite only. `SqliteMetadataStore` orders eligibility changes
+against the physical I/O lease on eviction-enabled nodes. Both owned and shared submissions must
+participate. Keep ordinary restore checks separate from expiry claims: a retry of `Expired` must
+still check replication, lock, TTL and versioning inside the Writer.

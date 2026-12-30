@@ -4018,6 +4018,7 @@ mod tests {
             expected: None,
             next: serde_json::to_string(&archive).unwrap(),
             lifecycle: Some("<changed/>".to_owned()),
+            reclaim_at: None,
         };
         let submit = |update: &ArchiveUpdate| match apply_in_savepoint(
             &conn,
@@ -4103,6 +4104,7 @@ mod tests {
         );
         let mut expiry = ArchiveUpdate {
             expected: Some(finish.next.clone()),
+            reclaim_at: Some(Timestamp(86_400_000)),
             next: ArchiveState {
                 restore: RestoreState::Expired,
                 ..archive.clone()
@@ -4112,6 +4114,7 @@ mod tests {
             ..finish.clone()
         };
         let renewal = ArchiveUpdate {
+            reclaim_at: None,
             next: ArchiveState {
                 restore: RestoreState::Ready {
                     until: Timestamp(172_800_000),
@@ -4122,6 +4125,12 @@ mod tests {
             .unwrap(),
             ..expiry.clone()
         };
+        assert!(
+            !submit(&expiry),
+            "suspended versioning must block physical eviction"
+        );
+        conn.execute("UPDATE buckets SET versioning_state='enabled'", [])
+            .unwrap();
         assert!(submit(&expiry));
         assert!(
             !submit(&renewal),
@@ -4139,6 +4148,11 @@ mod tests {
             "a prior expiry cannot evict a renewed grant"
         );
         expiry.expected = Some(renewal.next.clone());
+        assert!(
+            expiry.validate().is_err(),
+            "the renewed grant is not yet due"
+        );
+        expiry.reclaim_at = Some(Timestamp(172_800_000));
         assert!(submit(&expiry));
         assert!(submit(&restore_again));
         assert!(submit(&finish));
@@ -4244,6 +4258,7 @@ mod tests {
                 expected: None,
                 next: serde_json::to_string(&placement).unwrap(),
                 lifecycle: Some(lifecycle.clone()),
+                reclaim_at: None,
             };
             assert!(matches!(
                 apply_in_savepoint(&conn, Mutation::SetArchive(Box::new(update.clone()))).unwrap(),
