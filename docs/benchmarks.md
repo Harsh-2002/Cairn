@@ -3280,5 +3280,98 @@ from these timings. This diagnostic is under the p99 sample floor.
 [Ordered per-request sync intervals and counts](performance-evidence/2026-12/sync-split-2026-12-30.json)
 SHA-256 `0786dac5b0cbaedffa07ece7ee01a3268daf1a47a5246dff7716e894a4ec4c78`.
 
+### 47.5 Smaller page cache on the static build
+
+The §47.3 binary and ext4 guest layout ran again with only
+`CAIRN_META_CACHE_BYTES_PER_CONN=4194304` changed in the server configuration.
+Over 2,401.0 seconds, 80,143 operations and 112,825 requests completed with
+zero reported errors, mismatches or 5xx. All 2,479 terminal cleanups verified,
+both expiry checks passed and 2,397 health probes succeeded (worst 28 ms).
+The guest recorded 275,617 flushes. This is a memory control; the two runs
+completed different amounts of work and do not establish a throughput gain.
+
+| KiB | Default 64 MiB per connection | 4 MiB per connection |
+|---|---:|---:|
+| Middle-third anonymous RSS | 73,541 | 53,150 |
+| Final-third anonymous RSS | 87,441 | 79,351 |
+| Change in anonymous RSS | +13,900 (+18.9%) | +26,201 (+49.3%) |
+| Final-third total RSS | 102,320 | 96,939 |
+| Peak sampled RSS | 108,296 | 110,868 |
+| Anonymous RSS after idle | 89,680 | 80,528 |
+| File-backed RSS after idle | 16,404 | 27,528 |
+| Total RSS after idle | 106,084 | 108,056 |
+
+The smaller cache began lower, but anonymous RSS rose in every window.
+The lower late anonymous RSS did not translate into a lower peak or idle
+total. Mean thread count held at 113 from the second window onward.
+Between the middle and final pairs of database observations, activity
+and index allocation grew by 4,352 KiB versus 26,201 KiB of anonymous RSS.
+At the default budget the corresponding deltas were 3,512 and 13,900 KiB.
+The database snapshots are near the window midpoints and measure allocation,
+not live cache bytes. These results do not establish a leak or justify a
+smaller default. Measure live page-cache allocations by connection before
+assigning the remaining memory to SQLite.
+
+[Smaller-cache disk observations](performance-evidence/2026-12/disk-limited-2026-12-30.json)
+SHA-256 `50815445b3d4e3d99e467e78be77af6245bac5ba1a06b346f049a7c72bd83bd7`.
+
+### 47.6 Separate bucket directories
+
+Repeat §47.4 with the same static executable and sequence, placing fresh
+keys in one bucket and the repeatedly replaced key in another. Each bucket
+also held its own fixed 1 MiB read target. Both used the same socket and
+filesystem. Alongside sync calls, trace successful `unlinkat` calls on
+the two bucket directories. Retain only aggregate counts and numeric
+per-request observations. The 1,024 measured PUTs and 2,048 GETs verified.
+
+| Foreground PUT | Intervals | Fresh directory syncs | Overwrite directory syncs | Mean PUT ms |
+|---|---:|---:|---:|---:|
+| Fresh | 512 | 512 | 106 | 124.77 |
+| Overwrite | 512 | 0 | 625 | 125.71 |
+
+Every fresh PUT overlapped exactly one sync of its own directory.
+**All 219 additional directory syncs belonged to the overwrite bucket.**
+The trace observed 521 successful object unlinks, all in that bucket,
+including warm-up. Of 79 fresh PUTs overlapping an overwrite-directory
+sync, 61 overlapped a successful unlink too. Of the other 433 fresh PUTs,
+only one overlapped such an unlink. Mean fresh PUT time was 148.79 ms
+with the extra sync versus 120.38 ms without it.
+
+This locates the extra work in the bucket holding superseded versions.
+It also shows why an extra sync within a PUT interval need not belong to
+that PUT. Longer intervals have more opportunity to overlap cleanup, so
+the 28.41 ms difference is **not** a predicted saving. A cleanup batching
+experiment must verify exact claim ownership, failed-sync retry and
+reclamation before measuring its effect on foreground latency.
+
+[Directory-specific intervals and observed unlink counts](performance-evidence/2026-12/bucket-isolation-2026-12-30.json)
+SHA-256 `8db264b2f50c87be16f0ee872deee847ec38aa3ec2e967fae4f2929a147cb2c8`.
+
+## 48. Real peer restore size and eligibility
+
+Four independent two-node fixtures used the §47.2 static musl binary on
+local XFS, a versioned HTTPS destination and one-second lifecycle scans.
+For each eligible size, a newer decoy became current after the remote
+readback. The original pinned generation was restored exactly. There was
+one verified archive copy, one eviction and one restore per size. Logical
+bucket and owner charges remained at the payload size throughout.
+
+| Payload | Allocated bytes: original → stub → restored | POST to first verified 1 KiB / whole digest |
+|---|---:|---:|
+| 4 KiB | 8,192 → 4,096 → 8,192 | 1,035.8 / 1,038.0 ms |
+| 1 MiB | 3,145,728 → 4,096 → 1,052,672 | 1,037.1 / 1,043.1 ms |
+| 16 MiB | 17,305,600 → 4,096 → 16,781,312 | 1,045.4 / 1,110.0 ms |
+
+The boundary fixture left a 16 MiB + 1 byte object byte-exact and local
+while a 4 KiB control under the same rule transitioned. Only one version
+reached that destination. The measurements use `st_blocks × 512`, including
+preallocated space. The 1 MiB case is why an allocation difference must not
+be treated as the size of an archived payload. Each time is one end-to-end
+loopback observation including queueing, polling and verification; none is
+a provider SLA or tail percentile.
+
+[Per-size file, version, quota and timing checks](performance-evidence/2026-12/archive-sizes-2026-12-30.json)
+SHA-256 `422d719a313c5f8062fc4c9aa30bb0dae36e25c8de9a6445342a147a3fbff300`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

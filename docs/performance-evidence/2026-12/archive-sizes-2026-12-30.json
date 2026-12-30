@@ -1,0 +1,218 @@
+{
+  "binary_identity_verified": 1,
+  "cases": [
+    {
+      "archive_operation_errors": 0,
+      "evicted": {
+        "allocated_bytes": 4096,
+        "file_bytes": 1226,
+        "st_blocks": 8
+      },
+      "evictions": 1,
+      "first_verified_range_bytes": 1024,
+      "listeners_closed": 2,
+      "original": {
+        "allocated_bytes": 8192,
+        "file_bytes": 5005,
+        "st_blocks": 16
+      },
+      "passed": 1,
+      "payload_bytes": 4096,
+      "peer_current_before_decoy_verified": 1,
+      "peer_decoy_current_verified": 1,
+      "peer_pinned_readback_bytes": 4096,
+      "peer_versions_after_restore": 2,
+      "peer_versions_before_decoy": 1,
+      "quota_after_eviction": {
+        "current_objects": 1,
+        "logical_bytes": 4096,
+        "owner_logical_bytes": 4096,
+        "versions": 1
+      },
+      "quota_after_restore": {
+        "current_objects": 1,
+        "logical_bytes": 4096,
+        "owner_logical_bytes": 4096,
+        "versions": 1
+      },
+      "quota_before_eviction": {
+        "current_objects": 1,
+        "logical_bytes": 4096,
+        "owner_logical_bytes": 4096,
+        "versions": 1
+      },
+      "restore_accept_elapsed_ns": 7446000,
+      "restore_first_verified_range_elapsed_ns": 1035796109,
+      "restore_full_digest_elapsed_ns": 1038016901,
+      "restore_verified_bytes": 4096,
+      "restored": {
+        "allocated_bytes": 8192,
+        "file_bytes": 5005,
+        "st_blocks": 16
+      },
+      "restored_client_bytes": 4096,
+      "restores": 1,
+      "source_cold_access_checks": 2,
+      "source_current_after_restore_verified": 1,
+      "transition_verified_bytes": 4096,
+      "transitions": 1,
+      "verified_peer_archive_copies": 1
+    },
+    {
+      "archive_operation_errors": 0,
+      "evicted": {
+        "allocated_bytes": 4096,
+        "file_bytes": 1232,
+        "st_blocks": 8
+      },
+      "evictions": 1,
+      "first_verified_range_bytes": 1024,
+      "listeners_closed": 2,
+      "original": {
+        "allocated_bytes": 3145728,
+        "file_bytes": 1049491,
+        "st_blocks": 6144
+      },
+      "passed": 1,
+      "payload_bytes": 1048576,
+      "peer_current_before_decoy_verified": 1,
+      "peer_decoy_current_verified": 1,
+      "peer_pinned_readback_bytes": 1048576,
+      "peer_versions_after_restore": 2,
+      "peer_versions_before_decoy": 1,
+      "quota_after_eviction": {
+        "current_objects": 1,
+        "logical_bytes": 1048576,
+        "owner_logical_bytes": 1048576,
+        "versions": 1
+      },
+      "quota_after_restore": {
+        "current_objects": 1,
+        "logical_bytes": 1048576,
+        "owner_logical_bytes": 1048576,
+        "versions": 1
+      },
+      "quota_before_eviction": {
+        "current_objects": 1,
+        "logical_bytes": 1048576,
+        "owner_logical_bytes": 1048576,
+        "versions": 1
+      },
+      "restore_accept_elapsed_ns": 7362292,
+      "restore_first_verified_range_elapsed_ns": 1037117251,
+      "restore_full_digest_elapsed_ns": 1043139959,
+      "restore_verified_bytes": 1048576,
+      "restored": {
+        "allocated_bytes": 1052672,
+        "file_bytes": 1049491,
+        "st_blocks": 2056
+      },
+      "restored_client_bytes": 1048576,
+      "restores": 1,
+      "source_cold_access_checks": 2,
+      "source_current_after_restore_verified": 1,
+      "transition_verified_bytes": 1048576,
+      "transitions": 1,
+      "verified_peer_archive_copies": 1
+    },
+    {
+      "archive_operation_errors": 0,
+      "evicted": {
+        "allocated_bytes": 4096,
+        "file_bytes": 1234,
+        "st_blocks": 8
+      },
+      "evictions": 1,
+      "first_verified_range_bytes": 1024,
+      "listeners_closed": 2,
+      "original": {
+        "allocated_bytes": 17305600,
+        "file_bytes": 16778133,
+        "st_blocks": 33800
+      },
+      "passed": 1,
+      "payload_bytes": 16777216,
+      "peer_current_before_decoy_verified": 1,
+      "peer_decoy_current_verified": 1,
+      "peer_pinned_readback_bytes": 16777216,
+      "peer_versions_after_restore": 2,
+      "peer_versions_before_decoy": 1,
+      "quota_after_eviction": {
+        "current_objects": 1,
+        "logical_bytes": 16777216,
+        "owner_logical_bytes": 16777216,
+        "versions": 1
+      },
+      "quota_after_restore": {
+        "current_objects": 1,
+        "logical_bytes": 16777216,
+        "owner_logical_bytes": 16777216,
+        "versions": 1
+      },
+      "quota_before_eviction": {
+        "current_objects": 1,
+        "logical_bytes": 16777216,
+        "owner_logical_bytes": 16777216,
+        "versions": 1
+      },
+      "restore_accept_elapsed_ns": 7757860,
+      "restore_first_verified_range_elapsed_ns": 1045374122,
+      "restore_full_digest_elapsed_ns": 1109956062,
+      "restore_verified_bytes": 16777216,
+      "restored": {
+        "allocated_bytes": 16781312,
+        "file_bytes": 16778133,
+        "st_blocks": 32776
+      },
+      "restored_client_bytes": 16777216,
+      "restores": 1,
+      "source_cold_access_checks": 2,
+      "source_current_after_restore_verified": 1,
+      "transition_verified_bytes": 16777216,
+      "transitions": 1,
+      "verified_peer_archive_copies": 1
+    },
+    {
+      "archive_operation_errors": 0,
+      "evicted": {
+        "allocated_bytes": 4096,
+        "file_bytes": 1226,
+        "st_blocks": 8
+      },
+      "evictions": 1,
+      "listeners_closed": 2,
+      "original": {
+        "allocated_bytes": 8192,
+        "file_bytes": 5005,
+        "st_blocks": 16
+      },
+      "oversize_hot_verified_bytes": 16777217,
+      "oversize_local": {
+        "allocated_bytes": 16785408,
+        "file_bytes": 16778138,
+        "st_blocks": 32784
+      },
+      "oversize_payload_bytes": 16777217,
+      "passed": 1,
+      "payload_bytes": 4096,
+      "peer_versions": 1,
+      "quota_after_eviction": {
+        "current_objects": 2,
+        "logical_bytes": 16781313,
+        "owner_logical_bytes": 16781313,
+        "versions": 2
+      },
+      "quota_before_eviction": {
+        "current_objects": 2,
+        "logical_bytes": 16781313,
+        "owner_logical_bytes": 16781313,
+        "versions": 2
+      },
+      "source_cold_access_checks": 2,
+      "transition_verified_bytes": 4096,
+      "transitions": 1
+    }
+  ],
+  "lifecycle_interval_ms": 1000,
+  "passed": 1
+}

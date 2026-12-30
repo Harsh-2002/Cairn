@@ -418,6 +418,38 @@ def check_sync_split(report, binary_sha):
             "bucket synchronization counts changed")
 
 
+def check_disk_cache_control(default, limited):
+    check_disk_activity(limited)
+    require(limited["backing"]["binary_sha256"] == default["backing"]["binary_sha256"]
+            and limited["cache_bytes_per_conn"] == 4 * 1024**2 and "cache_bytes_per_conn" not in default,
+            "unmatched disk cache fixtures")
+    require(limited["rss_anon_late_kib"] < default["rss_anon_late_kib"]
+            and limited["rss_peak_kib"] > default["rss_peak_kib"]
+            and limited["post_load"][-1]["VmRSS"] > default["post_load"][-1]["VmRSS"],
+            "reassess disk cache peak and idle memory")
+    for report, expected in ((default, 3512), (limited, 4352)):
+        points = report["disk_observations"]
+        mid, late = (sum(p["activity_bytes"] for p in points[i:i+2]) for i in (2, 4))
+        require(late - mid == 2 * 1024 * expected, "activity allocation comparison changed")
+    return limited["rss_anon_late_kib"] / limited["rss_anon_mid_kib"] - 1
+
+
+def check_bucket_isolation(report, binary_sha):
+    require(report["binary_sha256"] == binary_sha and report["columns"] ==
+            ["overwrite", "request_us", "fresh_dir_calls", "overwrite_dir_calls", "dir_us", "hot_unlinks"]
+            and len(report["intervals"]) == 1024, "incomplete bucket isolation")
+    totals = [0, 0]
+    for i, row in enumerate(report["intervals"]):
+        require(len(row) == 6 and all(type(v) is int and v >= 0 for v in row),
+                "invalid directory observation")
+        hot, elapsed, fresh_calls, hot_calls, _, _ = row
+        require(hot == int(i % 4 in (1, 2)) and elapsed > 0
+                and fresh_calls == 1 - hot and hot_calls >= hot, "missing foreground bucket barrier")
+        totals[hot] += hot_calls
+    require(totals == [106, 625] and report["observed_hot_bucket_unlinks"] == 521
+            and sum(row[-1] for row in report["intervals"]) == 500, "reassess deferred cleanup attribution")
+
+
 def check_heap(report):
     require(check_endurance(report), "reassess default heap trend")
     heap = report["glibc_heap"]
@@ -485,6 +517,39 @@ def check_archive_accounting(report):
             == recovery["observed_blob_allocation_reduction_bytes"] > 0
             and recovery["before_eviction"] == recovery["restored"],
             "archive allocation does not reconcile")
+
+
+def check_archive_sizes(report):
+    cases = report["cases"]
+    require(report["passed"] == report["binary_identity_verified"] == 1
+            and report["lifecycle_interval_ms"] == 1000
+            and [r["payload_bytes"] for r in cases] == [4096, 1048576, 16777216, 4096],
+            "incomplete archive size matrix")
+    for i, row in enumerate(cases):
+        size = row["payload_bytes"]
+        require(row["passed"] == row["transitions"] == row["evictions"] == 1
+                and row["transition_verified_bytes"] == size and row["archive_operation_errors"] == 0
+                and row["listeners_closed"] == 2, "incomplete archive size transition")
+        quota = row["quota_before_eviction"]
+        objects = 2 if i == 3 else 1
+        require(quota == row["quota_after_eviction"] and quota["current_objects"] == quota["versions"] == objects
+                and quota["logical_bytes"] == quota["owner_logical_bytes"] == size + (16777217 if i == 3 else 0),
+                "archive size quota mismatch")
+        if i == 3:
+            require(row["oversize_hot_verified_bytes"] == row["oversize_payload_bytes"] == 16777217
+                    and row["peer_versions"] == 1, "oversized object not verified locally")
+        else:
+            require(row["peer_versions_before_decoy"] == row["peer_decoy_current_verified"] ==
+                    row["verified_peer_archive_copies"] == row["restores"] == 1
+                    and row["peer_versions_after_restore"] == 2 and row["quota_after_restore"] == quota
+                    and row["peer_pinned_readback_bytes"] == row["restore_verified_bytes"] ==
+                    row["restored_client_bytes"] == size and row["first_verified_range_bytes"] == 1024
+                    and 0 < row["restore_accept_elapsed_ns"] <= row["restore_first_verified_range_elapsed_ns"]
+                    <= row["restore_full_digest_elapsed_ns"], "incomplete pinned restore or timing")
+        for key in ("original", "evicted", "oversize_local" if i == 3 else "restored"):
+            file = row[key]
+            require(file["allocated_bytes"] == file["st_blocks"] * 512 >= file["file_bytes"] > 0,
+                    "inconsistent archive allocation")
 
 
 def check_archive_peer(report, builds):
@@ -621,6 +686,7 @@ def verdicts():
     fresh = evidence("handshakes-negotiated")["arms"]
     check_handshakes(fresh)
     check_archive_peer(evidence("archive-peer"), {r["binary_sha256"] for r in fresh})
+    check_archive_sizes(evidence("archive-sizes"))
     builds = {r["arm"]: r["binary_sha256"] for r in fresh}
     plain_cpu, stream_cpu, file_cpu = check_cpu_split(evidence("transport-attribution")["arms"], builds)
     _, bulk_stream, bulk_file = check_cpu_split(evidence("transport-attribution-8m")["arms"], builds, mib=8)
@@ -680,12 +746,15 @@ if __name__ == "__main__":
         disk = evidence("disk-release")
         check_disk_activity(disk)
         check_sync_split(evidence("sync-split"), disk["backing"]["binary_sha256"])
+        check_bucket_isolation(evidence("bucket-isolation"), disk["backing"]["binary_sha256"])
         require(disk["backing"]["binary_sha256"] == evidence("sync-overlap")["binary_sha256"]
                 and "cache_bytes_per_conn" not in disk, "disk release build or cache changed")
         growth = disk["rss_anon_late_kib"] / disk["rss_anon_mid_kib"] - 1
         require(growth > 0.10, "reassess disk-backed memory growth")
         print(f"Disk-backed release: {disk['total_ops']} operations, {disk['http_5xx']} HTTP 5xx, "
               f"{disk['terminal_cleanup']['verified']} cleanups, anonymous RSS {growth:+.1%}.")
+        disk_control = check_disk_cache_control(disk, evidence("disk-limited"))
+        print(f"4 MiB cache: anonymous RSS {disk_control:+.1%}; peak and idle total RSS above default.")
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

@@ -42,7 +42,7 @@ ordinary TLS and local payloads. The PR is not a replacement for that release ye
 | 2. Bounded io_uring staging | **Failed acceptance** | [Five pairs](benchmarks.md#23-local-write-qualification): median 1 MiB throughput −3.9% serial and +14.3% concurrent. Concurrent 8 MiB throughput −13.7%. [File sync](benchmarks.md#43-separating-file-sync-from-ring-handoff) dominated sampled finalization. | Require stable A/A storage controls, ≥20% at 1 MiB and no protected regression >10%. Retain file and directory barriers. |
 | 3. Kernel TLS | **Failed acceptance** | [1 MiB CPU split](benchmarks.md#40-where-the-https-cpu-cost-moved): 191 fewer user ticks, 255 more system ticks than rustls, +14.3% CPU/GiB. [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests): +14.7%. Eight times fewer requests barely changed the extra kernel cost at fixed bytes. | Profile bulk kernel work before changing dispatch. Demonstrate an end-to-end gain including handshakes while preserving negotiation and fallback. |
 | 4. HTTPS file transfers | **Failed acceptance** | [Matched 1 MiB](benchmarks.md#40-where-the-https-cpu-cost-moved) and [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests) file sends saved 10.0% and 10.1% CPU/GiB vs rustls. The earlier [8 MiB proxy](benchmarks.md#33-large-https-reads-and-fresh-connections) saved 23.4%. | Meet the native CPU or equal-CPU throughput gate. Qualify mixed proxy traffic, small requests, p99 and reset accounting. |
-| 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability) in both builds. [Rename and expiry drills](benchmarks.md#22-archive-recovery-and-space), [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load) and disconnected backup passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
+| 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability). [4 KiB through 16 MiB](benchmarks.md#48-real-peer-restore-size-and-eligibility) restored exactly; 16 MiB + 1 stayed local. [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load) and disconnected backup passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
 | 6. S3 over RDMA | **Passed — virtual scope** | [Five live Software RoCE runs](rdma-research.md#cancellation-and-queue-pair-teardown) after the shutdown fix. Zero bytes credited to cancelled readers, 24 MiB on the survivor and 48/8 MiB clean. Independent capture saw no guest-wire TCP. | The requested two-kernel virtual transport is verified. Physical devices are unnecessary for this verdict; production packaging and hardware speedups are separate decisions. |
 
 **Decision rules.** Production-ready requires all applicable gates on the candidate,
@@ -60,7 +60,7 @@ not the suitability of any feature for production.
 
 **Cross-cutting release blockers:** reproduce the [small-write and delete findings](benchmarks.md#27-unchanged-cairn-control)
 under repeatable load, investigate [XFS small PUT cost](benchmarks.md#28-local-small-write-and-delete-control),
-and resolve the [disk-backed anonymous-memory trend](benchmarks.md#473-static-release-profile-on-ext4).
+and resolve the [disk-backed anonymous-memory trend](benchmarks.md#475-smaller-page-cache-on-the-static-build).
 The absolute leak threshold passed but anonymous RSS grew through all six windows
 on both tmpfs and ext4. The short runs do not qualify the proposed 24-hour
 disk-backed run and 72-hour release-candidate soak.
@@ -146,6 +146,8 @@ disk-backed run and 72-hour release-candidate soak.
 | `d3a0419` [mixed request timing](benchmarks.md#472-mixed-put-sync-overlap) | Static musl build, 1,024 timed overwrites and 2,048 byte-verified GETs. Sync calls overlapped 97.36% of measured PUT wall time and 98.03% for the slowest 52. | Separate object, bucket and cleanup costs. Overlap is not causation; no fsync removal or p99 claim. |
 | `d3a0419` hosted validation | [All 66 jobs passed](https://github.com/Harsh-2002/Cairn/actions/runs/52721604713), including the required check and the two-Cairn archive step. | Applies to the published PR head, not later evidence changes. Performance and endurance gates remain independent. |
 | `d3a0419` [static disk soak](benchmarks.md#473-static-release-profile-on-ext4) | 70,644 operations, 100,050 requests, 2,162 cleanups, no reported errors. Anonymous RSS rose 18.9% and fell only 992 KiB after idle. | Memory hold. The behavior also occurs with musl on disk; isolate the page-cache budget on that same build. |
+| `d3a0419` [4 MiB disk control](benchmarks.md#475-smaller-page-cache-on-the-static-build) | 80,143 operations, 112,825 requests, 2,479 cleanups and zero 5xx. Anonymous RSS rose 49.3% from a lower starting level. Peak and idle total RSS both exceeded the default run. | Keep the default. A smaller cache alone did not establish steady state. |
+| `d3a0419` [directory isolation](benchmarks.md#476-separate-bucket-directories) | With fresh writes and overwrites separated, all 219 extra bucket syncs and all 521 observed successful unlinks were in the overwrite bucket. | Evaluate coalescing cleanup work without dropping any claim's barrier. Overlap alone does not quantify savings. |
 | `d3a0419` [sync split](benchmarks.md#474-separating-object-and-directory-syncs) | 512 fresh PUTs and 512 overwrites each overlapped a root, staged-file, bucket and final-object sync. 199 intervals included more than one bucket sync. | Attribute these additional operations with separate bucket directories. Preserve both file barriers. |
 | [Archive sizing](operations.md#sizing-a-versioned-archive-destination) | Reconciled all 1,525 requests in the recovery drill, including 693 responses with status 503. Uploads consumed 36,700,440 bytes; readback and restore delivered 72,352,296 bytes. | Count traffic in both directions and every retained generation. These are fixture inputs, not cloud prices. |
 | Isolated metadata CPU experiment | The candidate removes redundant validation and encoding while preserving the three blocking jobs and every durability barrier. The new canonical-byte regression passed in both storage modes. Default blob integration: 60 passed; ring-enabled: 62 passed, two benchmarks ignored. | Require stable controls and a material measured CPU benefit before a disk trial. Keep this change outside the supported server until qualified. |
@@ -222,11 +224,13 @@ disk-backed run and 72-hour release-candidate soak.
   The live conflict drill, Writer tests and locked-rename crash drill cover pre-publication
   races and process death during exchange. The remaining production gate is power-loss
   testing on representative storage. SIGKILL and injected I/O errors cannot prove that boundary.
-- [ ] **Blocked for production sizing:** measure bytes actually freed, time to readable restore, peak staging space, retry backlog
-  and total cost including readback, egress and retained versions. Document remote orphan
-  handling, credential rotation, repair and rollback before enabling eviction for real data.
-  [Local space and retry measurements](benchmarks.md#22-archive-recovery-and-space) and the
-  [operator procedure](operations.md#experimental-archive-qualification) are available.
+- [x] [Real peer sizing](benchmarks.md#48-real-peer-restore-size-and-eligibility): record
+  local allocation and restore latency through verified bytes across three payload sizes,
+  check the upper eligibility boundary and preserve logical quota. Measure peak staging
+  and retry backlog in the [outage fixture](benchmarks.md#29-archive-backlog-under-foreground-load).
+- [ ] **Blocked for production sizing:** confirm site-wide free space and recovery time,
+  including retained versions, readback, egress, backups and any readers holding old inodes.
+  Follow the [operator procedure](operations.md#experimental-archive-qualification).
   A provider rate card, retention schedule, workload distribution and representative outage
   are required to estimate a production bill and recovery time.
 

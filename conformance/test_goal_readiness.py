@@ -8,6 +8,25 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_large_peer_trial_must_distinguish_limit_from_one_byte_over(self):
+        report = gate.evidence("archive-sizes")
+        report["cases"][-1]["peer_versions"] = 2
+        with self.assertRaisesRegex(ValueError, "oversized object"):
+            gate.check_archive_sizes(report)
+
+    def test_overlapping_cleanup_cannot_replace_the_fresh_bucket_barrier(self):
+        report = gate.evidence("bucket-isolation")
+        row = next(r for r in report["intervals"] if r[0] == 0 and r[3] > 0)
+        row[2] = 0
+        with self.assertRaisesRegex(ValueError, "foreground bucket barrier"):
+            gate.check_bucket_isolation(report, report["binary_sha256"])
+
+    def test_different_binary_cannot_establish_a_cache_only_comparison(self):
+        default, limited = gate.evidence("disk-release"), gate.evidence("disk-limited")
+        limited["backing"]["binary_sha256"] = gate.evidence("disk-pilot")["backing"]["binary_sha256"]
+        with self.assertRaisesRegex(ValueError, "unmatched disk cache"):
+            gate.check_disk_cache_control(default, limited)
+
     def test_archive_download_budget_cannot_omit_mandatory_verification(self):
         report = gate.evidence("archive-pressure")
         report["provider"]["get_bodies_written_bytes"]["initial"] = 0
