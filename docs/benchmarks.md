@@ -3167,5 +3167,42 @@ long enough for session expiry, a steady-state verdict or a release claim.
 [Pilot observations](performance-evidence/2026-12/disk-pilot-2026-12-30.json)
 SHA-256 `5dcc3694aaf2ce09949ae2288de2212d440a207c98c3319d2c36c8ab9132359e`.
 
+### 47.2 Mixed PUT sync overlap
+
+A separate disposable guest used the default-feature `d3a0419` x86-64
+Linux musl binary (Rust 1.101.0, Zig 0.16.0, cargo-zigbuild 0.23.0, release
+profile, no ELF `NEEDED` entries). SHA-256:
+`ac9491c2177d1cb87c9170dc070385adc4dbda9dd5ca8350189e57d6a9ef736d`.
+After 20 warm-up cycles the §26 client alternated 4 KiB overwrites and
+readbacks, HEAD and a 1 MiB GET on a single socket. All 1,024 measured
+cycles completed and all 2,048 measured bodies verified. Storage used a
+2 GiB ext4 loop filesystem on a virtual disk.
+
+The diagnostic traced only `fsync` and `fdatasync` for this Cairn process
+and its threads. For each PUT, clip the syscall wall intervals to the
+client interval and take their union. Count overlapping calls once, even
+across worker threads. Class-specific times may overlap and are not additive.
+The `namespace` category here includes **both** directory and object-file
+`fsync` outside the root and SQLite files. In particular, the committed
+inline trailer requires its own barrier (see §17.1).
+
+| Population | Mean client PUT | Mean outside observed sync intervals | Covered wall time |
+|---|---:|---:|---:|
+| All 1,024 | 112.72 ms | 2.97 ms | 97.36% |
+| Central 512 by duration | 106.47 ms | 3.00 ms | 97.18% |
+| Slowest 52 | 195.36 ms | 3.86 ms | 98.03% |
+
+Every PUT overlapped one data-root `fsync` and one staged-file `fdatasync`.
+There were 2,244 additional non-SQLite syncs and 16 SQLite syncs within
+the measured PUT intervals. Of the 82.64 ms difference between the slowest
+52 and overall means, only 0.88 ms lay outside observed sync intervals.
+This is temporal overlap, **not** a claim that every syscall blocked that
+request: previous-version cleanup and checkpoint work can run concurrently.
+Tracing and the virtual filesystem also affect absolute times. This run
+does not qualify p99 or substitute for the XFS comparison.
+
+[Per-request intervals and numeric summary](performance-evidence/2026-12/sync-overlap-2026-12-30.json)
+SHA-256 `4e9e0b2d8483a403937c78e5425b28d167dc7b7f2485d624b68a6373a67d14ec`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

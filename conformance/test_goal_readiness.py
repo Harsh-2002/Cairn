@@ -8,6 +8,13 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_concurrent_sync_time_cannot_exceed_the_client_interval(self):
+        report = gate.evidence("sync-overlap")
+        row = next(row for row in report["intervals"] if sum(row[2:6]) > row[0])
+        row[1] = sum(row[2:6])
+        with self.assertRaisesRegex(ValueError, "double-counted"):
+            gate.check_sync_overlap(report)
+
     def test_final_sync_cannot_mask_a_stalled_backing_device(self):
         report = gate.evidence("disk-pilot")
         points = report["disk_observations"]

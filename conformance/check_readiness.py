@@ -341,6 +341,30 @@ def check_endurance(report):
     return all(a["anonymous_kib"] < b["anonymous_kib"] for a, b in zip(windows, windows[1:]))
 
 
+def check_sync_overlap(report):
+    rows = report["intervals"]
+    require(report["columns"] == ["request_us", "sync_union_us", "root_us", "staged_us",
+                                  "namespace_us", "sqlite_us", "namespace_calls", "sqlite_calls"]
+            and len(rows) == report["scored_cycles"] == 1024 and report["verified_gets"] == 2048,
+            "incomplete sync trace")
+    for row in rows:
+        require(len(row) == 8 and all(type(v) is int and v >= 0 for v in row)
+                and 0 < row[1] <= row[0] and row[1] <= sum(row[2:6]) + 2
+                and row[6] > 0, "invalid or double-counted sync interval")
+    ordered = sorted(rows, key=lambda row: row[0])
+    for label, group in (("all", ordered), ("central_50_pct", ordered[256:768]), ("slowest_52", ordered[-52:])):
+        measured = report[label]
+        elapsed = sum(row[0] for row in group)
+        covered = sum(row[1] for row in group)
+        require(measured["count"] == len(group) and measured["covered_pct"] == round(100 * covered / elapsed, 2)
+                and measured["mean_put_us"] == round(elapsed / len(group), 1)
+                and measured["mean_nonoverlap_us"] == round((elapsed - covered) / len(group), 1),
+                "sync attribution disagrees with intervals")
+        for name, col in (("namespace", 6), ("sqlite", 7)):
+            require(measured["classes"][name]["calls"] == sum(row[col] for row in group),
+                    "sync call counts do not reconcile")
+
+
 def check_disk_activity(report, *, pilot=False):
     """Require work at each layer. A directory name or one final sync is not a disk witness."""
     backing = report["backing"]
@@ -599,6 +623,7 @@ if __name__ == "__main__":
         reclaimed = check_heap(evidence("soak-heap"))
         require(reclaimed == 43776, "reassess allocator retention")
         check_disk_activity(evidence("disk-pilot"), pilot=True)
+        check_sync_overlap(evidence("sync-overlap"))
         print("Disk pilot: six ext4 intervals with process writes, device writes and guest flushes.")
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
