@@ -133,6 +133,33 @@ def mixed_evidence(rows):
     return sends, eligible
 
 
+def check_memory(report):
+    require(report["driver_rc"] == report["http_5xx"] == 0 and report["gates"] == "none"
+            and not report["failures"] and not report["mismatches"] and not report["errors_sample"],
+            "incomplete memory follow-up")
+    for window in ("mid", "late"):
+        parts = [report[f"rss_{part}_{window}_kib"] for part in ("anon", "file", "shmem")]
+        # Component and total averages are rounded separately to whole KiB.
+        require(parts[0] > 0 and min(parts) >= 0 and
+                abs(report[f"rss_{window}_kib"] - sum(parts)) <= 2, "inconsistent RSS components")
+
+
+def check_handshakes(arms):
+    require([row["arm"] for row in arms] ==
+            ["rustls", "rustls", "rustls", "ktls", "ktls", "rustls", "rustls", "ktls"],
+            "incorrect fresh-connection arm order")
+    for arm in arms:
+        scored = arm["scored"]
+        expected = 100 if arm["arm"] == "ktls" else 0
+        require(arm["status"] == "ok" and not arm["diagnostic_allow_no_alpn"]
+                and scored["fresh_connections"] == scored["netns_tcp_active_opens"] ==
+                scored["verified_gets"] == scored["server_gets"] == 100
+                and scored["verified_bytes"] == 100 * 4096
+                and scored["fast_stream_gets"] == scored["ktls_offloads"] == expected
+                and scored["ktls_errors"] == scored["fast_stream_errors"] == 0,
+                "fresh-connection count or engagement mismatch")
+
+
 def verdicts():
     arms = evidence("matched-reads")["arms"]
     direct_n, direct = read_ratio(arms, "plain", "baseline", "sendfile")
@@ -168,6 +195,7 @@ def verdicts():
     require(stream > 0.85 and large_stream > 0.85 and native > 0.85 and large_native > 0.85,
             "reassess the native TLS rejection")
     require(large_proxy <= 0.85, "large proxy CPU target is not supported")
+    check_handshakes(evidence("handshakes-negotiated")["arms"])
     archive = evidence("archive-pressure")
     require(archive["result"] == "pass" and archive["crossed_archive_scan_page"]
             and archive["outage_attempts_per_restore"]["beyond_first_page_min"] >= 2
@@ -180,6 +208,7 @@ def verdicts():
             and soak["sts_expiry"].startswith("ok") and soak["terminal_cleanup"]["pending"] == 0
             and soak["terminal_cleanup"]["registered"] == soak["terminal_cleanup"]["verified"] > 0,
             "missing or incomplete soak evidence")
+    check_memory(evidence("soak-rss-components"))
     trace = evidence("rdma-pressure", "txt")
     require(re.findall(r"PASS: (\d+) MiB verified, [1-9]\d* RoCEv2 packets, 0 guest TCP packets", trace)
             == ["24", "48"], "missing isolated RDMA cancellation or clean replay")

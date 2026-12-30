@@ -2618,6 +2618,29 @@ and 3.645 / 3.531 ms overall (rustls / kTLS). CPU was 22–25 ticks per
 [Eight fresh-connection arms](performance-evidence/2026-12/handshakes-diagnostic-2026-12-30.json)
 SHA-256 `efdc14e78b8fdcd3db56e2dd11100b53b8413a881ae3ff1e026e2e9cbf8b085c`.
 
+### 33.2 Fresh connections with negotiated HTTP/1.1
+
+Two optimized builds of `044c4ae` repeated the same connection test with
+strict ALPN on Slate. Every arm negotiated HTTP/1.1, with a fresh connection
+per signed 4 KiB GET. Eight arms completed 800 scored GETs and 64 warm-ups.
+The candidate recorded 300 scored kernel handoffs and 300 streamed bodies
+(324 of each including warm-ups), without a workload fallback or transfer
+error. These objects are below the file-send threshold.
+
+| Median of the three paired p50s, ms | rustls | kTLS |
+|---|---:|---:|
+| Client TLS handshake | 2.354 | 2.375 |
+| First GET | 1.031 | 0.974 |
+| TCP, TLS and first GET combined | 3.454 | 3.438 |
+
+The paired arms consumed 67 and 73 server CPU ticks respectively, excluding
+the two control arms. The timer covers connection establishment **and** the
+request. At 100 requests per arm, this qualifies engagement and correct framing,
+not a CPU gain or p99. Keep the earlier no-ALPN diagnostic separate.
+
+[Negotiated connection observations and executable identities](performance-evidence/2026-12/handshakes-negotiated-2026-12-30.json)
+SHA-256 `cbe2a53b210dc483ee344c5069bb89014abe0acb117147b74793a49248f07003`.
+
 ## 34. Anonymous memory follow-up
 
 The same binary and 14-worker workload as §31 ran for 1,080.2 s in a fresh

@@ -1,0 +1,421 @@
+{
+  "raw_sha256": "05aeda47d816ef9d5999acb56020b451cced38ea4b87d25e1b3a1949456103d7",
+  "arms": [
+    {
+      "pair": 0,
+      "arm": "rustls",
+      "order": 1,
+      "status": "ok",
+      "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "load_average_after": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 0,
+        "ktls_errors": 0,
+        "fast_stream_gets": 0,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.4180544909904711,
+        "server_cpu_ticks": 24,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.068025
+          },
+          "tls_handshake": {
+            "p50": 2.529252
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.595507
+          },
+          "first_get": {
+            "p50": 1.205016
+          },
+          "total": {
+            "p50": 3.861712
+          }
+        }
+      }
+    },
+    {
+      "pair": 0,
+      "arm": "rustls",
+      "order": 2,
+      "status": "ok",
+      "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "load_average_after": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 0,
+        "ktls_errors": 0,
+        "fast_stream_gets": 0,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.37936780299060047,
+        "server_cpu_ticks": 23,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.058389
+          },
+          "tls_handshake": {
+            "p50": 2.350387
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.415809
+          },
+          "first_get": {
+            "p50": 1.022023
+          },
+          "total": {
+            "p50": 3.474739
+          }
+        }
+      }
+    },
+    {
+      "pair": 1,
+      "arm": "rustls",
+      "order": 1,
+      "status": "ok",
+      "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "load_average_after": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 0,
+        "ktls_errors": 0,
+        "fast_stream_gets": 0,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.3758950109768193,
+        "server_cpu_ticks": 23,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.058178
+          },
+          "tls_handshake": {
+            "p50": 2.354017
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.409649
+          },
+          "first_get": {
+            "p50": 1.030606
+          },
+          "total": {
+            "p50": 3.454244
+          }
+        }
+      }
+    },
+    {
+      "pair": 1,
+      "arm": "ktls",
+      "order": 2,
+      "status": "ok",
+      "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "load_average_after": [
+        0.3271484375,
+        0.1689453125,
+        0.11572265625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 100,
+        "ktls_errors": 0,
+        "fast_stream_gets": 100,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.41794055100763217,
+        "server_cpu_ticks": 26,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.070775
+          },
+          "tls_handshake": {
+            "p50": 2.546237
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.628194
+          },
+          "first_get": {
+            "p50": 1.181781
+          },
+          "total": {
+            "p50": 3.874671
+          }
+        }
+      }
+    },
+    {
+      "pair": 2,
+      "arm": "ktls",
+      "order": 1,
+      "status": "ok",
+      "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "load_average_after": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 100,
+        "ktls_errors": 0,
+        "fast_stream_gets": 100,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.36838737400830723,
+        "server_cpu_ticks": 24,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.056736
+          },
+          "tls_handshake": {
+            "p50": 2.375486
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.433132
+          },
+          "first_get": {
+            "p50": 0.971305
+          },
+          "total": {
+            "p50": 3.417011
+          }
+        }
+      }
+    },
+    {
+      "pair": 2,
+      "arm": "rustls",
+      "order": 2,
+      "status": "ok",
+      "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "load_average_after": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 0,
+        "ktls_errors": 0,
+        "fast_stream_gets": 0,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.3832464250153862,
+        "server_cpu_ticks": 22,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.059367
+          },
+          "tls_handshake": {
+            "p50": 2.367506
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.427945
+          },
+          "first_get": {
+            "p50": 1.051894
+          },
+          "total": {
+            "p50": 3.518406
+          }
+        }
+      }
+    },
+    {
+      "pair": 3,
+      "arm": "rustls",
+      "order": 1,
+      "status": "ok",
+      "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "load_average_after": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 0,
+        "ktls_errors": 0,
+        "fast_stream_gets": 0,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.36317577699082904,
+        "server_cpu_ticks": 22,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.05742
+          },
+          "tls_handshake": {
+            "p50": 2.325211
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.382443
+          },
+          "first_get": {
+            "p50": 1.003584
+          },
+          "total": {
+            "p50": 3.429533
+          }
+        }
+      }
+    },
+    {
+      "pair": 3,
+      "arm": "ktls",
+      "order": 2,
+      "status": "ok",
+      "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+      "object_bytes": 4096,
+      "kernel": "6.12.122+deb13-cloud-amd64",
+      "diagnostic_allow_no_alpn": false,
+      "load_average_before": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "load_average_after": [
+        0.46142578125,
+        0.19970703125,
+        0.1259765625
+      ],
+      "scored": {
+        "fresh_connections": 100,
+        "verified_gets": 100,
+        "verified_bytes": 409600,
+        "netns_tcp_active_opens": 100,
+        "server_gets": 100,
+        "ktls_offloads": 100,
+        "ktls_errors": 0,
+        "fast_stream_gets": 100,
+        "fast_stream_errors": 0,
+        "elapsed_s": 0.3700949180056341,
+        "server_cpu_ticks": 23,
+        "cpu_ticks_hz": 100,
+        "cpu_resolution_ok": true,
+        "latency_ms": {
+          "tcp_connect": {
+            "p50": 0.057783
+          },
+          "tls_handshake": {
+            "p50": 2.365355
+          },
+          "tcp_tls_handshake": {
+            "p50": 2.422188
+          },
+          "first_get": {
+            "p50": 0.974468
+          },
+          "total": {
+            "p50": 3.43843
+          }
+        }
+      }
+    }
+  ]
+}

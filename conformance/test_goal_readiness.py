@@ -8,6 +8,16 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_a_missing_memory_component_cannot_be_reported_as_a_plateau(self):
+        report = gate.evidence("soak-rss-components")
+        report["rss_anon_late_kib"] = 0
+        with self.assertRaisesRegex(ValueError, "RSS components"):
+            gate.check_memory(report)
+
+    def test_no_alpn_diagnostics_cannot_replace_negotiated_measurements(self):
+        with self.assertRaisesRegex(ValueError, "engagement mismatch"):
+            gate.check_handshakes(gate.evidence("handshakes-diagnostic")["arms"])
+
     def test_unsubstantiated_promotion_is_not_a_report_pass(self):
         text = gate.TRACKER.read_text(encoding="utf-8")
         verdicts = gate.verdicts()
