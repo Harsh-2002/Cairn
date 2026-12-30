@@ -8,6 +8,19 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_private_transfer_needs_independent_server_accounting(self):
+        row = gate.evidence("mumbai-warmup")["arms"][0]
+        counter = next(c for c in row["scored_counters"] if c["labels"].get("route") == "s3")
+        counter["delta"] -= 1
+        with self.assertRaisesRegex(ValueError, "client and server counts disagree"):
+            gate.private_arm_cost(row, {"rustls": row["binary_sha256"]})
+
+    def test_private_transfer_cannot_omit_client_time_from_server_window(self):
+        row = gate.evidence("mumbai-warmup")["arms"][0]
+        row["server_wall_ns"] = int(row["elapsed_s"] * 1e9) - 1
+        with self.assertRaisesRegex(ValueError, "clocks disagree"):
+            gate.private_arm_cost(row, {"rustls": row["binary_sha256"]})
+
     def test_missing_transport_counter_is_not_a_measured_zero(self):
         report = gate.evidence("mumbai-warmup")
         report["failure"]["observed_streams"] = 0

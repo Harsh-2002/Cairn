@@ -186,6 +186,41 @@ def check_shared_pacing(arms, builds):
             and sum(a["verified_gets"] for a in arms) == 10437, "incorrect shared diagnostic counts")
 
 
+def private_arm_cost(row, builds):
+    from collections import Counter
+    from goal_reads import SUITES, WALL_RATE_TOLERANCE, probe, validate_path
+
+    name = row["arm"]
+    path = dict(SUITES["native"])[name]
+    require(row["private_peer_verified"] is True and row["one_socket"] is True
+            and row["binary_sha256"] == builds["rustls" if name == "rustls" else "ktls"]
+            and row["tls_alpn"] == "http/1.1" and row["tls_version"] == "TLSv1.2"
+            and row["tls_cipher"] in probe.TLS12_CHACHA, "invalid private transfer path")
+    require(row["verified_gets"] == 240 and row["verified_bytes"] == 240 * 1048576
+            and row["warmup_gets"] == 8 and row["scored_request_errors"] == row["missed_slots"] == 0
+            and row["rate_valid"] is True and row["elapsed_s"] > 0
+            and abs(30 / row["elapsed_s"] - 1) <= WALL_RATE_TOLERANCE
+            and row["latency"]["p99"]["ms"] is None and not row["latency"]["p99"]["valid"],
+            "invalid private transfer evidence")
+    for phase, count in (("warmup", 8), ("scored", 240)):
+        counters = row[phase + "_counters"]
+        delta = {(c["metric"], tuple(sorted(c["labels"].items()))): c["delta"] for c in counters}
+        require(len(delta) == len(counters) and all(n >= 0 for n in delta.values())
+                and probe.s3_delta(delta) == Counter({("GET", 200): count}),
+                "private client and server counts disagree")
+        try:
+            validate_path(delta, count, path, True, int(phase == "warmup" and name != "rustls"))
+        except RuntimeError as error:
+            raise ValueError("incorrect private transport counters") from error
+    ticks = row["cpu_ticks_by_mode"]
+    usage = row["server_cpu_ns"] / 1e9
+    require(row["hz"] == 100 and usage > 0 and min(ticks["user"], ticks["system"]) >= 0
+            and abs(ticks["user"] + ticks["system"] - usage * row["hz"]) <= 2
+            and 0 <= row["server_wall_ns"] / 1e9 - row["elapsed_s"] <= 1.5,
+            "private measurement clocks disagree")
+    return usage * 1024**3 / row["verified_bytes"]
+
+
 def check_private_control(report, builds):
     arms, failure = report["arms"], report["failure"]
     require(report["eligible"] is False and failure["arm"] == "ktls-stream"
@@ -193,14 +228,8 @@ def check_private_control(report, builds):
             and failure["observed_streams"] is None, "incomplete private run cannot qualify")
     require([(a["pair"], a["arm"]) for a in arms] == [(0, "rustls"), (0, "rustls"), (1, "rustls")],
             "missing private control")
-    for row in arms:
-        require(row["private_peer_verified"] and row["one_socket"] and row["rate_valid"]
-                and row["binary_sha256"] == builds["rustls"] and row["tls_alpn"] == "http/1.1"
-                and row["verified_gets"] == 240 and row["verified_bytes"] == 240 * 1024**2
-                and row["scored_request_errors"] == row["missed_slots"] == row["retransmits"] == 0
-                and row["latency"]["p99"]["ms"] is None and not row["latency"]["p99"]["valid"],
-                "invalid private transfer evidence")
-    require(0.95 <= arms[1]["server_cpu_ns"] / arms[0]["server_cpu_ns"] <= 1.05,
+    costs = [private_arm_cost(row, builds) for row in arms]
+    require(all(row["retransmits"] == 0 for row in arms) and 0.95 <= costs[1] / costs[0] <= 1.05,
             "unstable private controls")
 
 
@@ -757,10 +786,11 @@ def check_live_pager_v2(report):
     for release in releases:
         require(release["before"]["values"][:2] == [current, current], "discontinuous release")
         current = release["after"]["values"][0]
+    resident_drop = terminal["before"]["rss_before"]["anon_kib"] - terminal["after"]["rss_after"]["anon_kib"]
     require(terminal["calibration"]["values"][:4] == [current, current, 16384, current + 16384]
-            and initial - current == 13_348_608
-            and terminal["before"]["rss_before"]["anon_kib"] - terminal["after"]["rss_after"]["anon_kib"] == 788,
+            and initial - current == 13_348_608 and resident_drop == 788,
             "reassess live allocation versus anonymous RSS")
+    return initial - current, resident_drop
 
 
 def check_terminal_release(report):
@@ -1110,8 +1140,9 @@ if __name__ == "__main__":
         print(f"4 MiB cache: anonymous RSS {disk_control:+.1%}; peak and idle total RSS above default.")
         require(check_terminal_release(evidence("sqlite-release")) == 792, "reassess SQLite resident drop")
         check_live_pager_timeout(evidence("live-pager-timeout"))
-        check_live_pager_v2(evidence("live-pager-v2"))
-        print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
+        released, resident_drop = check_live_pager_v2(evidence("live-pager-v2"))
+        print(f"Static musl: SQLite released {released / 1024**2:.2f} MiB; anonymous RSS fell {resident_drop} KiB.")
+        print(f"Memory HOLD: glibc trim reclaimed {reclaimed} KiB in a separate run; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:
         sys.exit(f"Readiness evidence failed: {error}")

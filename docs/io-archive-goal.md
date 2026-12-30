@@ -43,7 +43,7 @@ ordinary TLS and local payloads. The PR is not a replacement for that release ye
 | 3. Kernel TLS | **Failed acceptance** | [1 MiB CPU split](benchmarks.md#40-where-the-https-cpu-cost-moved): 191 fewer user ticks, 255 more system ticks than rustls, +14.3% CPU/GiB. [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests): +14.7%. Eight times fewer requests barely changed the extra kernel cost at fixed bytes. | Profile bulk kernel work before changing dispatch. Demonstrate an end-to-end gain including handshakes while preserving negotiation and fallback. |
 | 4. HTTPS file transfers | **Failed acceptance** | [Matched 1 MiB](benchmarks.md#40-where-the-https-cpu-cost-moved) and [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests) file sends saved 10.0% and 10.1% CPU/GiB vs rustls. The earlier [8 MiB proxy](benchmarks.md#33-large-https-reads-and-fresh-connections) saved 23.4%. | Meet the native CPU or equal-CPU throughput gate. Qualify mixed proxy traffic, small requests, p99 and reset accounting. |
 | 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability). [4 KiB through 16 MiB](benchmarks.md#48-real-peer-restore-size-and-eligibility) restored exactly; 16 MiB + 1 stayed local. [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load) and disconnected backup passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
-| 6. S3 over RDMA | **Passed — virtual scope** | [Five live Software RoCE runs](rdma-research.md#cancellation-and-queue-pair-teardown) after the shutdown fix. Zero bytes credited to cancelled readers, 24 MiB on the survivor and 48/8 MiB clean. Independent capture saw no guest-wire TCP. | The requested two-kernel virtual transport is verified. Physical devices are unnecessary for this verdict; production packaging and hardware speedups are separate decisions. |
+| 6. S3 over RDMA | **Passed — virtual scope** | [Five live Software RoCE runs](rdma-research.md#cancellation-and-queue-pair-teardown) after the shutdown fix. Zero bytes credited to cancelled readers, 24 MiB on the survivor and 48/8 MiB clean. Independent capture saw no guest-wire TCP. | [Hardware validation is externally blocked](rdma-research.md#deployment-and-alternatives): a Mumbai H4D pair needs 384 vCPUs against a 32-vCPU project limit. Production packaging and hardware speedups remain unverified. |
 
 **Decision rules.** Production-ready requires all applicable gates on the candidate,
 including required CI, rollback and workload evidence. Failed acceptance means a
@@ -62,7 +62,9 @@ not the suitability of any feature for production.
 under repeatable load, investigate [XFS small PUT cost](benchmarks.md#28-local-small-write-and-delete-control),
 and resolve the [disk-backed anonymous-memory trend](benchmarks.md#475-smaller-page-cache-on-the-static-build).
 The absolute leak threshold passed but anonymous RSS grew through all six windows
-on both tmpfs and ext4. The short runs do not qualify the proposed 24-hour
+on both tmpfs and ext4. [Releasing 12.73 MiB of SQLite allocations](benchmarks.md#57-connectionless-sqlite-allocation-observations)
+returned only 788 KiB of anonymous RSS. Measure reuse after idle on the same
+server process. The short runs do not qualify the proposed 24-hour
 disk-backed run and 72-hour release-candidate soak.
 
 ### Milestone log
