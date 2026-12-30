@@ -186,6 +186,24 @@ def check_shared_pacing(arms, builds):
             and sum(a["verified_gets"] for a in arms) == 10437, "incorrect shared diagnostic counts")
 
 
+def check_private_control(report, builds):
+    arms, failure = report["arms"], report["failure"]
+    require(report["eligible"] is False and failure["arm"] == "ktls-stream"
+            and failure["phase"] == "warmup" and failure["expected_streams"] == 8
+            and failure["observed_streams"] is None, "incomplete private run cannot qualify")
+    require([(a["pair"], a["arm"]) for a in arms] == [(0, "rustls"), (0, "rustls"), (1, "rustls")],
+            "missing private control")
+    for row in arms:
+        require(row["private_peer_verified"] and row["one_socket"] and row["rate_valid"]
+                and row["binary_sha256"] == builds["rustls"] and row["tls_alpn"] == "http/1.1"
+                and row["verified_gets"] == 240 and row["verified_bytes"] == 240 * 1024**2
+                and row["scored_request_errors"] == row["missed_slots"] == row["retransmits"] == 0
+                and row["latency"]["p99"]["ms"] is None and not row["latency"]["p99"]["valid"],
+                "invalid private transfer evidence")
+    require(0.95 <= arms[1]["server_cpu_ns"] / arms[0]["server_cpu_ns"] <= 1.05,
+            "unstable private controls")
+
+
 def write_ratio(arms, workload):
     ratios = []
     for pair in range(1, 6):
@@ -1019,6 +1037,7 @@ def verdicts():
     _, bulk_stream, bulk_file = check_cpu_split(evidence("transport-attribution-8m")["arms"], builds, mib=8)
     check_equal_cpu_attempt(evidence("equal-cpu")["arms"])
     check_shared_pacing(evidence("slate-pacing")["arms"], builds)
+    check_private_control(evidence("mumbai-warmup"), builds)
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),

@@ -221,6 +221,9 @@ disk-backed run and 72-hour release-candidate soak.
   blob-store initialization before readiness. **0/17 arms ran.** A separate
   [Debian service check](benchmarks.md#56-mumbai-private-network-startup)
   reproduced the syscall refusal and verified readiness with the revised unit.
+  [The second pair](benchmarks.md#58-private-two-vm-transfer-control) verified
+  720 MiB in three rustls arms before the first kTLS stream warm-up missed
+  the exact path counter. No paired result.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace

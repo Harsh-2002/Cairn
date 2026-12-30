@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_missing_transport_counter_is_not_a_measured_zero(self):
+        report = gate.evidence("mumbai-warmup")
+        report["failure"]["observed_streams"] = 0
+        with self.assertRaisesRegex(ValueError, "incomplete private run"):
+            gate.check_private_control(report, {})
+
     def test_live_observer_rejects_late_delivery_even_if_execution_finished(self):
         trial = gate.evidence("live-pager-v2")
         trial["observations"][13]["stages"]["observed_us"] = 250_001

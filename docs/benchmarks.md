@@ -3741,5 +3741,31 @@ a sustained memory plateau. The endurance gate stays open.
 [Workload, timing brackets, native counters and release census](performance-evidence/2026-12/live-pager-v2-2026-12-30.json)
 SHA-256 `5f1a371e31e84787c316ec03f20b2ea163254fcf9fab48959451802940275e49`.
 
+## 58. Private two-VM transfer control
+
+The Mumbai `c3-highcpu-4` server and `custom-1-1024` client used their
+internal IPv4 addresses in one subnet. After fixing the unit's local
+workload identity, the first 30 s attempt stopped at collection: the
+receiver did not accept the new TCP measurements. That attempt contributed
+no rows. The corrected collector retained the following §40 fixed-rate
+controls (8 signed 1 MiB GETs/s, eight warm-ups per arm).
+
+| rustls arm | Server CPU ms | GET median ms |
+|---|---:|---:|
+| A | 417.59 | 5.947 |
+| B | 416.13 | 5.858 |
+| Pair 1 | 420.35 | 5.897 |
+
+The server-side process clock includes the start and stop coordination
+margin. The control CPU ratio was 0.9965. All 720 scored bodies verified
+on one socket per arm, with no request errors, missed slots or TCP
+retransmissions. The first kTLS stream warm-up did not report the required
+eight fast-stream completions. The count was not captured before rejection;
+it must not be treated as zero. **Three of 17 arms recorded, no paired
+verdict and no p99 claim.**
+
+[Private-path controls and failed phase](performance-evidence/2026-12/mumbai-warmup-2026-12-30.json)
+SHA-256 `fe1ef16a99163ec95742bc906377c055db5e5a7fb9322716478e6b47a5d83c32`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

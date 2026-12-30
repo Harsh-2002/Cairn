@@ -1,0 +1,327 @@
+{
+ "arms": [
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "client_cpu_ns": 1339546875,
+   "client_guest_ticks": {
+    "idle": 2845,
+    "iowait": 2,
+    "irq": 0,
+    "nice": 0,
+    "softirq": 11,
+    "steal": 0,
+    "system": 12,
+    "user": 121
+   },
+   "client_hz": 100,
+   "cpu_ticks_by_mode": {
+    "system": 20,
+    "user": 23
+   },
+   "elapsed_s": 30.000115981,
+   "hz": 100,
+   "index": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 5.946581,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "max_dispatch_lag_ms": 0.196344,
+   "missed_slots": 0,
+   "one_socket": true,
+   "pair": 0,
+   "private_peer_verified": true,
+   "rate_valid": true,
+   "retransmits": 0,
+   "rtt_end_us": 513,
+   "rtt_start_us": 803,
+   "scored_counters": [
+    {
+     "delta": 2,
+     "labels": {
+      "method": "GET",
+      "route": "metrics",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    },
+    {
+     "delta": 240,
+     "labels": {
+      "method": "GET",
+      "route": "s3",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    }
+   ],
+   "scored_request_errors": 0,
+   "server_cpu_ns": 417588073,
+   "server_guest_ticks": {
+    "idle": 5934,
+    "iowait": 17,
+    "irq": 0,
+    "nice": 0,
+    "softirq": 6,
+    "steal": 0,
+    "system": 23,
+    "user": 27
+   },
+   "server_wall_ns": 30012146143,
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "verified_bytes": 251658240,
+   "verified_gets": 240,
+   "warmup_counters": [
+    {
+     "delta": 2,
+     "labels": {
+      "method": "GET",
+      "route": "metrics",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    },
+    {
+     "delta": 8,
+     "labels": {
+      "method": "GET",
+      "route": "s3",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    }
+   ],
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "client_cpu_ns": 1322705145,
+   "client_guest_ticks": {
+    "idle": 2850,
+    "iowait": 0,
+    "irq": 0,
+    "nice": 0,
+    "softirq": 1,
+    "steal": 0,
+    "system": 13,
+    "user": 117
+   },
+   "client_hz": 100,
+   "cpu_ticks_by_mode": {
+    "system": 16,
+    "user": 25
+   },
+   "elapsed_s": 30.000128596,
+   "hz": 100,
+   "index": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 5.857631,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "max_dispatch_lag_ms": 1.294527,
+   "missed_slots": 0,
+   "one_socket": true,
+   "pair": 0,
+   "private_peer_verified": true,
+   "rate_valid": true,
+   "retransmits": 0,
+   "rtt_end_us": 493,
+   "rtt_start_us": 233,
+   "scored_counters": [
+    {
+     "delta": 2,
+     "labels": {
+      "method": "GET",
+      "route": "metrics",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    },
+    {
+     "delta": 240,
+     "labels": {
+      "method": "GET",
+      "route": "s3",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    }
+   ],
+   "scored_request_errors": 0,
+   "server_cpu_ns": 416128972,
+   "server_guest_ticks": {
+    "idle": 5950,
+    "iowait": 0,
+    "irq": 0,
+    "nice": 0,
+    "softirq": 5,
+    "steal": 0,
+    "system": 21,
+    "user": 29
+   },
+   "server_wall_ns": 30007753122,
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "verified_bytes": 251658240,
+   "verified_gets": 240,
+   "warmup_counters": [
+    {
+     "delta": 2,
+     "labels": {
+      "method": "GET",
+      "route": "metrics",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    },
+    {
+     "delta": 8,
+     "labels": {
+      "method": "GET",
+      "route": "s3",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    }
+   ],
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "client_cpu_ns": 1330870430,
+   "client_guest_ticks": {
+    "idle": 2849,
+    "iowait": 0,
+    "irq": 0,
+    "nice": 0,
+    "softirq": 12,
+    "steal": 0,
+    "system": 16,
+    "user": 125
+   },
+   "client_hz": 100,
+   "cpu_ticks_by_mode": {
+    "system": 24,
+    "user": 19
+   },
+   "elapsed_s": 30.000100678,
+   "hz": 100,
+   "index": 2,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 5.896575,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "max_dispatch_lag_ms": 0.194499,
+   "missed_slots": 0,
+   "one_socket": true,
+   "pair": 1,
+   "private_peer_verified": true,
+   "rate_valid": true,
+   "retransmits": 0,
+   "rtt_end_us": 499,
+   "rtt_start_us": 245,
+   "scored_counters": [
+    {
+     "delta": 2,
+     "labels": {
+      "method": "GET",
+      "route": "metrics",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    },
+    {
+     "delta": 240,
+     "labels": {
+      "method": "GET",
+      "route": "s3",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    }
+   ],
+   "scored_request_errors": 0,
+   "server_cpu_ns": 420347382,
+   "server_guest_ticks": {
+    "idle": 5951,
+    "iowait": 0,
+    "irq": 0,
+    "nice": 0,
+    "softirq": 5,
+    "steal": 0,
+    "system": 24,
+    "user": 22
+   },
+   "server_wall_ns": 30007369897,
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "verified_bytes": 251658240,
+   "verified_gets": 240,
+   "warmup_counters": [
+    {
+     "delta": 2,
+     "labels": {
+      "method": "GET",
+      "route": "metrics",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    },
+    {
+     "delta": 8,
+     "labels": {
+      "method": "GET",
+      "route": "s3",
+      "status": "200"
+     },
+     "metric": "cairn_requests_total"
+    }
+   ],
+   "warmup_gets": 8
+  }
+ ],
+ "attempt": "private-fixed-rate",
+ "client": "custom-1-1024",
+ "eligible": false,
+ "failure": {
+  "arm": "ktls-stream",
+  "classification": "stream completion mismatch",
+  "expected_streams": 8,
+  "observed_streams": null,
+  "pair": 1,
+  "phase": "warmup"
+ },
+ "raw_sha256": "1d21033989adcf5fa89bb00193d1c717ef414bcfe0a8e5f4ef16073739d954f5",
+ "server": "c3-highcpu-4",
+ "zone": "asia-south1-c"
+}
