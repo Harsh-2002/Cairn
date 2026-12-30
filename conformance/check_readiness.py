@@ -1043,6 +1043,31 @@ def check_fixed_memory(report, binary):
     return deltas
 
 
+def check_recorder_upkeep(report):
+    arms = report["arms"]
+    require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
+            and [a["mode"] for a in arms] == ["control", "upkeep", "upkeep", "control"],
+            "incomplete recorder comparison")
+    schedule = [("baseline", 0)] + [(kind, t) for t in (5, 10, 15, 20)
+                                   for kind in ("before_tick", "after_tick")]
+    schedule.extend([("before_render", 21), ("after_render", 21)])
+    for arm in arms:
+        samples = arm["samples"]
+        require([(s["phase"], s["second"]) for s in samples] == schedule
+                and all(s["records"] == s["second"] * 90_000 for s in samples)
+                and arm["fixture_requests_total"] == arm["fixture_duration_seconds_count"] == 1_890_000
+                and arm["fixture_duration_seconds_sum"] == 885_937.5, "lost recorder observations")
+        require(all((s["operation_us"] > 0) == (arm["mode"] == "upkeep")
+                    for s in samples if s["phase"] == "after_tick"), "missing or unexpected histogram drain")
+    savings = []
+    for control, upkeep in ((arms[0], arms[1]), (arms[3], arms[2])):
+        before, after = control["samples"][-2], upkeep["samples"][-2]
+        savings.append(1 - after["rss_kib"] / before["rss_kib"])
+        require(after["anonymous_kib"] < before["anonymous_kib"]
+                and round(100 * savings[-1]) == 69, "reassess isolated recorder RSS")
+    return min(savings)
+
+
 def check_live_pager_timeout(report):
     check_disk_activity(report)
     require(report["probe_eligible"] is False and report["server_exit_code"] == 0
@@ -1482,6 +1507,8 @@ if __name__ == "__main__":
         print(f"Same process, 120 s idle between loads: RSS windows grew {first:+.2f} and {second:+.2f} MiB.")
         fixed = check_fixed_memory(evidence("fixed-memory", date="2026-12-31"), disk["backing"]["binary_sha256"])
         print(f"Fixed 64 keys: RSS change (MiB) GET / overwrite+GET / GET: {fixed}.")
+        saving = check_recorder_upkeep(evidence("recorder-upkeep", date="2026-12-31"))
+        print(f"Standalone recorder, no scrapes: pre-scrape RSS savings at least {saving:.1%} across two pairs.")
         print(f"Memory HOLD: glibc trim reclaimed {reclaimed} KiB in a separate run; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

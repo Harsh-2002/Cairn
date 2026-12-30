@@ -3938,5 +3938,36 @@ solely to the patch. This does not change the §23 1 MiB rejection.
 [Build identities, timings and all attempts](performance-evidence/2026-12/ring-handoff-2026-12-31.json)
 SHA-256 `c84dabd8075ac16a34d90ea1a77767de4e57cae4de7c4e1917103707322c5a95`.
 
+## 64. Histogram retention without scrapes
+
+The server uses `install_recorder()` from `metrics-exporter-prometheus`
+0.16.2. This leaves periodic histogram maintenance to the caller. Rendering
+`/metrics` also drains raw observations, so a frequently scraped soak
+cannot characterize an unmonitored server.
+
+An isolated recorder fixture used one fixed-label histogram and a separate
+counter. Four fresh processes ran control, upkeep, upkeep, control. Each
+recorded 900 samples per 10 ms batch for 21 seconds, with no scrape until
+the end. The treatment called `run_upkeep()` at 5, 10, 15 and 20 seconds.
+All four final scrapes returned exactly 1,890,000 observations, histogram
+sum 885,937.5 and counter 1,890,000, including the final unflushed second.
+
+| Arm | Pre-scrape RSS KiB | Anonymous KiB | CPU s before / after scrape | Render ms |
+|---|---:|---:|---:|---:|
+| Control 1 | 33,228 | 30,620 | 0.17 / 0.43 | 265.6 |
+| Upkeep 1 | 10,364 | 7,592 | 0.25 / 0.25 | 2.4 |
+| Upkeep 2 | 10,432 | 7,592 | 0.24 / 0.24 | 2.7 |
+| Control 2 | 33,200 | 30,624 | 0.15 / 0.43 | 273.6 |
+
+Upkeep reduced pre-scrape RSS by about 69% in both orders. The first drain
+took 66–67 ms and made five batches in each single-threaded treatment more
+than 10 ms late. Later drains took 11–12 ms. This motivates moving the
+work off request workers. The fixture used Rust 1.99.1 and the locked
+exporter dependencies. It did not measure the server's task supervisor,
+prove a memory ceiling, or explain §60's growth with frequent scrapes.
+
+[Process samples, cadence, counts and sums](performance-evidence/2026-12/recorder-upkeep-2026-12-31.json)
+SHA-256 `397ea937a52f5f5d2638fcf320b0e7934c4f714c88177baeaf03e515a40d6753`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

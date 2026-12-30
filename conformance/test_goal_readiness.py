@@ -8,6 +8,12 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_lower_recorder_rss_cannot_come_from_dropped_observations(self):
+        report = gate.evidence("recorder-upkeep", date="2026-12-31")
+        report["arms"][1]["fixture_duration_seconds_count"] -= 90_000
+        with self.assertRaisesRegex(ValueError, "lost recorder observations"):
+            gate.check_recorder_upkeep(report)
+
     def test_handoff_control_must_itself_use_the_ring(self):
         report = gate.evidence("ring-handoff", date="2026-12-31")
         report["arms"][0]["ring_before_after"] = [0, 0]

@@ -1,0 +1,544 @@
+{
+ "arms": [
+  {
+   "cadence": [
+    1311,
+    0
+   ],
+   "fixture_duration_seconds_count": 1890000.0,
+   "fixture_duration_seconds_sum": 885937.5,
+   "fixture_requests_total": 1890000.0,
+   "mode": "control",
+   "raw_sha256": "7c8c3eeeb62503dcbd497611dc9e5a644d30e582317abf30382fe6bd0a934b24",
+   "samples": [
+    {
+     "anonymous_kib": 148,
+     "elapsed_us": 0,
+     "operation_us": 0,
+     "phase": "baseline",
+     "records": 0,
+     "rss_kib": 2756,
+     "second": 0,
+     "sys_ticks": 0,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 7408,
+     "elapsed_us": 5000352,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 450000,
+     "rss_kib": 10016,
+     "second": 5,
+     "sys_ticks": 4,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 7408,
+     "elapsed_us": 5000580,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 450000,
+     "rss_kib": 10016,
+     "second": 5,
+     "sys_ticks": 4,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 14660,
+     "elapsed_us": 10000204,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 900000,
+     "rss_kib": 17268,
+     "second": 10,
+     "sys_ticks": 8,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 14664,
+     "elapsed_us": 10000511,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 900000,
+     "rss_kib": 17272,
+     "second": 10,
+     "sys_ticks": 8,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 21916,
+     "elapsed_us": 15000118,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1350000,
+     "rss_kib": 24524,
+     "second": 15,
+     "sys_ticks": 12,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 21916,
+     "elapsed_us": 15000566,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 1350000,
+     "rss_kib": 24524,
+     "second": 15,
+     "sys_ticks": 12,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 29168,
+     "elapsed_us": 20000139,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1800000,
+     "rss_kib": 31776,
+     "second": 20,
+     "sys_ticks": 16,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 29172,
+     "elapsed_us": 20000599,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 1800000,
+     "rss_kib": 31780,
+     "second": 20,
+     "sys_ticks": 16,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 30620,
+     "elapsed_us": 21000271,
+     "operation_us": 0,
+     "phase": "before_render",
+     "records": 1890000,
+     "rss_kib": 33228,
+     "second": 21,
+     "sys_ticks": 17,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 31152,
+     "elapsed_us": 21266393,
+     "operation_us": 265614,
+     "phase": "after_render",
+     "records": 1890000,
+     "rss_kib": 33952,
+     "second": 21,
+     "sys_ticks": 17,
+     "user_ticks": 26
+    }
+   ]
+  },
+  {
+   "cadence": [
+    58216,
+    5
+   ],
+   "fixture_duration_seconds_count": 1890000.0,
+   "fixture_duration_seconds_sum": 885937.5,
+   "fixture_requests_total": 1890000.0,
+   "mode": "upkeep",
+   "raw_sha256": "5235ecdb8d17566385a79874faed57116577fea65021450320ac5bf74fdc634b",
+   "samples": [
+    {
+     "anonymous_kib": 152,
+     "elapsed_us": 0,
+     "operation_us": 0,
+     "phase": "baseline",
+     "records": 0,
+     "rss_kib": 2736,
+     "second": 0,
+     "sys_ticks": 0,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 7412,
+     "elapsed_us": 5000142,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 450000,
+     "rss_kib": 9996,
+     "second": 5,
+     "sys_ticks": 4,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 7564,
+     "elapsed_us": 5067544,
+     "operation_us": 67171,
+     "phase": "after_tick",
+     "records": 450000,
+     "rss_kib": 10336,
+     "second": 5,
+     "sys_ticks": 4,
+     "user_ticks": 6
+    },
+    {
+     "anonymous_kib": 7568,
+     "elapsed_us": 10000109,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 900000,
+     "rss_kib": 10340,
+     "second": 10,
+     "sys_ticks": 4,
+     "user_ticks": 10
+    },
+    {
+     "anonymous_kib": 7580,
+     "elapsed_us": 10012180,
+     "operation_us": 11831,
+     "phase": "after_tick",
+     "records": 900000,
+     "rss_kib": 10352,
+     "second": 10,
+     "sys_ticks": 4,
+     "user_ticks": 11
+    },
+    {
+     "anonymous_kib": 7584,
+     "elapsed_us": 15000117,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1350000,
+     "rss_kib": 10356,
+     "second": 15,
+     "sys_ticks": 4,
+     "user_ticks": 15
+    },
+    {
+     "anonymous_kib": 7588,
+     "elapsed_us": 15011646,
+     "operation_us": 11305,
+     "phase": "after_tick",
+     "records": 1350000,
+     "rss_kib": 10360,
+     "second": 15,
+     "sys_ticks": 4,
+     "user_ticks": 16
+    },
+    {
+     "anonymous_kib": 7588,
+     "elapsed_us": 20000142,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1800000,
+     "rss_kib": 10360,
+     "second": 20,
+     "sys_ticks": 4,
+     "user_ticks": 19
+    },
+    {
+     "anonymous_kib": 7592,
+     "elapsed_us": 20011732,
+     "operation_us": 11346,
+     "phase": "after_tick",
+     "records": 1800000,
+     "rss_kib": 10364,
+     "second": 20,
+     "sys_ticks": 4,
+     "user_ticks": 20
+    },
+    {
+     "anonymous_kib": 7592,
+     "elapsed_us": 21000167,
+     "operation_us": 0,
+     "phase": "before_render",
+     "records": 1890000,
+     "rss_kib": 10364,
+     "second": 21,
+     "sys_ticks": 4,
+     "user_ticks": 21
+    },
+    {
+     "anonymous_kib": 7592,
+     "elapsed_us": 21002767,
+     "operation_us": 2369,
+     "phase": "after_render",
+     "records": 1890000,
+     "rss_kib": 10364,
+     "second": 21,
+     "sys_ticks": 4,
+     "user_ticks": 21
+    }
+   ]
+  },
+  {
+   "cadence": [
+    57159,
+    5
+   ],
+   "fixture_duration_seconds_count": 1890000.0,
+   "fixture_duration_seconds_sum": 885937.5,
+   "fixture_requests_total": 1890000.0,
+   "mode": "upkeep",
+   "raw_sha256": "81d6edc426a88a1a7b0c2a3b8bf70b9f86e341354aec38ab2db8b8f7631b3be7",
+   "samples": [
+    {
+     "anonymous_kib": 152,
+     "elapsed_us": 0,
+     "operation_us": 0,
+     "phase": "baseline",
+     "records": 0,
+     "rss_kib": 2800,
+     "second": 0,
+     "sys_ticks": 0,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 7412,
+     "elapsed_us": 5000153,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 450000,
+     "rss_kib": 10060,
+     "second": 5,
+     "sys_ticks": 0,
+     "user_ticks": 4
+    },
+    {
+     "anonymous_kib": 7564,
+     "elapsed_us": 5066482,
+     "operation_us": 66102,
+     "phase": "after_tick",
+     "records": 450000,
+     "rss_kib": 10404,
+     "second": 5,
+     "sys_ticks": 0,
+     "user_ticks": 10
+    },
+    {
+     "anonymous_kib": 7568,
+     "elapsed_us": 10000129,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 900000,
+     "rss_kib": 10408,
+     "second": 10,
+     "sys_ticks": 0,
+     "user_ticks": 13
+    },
+    {
+     "anonymous_kib": 7580,
+     "elapsed_us": 10012371,
+     "operation_us": 11966,
+     "phase": "after_tick",
+     "records": 900000,
+     "rss_kib": 10420,
+     "second": 10,
+     "sys_ticks": 0,
+     "user_ticks": 15
+    },
+    {
+     "anonymous_kib": 7584,
+     "elapsed_us": 15000133,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1350000,
+     "rss_kib": 10424,
+     "second": 15,
+     "sys_ticks": 0,
+     "user_ticks": 18
+    },
+    {
+     "anonymous_kib": 7588,
+     "elapsed_us": 15011843,
+     "operation_us": 11475,
+     "phase": "after_tick",
+     "records": 1350000,
+     "rss_kib": 10428,
+     "second": 15,
+     "sys_ticks": 0,
+     "user_ticks": 19
+    },
+    {
+     "anonymous_kib": 7588,
+     "elapsed_us": 20000103,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1800000,
+     "rss_kib": 10428,
+     "second": 20,
+     "sys_ticks": 0,
+     "user_ticks": 22
+    },
+    {
+     "anonymous_kib": 7592,
+     "elapsed_us": 20011732,
+     "operation_us": 11399,
+     "phase": "after_tick",
+     "records": 1800000,
+     "rss_kib": 10432,
+     "second": 20,
+     "sys_ticks": 0,
+     "user_ticks": 23
+    },
+    {
+     "anonymous_kib": 7592,
+     "elapsed_us": 21000196,
+     "operation_us": 0,
+     "phase": "before_render",
+     "records": 1890000,
+     "rss_kib": 10432,
+     "second": 21,
+     "sys_ticks": 0,
+     "user_ticks": 24
+    },
+    {
+     "anonymous_kib": 7592,
+     "elapsed_us": 21003132,
+     "operation_us": 2692,
+     "phase": "after_render",
+     "records": 1890000,
+     "rss_kib": 10432,
+     "second": 21,
+     "sys_ticks": 0,
+     "user_ticks": 24
+    }
+   ]
+  },
+  {
+   "cadence": [
+    2276,
+    0
+   ],
+   "fixture_duration_seconds_count": 1890000.0,
+   "fixture_duration_seconds_sum": 885937.5,
+   "fixture_requests_total": 1890000.0,
+   "mode": "control",
+   "raw_sha256": "229d1d3c0ad2e054af07879c3de2abb6e154aa13985238da86f432f8f1106eea",
+   "samples": [
+    {
+     "anonymous_kib": 152,
+     "elapsed_us": 0,
+     "operation_us": 0,
+     "phase": "baseline",
+     "records": 0,
+     "rss_kib": 2728,
+     "second": 0,
+     "sys_ticks": 0,
+     "user_ticks": 0
+    },
+    {
+     "anonymous_kib": 7412,
+     "elapsed_us": 5000223,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 450000,
+     "rss_kib": 9988,
+     "second": 5,
+     "sys_ticks": 0,
+     "user_ticks": 4
+    },
+    {
+     "anonymous_kib": 7412,
+     "elapsed_us": 5000454,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 450000,
+     "rss_kib": 9988,
+     "second": 5,
+     "sys_ticks": 0,
+     "user_ticks": 4
+    },
+    {
+     "anonymous_kib": 14664,
+     "elapsed_us": 10000152,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 900000,
+     "rss_kib": 17240,
+     "second": 10,
+     "sys_ticks": 0,
+     "user_ticks": 7
+    },
+    {
+     "anonymous_kib": 14668,
+     "elapsed_us": 10000469,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 900000,
+     "rss_kib": 17244,
+     "second": 10,
+     "sys_ticks": 0,
+     "user_ticks": 7
+    },
+    {
+     "anonymous_kib": 21920,
+     "elapsed_us": 15000117,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1350000,
+     "rss_kib": 24496,
+     "second": 15,
+     "sys_ticks": 0,
+     "user_ticks": 11
+    },
+    {
+     "anonymous_kib": 21920,
+     "elapsed_us": 15000503,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 1350000,
+     "rss_kib": 24496,
+     "second": 15,
+     "sys_ticks": 0,
+     "user_ticks": 11
+    },
+    {
+     "anonymous_kib": 29172,
+     "elapsed_us": 20000150,
+     "operation_us": 0,
+     "phase": "before_tick",
+     "records": 1800000,
+     "rss_kib": 31748,
+     "second": 20,
+     "sys_ticks": 0,
+     "user_ticks": 15
+    },
+    {
+     "anonymous_kib": 29176,
+     "elapsed_us": 20000640,
+     "operation_us": 0,
+     "phase": "after_tick",
+     "records": 1800000,
+     "rss_kib": 31752,
+     "second": 20,
+     "sys_ticks": 0,
+     "user_ticks": 15
+    },
+    {
+     "anonymous_kib": 30624,
+     "elapsed_us": 21000151,
+     "operation_us": 0,
+     "phase": "before_render",
+     "records": 1890000,
+     "rss_kib": 33200,
+     "second": 21,
+     "sys_ticks": 0,
+     "user_ticks": 15
+    },
+    {
+     "anonymous_kib": 31152,
+     "elapsed_us": 21274286,
+     "operation_us": 273613,
+     "phase": "after_render",
+     "records": 1890000,
+     "rss_kib": 34032,
+     "second": 21,
+     "sys_ticks": 0,
+     "user_ticks": 43
+    }
+   ]
+  }
+ ],
+ "cargo_lock_sha256": "386fe7a6b7721a9483f0cb20c430c1923ae49fa7979a75f616aacfc5fddfa0f5",
+ "exporter": "0.16.2",
+ "fixture_sha256": "d731a6a5414f85cb70ff9dad25e46632b2efbc781d1218cf94ee71483e99fd53",
+ "ticks_per_second": 100
+}
