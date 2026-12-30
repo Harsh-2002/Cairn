@@ -24,10 +24,10 @@ third-party certification. The measured evidence is in
   use the same S3 and management authorization. Client builds target Linux (static musl), macOS,
   and Windows on x86-64 and ARM64. Native server hosting remains Linux only. See
   [client setup](operations.md#connect-with-the-cli-or-an-mcp-host) for release availability.
-- **Durability:** `CAIRN_META_SYNCHRONOUS=full` (the default) commits the metadata transaction
-  before the acknowledgement. The ACK also follows the data-file fsync, rename and destination
-  directory barrier. A pre-upgrade snapshot and a tested restore are required operational
-  practices, not optional extras.
+- **Durability:** `CAIRN_META_SYNCHRONOUS=full` is the default. Protocol-3 ordinary object
+  writes acknowledge after the durable file and directory barriers; the rebuildable index
+  can fold later. Control-plane and multipart writes retain their transaction boundary.
+  See [storage durability](storage-durability.md). Take a pre-upgrade snapshot and test recovery.
 - **Replication:** one-way asynchronous bucket replication, at-least-once with idempotent version
   application, requiring versioning on the source. The RPO is the replication lag at the moment the
   source is lost; there is no automatic promote-to-primary. A replica is a read-only copy for
@@ -39,18 +39,19 @@ third-party certification. The measured evidence is in
   admin API/UI/CLI when no OIDC environment variable is set. OIDC is console-listener-only, requires
   a matching allowed group claim, provisions active administrators keyed by issuer and subject, and
   never authenticates S3; local access-key sign-in remains the break-glass path.
-- **Upgrade:** forward upgrade is supported from the last published release. The previous release
-  `v2026.09.13` (schema v39, protocol 2) upgraded through the current schema v49/protocol 3 and
-  verified by `conformance/upgrade_drill.py` (clustered table, Object Lock retention/legal-hold
-  preservation, zero foreign-key violations, exact old-object reads and old-binary refusal). The
-  release policy has since retired that release, so the drill now runs in CI against the latest
-  published release (`v2026.11.16` today) and each future release becomes the next upgrade source. **Downgrade is unsupported** after schema v42; the old binary refuses the upgraded
-  database. Restore the pre-upgrade snapshot to roll back.
+- **Upgrade:** forward upgrade is tested from the last published release.
+  `conformance/upgrade_drill.py` checks old-object reads, Object Lock, foreign keys,
+  compatibility refusal and rollback. See the [schema and protocol history](metadata.md).
+  **In-place downgrade is unsupported.** Restore a verified, compatible pre-upgrade snapshot.
 - **TLS and access control:** native TLS on the listeners, SigV4/Bearer authentication, the
   policy/ACL/BPA/ownership engine, and the management console. Put a reverse proxy or network
   policy in front of a public deployment (see the limits below).
 
 ## Not supported or deliberately limited
+
+- **Optional I/O and archive paths:** the [six-workstream readiness matrix](io-archive-goal.md#final-readiness-matrix)
+  tracks separate acceptance decisions. The virtual RDMA relay is a lab fixture, not a
+  server transport shipped in the release.
 
 - **High availability / automatic failover.** Replication is asynchronous and manual to promote; each
   deployment is an independent failure domain.

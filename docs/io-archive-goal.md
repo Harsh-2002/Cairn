@@ -21,14 +21,45 @@ here after each milestone. Do not mark a workstream complete merely because it c
 Baseline: `59d1fd4`. First implementation: `452825f`. [Research](../reports/Cairn%20IO%20and%20archive%20research.md)
 and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-2026-12-30).
 
-| Order | Workstream | Proven | Open decision |
+**Release decision: hold promotion.** The frozen default build led RustFS in both
+run orders, but the unchanged-Cairn control and mixed guard exposed regressions.
+The supported write path remains blocking staging, and portable streaming remains
+the general read path. Local archive eviction and the virtual RDMA profile have
+different acceptance criteria from ordinary S3. Passing the conformance suite does
+not replace the deployment-specific gates below.
+
+### Final readiness matrix
+
+**2026-12-30: 0 of 6 new paths approved for production.** This is a promotion
+decision, not a feature inventory. The **production-ready baseline** is the existing
+[supported single-node release](support.md) with portable reads, blocking writes,
+ordinary TLS and local payloads. The PR is not a replacement for that release yet.
+
+| Workstream | Verdict | Decisive evidence | Required before promotion |
 |---|---|---|---|
-| 1 | Pooled plaintext sendfile | [Matched-rate follow-up](benchmarks.md#21-fixed-rate-http-and-https-reads): direct CPU/GiB −46.0% over five pairs; proxy −17.9% over four valid pairs. [Cold latency](benchmarks.md#24-page-cache-cold-gets) within control variation. | Reject default promotion. [Mixed GET p99](benchmarks.md#26-mixed-connection-and-latency-guard) regressed in both run orders and both sizes. One proxy pair and the cloud 4 KiB guards missed rate. |
-| 2 | Bounded io_uring staging | Slate 1 MiB serial throughput +5.9%, c16 −12.0%. [Five local pairs](benchmarks.md#23-local-write-qualification): −3.9% and +14.3%, noisy controls. | Rejected as default. Attribute time to input, hash, handoff, sink, sync and finalization before testing a different implementation. |
-| 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux, including forced RX failure. TLS 1.3 key updates stay in rustls. Both static targets passed portability checks. | Measure handshake cost separately. No cipher downgrade. |
-| 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. Native sendfile CPU/GiB −14.4%; streaming alone +13.4% vs rustls. | Below the 15% CPU gate. Device offload is unverified. |
-| 5 | Remote archive and restore | The disposable-node drill replaced a 262,144-byte payload with a 1,216-byte record, rebuilt its index, restored twice and recovered a self-contained cold backup. | Qualify races and fault boundaries before production use. Keep eviction off by default. |
-| 6 | [S3 over RDMA](rdma-research.md) | [Virtual transport passed](rdma-research.md#virtual-transport-result). Two Software RoCE endpoints delivered eight pinned KV blocks over TLS with reconciled completions. | Qualify actual clients, packaging, GPU and RNIC performance separately. Preserve the static release boundary. |
+| 1. Pooled plaintext sendfile | **Failed acceptance** | [GET-first CPU/GiB −46%](benchmarks.md#21-fixed-rate-http-and-https-reads), but [mixed tails failed](benchmarks.md#26-mixed-connection-and-latency-guard). Keeping the socket now loses file sends after HTTP handoff. [Cold latency](benchmarks.md#24-page-cache-cold-gets) was within noise. | Preserve socket reuse **and** eligible sends. Repeat both run orders, covering small reads, mixed traffic, uploads and the ≤5% p99 guard. |
+| 2. Bounded io_uring staging | **Failed acceptance** | [Five pairs](benchmarks.md#23-local-write-qualification): median 1 MiB throughput −3.9% serial and +14.3% concurrent. Concurrent 8 MiB throughput −13.7%. Real-ring cancellation and saturation checks passed. | Attribute batch handoff, writes and sync separately. Require ≥20% at 1 MiB and no protected regression >10% under repeatable A/A controls. |
+| 3. Kernel TLS | **Failed acceptance** | [Software offload with streaming cost 13.4% more CPU/GiB](benchmarks.md#21-fixed-rate-http-and-https-reads) than rustls. [Reset, overload and rotation checks passed](benchmarks.md#30-stalled-transfers-and-kernel-tls). | Demonstrate an end-to-end gain including handshakes without changing negotiation or weakening fallback. |
+| 4. HTTPS file transfers | **Failed acceptance** | [Native CPU/GiB −14.4%](benchmarks.md#21-fixed-rate-http-and-https-reads) missed the 15% goal. Proxy CPU/GiB −17.9% in only four valid pairs. | Meet the CPU or equal-CPU throughput gate in complete matched runs. Include proxy CPU, small requests, p99 and reset accounting. |
+| 5. Remote archive and restore | **Externally blocked** | [Rename crash and expiry drills](benchmarks.md#22-archive-recovery-and-space), [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load), quota and disconnected backup passed. | Supply a disposable production-representative storage target for power-loss trials and a versioned test provider with retention policy, cost schedule, outage objective and workload distribution. Keep local originals until qualified. |
+| 6. S3 over RDMA | **Externally blocked** | [Two-tenant virtual trial](rdma-research.md#two-concurrent-decode-workers) verified 48 MiB and isolated an interrupted decoder. The TLS-over-verbs lab still makes CPU copies. | Identify a compatible inference client, two physical RDMA endpoints and approved packaging/security boundaries. Require independent NIC evidence, comparable HTTPS results, time to first token and ≥20% CPU or throughput benefit. |
+
+**Decision rules.** Production-ready requires all applicable gates on the candidate,
+including required CI, rollback and workload evidence. Failed acceptance means a
+measured threshold was missed, even when some measurements were favorable. Externally
+blocked means a specified acceptance test requires resources or decisions outside this
+checkout. Neither status is a waiver. Revisit the affected rows after changes, preserve
+previous results and identify the exact binaries tested. Never average unmatched arms.
+Run `python3 -B conformance/check_readiness.py` to reconcile the six decisions
+against the retained evidence. The check fails on a missing arm, an unsubstantiated
+promotion or a mismatched evidence digest. A passing check verifies the report,
+not the suitability of any feature for production.
+
+**Cross-cutting release blockers:** reproduce the [small-write and delete findings](benchmarks.md#27-unchanged-cairn-control)
+under repeatable load, investigate [XFS small PUT cost](benchmarks.md#28-local-small-write-and-delete-control),
+and qualify the [memory trend](benchmarks.md#31-extended-constant-load-soak) on a
+disk-backed endurance run. Keep the earlier 18-minute pass distinct from the proposed
+24-hour qualification and 72-hour release-candidate soak.
 
 ### Milestone log
 
@@ -81,6 +112,9 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | `527d17f` | All eight ring tests passed, including cancellation before submission, a full slot and a subsequent byte-exact commit. Mixed-method connections now stay open under the ordinary HTTP handler. The pure GET pool retained 20/20 sends; the mixed functional test retained two sockets but used sendfile for only 1/9 eligible GETs. | Fewer reconnects cost sendfile coverage. Do not promote this transport without passing both latency and engagement gates. |
 | Real kTLS pressure | On Linux 6.12.122, all four transfers in a stalled wave were counted as successful after a reset. Checking for pending socket errors and disconnection before reporting success fixed the observed misclassification. [The isolated guest](../conformance/kernel_tls_guest.sh) then passed 12 resets, three shed requests and six exact recovery ranges per transport. | `TlsTxSw=25`, `TlsRxSw=25`. A successful kernel write still cannot prove end-client receipt. |
 | Ring saturation | [Real-ring pressure](../conformance/goal_ring_pressure.py) passed three waves of 72 partial signed PUTs. Each wave observed 64 staged 256 KiB batches, healthy reads and readiness, zero remaining aliases after resets and exact subsequent publication. Server high-water RSS was 77,856,768 bytes. | Debug binary `094df6a279fb02f7269a93c8164c1284d6861e5306ee4859d3a16b7cac5f920f`. The 16 MiB batch budget is not a process RSS limit or throughput claim. |
+| `527d17f` pinned gate | Rust 1.101 formatting, both workspace Clippy profiles and doctests passed. Nextest: 200 `io-uring` blob tests plus 1,692 other cases passed, eight skips, no failures. | The later kTLS socket check and the added delayed hot-version test require separate verification. |
+| `b3d7a7d` pinned follow-up | All 66 changed non-document crate and Cargo file hashes matched the isolated guest. Formatting, all-feature Clippy, five archive protocol tests, 16 fast GET tests, the armed rename and expiry crash drills, live conflicts, cold backup, outage smoke, pooled transfer and TLS recovery passed. | The ordinary guest used rustls. The [separate kernel guest](benchmarks.md#30-stalled-transfers-and-kernel-tls) verified positive software offload. |
+| [Extended mixed soak](benchmarks.md#31-extended-constant-load-soak) | 1,080.8 s, 103,436 operations, no 5xx or mismatches, 3,099 cleanups confirmed. Verified STS expiry and the abandoned-upload sweep. | Passed existing thresholds. RSS grew 16,421 KiB (+11.2%); check the trend on longer, disk-backed runs. |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist

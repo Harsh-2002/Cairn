@@ -52,6 +52,8 @@ jobs:
     - run: python3 .github/scripts/docs_check.py
       env:
         BASE_REVISION: ${{ inputs.base }}
+    - name: Reconcile workstream decisions against retained measurements
+      run: python3 -B conformance/check_readiness.py
   web-bundle:
     name: shared console bundle
     if: ${{ inputs.profile == 'full' || inputs.profile == 'web' }}

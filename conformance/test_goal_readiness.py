@@ -1,0 +1,47 @@
+"""Adverse evidence cases for the offline readiness decision record."""
+
+from contextlib import redirect_stdout
+import io
+import unittest
+
+import check_readiness as gate
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_unsubstantiated_promotion_is_not_a_report_pass(self):
+        text = gate.TRACKER.read_text(encoding="utf-8")
+        verdicts = gate.verdicts()
+        with redirect_stdout(io.StringIO()):
+            for wrong in ("Production-ready", "Externally blocked"):
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "conflicts"):
+                    gate.check_matrix(text.replace("**Failed acceptance**", f"**{wrong}**", 1), verdicts)
+
+    def test_missing_and_duplicate_comparator_are_rejected(self):
+        report = gate.evidence("slate-comparison")
+        arms = report["arms"]
+        for incomplete in (arms[1:], [arms[1], *arms[1:]]):
+            with self.assertRaises(ValueError):
+                gate.check_scoreboard({"arms": incomplete})
+
+    def test_insufficient_samples_cannot_become_a_tail_claim(self):
+        report = gate.evidence("slate-comparison")
+        first = next(iter(report["arms"][0]["operations"].values()))
+        first["requests"] = 9999
+        first["p99_ms"] = 1
+        with self.assertRaisesRegex(ValueError, "undersampled"):
+            gate.check_scoreboard(report)
+
+    def test_missing_partner_is_distinct_from_recorded_rate_miss(self):
+        rows = gate.evidence("matched-reads")["arms"]
+        matched, _ = gate.read_ratio(rows, "proxy", "baseline", "sendfile")
+        self.assertEqual(matched, 4)
+        rows.remove(next(row for row in rows if row["case"] == "proxy" and not row["rate_valid"]))
+        with self.assertRaisesRegex(ValueError, "missing or duplicate"):
+            gate.read_ratio(rows, "proxy", "baseline", "sendfile")
+
+    def test_ring_fallback_is_not_valid_write_evidence(self):
+        rows = gate.evidence("writes-full")["arms"]
+        candidate = next(row for row in rows if row["arm"]["build"] == "candidate")
+        candidate["ring_fds_after"] = 0
+        with self.assertRaisesRegex(ValueError, "unverified ring"):
+            gate.write_ratio(rows, candidate["arm"]["workload"])

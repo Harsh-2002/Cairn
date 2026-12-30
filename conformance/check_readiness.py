@@ -1,0 +1,172 @@
+"""Reconcile the six promotion decisions with retained evidence, without running load.
+
+Passing this check means the report is supported, NOT that any path is approved.
+Changing a verdict requires new evidence and an explicit review of the gates.
+"""
+
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+EVIDENCE = ROOT / "docs/performance-evidence/2026-12"
+TRACKER = ROOT / "docs/io-archive-goal.md"
+CASES = ("put_4k", "put_1m", "get_4k", "get_1m", "head_4k", "list_4k",
+         "mixed_1m", "multipart_5m", "multipart_put_5m", "delete_4k")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def evidence(name, extension="json"):
+    path = EVIDENCE / f"{name}-2026-12-30.{extension}"
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    doc = ROOT / "docs" / ("rdma-research.md" if name == "rdma-pressure" else "benchmarks.md")
+    text = doc.read_text(encoding="utf-8")
+    require(path.name in text and digest in text, f"{name}: missing link or evidence digest mismatch")
+    if extension == "txt":
+        return data.decode()
+    if extension == "jsonl":
+        return [json.loads(line) for line in data.splitlines()]
+    return json.loads(data)
+
+
+def check_matrix(text, verdicts):
+    require(text.count("### Final readiness matrix\n") == 1, "expected one final readiness matrix")
+    matrix = text.split("### Final readiness matrix\n", 1)[1].split("### Milestone log", 1)[0]
+    rows = re.findall(r"^\| (\d+)\. ([^|]+) \| \*\*([^*]+)\*\* \|", matrix, re.MULTILINE)
+    require([n for n, _, _ in rows] == list("123456") and len(verdicts) == 6,
+            "missing, duplicate or unordered matrix row")
+    for (number, title, status), (expected, reason) in zip(rows, verdicts, strict=True):
+        require(status == expected, f"{title}: verdict {status!r} conflicts with {reason}")
+        print(f"{number}. {title}: {status} — {reason}")
+
+
+def read_ratio(arms, case, control, candidate):
+    ratios = []
+    for pair in range(1, 6):
+        rows = [r for r in arms if r["case"] == case and r["pair"] == pair
+                and r["arm"] in (control, candidate)]
+        require(len(rows) == 2 and {r["arm"] for r in rows} == {control, candidate},
+                f"{case} pair {pair}: missing or duplicate arm")
+        if not all(r["rate_valid"] and r["cpu_resolution_ok"] for r in rows):
+            continue
+        for row in rows:
+            require(row["verified_gets"] == row["scheduled_gets"] > 0 and row["missed_slots"] == 0
+                    and row["verified_bytes"] == row["object_bytes"] * row["verified_gets"]
+                    and row["scored_request_errors"] == 0, "incomplete scored read arm")
+        values = {r["arm"]: r["server_plus_proxy_cpu_seconds_per_verified_gib"] for r in rows}
+        require(all(math.isfinite(v) and v > 0 for v in values.values()), "invalid CPU/GiB")
+        ratios.append(values[candidate] / values[control])
+    require(ratios, f"{case}: no matched pairs")
+    return len(ratios), median(ratios)
+
+
+def write_ratio(arms, workload):
+    ratios = []
+    for pair in range(1, 6):
+        rows = [r for r in arms if r["arm"]["workload"] == workload and r["arm"]["pair"] == pair]
+        expected = ["baseline", "candidate"] if pair % 2 else ["candidate", "baseline"]
+        require([r["arm"]["build"] for r in rows] == expected, f"{workload}: wrong arm order")
+        require(rows[0]["fixture_sha256"] == rows[1]["fixture_sha256"], "unequal PUT fixtures")
+        values = {}
+        for row in rows:
+            build = row["arm"]["build"]
+            require(row["ring_fds_before"] == row["ring_fds_after"] == int(build == "candidate"),
+                    "unverified ring or fallback")
+            require(row["status"] == "ok" and not row["operation_errors"]
+                    and row["verified_objects"] == row["shape"]["objects"] > 0
+                    and row["verified_bytes"] == row["completed_payload_bytes"] > 0
+                    and row["successful_writes"] == row["expected_writes"], "invalid PUT evidence")
+            values[build] = row["mib_s"]
+        ratios.append(values["candidate"] / values["baseline"])
+    return median(ratios)
+
+
+def check_scoreboard(data):
+    rows = data["arms"]
+    require(len(rows) == 40, "expected exactly two pairs per workload")
+    for case in CASES:
+        group = [row for row in rows if row["case"] == case]
+        require([(r["pair"], r["engine"]) for r in group] ==
+                [(1, "cairn"), (1, "rustfs"), (2, "rustfs"), (2, "cairn")],
+                f"{case}: wrong pairing")
+        for row in group:
+            require(row["status"] == "PASS" and row["total_operation_errors"] == 0
+                    and row["scored_seconds"] > 0 and row["score"] > 0,
+                    f"{case}: incomplete competitor arm")
+            if row["engine"] == "rustfs":
+                require(row["durability"] == row["postcheck"] == "strict", "missing strict readback")
+            else:
+                require(row["durability"] == "full-metadata", "unmatched metadata durability")
+            for op in row["operations"].values():
+                require(op["p99_ms"] is None or op["requests"] >= 10000, "undersampled p99")
+        require(group[0]["score"] > group[1]["score"] and group[3]["score"] > group[2]["score"],
+                f"{case}: frozen two-order win not supported")
+
+
+def verdicts():
+    arms = evidence("matched-reads")["arms"]
+    direct_n, direct = read_ratio(arms, "plain", "baseline", "sendfile")
+    stream_n, stream = read_ratio(arms, "native", "rustls", "ktls-stream")
+    native_n, native = read_ratio(arms, "native", "rustls", "ktls-sendfile")
+    proxy_n, proxy = read_ratio(arms, "proxy", "baseline", "sendfile")
+    require(direct_n == stream_n == native_n == 5, "incomplete direct transport evidence")
+    mixed = [r for r in evidence("mixed-guard", "jsonl") if r["pair"]]
+    require(len(mixed) == 4, "missing mixed read pair")
+    regressions = []
+    for pair in (1, 2):
+        base, fast = sorted((r for r in mixed if r["pair"] == pair), key=lambda r: r["fast"])
+        require(not base["fast"] and fast["fast"] and all(
+            r["cycles"] >= 10000 and r["errors"] == 0 and r["verified_gets"] == r["cycles"] * 2
+            for r in (base, fast)), "invalid mixed read arm")
+        for key in ("large", "small"):
+            a, b = (r["latency"][key]["p99"] for r in (base, fast))
+            require(a["valid"] and b["valid"], "invalid mixed p99")
+            regressions.append(b["ms"] / a["ms"])
+    require(max(regressions) > 1.05, "reassess the recorded mixed p99 rejection")
+    writes = evidence("writes-full")["arms"]
+    serial, concurrent, large = (write_ratio(writes, name) for name in
+                                 ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
+    require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")
+    require(stream > 0.85 and (native > 0.85 or proxy_n < 5), "reassess the TLS rejection")
+    archive = evidence("archive-pressure")
+    require(archive["result"] == "pass" and archive["crossed_archive_scan_page"]
+            and archive["outage_attempts_per_restore"]["beyond_first_page_min"] >= 2
+            and archive["provider"]["retained_versions"] ==
+            archive["archived_versions"] + archive["late_reservations"], "archive recovery evidence missing")
+    soak = evidence("mixed-soak")
+    require(soak["gates"] == "none" and soak["driver_rc"] == soak["http_5xx"] == 0
+            and not soak["failures"] and not soak["mismatches"] and not soak["errors_sample"]
+            and soak["elapsed_secs"] >= 1080 and soak["sweeper"] == "ok"
+            and soak["sts_expiry"].startswith("ok") and soak["terminal_cleanup"]["pending"] == 0
+            and soak["terminal_cleanup"]["registered"] == soak["terminal_cleanup"]["verified"] > 0,
+            "missing or incomplete soak evidence")
+    trace = evidence("rdma-pressure", "txt")
+    require(re.findall(r"PASS: (\d+) MiB verified, [1-9]\d* RoCEv2 packets, 0 guest TCP packets", trace)
+            == ["24", "48"], "missing isolated RDMA cancellation or clean replay")
+    return [
+        ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}; prior mixed GET p99 up to {max(regressions)-1:+.1%}"),
+        ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
+        ("Failed acceptance", f"streaming CPU/GiB {stream-1:+.1%}"),
+        ("Failed acceptance", f"native {native-1:+.1%}; proxy {proxy-1:+.1%} in {proxy_n}/5 pairs"),
+        ("Externally blocked", f"{archive['archived_versions']} restored in fixture; provider and power-loss proof required"),
+        ("Externally blocked", "virtual cancellation and replay passed; no hardware adoption proof"),
+    ]
+
+
+if __name__ == "__main__":
+    try:
+        check_scoreboard(evidence("slate-comparison"))
+        check_matrix(TRACKER.read_text(encoding="utf-8"), verdicts())
+        print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
+    except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:
+        sys.exit(f"Readiness evidence failed: {error}")

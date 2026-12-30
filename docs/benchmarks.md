@@ -2509,5 +2509,34 @@ The same boot passed certificate rotation, handshake interruption and AES
 fallback. Kernel counters reported 25 software TX and 25 software RX sessions.
 The test measures behavior under pressure, not emulated throughput.
 
+## 31. Extended constant-load soak
+
+`conformance/soak_features.sh` ran for 1,080.8 seconds with 14 workers in an
+isolated two-CPU guest using tmpfs, the Rust 1.101 default-feature debug build
+and the locked Python 3.13 SDK dependencies. This 18-minute run exceeded the
+900-second STS lifetime and the multipart sweep interval. It is not a day-long
+leak qualification or a storage durability benchmark.
+
+| Check | Observed |
+|---|---|
+| Correctness | 103,436 operations, 142,135 HTTP requests, zero 5xx, no reported errors or byte mismatches |
+| Availability | 1,045 successful health probes, worst 169 ms |
+| Multipart | 2,325 completions with matching composite checksums, 774 aborts, 3,099 verified terminal cleanups, zero pending |
+| Object Lock | All 11,169 protected delete attempts refused |
+| Sessions | 53 usable sessions, all 53 tampered tokens refused, expired credential returned 403 |
+| Lifecycle | 4,200 expirations observed and 1,051 control reads verified |
+| Resource peaks | 170,416 KiB RSS, 265 open descriptors, 156 threads, 73,228,912 WAL bytes and 31,720,424 staging bytes |
+
+All configured correctness and resource gates passed. **Keep memory growth
+under observation:** mean RSS rose from 146,325 to 162,746 KiB (+11.2%,
++16,421 KiB). The gate requires both 10% growth and a 64 MiB increase.
+This pass therefore does not establish a long-term plateau. The server used
+1,436.6 CPU seconds for 22.47 GiB in the guest. Other builds and lab work
+shared the host; these numbers are not a release throughput or price claim.
+
+Binary SHA-256 `984149263234a7e221dc2c5337c702628a27090efeeeebf2dadb89b46d4b66cf`.
+[Driver and resource report](performance-evidence/2026-12/mixed-soak-2026-12-30.json)
+SHA-256 `de95a5f1c0bccfbef75eeb0a85d9cf8ab3fb773df7ee6cf7d1539f189ebb5abc`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
