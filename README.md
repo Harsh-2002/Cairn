@@ -179,6 +179,10 @@ Optional io_uring writes and sendfile over plaintext or eligible kTLS connection
 disabled in standard builds; see
 [the I/O reference](docs/data-plane.md#76-the-read-data-path-and-zero-copy).
 
+The [Software RoCE lab](conformance/rdma/README.md) tests signed S3 reads of
+versioned KV-cache blocks over TLS between virtual Linux guests. It is a
+conformance experiment, separate from the standard server and CLI.
+
 The experimental [archive workflow](docs/s3-api.md#195-transition-to-a-remote-cold-tier) verifies a remote
 copy and supports explicit restore. Local eviction is opt-in and requires single-shard SQLite with full synchronization.
 

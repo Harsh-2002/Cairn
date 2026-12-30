@@ -433,9 +433,19 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `goal_archive_races.py --bin target/debug/cairn` — hold a pinned GET open while deleting
   and recreating a bucket during transition or restore, or adding a due expiration tag.
   Verify version identity and access after restart.
+- `goal_archive_crash.py --bin target/debug/cairn` — requires a `failpoints` build. Pauses
+  on locked inodes around each archive rename, races a versioning change against eviction,
+  sends SIGKILL and verifies recovery from the durable receipt.
 - `goal_control.py` — separate Cairn A/A, A/B and B/A matrix for the exact builds. Use
   the same constrained namespace and driver as `goal_compare.py`, a new private root and
   trusted hashes. Its controls never contribute scores to the competitor table.
+- `goal_stability.py` — manual XFS control for unversioned 4 KiB PUT c8 and 100-key
+  DeleteObjects c4 on default builds. Use `--baseline`, `--candidate`, `--work-dir`
+  and a fresh `--output`; `--smoke` skips the 15-second Writer metrics refresh waits.
+  The full run verifies 2,000 objects per arm and holds the host performance lock.
+- [`rdma/`](rdma/README.md) — two isolated Linux guests with Software RoCE and synthetic
+  prefix-cache blocks. Run cache unit tests in CI and the privileged virtual network lab in a
+  disposable VM. Never advertise a loopback HTTP run as a verbs or hardware result.
 
 ## Notes
 - `storage_lab/` is the bounded storage-evolution laboratory: standalone Rust workspace + Python

@@ -28,7 +28,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | 3 | Kernel TLS | Direct TLS 1.2 ChaCha20-Poly1305 software TX/RX on Linux, including forced RX failure. TLS 1.3 key updates stay in rustls. Both static targets passed portability checks. | Measure handshake cost separately. No cipher downgrade. |
 | 4 | HTTPS file transfers | Exact full and ranged GETs on a verified kTLS connection. Native sendfile CPU/GiB −14.4%; streaming alone +13.4% vs rustls. | Below the 15% CPU gate. Device offload is unverified. |
 | 5 | Remote archive and restore | The disposable-node drill replaced a 262,144-byte payload with a 1,216-byte record, rebuilt its index, restored twice and recovered a self-contained cold backup. | Qualify races and fault boundaries before production use. Keep eviction off by default. |
-| 6 | [S3 over RDMA](rdma-research.md) | Protocol and deployment research complete. Neither available host exposes an RDMA device. | Hardware trial blocked. Do not add a native dependency or claim RDMA performance based on HTTP tests. |
+| 6 | [S3 over RDMA](rdma-research.md) | [Virtual transport passed](rdma-research.md#virtual-transport-result). Two Software RoCE endpoints delivered eight pinned KV blocks over TLS with reconciled completions. | Qualify actual clients, packaging, GPU and RNIC performance separately. Preserve the static release boundary. |
 
 ### Milestone log
 
@@ -37,7 +37,7 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | `452825f` | Rust 1.101: 1,861 nextest passes (183 blob + 1,678 other), five skipped; both Clippy profiles, doctests, RustSec, web and installer checks passed. [Read and write measurements](benchmarks.md#20-pooled-read-screen-and-tls-qualification-2026-12-30). | Keep optional I/O off by default. The proxy result and ring-write regression need separate follow-up. |
 | `da1ac12` | Acceptance criteria recorded. Confirmed the official RustFS 1.1.0 GNU and Warp 1.8.2 executable digests against [the previous campaign](benchmarks.md#19-paired-warp-comparison-vs-rustfs-110). | Start remote-only recovery drills and prepare a fresh comparison; do not reuse old scores as candidate results. |
 | Remote-only fixture | `python3 -B conformance/archive_restore.py --bin target/debug/cairn` passed lost-ack recovery, full remote verification, physical file replacement, loss of the index row, failed readbacks, temporary restore, expiry, second restore, deletion and disconnected snapshot restore. | The 1.07 s second restore used a loopback fixture and one-second scan interval. It is not a provider latency estimate. |
-| `6f430a3` | [RDMA primary sources and test matrix](rdma-research.md). Both development host and Slate: `/sys/class/infiniband` had zero devices. | Research complete; reopen the hardware trial when a matching client and fabric are available. |
+| `6f430a3` | [RDMA primary sources and test matrix](rdma-research.md). Both development host and Slate: `/sys/class/infiniband` had zero devices. | The later virtual lab supersedes the research-only decision. A physical trial still requires a matching client and fabric. |
 | Recovery review | A second-restore race produced `409 OperationAborted` after re-eviction. Removed the redundant post-exchange receipt write. Replayed the drill after deleting the transition rule: GET stayed blocked through expiry; the second restore passed, with exactly one quota charge after index rebuild and zero after deletion. | `74bcc0c` supersedes the old deadline fence with a distinct `Expired` claim. Require single-shard FULL SQLite and a final receipt CAS before exchange. |
 | Harness qualification | 13 offline tests for `goal_compare.py` and `goal_reads.py` passed. A five-second transport screen delivered all 40 scheduled 1 MiB GETs in each of seven arms, but six arms had fewer than 20 CPU ticks. | Use longer scored windows. Do not quote the five-second screen as a speedup. |
 | `cd5fb13` | Isolated drills passed S3 lifecycle, objects, versioning, archive, backup, authorization, Object Lock, multipart, encryption, checksums, console session, shares and CLI/MCP. The upgrade drill from the `59d1fd4` source build verified lock preservation, incompatible-reader refusal and rollback. Three SIGKILL rounds recovered 456 + 455 + 451 acknowledged PUTs and multipart layouts. | This is process-kill evidence, not power-loss evidence. No production data was migrated. |
@@ -65,6 +65,12 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 | Benchmark tables | Recomputed all 20 means from unrounded scores and matched both three-column, ten-row tables. Website staging commit `7f810e5` passed check, build and dependency audit in an isolated Node 26.13.0 VM. | Publish the website after its methodology link is available on main. |
 | In-flight archive conflicts | `goal_archive_races.py` paused a real TLS provider GET. Signed delete and bucket recreation won during both transition and restore; only the replacement version was readable after restart. A newly added expiration tag won over a pending transition, leaving the original version hot behind a delete marker. | All three passed. Keep the race and backlog drills in the existing validation job. |
 | Unchanged Cairn | [60 control arms](benchmarks.md#27-unchanged-cairn-control) passed with 61,855 requests and no operation errors. Versus `59d1fd4`, `cd5fb13` lost both orders on 4 KiB PUT, multipart PUT and batch DELETE, won both on HEAD and multipart GET, and split the other five. | No across-the-board improvement claim. A/A ranged from 0.458× to 1.498×. Require a stable non-burstable host for release attribution on the final revision. |
+| `ee968e6` | [PR #274 CI](https://github.com/Harsh-2002/Cairn/actions/runs/52638700688) passed all 66 jobs after two macOS ARM64 capacity cancellations. | This evidence predates the stability follow-up. Keep production on the existing release. |
+| Expiry eligibility | Found that expiry used the ordinary restore savepoint after a separate policy read. Added an explicit due-time claim and repeated the eligibility checks on retry. The focused SQLite test, SQLite/libSQL/Turso/in-memory parity test and end-to-end expiry/restart drill passed. | Keep a separate startup receipt check for stubs that already exist. |
+| Configuration and crash boundary | The SQLite fence test held a detached I/O lease while blocking replication and versioning changes and allowing CORS to commit. `goal_archive_crash.py` verified locked replacement inodes and SIGKILL before and after rename for eviction and restore. Versioning stayed enabled through the conflicting request and restart; exact bytes, quota and version identity recovered. | These four process deaths exercise real file jobs; they do not emulate loss of volatile drive caches. |
+| Local XFS control | [24,000 objects](benchmarks.md#28-local-small-write-and-delete-control) verified in 12 arms. The frozen candidate trailed baseline on every 4 KiB PUT pair (median −3.6%). DELETE split the pairs and had substantial control variability. | Investigate the small PUT path; do not attribute the paired difference solely to the Writer. |
+| Virtual RDMA | [Two guest lab](../conformance/rdma/README.md) delivered 8 MiB across 512 synthetic prefix tokens. The two peers matched 150 and 17 completions by direction; 8,945 RoCEv2 packets, zero TCP on guest Ethernet. Six offline cache tests passed. | Isolated TLS-over-verbs transport, no claim of GPU offload or performance. |
+| RDMA cancellation | Killed the decoder relay after one byte. Added a bounded inactivity deadline after the first run exceeded the server wait. The rerun rejected partial data, issued no success receipt and passed ordinary HTTPS recovery. A fresh boot passed with 152/17 completions and 8,820 RoCEv2 packets, zero TCP packets on the wire. | Keep the negative case and the clean replay in the [lab procedure](../conformance/rdma/README.md). |
 | Compatibility | The v25 legacy-share migration fixture lacked `user_stats`, now used by the v51 quota repair. Added the missing historical table to the fixture only; SQLite, libSQL and Turso all passed the pinned retest. Seven lockfiles passed RustSec. | Keep migration ordering append-only. No release or production change is implied by the test results. |
 
 ## Acceptance checklist
@@ -129,10 +135,9 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
 - [ ] Qualify full crash/race coverage at Writer commit, reclamation, restore publication and
   expiry, including concurrent bucket recreation, Object Lock, TTL, tags, replication and
   target rotation. Keep unsupported combinations ineligible.
-  The live conflict drill and Writer tests cover pre-publication races. The remaining
-  production gate is deterministic interruption between the final Writer claim and the
-  physical exchange under concurrent configuration changes, plus power-loss testing on
-  representative storage. SIGKILL and injected I/O errors alone cannot prove that boundary.
+  The live conflict drill, Writer tests and locked-rename crash drill cover pre-publication
+  races and process death during exchange. The remaining production gate is power-loss
+  testing on representative storage. SIGKILL and injected I/O errors cannot prove that boundary.
 - [ ] **Blocked for production sizing:** measure bytes actually freed, time to readable restore, peak staging space, retry backlog
   and total cost including readback, egress and retained versions. Document remote orphan
   handling, credential rotation, repair and rollback before enabling eviction for real data.
@@ -148,18 +153,22 @@ and [paired evidence](benchmarks.md#20-pooled-read-screen-and-tls-qualification-
   An RDMA-capable Warp executable over HTTP is not an RDMA workload.
 - [x] Assess signing, payload confidentiality, tenant isolation, memory registration, cancellation,
   ordinary SDK fallback, licensing, native dependencies and compatibility with static releases.
-- [x] **Decision: defer implementation.** Research is complete; the following are conditional
-  hardware gates, not permission to deploy a new transport or change the static binary contract.
+- [x] **Updated decision: implement a virtual lab.** Start with signed cache reads over
+  TLS on reliable connected verbs between two isolated Linux guests. The earlier research-only
+  decision is superseded. This does not change the static release contract.
 - [ ] **Blocked — workload and hardware:** identify a real large-object client, a specific
   supported wire profile, and two Linux endpoints on an isolated RDMA-capable fabric.
   Verify active NICs, drivers, firmware, provider, MTU, congestion controls and NUMA topology.
-- [ ] **Blocked — architecture:** approve transport packaging and a payload security model.
-  HTTPS protects the control channel only. Bound pinned bytes per tenant and globally;
+- [ ] **Production architecture:** approve transport packaging and a payload security model.
+  The virtual profile protects the entire stream with TLS. For a split-channel protocol,
+  HTTPS alone protects only control traffic. Bound pinned bytes per tenant and globally;
   retain and revoke transfer permissions safely across disconnects, retries and shutdown.
-- [ ] **Conditional lab:** start with full, immutable, plaintext-at-rest GETs. Keep ordinary
-  clients on HTTPS. Verify SigV4, exact versions, byte counts, end-to-end digests, RDMA
-  completions and independent NIC counters. Fail strict RDMA mode if it silently used TCP.
-  Defer PUT and multipart until GET qualifies; completion must never substitute for durable ACK.
+- [x] **Virtual lab:** verify full, plaintext-at-rest GETs, ordinary HTTPS, SigV4, exact
+  versions, byte counts, fixture digests, RDMA completions and independent virtual-wire
+  packet counts. Fail strict RDMA mode if it silently used TCP across the guest link.
+- [ ] **Hardware lab:** repeat with physical NIC counters and test real inference time
+  to first token against recomputation. Defer PUT and multipart until GET qualifies;
+  completion must never substitute for durable ACK.
 - [ ] **Conditional adoption:** run A/A then alternating pairs against the best qualified
   HTTPS implementation and a compatible competitor. Propose ≥20% less combined client/server
   CPU per verified GiB at matched throughput or ≥20% more throughput at equal CPU. Check

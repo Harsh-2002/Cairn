@@ -820,6 +820,8 @@ jobs:
       run: python3 -B conformance/sendfile_probe_test.py
     - name: Verify comparison scoring without benchmark load
       run: python3 -B -m unittest discover -s conformance -p '*goal*.py'
+    - name: Verify KV prefix identity, isolation and integrity
+      run: python3 -B -m unittest discover -s conformance/rdma -p 'test_*.py'
     - name: Archive version, restore and offline recovery
       run: python3 -B conformance/archive_restore.py --bin target/debug/cairn
     - name: Archive conflicts during provider readback
@@ -929,6 +931,8 @@ jobs:
         web-artifact: web-dist
     - name: Arm the durability fault seam, crash in the window, assert reconcile reclaims
       run: bash conformance/crash_consistency.sh
+    - name: Kill archive eviction and restore before and after atomic replacement
+      run: python3 -B conformance/goal_archive_crash.py --bin target/debug/cairn
     if: ${{ inputs.profile == 'full' }}
     needs:
     - web-bundle

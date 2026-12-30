@@ -1,15 +1,100 @@
-# S3 over RDMA: Cairn research decision
+# S3 over RDMA: Cairn research and virtual implementation
 
-**2026-12-30 · Research only · No-go for implementation now.** RustFS and MinIO AIStor
+**2026-12-30 · Virtual implementation approved; hardware adoption gated.** RustFS and MinIO AIStor
 have documented client-to-server S3/RDMA paths. This is a credible option for large-object
 transfers from dedicated clients on an RDMA fabric. It does not accelerate existing AWS SDK
-clients by itself. Cairn should finish the direct/proxied HTTPS comparisons in the
-[I/O and archive goal](io-archive-goal.md). Reopen RDMA only for a named workload with an
-RDMA-aware client, two qualified endpoints, and a security and packaging proposal approved
-under [CONTRACT](../CONTRACT.md). The reported empty `/sys/class/infiniband` means there is no
+clients by itself. The [I/O and archive goal](io-archive-goal.md) now includes a
+two-guest Software RoCE implementation for shared inference prefixes. Production integration
+requires a real workload, two qualified endpoints, and a security and packaging proposal
+approved under [CONTRACT](../CONTRACT.md). The empty `/sys/class/infiniband` means there is no
 enumerated RDMA device for qualification on the current host; it does not identify the NIC
 or prove what its hardware could support with a different driver. The read-only check on
-both the development host and Slate returned zero interfaces. No RDMA transfer was run.
+both the development host and Slate returned zero interfaces. The lab runs its own kernels.
+
+## Virtual transport result
+
+**Passed on Software RoCE.** Two independent Debian 6.12.122 kernels in QEMU 10.0.13,
+with rdma-core 56.1 and `rxe0` on virtio Ethernet, exchanged a synthetic 512-token
+prefix. A prefill process published eight 1 MiB blocks and a manifest, then overwrote
+one key. The decoder verified all 8,388,608 bytes of the pinned, older generations,
+the different latest value, a cache miss, a bad signature and another tenant's denial.
+The ordinary HTTPS listener remained usable afterwards.
+
+The [lab implementation](../conformance/rdma/README.md) uses a dedicated, single-session
+reliable connected QP. It relays the entire TLS 1.3 stream over two-sided verbs. There
+is no exported memory key, separately authorized plaintext data channel, or server
+request header selecting a destination. TLS terminates in the test client and Cairn.
+One local message window per direction is registered per peer (128 KiB total per peer).
+The guest Ethernet link is isolated inside a disposable test VM.
+
+| Endpoint | Sent TLS bytes / send completions | Received TLS bytes / receive completions |
+|---|---:|---:|
+| Cairn-side relay | 8,410,934 / 150 | 8,608 / 17 |
+| Decoder-side relay | 8,608 / 17 | 8,410,934 / 150 |
+
+Independent virtual-wire capture counted **8,945 RoCEv2 packets and zero TCP packets**.
+Completion counts include the terminal message. Byte counts include TLS framing and
+S3 requests and responses. The first complete-body attempt failed because the decoder
+closed before TLS shutdown finished. The corrected driver requires clean shutdown,
+both local verdicts and matching byte and completion counts. It never scores an
+incomplete connection as a success.
+
+The forced-disconnect run killed the decoder relay after the first byte of a
+pinned GET. The initial server wait exceeded the harness deadline, so the relay
+now also bounds completion inactivity and local send stalls. The rerun rejected
+the incomplete body, reported server-side transfer failure without a success
+receipt and verified a fresh ordinary HTTPS request. A clean second boot with
+the same updated helper delivered the same TLS byte totals, with 152/17
+matched completions and 8,820 RoCEv2 packets, again zero TCP packets on the
+guest link. Message boundaries and packet counts can vary between boots.
+
+| Lab executable | SHA-256 |
+|---|---|
+| Cairn `fast-io` debug build with the archive fence | `280d5715ea45e98c9ff5f2ce748cb517e083223be75970093c93707cbb7cd104` |
+| First verified relay | `7c86651b0c6441c5753c8345477d3124037477609f43e80d465998a3bf09d63f` |
+| Relay with inactivity deadline | `76cdff9b39b1bf5f6264c72e0665241fe1c46c4c5477d6823d1ebd792b934725` |
+
+This demonstrates transport correctness for the lab profile, not direct storage-to-GPU
+DMA. The relay copies bytes and uses a fixed server-local TCP hop. It does not qualify
+source-IP policy forwarding, a production client, multi-tenant capacity or a speedup.
+The protocol and deployment alternatives below remain separate hardware decisions.
+
+## Which workloads are worth testing?
+
+**First: a shared, read-mostly KV cache.** A prefill worker publishes complete immutable
+blocks followed by a manifest containing exact version IDs and digests. A decode worker
+fetches only the longest matching contiguous prefix. A miss at block 3 invalidates reuse
+of block 4 even if its tokens are unchanged. Compare [vLLM prefix caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching)
+and the [LMCache S3/RDMA proposal](https://github.com/LMCache/LMCache/pull/2877).
+The [KV fixture](../conformance/rdma/kv.py) is an independent workload, not a claim of
+compatibility with either client.
+
+For a conventional transformer, approximate uncompressed KV bytes per token as
+`2 × layers × KV heads × head dimension × bytes per element`, divided across ranks
+only where the KV heads are actually sharded. At 32 layers, eight KV heads, dimension
+128 and BF16, that is 128 KiB/token or 32 MiB for 256 tokens before sharding.
+The synthetic profile deliberately uses smaller blocks. Key by tenant, model and
+tokenizer revision, adapter, tensor layout, dtype, rank, positional encoding and
+all preceding tokens. In production also bind multimodal inputs, quantization scales,
+engine ABI and a private tenant salt. An object key is never an access grant.
+
+Keep active decode state in device memory and warm blocks in local memory where possible.
+Remote reuse wins only if lookup, transfer, verification, unpacking and device copy together
+take less time than recomputing the saved prefix. Measure end-to-end time to first token,
+tokens of prefill avoided, GPU idle time, hit rate by bytes and tokens, and p99 under
+cache churn. On a miss recompute the suffix. On integrity or authorization failure do
+not admit bytes to the cache. Keep active KV out of the explicit-restore archive tier.
+
+| Other workload | Transfer shape | Decision metric |
+|---|---|---|
+| Model cold start and adapter switching | Pinned, read-only weight shards streamed to several workers | Time until first successful inference and peak registered bytes |
+| Checkpoint recovery | Versioned manifest, parallel shard GETs and digest verification | Time to resume training and proof that all shards belong to one step |
+| Vector-index build or reload | Large immutable segment GETs, concurrent with short queries | Index-ready time and query p99 under contention |
+| Disaggregated prefill handoff | One producer, one decoder, short-lived KV blocks | Compare direct worker-to-worker transfer; storage only earns its cost if reuse or recovery benefits justify it |
+
+Start with read-heavy scenarios. Checkpoint PUT, write-through KV and multipart uploads
+must remain on the existing durable path until separately qualified. Versioned caches
+also need explicit noncurrent-version expiry and a budget for abandoned manifests.
 
 ## What interoperates today
 
@@ -66,8 +151,9 @@ both the development host and Slate returned zero interfaces. No RDMA transfer w
 
 ## Candidate acceptance contract
 
-If approved, start with explicit, full, large plaintext GETs against an isolated lab
-endpoint. Keep the normal HTTPS path for standard clients, ranges, archives and
+The [virtual lab](../conformance/rdma/README.md) starts with explicit, full, large
+plaintext-at-rest GETs against an isolated endpoint. Keep the normal HTTPS path for
+standard clients, ranges, archives and
 transformed bodies. A read must resolve the exact authorized object/version and send only
 its payload length, excluding the `CRNI` trailer (ARCH 8–10, 14–15, 21). Keep the existing
 read ownership through the last physical transfer. Compression and at-rest encryption may
@@ -115,6 +201,6 @@ durability ACK; never retry an ambiguous upload as a fresh HTTPS write automatic
 | Resource safety and failure | Inject client cancel, lost reply, duplicate/retried requests, timeout, tail completion, link/device loss, memlock exhaustion, restart and saturated tenants. Demonstrate bounded pinning and cleanup without cross-tenant exposure, buffer reuse before quiescence, premature success or starvation of normal HTTPS. For any later upload phase, rerun ARCH 8 crash/recovery, checksum, quota and multipart tests. |
 | Matched performance | Run A/A then interleaved runs with fixed binaries, data, signing, CPU/memory limits and durability. Separate host-memory from GPU, direct from proxied, warm from cold, eligible large transfers from small/mixed HTTPS. Compare native HTTPS/rustls, eligible kTLS and RDMA; include pinned RustFS with the same client if a common profile works. Otherwise disclose the different clients and keep those comparisons separate. Count verified GiB, CPU/GiB on both ends, throughput, p50/p99, errors, peak pinned bytes and HTTPS fallbacks. Correlate successful transfers with SDK/server completions and RNIC per-port counters on an isolated measurement fabric. |
 
-No software, test, benchmark or production change was made. Primary sources above were
-checked on the research date; native package binaries and cross-vendor pairs were not
-qualified. The current host cannot supply the missing hardware evidence.
+The virtual implementation is confined to the conformance lab. No runtime dependency
+was added to Cairn. Cross-vendor clients, device offload and hardware performance remain
+unqualified.

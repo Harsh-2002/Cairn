@@ -1,0 +1,37 @@
+#!/bin/sh
+# shellcheck shell=busybox
+export PATH=/usr/sbin:/usr/bin:/bin
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t devtmpfs devtmpfs /dev
+busybox mount -t tmpfs -o size=192m tmpfs /data
+busybox mount -t tmpfs -o size=32m tmpfs /tmp
+run() {
+    modprobe virtio_pci || return 1
+    modprobe virtio_net || return 1
+    modprobe rdma_ucm || return 1
+    modprobe ib_uverbs || return 1
+    modprobe crc32_generic || return 1
+    modprobe rdma_rxe || return 1
+    ip link set lo up || return 1
+    ip link set eth0 up || return 1
+    if test -x /lab/cairn; then
+        role=server
+        ip addr add 192.0.2.1/30 dev eth0 || return 1
+        busybox stty -F /dev/ttyS1 raw 115200 || return 1
+    else
+        role=client
+        ip addr add 192.0.2.2/30 dev eth0 || return 1
+    fi
+    rdma link add rxe0 type rxe netdev eth0 || {
+        busybox dmesg | busybox tail -n 10
+        return 1
+    }
+    rdma link show || return 1
+    test -c /dev/infiniband/uverbs0 && test -c /dev/infiniband/rdma_cm || return 1
+    ulimit -l 8192 || return 1
+    python3 -Bu /lab/guest.py "$role" || return 1
+    echo "GUEST_PASS $role"
+}
+run || echo GUEST_FAILED
+busybox poweroff -f
