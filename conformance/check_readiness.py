@@ -25,8 +25,8 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def evidence(name, extension="json"):
-    path = EVIDENCE / f"{name}-2026-12-30.{extension}"
+def evidence(name, extension="json", *, date="2026-12-30"):
+    path = EVIDENCE / f"{name}-{date}.{extension}"
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     doc = ROOT / "docs" / ("rdma-research.md" if name.startswith("rdma-") else "benchmarks.md")
@@ -223,14 +223,21 @@ def check_private_counters(counters, count, name, *, warmup):
         raise ValueError("incorrect private transport counters") from error
 
 
-def private_arm_cost(row, builds):
-    from goal_reads import WALL_RATE_TOLERANCE, probe
+def check_private_socket(row, builds):
+    from goal_reads import probe
 
     name = row["arm"]
     require(row["private_peer_verified"] is True and row["one_socket"] is True
             and row["binary_sha256"] == builds["rustls" if name == "rustls" else "ktls"]
             and row["tls_alpn"] == "http/1.1" and row["tls_version"] == "TLSv1.2"
             and row["tls_cipher"] in probe.TLS12_CHACHA, "invalid private transfer path")
+
+
+def private_arm_cost(row, builds):
+    from goal_reads import WALL_RATE_TOLERANCE
+
+    name = row["arm"]
+    check_private_socket(row, builds)
     require(row["verified_gets"] == 240 and row["verified_bytes"] == 240 * 1048576
             and row["warmup_gets"] == 8 and row["scored_request_errors"] == row["missed_slots"] == 0
             and row["rate_valid"] is True and row["elapsed_s"] > 0
@@ -246,6 +253,38 @@ def private_arm_cost(row, builds):
             and 0 <= row["server_wall_ns"] / 1e9 - row["elapsed_s"] <= 1.5,
             "private measurement clocks disagree")
     return usage * 1024**3 / row["verified_bytes"]
+
+
+def private_small_tails(rows, builds):
+    """A/A, A/B and B/A, without combining observations from separate sockets."""
+    from goal_reads import WALL_RATE_TOLERANCE
+
+    expected = [(0, "rustls"), (0, "rustls"), (1, "rustls"), (1, "ktls-stream"),
+                (2, "ktls-stream"), (2, "rustls")]
+    require([(r["pair"], r["arm"]) for r in rows] == expected, "incomplete private small-read order")
+    tails = []
+    for i, row in enumerate(rows):
+        check_private_socket(row, builds)
+        count = row["verified_gets"]
+        samples = row["latency_ns"]
+        require(row["index"] == i and row["warmup_gets"] == 8
+                and row["verified_bytes"] == count * 4096 and count + row["missed_slots"] == 10_000
+                and len(samples) == count <= 10_000 and all(type(t) is int and t > 0 for t in samples),
+                "incomplete private small-read samples")
+        check_private_counters(row["warmup_counters"], 8, row["arm"], warmup=True)
+        check_private_counters(row["scored_counters"], count, row["arm"], warmup=False)
+        valid = (count == 10_000 and row["scored_request_errors"] == 0 and row["elapsed_s"] >= 100
+                 and abs(100 / row["elapsed_s"] - 1) <= WALL_RATE_TOLERANCE)
+        require(row["rate_valid"] is valid, "incorrect private small-read rate verdict")
+        tails.append(sorted(samples)[9899] if valid else None)
+    if None in tails:
+        return tails, "unmatched"
+    a, b, base1, fast1, fast2, base2 = tails
+    if 100 * abs(b - a) > 5 * a:
+        return tails, "unstable-controls"
+    if 100 * fast1 > 105 * base1 or 100 * fast2 > 105 * base2:
+        return tails, "tail-regression"
+    return tails, "passed"
 
 
 def check_private_control(report, builds):
@@ -913,6 +952,48 @@ def check_memory_reuse(report, binary):
     return growth
 
 
+def check_fixed_memory(report, binary):
+    from collections import Counter
+
+    require(report["binary_sha256"] == binary and report["filesystem"] == "ext4"
+            and report["uuid_match"] and report["exit_status"] == report["errors"] == 0,
+            "invalid fixed-cardinality run")
+    boundaries, stages = report["boundaries"], report["stages"]
+    require(len(boundaries) == 7 and len({b["keyset_sha256"] for b in boundaries}) == 1
+            and all(b["keys"] == b["versions"] == 64 and b["markers"] == 0 for b in boundaries),
+            "key or version cardinality changed")
+    require([s["mode"] for s in stages] == ["get", "overwrite+get", "get"]
+            and len(report["samples"]) == 39, "missing fixed-cardinality phase")
+    deltas = []
+    for i, stage in enumerate(stages, 1):
+        counts = stage["counts"]
+        expected = {f"{op}:200": n for op, n in counts.items()}
+        require(stage["stage"] == i and stage["elapsed_s"] >= 300 and stage["max_starts_in_1s"] <= 40
+                and len(stage["workers"]) == 14 and 11500 <= sum(counts.values()) <= 12000
+                and all(w["GET"] > 0 and w.get("PUT", 0) == (w["GET"] if i == 2 else 0) for w in stage["workers"])
+                and all(sum(map(Counter, stage[k]), Counter()) == counts for k in ("workers", "minute_start_counts"))
+                and stage["server_delta"] == expected
+                and Counter(stage["server_after"]) - Counter(stage["server_baseline"]) == expected,
+                "unreconciled fixed-cardinality requests")
+        rows = [s for s in report["samples"] if s["stage"] == i]
+        schedule = [("load", t) for t in range(0, 301, 60)] + [("idle", t) for t in range(0, 61, 10)]
+        require([(s["period"], s["target_s"]) for s in rows] == schedule
+                and all(s["identity"] == report["process"] and abs(s["target_s"] - s["elapsed_s"]) < 2
+                        and s["VmRSS"] == s["RssAnon"] + s["RssFile"] + s["RssShmem"] for s in rows),
+                "invalid fixed-cardinality observations")
+        start, drained, idle = boundaries[2*i-2:2*i+1]
+        points = [*rows[:7], rows[-1]]
+        require(all(s["db_version_rows"] == s["db_distinct_keys"] == 64 for s in points)
+                and start["activity_rows"] + counts.get("PUT", 0) == drained["activity_rows"] == idle["activity_rows"],
+                "unmatched fixed-cardinality activity")
+        if i != 2:
+            require(all(s["activity_rows"] == start["activity_rows"] and s["logical_bytes"] == start["logical_bytes"]
+                        for s in points), "database growth during read-only phase")
+        deltas.append(round((rows[5]["VmRSS"] - rows[0]["VmRSS"]) / 1024, 2))
+    require(deltas == [1.82, 10.02, 0.67], "reassess fixed-cardinality memory growth")
+    return deltas
+
+
 def check_live_pager_timeout(report):
     check_disk_activity(report)
     require(report["probe_eligible"] is False and report["server_exit_code"] == 0
@@ -1348,6 +1429,8 @@ if __name__ == "__main__":
         print(f"Static musl: SQLite released {released / 1024**2:.2f} MiB; anonymous RSS fell {resident_drop} KiB.")
         first, second = check_memory_reuse(evidence("reuse-phases"), disk["backing"]["binary_sha256"])
         print(f"Same process, 120 s idle between loads: RSS windows grew {first:+.2f} and {second:+.2f} MiB.")
+        fixed = check_fixed_memory(evidence("fixed-memory", date="2026-12-31"), disk["backing"]["binary_sha256"])
+        print(f"Fixed 64 keys: RSS change (MiB) GET / overwrite+GET / GET: {fixed}.")
         print(f"Memory HOLD: glibc trim reclaimed {reclaimed} KiB in a separate run; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

@@ -1,0 +1,1263 @@
+{
+ "archive_sha256": "cfef5cd19d02aec9e55d442adf426646e30707cef903022ee6683dce0d31ff91",
+ "binary_sha256": "ac9491c2177d1cb87c9170dc070385adc4dbda9dd5ca8350189e57d6a9ef736d",
+ "boundaries": [
+  {
+   "activity_rows": 64,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "seeded",
+   "logical_bytes": 544768,
+   "markers": 0,
+   "versions": 64
+  },
+  {
+   "activity_rows": 64,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "1-drained",
+   "logical_bytes": 544768,
+   "markers": 0,
+   "versions": 64
+  },
+  {
+   "activity_rows": 64,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "1-idle-complete",
+   "logical_bytes": 544768,
+   "markers": 0,
+   "versions": 64
+  },
+  {
+   "activity_rows": 5927,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "2-drained",
+   "logical_bytes": 1605632,
+   "markers": 0,
+   "versions": 64
+  },
+  {
+   "activity_rows": 5927,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "2-idle-complete",
+   "logical_bytes": 1605632,
+   "markers": 0,
+   "versions": 64
+  },
+  {
+   "activity_rows": 5927,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "3-drained",
+   "logical_bytes": 1605632,
+   "markers": 0,
+   "versions": 64
+  },
+  {
+   "activity_rows": 5927,
+   "keys": 64,
+   "keyset_sha256": "0e45ce693d0cd89a9befc8f56cdd8be4f60d8ec944bdba70a649005359c4a162",
+   "label": "3-idle-complete",
+   "logical_bytes": 1605632,
+   "markers": 0,
+   "versions": 64
+  }
+ ],
+ "errors": 0,
+ "exit_status": 0,
+ "filesystem": "ext4",
+ "process": [
+  662,
+  1500
+ ],
+ "samples": [
+  {
+   "RssAnon": 6004,
+   "RssFile": 16928,
+   "RssShmem": 0,
+   "Threads": 10,
+   "VmRSS": 22932,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 0.0,
+   "fds": 32,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 6,
+   "target_s": 0,
+   "user_ticks": 13
+  },
+  {
+   "RssAnon": 6960,
+   "RssFile": 16776,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 23736,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 60.0,
+   "fds": 45,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 33,
+   "target_s": 60,
+   "user_ticks": 68
+  },
+  {
+   "RssAnon": 7216,
+   "RssFile": 17180,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 24396,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 120.001,
+   "fds": 45,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 61,
+   "target_s": 120,
+   "user_ticks": 123
+  },
+  {
+   "RssAnon": 7432,
+   "RssFile": 17180,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 24612,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 180.001,
+   "fds": 45,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 86,
+   "target_s": 180,
+   "user_ticks": 180
+  },
+  {
+   "RssAnon": 7588,
+   "RssFile": 16820,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 24408,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 240.001,
+   "fds": 45,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 117,
+   "target_s": 240,
+   "user_ticks": 231
+  },
+  {
+   "RssAnon": 7764,
+   "RssFile": 17032,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 24796,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 300.001,
+   "fds": 45,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 140,
+   "target_s": 300,
+   "user_ticks": 291
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 17032,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27492,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 0.0,
+   "fds": 46,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "idle",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 141,
+   "target_s": 0,
+   "user_ticks": 293
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 16840,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27300,
+   "elapsed_s": 10.0,
+   "fds": 46,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 1,
+   "system_ticks": 142,
+   "target_s": 10,
+   "user_ticks": 293
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 16904,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27364,
+   "elapsed_s": 20.0,
+   "fds": 31,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 1,
+   "system_ticks": 142,
+   "target_s": 20,
+   "user_ticks": 294
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 16904,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27364,
+   "elapsed_s": 30.0,
+   "fds": 31,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 1,
+   "system_ticks": 142,
+   "target_s": 30,
+   "user_ticks": 295
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 16840,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27300,
+   "elapsed_s": 40.0,
+   "fds": 31,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 1,
+   "system_ticks": 142,
+   "target_s": 40,
+   "user_ticks": 295
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 16904,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27364,
+   "elapsed_s": 50.0,
+   "fds": 31,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 1,
+   "system_ticks": 142,
+   "target_s": 50,
+   "user_ticks": 296
+  },
+  {
+   "RssAnon": 10460,
+   "RssFile": 16904,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27364,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 60.001,
+   "fds": 31,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "idle",
+   "session_rows": 0,
+   "stage": 1,
+   "system_ticks": 142,
+   "target_s": 60,
+   "user_ticks": 296
+  },
+  {
+   "RssAnon": 10236,
+   "RssFile": 17052,
+   "RssShmem": 0,
+   "Threads": 13,
+   "VmRSS": 27288,
+   "activity_by_action": {
+    "PutObject": 64
+   },
+   "activity_bytes": 16384,
+   "activity_rows": 64,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 0.0,
+   "fds": 32,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 544768,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 142,
+   "target_s": 0,
+   "user_ticks": 298
+  },
+  {
+   "RssAnon": 14392,
+   "RssFile": 16808,
+   "RssShmem": 0,
+   "Threads": 63,
+   "VmRSS": 31200,
+   "activity_by_action": {
+    "PutObject": 1257
+   },
+   "activity_bytes": 180224,
+   "activity_rows": 1257,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 60.001,
+   "fds": 56,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 774144,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 258,
+   "target_s": 60,
+   "user_ticks": 425
+  },
+  {
+   "RssAnon": 16568,
+   "RssFile": 16808,
+   "RssShmem": 0,
+   "Threads": 66,
+   "VmRSS": 33376,
+   "activity_by_action": {
+    "PutObject": 2390
+   },
+   "activity_bytes": 335872,
+   "activity_rows": 2390,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 120.001,
+   "fds": 53,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 974848,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 361,
+   "target_s": 120,
+   "user_ticks": 553
+  },
+  {
+   "RssAnon": 19296,
+   "RssFile": 16724,
+   "RssShmem": 0,
+   "Threads": 68,
+   "VmRSS": 36020,
+   "activity_by_action": {
+    "PutObject": 3560
+   },
+   "activity_bytes": 495616,
+   "activity_rows": 3560,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 180.001,
+   "fds": 58,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1191936,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 466,
+   "target_s": 180,
+   "user_ticks": 679
+  },
+  {
+   "RssAnon": 20096,
+   "RssFile": 16596,
+   "RssShmem": 0,
+   "Threads": 68,
+   "VmRSS": 36692,
+   "activity_by_action": {
+    "PutObject": 4744
+   },
+   "activity_bytes": 659456,
+   "activity_rows": 4744,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 240.001,
+   "fds": 53,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1400832,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 569,
+   "target_s": 240,
+   "user_ticks": 807
+  },
+  {
+   "RssAnon": 21776,
+   "RssFile": 15768,
+   "RssShmem": 0,
+   "Threads": 68,
+   "VmRSS": 37544,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 300.001,
+   "fds": 47,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 673,
+   "target_s": 300,
+   "user_ticks": 934
+  },
+  {
+   "RssAnon": 25924,
+   "RssFile": 15832,
+   "RssShmem": 0,
+   "Threads": 68,
+   "VmRSS": 41756,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 0.0,
+   "fds": 48,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "idle",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 676,
+   "target_s": 0,
+   "user_ticks": 940
+  },
+  {
+   "RssAnon": 25496,
+   "RssFile": 15832,
+   "RssShmem": 0,
+   "Threads": 31,
+   "VmRSS": 41328,
+   "elapsed_s": 10.0,
+   "fds": 48,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 2,
+   "system_ticks": 676,
+   "target_s": 10,
+   "user_ticks": 940
+  },
+  {
+   "RssAnon": 25456,
+   "RssFile": 15864,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41320,
+   "elapsed_s": 20.0,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 2,
+   "system_ticks": 677,
+   "target_s": 20,
+   "user_ticks": 941
+  },
+  {
+   "RssAnon": 25460,
+   "RssFile": 15652,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41112,
+   "elapsed_s": 30.001,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 2,
+   "system_ticks": 677,
+   "target_s": 30,
+   "user_ticks": 941
+  },
+  {
+   "RssAnon": 25460,
+   "RssFile": 15844,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41304,
+   "elapsed_s": 40.0,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 2,
+   "system_ticks": 677,
+   "target_s": 40,
+   "user_ticks": 942
+  },
+  {
+   "RssAnon": 25460,
+   "RssFile": 15652,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41112,
+   "elapsed_s": 50.001,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 2,
+   "system_ticks": 677,
+   "target_s": 50,
+   "user_ticks": 942
+  },
+  {
+   "RssAnon": 25460,
+   "RssFile": 15844,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41304,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 60.001,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "idle",
+   "session_rows": 0,
+   "stage": 2,
+   "system_ticks": 677,
+   "target_s": 60,
+   "user_ticks": 943
+  },
+  {
+   "RssAnon": 25724,
+   "RssFile": 15972,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41696,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 0.0,
+   "fds": 34,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 678,
+   "target_s": 0,
+   "user_ticks": 944
+  },
+  {
+   "RssAnon": 25908,
+   "RssFile": 16268,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 42176,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 60.001,
+   "fds": 47,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 703,
+   "target_s": 60,
+   "user_ticks": 1004
+  },
+  {
+   "RssAnon": 25908,
+   "RssFile": 16268,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 42176,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 120.001,
+   "fds": 47,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 734,
+   "target_s": 120,
+   "user_ticks": 1060
+  },
+  {
+   "RssAnon": 25920,
+   "RssFile": 16332,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 42252,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 180.001,
+   "fds": 47,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 763,
+   "target_s": 180,
+   "user_ticks": 1116
+  },
+  {
+   "RssAnon": 25920,
+   "RssFile": 16396,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 42316,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 240.001,
+   "fds": 47,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 793,
+   "target_s": 240,
+   "user_ticks": 1171
+  },
+  {
+   "RssAnon": 25920,
+   "RssFile": 16460,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 42380,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 300.001,
+   "fds": 47,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "load",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 818,
+   "target_s": 300,
+   "user_ticks": 1234
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16460,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41164,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 0.0,
+   "fds": 48,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "idle",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 819,
+   "target_s": 0,
+   "user_ticks": 1235
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16588,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41292,
+   "elapsed_s": 10.001,
+   "fds": 48,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 3,
+   "system_ticks": 819,
+   "target_s": 10,
+   "user_ticks": 1236
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16332,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41036,
+   "elapsed_s": 20.0,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 3,
+   "system_ticks": 820,
+   "target_s": 20,
+   "user_ticks": 1236
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16140,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 40844,
+   "elapsed_s": 30.0,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 3,
+   "system_ticks": 820,
+   "target_s": 30,
+   "user_ticks": 1236
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16396,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 41100,
+   "elapsed_s": 40.0,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 3,
+   "system_ticks": 821,
+   "target_s": 40,
+   "user_ticks": 1236
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16204,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 40908,
+   "elapsed_s": 50.0,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "period": "idle",
+   "stage": 3,
+   "system_ticks": 821,
+   "target_s": 50,
+   "user_ticks": 1237
+  },
+  {
+   "RssAnon": 24704,
+   "RssFile": 16172,
+   "RssShmem": 0,
+   "Threads": 28,
+   "VmRSS": 40876,
+   "activity_by_action": {
+    "PutObject": 5927
+   },
+   "activity_bytes": 819200,
+   "activity_rows": 5927,
+   "db_distinct_keys": 64,
+   "db_version_rows": 64,
+   "elapsed_s": 60.001,
+   "fds": 33,
+   "identity": [
+    662,
+    1500
+   ],
+   "logical_bytes": 1605632,
+   "period": "idle",
+   "session_rows": 0,
+   "stage": 3,
+   "system_ticks": 821,
+   "target_s": 60,
+   "user_ticks": 1237
+  }
+ ],
+ "stages": [
+  {
+   "counts": {
+    "GET": 11911
+   },
+   "elapsed_s": 300.038,
+   "max_starts_in_1s": 40,
+   "minute_start_counts": [
+    {
+     "GET": 2382
+    },
+    {
+     "GET": 2384
+    },
+    {
+     "GET": 2382
+    },
+    {
+     "GET": 2382
+    },
+    {
+     "GET": 2381
+    }
+   ],
+   "mode": "get",
+   "server_after": {
+    "GET:200": 11978,
+    "PUT:200": 65
+   },
+   "server_baseline": {
+    "GET:200": 67,
+    "PUT:200": 65
+   },
+   "server_delta": {
+    "GET:200": 11911
+   },
+   "stage": 1,
+   "workers": [
+    {
+     "GET": 852
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 850
+    },
+    {
+     "GET": 850
+    },
+    {
+     "GET": 850
+    },
+    {
+     "GET": 850
+    }
+   ]
+  },
+  {
+   "counts": {
+    "GET": 5863,
+    "PUT": 5863
+   },
+   "elapsed_s": 300.082,
+   "max_starts_in_1s": 40,
+   "minute_start_counts": [
+    {
+     "GET": 1187,
+     "PUT": 1197
+    },
+    {
+     "GET": 1133,
+     "PUT": 1132
+    },
+    {
+     "GET": 1172,
+     "PUT": 1172
+    },
+    {
+     "GET": 1181,
+     "PUT": 1182
+    },
+    {
+     "GET": 1190,
+     "PUT": 1180
+    }
+   ],
+   "mode": "overwrite+get",
+   "server_after": {
+    "GET:200": 17847,
+    "PUT:200": 5928
+   },
+   "server_baseline": {
+    "GET:200": 11984,
+    "PUT:200": 65
+   },
+   "server_delta": {
+    "GET:200": 5863,
+    "PUT:200": 5863
+   },
+   "stage": 2,
+   "workers": [
+    {
+     "GET": 421,
+     "PUT": 421
+    },
+    {
+     "GET": 419,
+     "PUT": 419
+    },
+    {
+     "GET": 419,
+     "PUT": 419
+    },
+    {
+     "GET": 421,
+     "PUT": 421
+    },
+    {
+     "GET": 417,
+     "PUT": 417
+    },
+    {
+     "GET": 418,
+     "PUT": 418
+    },
+    {
+     "GET": 420,
+     "PUT": 420
+    },
+    {
+     "GET": 417,
+     "PUT": 417
+    },
+    {
+     "GET": 418,
+     "PUT": 418
+    },
+    {
+     "GET": 419,
+     "PUT": 419
+    },
+    {
+     "GET": 418,
+     "PUT": 418
+    },
+    {
+     "GET": 419,
+     "PUT": 419
+    },
+    {
+     "GET": 418,
+     "PUT": 418
+    },
+    {
+     "GET": 419,
+     "PUT": 419
+    }
+   ]
+  },
+  {
+   "counts": {
+    "GET": 11912
+   },
+   "elapsed_s": 300.036,
+   "max_starts_in_1s": 40,
+   "minute_start_counts": [
+    {
+     "GET": 2382
+    },
+    {
+     "GET": 2383
+    },
+    {
+     "GET": 2383
+    },
+    {
+     "GET": 2381
+    },
+    {
+     "GET": 2383
+    }
+   ],
+   "mode": "get",
+   "server_after": {
+    "GET:200": 29765,
+    "PUT:200": 5928
+   },
+   "server_baseline": {
+    "GET:200": 17853,
+    "PUT:200": 5928
+   },
+   "server_delta": {
+    "GET:200": 11912
+   },
+   "stage": 3,
+   "workers": [
+    {
+     "GET": 850
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 850
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    },
+    {
+     "GET": 851
+    }
+   ]
+  }
+ ],
+ "uuid_match": true
+}

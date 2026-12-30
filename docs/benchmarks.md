@@ -3855,5 +3855,31 @@ did not predict the second phase's memory use.
 [Both workload reports, process identities, storage and RSS samples](performance-evidence/2026-12/reuse-phases-2026-12-30.json)
 SHA-256 `2daddc7e084e23dea9a3fafd95a15c072f127384b51348d5fe1b47c6a7300f0d`.
 
+## 61. Fixed-key memory control
+
+The §47.3 static executable served one unversioned bucket on ext4. Fourteen
+workers shared 64 seeded 4 KiB keys in disjoint ranges. All seven boundary
+checks found the identical set of 64 keys, 64 versions and no delete
+markers. Each 300 s stage capped request starts at 40/s, followed by 60 s
+idle on the same process. Every response body and all 35,549 workload
+requests reconciled. Setup and boundary checks were outside these totals.
+
+| Stage | Verified requests | RSS change | Anonymous change | RSS after idle |
+|---|---:|---:|---:|---:|
+| Read | 11,911 GET | +1.82 MiB | +1.72 MiB | 26.72 MiB |
+| Overwrite and read | 5,863 PUT + 5,863 GET | +10.02 MiB | +11.27 MiB | 40.34 MiB |
+| Read again | 11,912 GET | +0.67 MiB | +0.19 MiB | 39.92 MiB |
+
+Changes compare the first and last minute-boundary samples, before the
+post-load metrics scrape. During overwrites, activity rows rose from 64
+to 5,927 and the logical database grew from 0.52 to 1.53 MiB. Both were
+flat in the read stages. This isolates an association with mutation work,
+not a specific allocator, activity table or leak. Unlike the frequently
+scraped mixed soak, this trial queried `/metrics` at stage boundaries.
+Compare recorder maintenance separately before attributing the difference.
+
+[Worker totals, server deltas, 39 samples and seven boundary checks](performance-evidence/2026-12/fixed-memory-2026-12-31.json)
+SHA-256 `e2c7a89d1884926af3e08265d4ec60307f9dcd596acc65af4ee0a7d6160dec4f`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

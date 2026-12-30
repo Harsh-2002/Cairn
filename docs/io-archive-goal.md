@@ -30,7 +30,7 @@ not replace the deployment-specific gates below.
 
 ### Final readiness matrix
 
-**2026-12-30: four performance rejections, one external deployment gate and
+**2026-12-31: four performance rejections, one external deployment gate and
 one virtual transport pass.** No experimental path is promoted to the default
 release. The **production-ready baseline** is the existing
 [supported single-node release](support.md) with portable reads, blocking writes,
@@ -65,7 +65,9 @@ The absolute leak threshold passed but anonymous RSS grew through all six window
 on both tmpfs and ext4. [Releasing 12.73 MiB of SQLite allocations](benchmarks.md#57-connectionless-sqlite-allocation-observations)
 returned only 788 KiB of anonymous RSS. [Two loads on the same process](benchmarks.md#60-repeat-load-on-one-process)
 showed +27.66 and +29.18 MiB RSS growth across their load windows despite
-120 seconds idle in between. The short runs do not qualify the proposed 24-hour
+120 seconds idle in between. At [64 fixed keys](benchmarks.md#61-fixed-key-memory-control)
+RSS grew 10.02 MiB during overwrites and 1.82/0.67 MiB during read-only
+stages. The short runs do not qualify the proposed 24-hour
 disk-backed run and 72-hour release-candidate soak.
 
 ### Milestone log
@@ -163,6 +165,7 @@ disk-backed run and 72-hour release-candidate soak.
 | [Live allocation trial](benchmarks.md#54-live-sqlite-allocation-probe) | 78,281 operations passed on ext4. The 14th SQLite-wide sample missed its 250 ms execution budget. | No allocation verdict. Separate observer queueing from execution without extending deadlines or dropping samples. |
 | [Connectionless allocation trial](benchmarks.md#57-connectionless-sqlite-allocation-observations) | 66,235 operations and all 21 observations passed. SQLite released 12.73 MiB; anonymous RSS dropped only 788 KiB. | Memory hold. Check whether later load reuses the retained memory and qualify the long-duration plateau. |
 | [Same-process repeat load](benchmarks.md#60-repeat-load-on-one-process) | 78,961 operations, 111,364 phase requests and 2,452 verified cleanups. Anonymous RSS rose 28.33 and 29.55 MiB. | Growth recurred. Compare fixed key and bucket cardinality before attributing the cause. |
+| [Fixed keyset](benchmarks.md#61-fixed-key-memory-control) | 35,549 requests. Same keys, versions and process; +11.27 MiB anonymous memory in the overwrite stage. | Cardinality alone does not explain growth. Check the impact of histogram maintenance without relying on scrapes. |
 | [Independent scheduling control](benchmarks.md#55-independent-scheduling-control) | 40,000 PUTs and 80,000 byte-verified GETs. Null p99s differed by 5.91%; snapshot cost reached 6.08% of observer-phase time. | Inconclusive. Disjoint affinity alone did not provide repeatable control tails. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
