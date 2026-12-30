@@ -217,8 +217,9 @@ disk-backed run and 72-hour release-candidate soak.
   This does not replace the [equal-CPU protocol](benchmarks.md#44-equal-cpu-native-read-protocol)
   or qualify p99.
   The first Mumbai launch reached both guests, but `044c4ae` stopped during
-  blob-store initialization before readiness. **0/17 arms ran.** Resolve
-  the serving unit's `openat2` compatibility before repeating the workload.
+  blob-store initialization before readiness. **0/17 arms ran.** A separate
+  [Debian service check](benchmarks.md#56-mumbai-private-network-startup)
+  reproduced the syscall refusal and verified readiness with the revised unit.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace

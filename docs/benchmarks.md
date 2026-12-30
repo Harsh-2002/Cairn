@@ -3695,5 +3695,23 @@ measurements cannot attribute specific PUT delays to the scheduler.
 [Per-block client durations and observer controls](performance-evidence/2026-12/scheduler-control-2026-12-30.json)
 SHA-256 `e51362c9c5f8e03ba06d451f805b226b5bbdce634ba025549823bc92e15e7864`.
 
+## 56. Mumbai private network startup
+
+The first two-VM attempt used the §40 pair in a single Mumbai zone.
+Both workspaces were staged, but Cairn stopped while opening the blob
+store before readiness. **Zero scored requests**, not a zero throughput
+measurement. The cloud log classified the failure without retaining a
+specific errno. Both guests and their lab resources were removed.
+
+An isolated Debian 13.7 reproduction with systemd `257.13-1~deb13u1`
+returned `ENOSYS` (38) for the required `openat2` operation under the
+original `DynamicUser` / `RestrictSUIDSGID` unit settings. The revised
+unit used a dedicated non-login identity, no capabilities, no privilege
+gain and private writable mounts with `nodev,nosuid,noexec`. The same
+operation succeeded, a symlink was rejected, and the frozen executable
+bootstrapped, served `/readyz` over TLS with HTTP 200 and exited cleanly.
+This establishes local startup compatibility only. The storage safeguards
+and Cairn binaries were unchanged.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
