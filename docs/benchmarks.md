@@ -2976,12 +2976,24 @@ SHA-256 `9a746f57ae75da3b900235c2f1b609b8d8b1fa13ca3bcff92ba995e150c5d8ad`.
 
 The alternative throughput criterion needs an independent run. Inverting the
 fixed-rate CPU ratios is insufficient. Use the §40 pair with `goal_reads.py
---equal-cpu --suite native --pairs 5 --netns-accounting --require-http11-alpn`.
+--equal-cpu --suite native --pairs 5 --netns-accounting --require-http11-alpn`
+and `--equal-cpu-client-cgroup "$CLIENT_LEAF" --equal-cpu-server-cgroup "$SERVER_LEAF"`.
+Use prepared sibling cgroup-v2 leaves with disjoint physical CPUs, an
+uncapped CPU hierarchy and memory accounting. The client leaf must already
+contain only the driver, the server leaf must be empty, and the server
+child must be able to move itself into it. The driver checks membership
+and records CPU and memory counters at the start and after each window.
+It does not provision the leaves or enforce host-wide CPU reservations.
+
 Two rustls controls precede five triplets of rustls, kTLS stream and kTLS
 sendfile, reversing the triplet on even pairs. Use a single warm socket,
 1 MiB objects and the same byte and transport checks as §40.
 
-Pace against server process time at 10% of one CPU for 60 seconds per arm.
+Pace against the high-resolution server process clock at 10% of one CPU
+for 60 seconds per arm. Reset pacing feedback at every 10 s boundary
+without transferring unused budget to the next window. Score with the
+original process ticks. Starting with schema 3, reject a GET crossing a
+boundary or a tick bracket that does not lie wholly inside the budget.
 The client launches at most 80 GETs/s and receives no timing credit for idle
 windows. Require 60–60.6 s elapsed, six nonempty 10 s windows each within
 5% of one CPU-second and overall utilization within 1% of target. Reject

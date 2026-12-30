@@ -28,6 +28,7 @@ import time
 
 # This standalone fixture must not create import caches in the checkout.
 sys.dont_write_bytecode = True
+from equal_cpu import IsolatedCpu, boundaries_valid, pace, process_cpu_reader
 import sendfile_probe as probe
 from rustfs_compare import process_io_delta, process_io_snapshot
 
@@ -135,7 +136,10 @@ def running_node(args, arm, binary, directory, floor, native):
         infra_tls = probe.tls_client_context(args.cert, ssl.TLSVersion.TLSv1_3)
     subprocess.run([binary, "bootstrap"], cwd=directory, env=env, timeout=30, check=True,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with serving([binary, "serve"], env, directory, arm) as process:
+    command = [binary, "serve"]
+    if args.equal_cpu:
+        command = args.cpu_isolation.command(command)
+    with serving(command, env, directory, arm) as process:
         node = probe.Node(args.port, process, secret, "goal-reads", infra_tls)
         wait_ready(process, lambda: node.infra("/readyz")[0] == 200, arm)
         yield node
@@ -257,50 +261,15 @@ def paced_reads(get, slots, rate, tally):
     return samples
 
 
-def cpu_budget_reads(get, read_ticks, hz, tally):
-    """Pace against measured server time, not an inferred per-request cost.
-
-    Six 10 s windows, each targeting one second of process CPU. No more than
-    one launch per 12.5 ms; no credit for unused ticks after the arm ends.
-    """
-    samples = []
-    start = time.monotonic_ns()
-    last_ticks = 0
-    windows = []
-    next_launch = start
-    for window in range(1, 7):
-        end = start + window * 10_000_000_000
-        first = len(samples)
-        spent = last_ticks
-        while True:
-            due = max(next_launch, start + spent * 10_000_000_000 // hz)
-            wait_until(min(due, end))
-            now = time.monotonic_ns()
-            if now >= end:
-                break
-            next_launch = now + 12_500_000
-            try:
-                tally["verified_bytes"] += get()
-            except ERRORS:
-                tally["scored_request_errors"] += 1
-                raise
-            tally["verified_gets"] += 1
-            samples.append(time.monotonic_ns() - now)
-            spent = read_ticks()
-        spent = read_ticks()
-        windows.append({"gets": len(samples) - first, "ticks": spent - last_ticks})
-        last_ticks = spent
-    tally.update(cpu_windows=windows, elapsed_s=(time.monotonic_ns() - start) / 1e9)
-    return samples
-
-
 def cpu_budget_valid(record, ticks, hz):
     windows = record["cpu_windows"]
     return (len(windows) == 6 and 60 <= record["elapsed_s"] <= 60.6
             and all(0 < w["gets"] < 800 and abs(w["ticks"] - hz) <= hz * 0.05 for w in windows)
             and sum(w["gets"] for w in windows) == record["verified_gets"]
             and abs(sum(w["ticks"] for w in windows) - ticks) <= 1
-            and abs(ticks / hz / record["elapsed_s"] - 0.10) <= 0.001)
+            and abs(ticks / hz / record["elapsed_s"] - 0.10) <= 0.001
+            # Keep the historical scorer usable for the frozen §44.1 rows.
+            and (record.get("schema_version", 2) < 3 or boundaries_valid(windows, hz)))
 
 
 def equal_cpu_results(rows):
@@ -412,8 +381,11 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
                     if client_tls:
                         record_tls_peer(conn.sock, record, native=native,
                                         require_http11_alpn=args.require_http11_alpn)
+                    warm_wall_ns = []
                     for _ in range(WARMUP):
+                        warm_start = time.monotonic_ns()
                         get()
+                        warm_wall_ns.append(time.monotonic_ns() - warm_start)
                     record["warmup_netns_active_opens"] = tcp_active_opens() - warm_opens
                     record["warmup_client_connections"] = conn.opened
                     expected = Counter({("GET", 200): WARMUP})
@@ -429,15 +401,53 @@ def run_arm(args, record, payload, digest, slots, rate, name, path, work):
                     ticks_before = {k: cpu_snapshot(p.pid) for k, p in processes.items() if p}
                     client_begin = time.process_time()
                     if args.equal_cpu:
-                        def server_ticks():
-                            return sum(cpu_delta(ticks_before["cairn"], cpu_snapshot(node.process.pid)).values())
+                        isolation = args.cpu_isolation
+                        record["cpu_isolation"] = isolation.layout
+                        readings = record["cgroup_boundaries"] = []
+                        server_begin = None
+                        server_end = None
 
-                        samples = cpu_budget_reads(get, server_ticks, os.sysconf("SC_CLK_TCK"), record)
+                        def server_ticks():
+                            nonlocal server_begin, server_end
+                            server_end = cpu_snapshot(node.process.pid)
+                            if server_begin is None:
+                                server_begin = server_end
+                            return sum(cpu_delta(server_begin, server_end).values())
+
+                        def verified_get():
+                            try:
+                                return get()
+                            except ERRORS:
+                                record["scored_request_errors"] += 1
+                                raise
+
+                        def sample_boundary():
+                            at = time.monotonic_ns()
+                            client_cpu_ns = time.process_time_ns()
+                            groups = isolation.sample(node.process.pid)
+                            readings.append({"begin_ns": at, "end_ns": time.monotonic_ns(),
+                                             "client_cpu_ns": client_cpu_ns, "groups": groups})
+
+                        # Use the process clock for feedback and the original
+                        # process ticks for the aligned whole-arm/window gates.
+                        sample_boundary()
+                        samples = pace(verified_get, server_ticks, process_cpu_reader(node.process.pid),
+                                       wait_until, warm_wall_ns, record, sample_boundary)
+                        for group in (isolation.client, isolation.server):
+                            location = str(group)
+                            start_events = readings[0]["groups"][location]["memory_events"]
+                            end_events = readings[-1]["groups"][location]["memory_events"]
+                            probe.require(start_events is not None and end_events is not None
+                                          and start_events["oom"] == end_events["oom"],
+                                          f"missing memory accounting or OOM in {location}")
                     else:
                         samples = paced_reads(get, slots, rate, record)
                     client_cpu = time.process_time() - client_begin
-                    breakdown = {k: cpu_delta(ticks_before[k], cpu_snapshot(p.pid))
-                                 for k, p in processes.items() if p}
+                    if args.equal_cpu:
+                        breakdown = {"cairn": cpu_delta(server_begin, server_end)}
+                    else:
+                        breakdown = {k: cpu_delta(ticks_before[k], cpu_snapshot(p.pid))
+                                     for k, p in processes.items() if p}
                     ticks = {k: sum(breakdown[k].values()) if p else 0 for k, p in processes.items()}
                     record["cpu_ticks_by_mode"] = breakdown
                     record["cairn_process_io"] = process_io_delta(
@@ -517,6 +527,10 @@ def main():
     parser.add_argument("--rps", type=bounded_int(1, 500), help="primary target GETs/sec (default 8)")
     parser.add_argument("--equal-cpu", action="store_true",
                         help="native 1 MiB only: A/A then five alternating triplets, 60 s at 10%% server CPU")
+    parser.add_argument("--equal-cpu-client-cgroup", type=Path,
+                        help="prepared cgroup-v2 leaf already containing only this driver")
+    parser.add_argument("--equal-cpu-server-cgroup", type=Path,
+                        help="empty sibling cgroup-v2 leaf for Cairn on separate physical CPUs")
     parser.add_argument("--object-mib", type=int, choices=(1, 8), default=1,
                         help="primary GET payload; report the two sizes separately")
     parser.add_argument("--suite", choices=("native", "plain", "plain-stages", "proxy"), action="append",
@@ -539,6 +553,11 @@ def main():
                 or args.object_mib != 1 or args.guard_4k or args.pairs != 5 or args.rps or args.seconds):
             parser.error("--equal-cpu requires --suite native --pairs 5 --require-http11-alpn "
                          "--netns-accounting and no size, rate, duration or guard override")
+        if not args.equal_cpu_client_cgroup or not args.equal_cpu_server_cgroup:
+            parser.error("--equal-cpu requires both separate cgroup leaves")
+        args.cpu_isolation = IsolatedCpu(args.equal_cpu_client_cgroup, args.equal_cpu_server_cgroup)
+    elif args.equal_cpu_client_cgroup or args.equal_cpu_server_cgroup:
+        parser.error("--equal-cpu-*-cgroup requires --equal-cpu")
     args.rps = args.rps or 8
     args.seconds = args.seconds or 12
     if args.require_http11_alpn and "native" not in cases:
@@ -582,7 +601,7 @@ def main():
                     if args.equal_cpu:
                         record.pop("offered_rps")
                         record.pop("scheduled_gets")
-                        record.update(schema_version=2, cpu_target_fraction=0.10)
+                        record.update(schema_version=3, cpu_target_fraction=0.10)
                     try:
                         with tempfile.TemporaryDirectory(prefix="cairn-goal-reads-", dir=args.work_dir) as scratch:
                             run_arm(args, record, payload, digest, slots, rate, name, path, Path(scratch).resolve())
@@ -605,6 +624,8 @@ def main():
         for name, values in ratios.items():
             print(f"{name} / rustls: median {sorted(values)[2]:.3f}, pairs",
                   " ".join(f"{v:.3f}" for v in values))
+        if sorted(ratios["ktls-sendfile"])[2] < 1.10:
+            raise RuntimeError("matched kTLS sendfile median throughput gain is below 10%")
 
 
 if __name__ == "__main__":

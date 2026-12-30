@@ -207,7 +207,14 @@ disk-backed run and 72-hour release-candidate soak.
   one core, so pinning the client and server to different logical CPUs
   cannot establish physical isolation. Keep shared-unit results distinct
   from dedicated-core qualification.
-- [ ] **Dedicated-core revalidation.** The local development host has no isolated
+- [ ] **Two-core Spot screen.** Use a `c3-highcpu-4` with 8 GiB RAM and one
+  thread per core. Require two distinct guest-visible cores before scoring:
+  one for the server, the other for the driver and guest housekeeping.
+  Preserve separate CPU accounting, a private loopback namespace and the
+  [original measurement and acceptance thresholds](benchmarks.md#44-equal-cpu-native-read-protocol).
+  A preempted or partial comparison is incomplete. This is a separate
+  workload shape from the three-core reference below.
+- [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace
   and a host-wide benchmark lock. Reserve two physical cores for the server

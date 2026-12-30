@@ -11,7 +11,8 @@ class GoalReadsTest(unittest.TestCase):
         for cost, expected in ((1, 600), (2, 300)):
             now = 0
             ticks = 0
-            record = {"verified_gets": 0, "verified_bytes": 0, "scored_request_errors": 0}
+            record = {"schema_version": 3, "verified_gets": 0, "verified_bytes": 0,
+                      "scored_request_errors": 0}
 
             def wait_until(deadline):
                 nonlocal now
@@ -23,8 +24,8 @@ class GoalReadsTest(unittest.TestCase):
                 ticks += cost
                 return 1048576
 
-            with patch.object(reads.time, "monotonic_ns", lambda: now), patch.object(reads, "wait_until", wait_until):
-                samples = reads.cpu_budget_reads(get, lambda: ticks, 100, record)
+            samples = reads.pace(get, lambda: ticks, lambda: ticks * 10_000_000, wait_until,
+                                 [cost * 10_000_000] * 8, record, lambda: None, clock=lambda: now)
             self.assertTrue(reads.cpu_budget_valid(record, ticks, 100))
             self.assertEqual(record["verified_bytes"], expected * 1048576)
             self.assertEqual(len(samples), expected)

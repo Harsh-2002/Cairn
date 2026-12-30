@@ -432,7 +432,12 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   `--equal-cpu --suite native --pairs 5 --netns-accounting --require-http11-alpn`
   is a separate 1 MiB throughput screen. It runs a rustls A/A pair, then five
   alternating triplets. Each 60 s arm targets 10% of one CPU by pacing against
-  the server's cumulative ticks. Compare delivered MiB/s only at matched CPU.
+  the server's process clock. Pass `--equal-cpu-client-cgroup` and
+  `--equal-cpu-server-cgroup` with separate, uncapped sibling cgroup-v2 leaves.
+  The first must already contain only the driver; the second starts empty.
+  Reserve disjoint physical CPUs. The scorer still uses process ticks, rejecting
+  ambiguous 10 s boundaries. Run `python3 -B -m unittest discover -s conformance
+  -p 'test_equal_cpu.py'` for the pacing and isolation controls.
   Use a private network namespace and the host benchmark lock. Include Caddy in CPU/GiB; reject
   unsupported transport, unmatched rate and undersampled results. Use `--object-mib 8` for
   the distinct large-transfer workload. Never pool it with default 1 MiB or 4 KiB controls.
