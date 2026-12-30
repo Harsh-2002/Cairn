@@ -2991,6 +2991,28 @@ Require at least 10% higher median paired verified MiB/s than rustls,
 with the other [adoption gates](io-archive-goal.md#1-get-paths) still applicable.
 This is process-CPU matching, not a kernel-enforced quota or a p99 test.
 
+### 44.1 Slate result: no eligible comparison pairs
+
+The §40 pair completed 17 arms and verified 10,421 one-MiB GETs with no
+scored errors or new TCP connections. Both A/A arms met every CPU window,
+delivering 27.15 and 26.42 MiB/s (ratio 0.973). All 15 comparison arms
+missed at least one 10-second window. In total 54 of 90 comparison windows
+missed and five arms also missed overall utilization. **No throughput ratio
+qualifies.** A near-target whole-minute mean cannot repair a missed window.
+
+Both controls reported zero throttling. All comparison arms recorded it
+(820 throttled periods in aggregate) under the same shared client/server
+unit limit of 125,000 µs per 100,000 µs. None recorded memory high, maximum
+or OOM events. Client CPU per verified GET rose from 8.15 ms over the
+controls to 27.64 ms over the comparison arms. This change affected more
+than Cairn. The counters do not establish which host or guest scheduling
+event initiated it, or how much throttling was charged to the server alone.
+Repeat on stable capacity with client and server separately accounted before
+using this alternative adoption criterion.
+
+[Every attempted arm, six windows and unit deltas](performance-evidence/2026-12/equal-cpu-2026-12-30.json)
+SHA-256 `db0ae52297cdeab4a85c331e2d77bd1026b9fdbb8a8d2ef38d23006eb50eebf2`.
+
 ## 45. SQLite Writer classification control
 
 **Rejected and reverted.** `81518c2` avoided a separate archive-receipt scan

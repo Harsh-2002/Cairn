@@ -128,6 +128,30 @@ def check_cpu_split(arms, builds, *, mib=1):
     return plain, stream, native
 
 
+def check_equal_cpu_attempt(rows):
+    from goal_reads import cpu_budget_valid
+
+    require(len(rows) == 17 and sum(r["verified_gets"] for r in rows) == 10421,
+            "incomplete equal-CPU campaign")
+    order = ["rustls", "ktls-stream", "ktls-sendfile"]
+    expected = [(0, "rustls")] * 2 + [(i, name) for i in range(1, 6)
+                                      for name in (order if i % 2 else order[::-1])]
+    require([(r["pair"], r["arm"]) for r in rows] == expected, "equal-CPU trial order changed")
+    for r in rows:
+        control = r["pair"] == 0
+        valid = cpu_budget_valid(r, r["cpu_ticks"]["cairn"], r["cpu_ticks_hz"])
+        require(valid == r["cpu_budget_valid"] == control and r["status"] == ("ok" if control else "cpu_unmatched")
+                and r["tls_alpn"] == "http/1.1" and r["scored_request_errors"] == r["scored_netns_active_opens"] == 0
+                and r["object_bytes"] == 1048576 and r["verified_bytes"] == r["verified_gets"] * 1048576,
+                "unsubstantiated equal-CPU verdict")
+        require(r["unit_cpu_max"] == "125000 100000" and not any(r["unit_memory_events"].values())
+                and (r["unit_cpu_delta"]["nr_throttled"] == 0) == control,
+                "equal-CPU resource controls changed")
+    require(sum(r["unit_cpu_delta"]["nr_throttled"] for r in rows) == 820
+            and sum(abs(w["ticks"] - 100) > 5 for r in rows[2:] for w in r["cpu_windows"]) == 54,
+            "reassess equal-CPU window evidence")
+
+
 def write_ratio(arms, workload):
     ratios = []
     for pair in range(1, 6):
@@ -468,6 +492,7 @@ def verdicts():
     builds = {r["arm"]: r["binary_sha256"] for r in fresh}
     plain_cpu, stream_cpu, file_cpu = check_cpu_split(evidence("transport-attribution")["arms"], builds)
     _, bulk_stream, bulk_file = check_cpu_split(evidence("transport-attribution-8m")["arms"], builds, mib=8)
+    check_equal_cpu_attempt(evidence("equal-cpu")["arms"])
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),

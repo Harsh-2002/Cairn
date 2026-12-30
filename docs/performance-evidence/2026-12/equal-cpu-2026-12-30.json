@@ -1,0 +1,1773 @@
+{
+ "arms": [
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 13.22903147,
+   "cpu_budget_valid": true,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 600
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 187,
+     "user": 413
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 266,
+     "ticks": 100
+    },
+    {
+     "gets": 270,
+     "ticks": 100
+    },
+    {
+     "gets": 266,
+     "ticks": 100
+    },
+    {
+     "gets": 274,
+     "ticks": 100
+    },
+    {
+     "gets": 280,
+     "ticks": 100
+    },
+    {
+     "gets": 273,
+     "ticks": 100
+    }
+   ],
+   "elapsed_s": 60.000649191,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 8.994283,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.9580078125,
+    0.39990234375,
+    0.23876953125
+   ],
+   "load_before": [
+    0.2548828125,
+    0.18896484375,
+    0.1640625
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 1,
+   "pair": 0,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 600,
+    "nr_throttled": 0,
+    "throttled_usec": 0,
+    "usage_usec": 19232329
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 1708130304,
+   "verified_gets": 1629,
+   "verified_mib_s": 27.149706244250893,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 12.969774682999999,
+   "cpu_budget_valid": true,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 600
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 237,
+     "user": 363
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 264,
+     "ticks": 101
+    },
+    {
+     "gets": 258,
+     "ticks": 99
+    },
+    {
+     "gets": 262,
+     "ticks": 100
+    },
+    {
+     "gets": 273,
+     "ticks": 100
+    },
+    {
+     "gets": 262,
+     "ticks": 100
+    },
+    {
+     "gets": 266,
+     "ticks": 100
+    }
+   ],
+   "elapsed_s": 60.000628099,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": 9.15113,
+     "valid": true
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.939453125,
+    0.4951171875,
+    0.28173828125
+   ],
+   "load_before": [
+    0.9580078125,
+    0.39990234375,
+    0.23876953125
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 2,
+   "pair": 0,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "ok",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 600,
+    "nr_throttled": 0,
+    "throttled_usec": 0,
+    "usage_usec": 18965730
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 1661992960,
+   "verified_gets": 1585,
+   "verified_mib_s": 26.41639013152958,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 11.165630306,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 597
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 198,
+     "user": 399
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 261,
+     "ticks": 100
+    },
+    {
+     "gets": 214,
+     "ticks": 103
+    },
+    {
+     "gets": 119,
+     "ticks": 105
+    },
+    {
+     "gets": 80,
+     "ticks": 102
+    },
+    {
+     "gets": 67,
+     "ticks": 96
+    },
+    {
+     "gets": 86,
+     "ticks": 91
+    }
+   ],
+   "elapsed_s": 60.004416422,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.830078125,
+    0.55517578125,
+    0.31494140625
+   ],
+   "load_before": [
+    0.939453125,
+    0.4951171875,
+    0.28173828125
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 1,
+   "pair": 1,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 414,
+    "nr_throttled": 21,
+    "throttled_usec": 1658174,
+    "usage_usec": 17144738
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 867172352,
+   "verified_gets": 827,
+   "verified_mib_s": 13.782318857729763,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 17.606674575,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 603
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 592,
+     "user": 11
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 88,
+     "ticks": 97
+    },
+    {
+     "gets": 78,
+     "ticks": 103
+    },
+    {
+     "gets": 111,
+     "ticks": 113
+    },
+    {
+     "gets": 66,
+     "ticks": 91
+    },
+    {
+     "gets": 93,
+     "ticks": 90
+    },
+    {
+     "gets": 80,
+     "ticks": 109
+    }
+   ],
+   "elapsed_s": 60.00057038,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.94189453125,
+    0.6171875,
+    0.349609375
+   ],
+   "load_before": [
+    0.830078125,
+    0.55517578125,
+    0.31494140625
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 2,
+   "pair": 1,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 516,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 399,
+    "nr_throttled": 70,
+    "throttled_usec": 3850369,
+    "usage_usec": 23639095
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 541065216,
+   "verified_gets": 516,
+   "verified_mib_s": 8.59991824631051,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 14.470455707,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 610
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 571,
+     "user": 39
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 69,
+     "ticks": 103
+    },
+    {
+     "gets": 81,
+     "ticks": 94
+    },
+    {
+     "gets": 77,
+     "ticks": 108
+    },
+    {
+     "gets": 77,
+     "ticks": 103
+    },
+    {
+     "gets": 60,
+     "ticks": 76
+    },
+    {
+     "gets": 47,
+     "ticks": 126
+    }
+   ],
+   "elapsed_s": 60.245450845,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.61962890625,
+    0.5615234375,
+    0.34716796875
+   ],
+   "load_before": [
+    0.94189453125,
+    0.6171875,
+    0.349609375
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 3,
+   "pair": 1,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 411,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 387,
+    "nr_throttled": 73,
+    "throttled_usec": 7496067,
+    "usage_usec": 20569997
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 430964736,
+   "verified_gets": 411,
+   "verified_mib_s": 6.82209186312547,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 17.06012046699999,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 597
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 504,
+     "user": 93
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 44,
+     "ticks": 58
+    },
+    {
+     "gets": 65,
+     "ticks": 148
+    },
+    {
+     "gets": 84,
+     "ticks": 100
+    },
+    {
+     "gets": 93,
+     "ticks": 93
+    },
+    {
+     "gets": 72,
+     "ticks": 101
+    },
+    {
+     "gets": 79,
+     "ticks": 97
+    }
+   ],
+   "elapsed_s": 60.194981228,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.51708984375,
+    0.58056640625,
+    0.36962890625
+   ],
+   "load_before": [
+    0.61962890625,
+    0.5615234375,
+    0.34716796875
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 1,
+   "pair": 2,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 437,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 402,
+    "nr_throttled": 86,
+    "throttled_usec": 8039285,
+    "usage_usec": 23043066
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 458227712,
+   "verified_gets": 437,
+   "verified_mib_s": 7.259741444968292,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 13.361877198000002,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 600
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 483,
+     "user": 117
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 81,
+     "ticks": 111
+    },
+    {
+     "gets": 86,
+     "ticks": 92
+    },
+    {
+     "gets": 69,
+     "ticks": 108
+    },
+    {
+     "gets": 73,
+     "ticks": 100
+    },
+    {
+     "gets": 75,
+     "ticks": 85
+    },
+    {
+     "gets": 61,
+     "ticks": 104
+    }
+   ],
+   "elapsed_s": 60.000408344,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.51318359375,
+    0.55810546875,
+    0.373046875
+   ],
+   "load_before": [
+    0.51708984375,
+    0.58056640625,
+    0.36962890625
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 2,
+   "pair": 2,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 445,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 373,
+    "nr_throttled": 56,
+    "throttled_usec": 2535284,
+    "usage_usec": 19363522
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 466616320,
+   "verified_gets": 445,
+   "verified_mib_s": 7.416616191154634,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 11.738393318999996,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 594
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 219,
+     "user": 375
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 63,
+     "ticks": 121
+    },
+    {
+     "gets": 79,
+     "ticks": 85
+    },
+    {
+     "gets": 64,
+     "ticks": 94
+    },
+    {
+     "gets": 65,
+     "ticks": 108
+    },
+    {
+     "gets": 88,
+     "ticks": 101
+    },
+    {
+     "gets": 69,
+     "ticks": 85
+    }
+   ],
+   "elapsed_s": 60.000475838,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.345703125,
+    0.505859375,
+    0.3642578125
+   ],
+   "load_before": [
+    0.51318359375,
+    0.55810546875,
+    0.373046875
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 3,
+   "pair": 2,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 335,
+    "nr_throttled": 47,
+    "throttled_usec": 2351373,
+    "usage_usec": 17678114
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 448790528,
+   "verified_gets": 428,
+   "verified_mib_s": 7.133276761930869,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 12.725346669000018,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 603
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 222,
+     "user": 381
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 70,
+     "ticks": 100
+    },
+    {
+     "gets": 84,
+     "ticks": 106
+    },
+    {
+     "gets": 95,
+     "ticks": 112
+    },
+    {
+     "gets": 103,
+     "ticks": 93
+    },
+    {
+     "gets": 66,
+     "ticks": 88
+    },
+    {
+     "gets": 80,
+     "ticks": 104
+    }
+   ],
+   "elapsed_s": 60.000565528,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.431640625,
+    0.52587890625,
+    0.37890625
+   ],
+   "load_before": [
+    0.345703125,
+    0.505859375,
+    0.3642578125
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 1,
+   "pair": 3,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 341,
+    "nr_throttled": 45,
+    "throttled_usec": 2601170,
+    "usage_usec": 18751984
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 522190848,
+   "verified_gets": 498,
+   "verified_mib_s": 8.299921769364026,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 15.112156087000017,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 618
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 605,
+     "user": 13
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 77,
+     "ticks": 100
+    },
+    {
+     "gets": 85,
+     "ticks": 107
+    },
+    {
+     "gets": 85,
+     "ticks": 89
+    },
+    {
+     "gets": 74,
+     "ticks": 111
+    },
+    {
+     "gets": 77,
+     "ticks": 93
+    },
+    {
+     "gets": 79,
+     "ticks": 118
+    }
+   ],
+   "elapsed_s": 60.402234028,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.306640625,
+    0.49072265625,
+    0.375
+   ],
+   "load_before": [
+    0.431640625,
+    0.52587890625,
+    0.37890625
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 2,
+   "pair": 3,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 477,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 383,
+    "nr_throttled": 75,
+    "throttled_usec": 6201440,
+    "usage_usec": 21283203
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 500170752,
+   "verified_gets": 477,
+   "verified_mib_s": 7.897058903133986,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 12.90453411499999,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 615
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 607,
+     "user": 8
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 110,
+     "ticks": 114
+    },
+    {
+     "gets": 87,
+     "ticks": 86
+    },
+    {
+     "gets": 97,
+     "ticks": 101
+    },
+    {
+     "gets": 86,
+     "ticks": 107
+    },
+    {
+     "gets": 67,
+     "ticks": 100
+    },
+    {
+     "gets": 87,
+     "ticks": 107
+    }
+   ],
+   "elapsed_s": 60.000369181,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.2060546875,
+    0.43408203125,
+    0.3603515625
+   ],
+   "load_before": [
+    0.306640625,
+    0.49072265625,
+    0.375
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 3,
+   "pair": 3,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 534,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 342,
+    "nr_throttled": 47,
+    "throttled_usec": 3514947,
+    "usage_usec": 19045637
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 559939584,
+   "verified_gets": 534,
+   "verified_mib_s": 8.899945238488614,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 12.733861256000012,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 609
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 608,
+     "user": 1
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 89,
+     "ticks": 113
+    },
+    {
+     "gets": 69,
+     "ticks": 90
+    },
+    {
+     "gets": 87,
+     "ticks": 110
+    },
+    {
+     "gets": 62,
+     "ticks": 89
+    },
+    {
+     "gets": 95,
+     "ticks": 102
+    },
+    {
+     "gets": 62,
+     "ticks": 105
+    }
+   ],
+   "elapsed_s": 60.000520163,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.421875,
+    0.4599609375,
+    0.37255859375
+   ],
+   "load_before": [
+    0.2060546875,
+    0.43408203125,
+    0.3603515625
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 1,
+   "pair": 4,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 464,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 327,
+    "nr_throttled": 48,
+    "throttled_usec": 4460244,
+    "usage_usec": 18828838
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 486539264,
+   "verified_gets": 464,
+   "verified_mib_s": 7.733266290683441,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 15.161364306999985,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 604
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 559,
+     "user": 45
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 80,
+     "ticks": 92
+    },
+    {
+     "gets": 80,
+     "ticks": 112
+    },
+    {
+     "gets": 84,
+     "ticks": 109
+    },
+    {
+     "gets": 75,
+     "ticks": 102
+    },
+    {
+     "gets": 72,
+     "ticks": 95
+    },
+    {
+     "gets": 87,
+     "ticks": 94
+    }
+   ],
+   "elapsed_s": 60.000454204,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.41064453125,
+    0.431640625,
+    0.3662109375
+   ],
+   "load_before": [
+    0.421875,
+    0.4599609375,
+    0.37255859375
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 2,
+   "pair": 4,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 478,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 374,
+    "nr_throttled": 60,
+    "throttled_usec": 3468016,
+    "usage_usec": 21200701
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 501219328,
+   "verified_gets": 478,
+   "verified_mib_s": 7.966606358925422,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 11.71661061399999,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 603
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 189,
+     "user": 414
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 64,
+     "ticks": 104
+    },
+    {
+     "gets": 86,
+     "ticks": 89
+    },
+    {
+     "gets": 74,
+     "ticks": 107
+    },
+    {
+     "gets": 74,
+     "ticks": 102
+    },
+    {
+     "gets": 79,
+     "ticks": 100
+    },
+    {
+     "gets": 73,
+     "ticks": 101
+    }
+   ],
+   "elapsed_s": 60.000584968,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.9365234375,
+    0.568359375,
+    0.41552734375
+   ],
+   "load_before": [
+    0.41064453125,
+    0.431640625,
+    0.3662109375
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 3,
+   "pair": 4,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 326,
+    "nr_throttled": 42,
+    "throttled_usec": 3170089,
+    "usage_usec": 17742492
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 471859200,
+   "verified_gets": 450,
+   "verified_mib_s": 7.499926879712884,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "rustls",
+   "binary_sha256": "38d65b8b9f03dd75f277993df7b248f7738e404b6ee61bd1efbafae166cca12b",
+   "case": "native",
+   "client_cpu_seconds": 11.883707106000003,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 600
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 175,
+     "user": 425
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 24,
+     "ticks": 109
+    },
+    {
+     "gets": 33,
+     "ticks": 100
+    },
+    {
+     "gets": 31,
+     "ticks": 79
+    },
+    {
+     "gets": 15,
+     "ticks": 123
+    },
+    {
+     "gets": 78,
+     "ticks": 89
+    },
+    {
+     "gets": 72,
+     "ticks": 100
+    }
+   ],
+   "elapsed_s": 60.000426265,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 0,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.8486328125,
+    0.6337890625,
+    0.44921875
+   ],
+   "load_before": [
+    0.9365234375,
+    0.568359375,
+    0.41552734375
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 1,
+   "pair": 5,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [],
+   "unit_cpu_delta": {
+    "nr_periods": 383,
+    "nr_throttled": 72,
+    "throttled_usec": 6792049,
+    "usage_usec": 17888395
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 265289728,
+   "verified_gets": 253,
+   "verified_mib_s": 4.216636709922548,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-stream",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 10.179091435999993,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 602
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 509,
+     "user": 93
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 75,
+     "ticks": 98
+    },
+    {
+     "gets": 75,
+     "ticks": 101
+    },
+    {
+     "gets": 45,
+     "ticks": 115
+    },
+    {
+     "gets": 71,
+     "ticks": 89
+    },
+    {
+     "gets": 82,
+     "ticks": 104
+    },
+    {
+     "gets": 73,
+     "ticks": 95
+    }
+   ],
+   "elapsed_s": 60.00054169,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.515625,
+    0.58154296875,
+    0.4453125
+   ],
+   "load_before": [
+    0.8486328125,
+    0.6337890625,
+    0.44921875
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 2,
+   "pair": 5,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 421,
+     "labels": {
+      "result": "ok"
+     },
+     "metric": "cairn_fastio_stream_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 332,
+    "nr_throttled": 43,
+    "throttled_usec": 2909001,
+    "usage_usec": 16202387
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 441450496,
+   "verified_gets": 421,
+   "verified_mib_s": 7.0166033196024635,
+   "warmup_gets": 8
+  },
+  {
+   "arm": "ktls-sendfile",
+   "binary_sha256": "374b65439ff26bfaae0b39974a39650428360dbf32dcd953ce3daaa686d99b07",
+   "case": "native",
+   "client_cpu_seconds": 11.367888512000007,
+   "cpu_budget_valid": false,
+   "cpu_target_fraction": 0.1,
+   "cpu_ticks": {
+    "caddy": 0,
+    "cairn": 602
+   },
+   "cpu_ticks_by_mode": {
+    "cairn": {
+     "system": 590,
+     "user": 12
+    }
+   },
+   "cpu_ticks_hz": 100,
+   "cpu_windows": [
+    {
+     "gets": 64,
+     "ticks": 103
+    },
+    {
+     "gets": 91,
+     "ticks": 91
+    },
+    {
+     "gets": 87,
+     "ticks": 106
+    },
+    {
+     "gets": 119,
+     "ticks": 112
+    },
+    {
+     "gets": 98,
+     "ticks": 89
+    },
+    {
+     "gets": 109,
+     "ticks": 101
+    }
+   ],
+   "elapsed_s": 60.000454114,
+   "kernel": "6.12.122+deb13-cloud-amd64",
+   "ktls_offloads": 1,
+   "latency": {
+    "p50": {
+     "minimum_samples": 30,
+     "ms": null,
+     "valid": false
+    },
+    "p99": {
+     "minimum_samples": 10000,
+     "ms": null,
+     "valid": false
+    }
+   },
+   "load_after": [
+    0.1875,
+    0.47314453125,
+    0.416015625
+   ],
+   "load_before": [
+    0.515625,
+    0.58154296875,
+    0.4453125
+   ],
+   "object_bytes": 1048576,
+   "object_sha256": "ba48c033547ece0b751c182b8a681cdaef29971e88c94aa029fad86233cdfb40",
+   "order": 3,
+   "pair": 5,
+   "scored_client_connections": 0,
+   "scored_netns_active_opens": 0,
+   "scored_request_errors": 0,
+   "status": "cpu_unmatched",
+   "tls_alpn": "http/1.1",
+   "tls_cipher": "ECDHE-RSA-CHACHA20-POLY1305",
+   "tls_version": "TLSv1.2",
+   "transfers": [
+    {
+     "delta": 568,
+     "labels": {
+      "result": "ok",
+      "transport": "ktls"
+     },
+     "metric": "cairn_sendfile_get_total"
+    }
+   ],
+   "unit_cpu_delta": {
+    "nr_periods": 338,
+    "nr_throttled": 35,
+    "throttled_usec": 3251360,
+    "usage_usec": 17386928
+   },
+   "unit_cpu_max": "125000 100000",
+   "unit_memory_events": {
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0
+   },
+   "verified_bytes": 595591168,
+   "verified_gets": 568,
+   "verified_mib_s": 9.466595018111166,
+   "warmup_gets": 8
+  }
+ ],
+ "raw_sha256": "8dfb7e58956a9d360a4c40d789bc7da8789c5e426bcc50d0df2f88cf25ff3eb1"
+}
