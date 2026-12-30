@@ -186,12 +186,25 @@ def check_shared_pacing(arms, builds):
             and sum(a["verified_gets"] for a in arms) == 10437, "incorrect shared diagnostic counts")
 
 
-def private_arm_cost(row, builds):
+def check_private_counters(counters, count, name, *, warmup):
     from collections import Counter
-    from goal_reads import SUITES, WALL_RATE_TOLERANCE, probe, validate_path
+    from goal_reads import SUITES, probe, validate_path
+
+    path = dict(SUITES["native"])[name]
+    delta = {(c["metric"], tuple(sorted(c["labels"].items()))): c["delta"] for c in counters}
+    require(len(delta) == len(counters) and all(n >= 0 for n in delta.values())
+            and probe.s3_delta(delta) == Counter({("GET", 200): count}),
+            "private client and server counts disagree")
+    try:
+        validate_path(delta, count, path, True, int(warmup and name != "rustls"))
+    except RuntimeError as error:
+        raise ValueError("incorrect private transport counters") from error
+
+
+def private_arm_cost(row, builds):
+    from goal_reads import WALL_RATE_TOLERANCE, probe
 
     name = row["arm"]
-    path = dict(SUITES["native"])[name]
     require(row["private_peer_verified"] is True and row["one_socket"] is True
             and row["binary_sha256"] == builds["rustls" if name == "rustls" else "ktls"]
             and row["tls_alpn"] == "http/1.1" and row["tls_version"] == "TLSv1.2"
@@ -202,16 +215,8 @@ def private_arm_cost(row, builds):
             and abs(30 / row["elapsed_s"] - 1) <= WALL_RATE_TOLERANCE
             and row["latency"]["p99"]["ms"] is None and not row["latency"]["p99"]["valid"],
             "invalid private transfer evidence")
-    for phase, count in (("warmup", 8), ("scored", 240)):
-        counters = row[phase + "_counters"]
-        delta = {(c["metric"], tuple(sorted(c["labels"].items()))): c["delta"] for c in counters}
-        require(len(delta) == len(counters) and all(n >= 0 for n in delta.values())
-                and probe.s3_delta(delta) == Counter({("GET", 200): count}),
-                "private client and server counts disagree")
-        try:
-            validate_path(delta, count, path, True, int(phase == "warmup" and name != "rustls"))
-        except RuntimeError as error:
-            raise ValueError("incorrect private transport counters") from error
+    check_private_counters(row["warmup_counters"], 8, name, warmup=True)
+    check_private_counters(row["scored_counters"], 240, name, warmup=False)
     ticks = row["cpu_ticks_by_mode"]
     usage = row["server_cpu_ns"] / 1e9
     require(row["hz"] == 100 and usage > 0 and min(ticks["user"], ticks["system"]) >= 0
@@ -231,6 +236,44 @@ def check_private_control(report, builds):
     costs = [private_arm_cost(row, builds) for row in arms]
     require(all(row["retransmits"] == 0 for row in arms) and 0.95 <= costs[1] / costs[0] <= 1.05,
             "unstable private controls")
+
+
+def check_private_campaign(report, builds):
+    from goal_reads import SUITES, probe
+
+    preflight, arms, summary = report["preflight"], report["arms"], report["summary"]
+    client = preflight["client"]
+    require(report["scope"] == "private_network_fixed_rate" and report["zone"] == "asia-south1-c"
+            and report["server"] == "c3-highcpu-4" and report["client"] == "custom-1-1024"
+            and summary["verdict"] == "network_screen_only", "wrong private screen scope")
+    require(preflight["warmup_gets"] == 8 and client["private_peer_verified"] and client["one_socket"]
+            and client["tls_alpn"] == "http/1.1" and client["tls_version"] == "TLSv1.2"
+            and client["tls_cipher"] in probe.TLS12_CHACHA, "missing private kTLS preflight")
+    check_private_counters(preflight["warmup_counters"], 8, "ktls-stream", warmup=True)
+    paths = [name for name, _ in SUITES["native"]]
+    expected = [(0, "rustls")] * 2
+    for pair in range(1, 6):
+        expected.extend((pair, name) for name in (paths if pair % 2 else paths[::-1]))
+    require([(a["pair"], a["arm"]) for a in arms] == expected
+            and [a["index"] for a in arms] == list(range(17)), "missing or reordered private arm")
+    costs = [private_arm_cost(a, builds) for a in arms]
+    control = costs[1] / costs[0]
+    require(0.95 <= control <= 1.05 and math.isclose(summary["control"], control)
+            and all(a["retransmits"] == 0 and min(a["rtt_start_us"], a["rtt_end_us"]) > 0 for a in arms),
+            "unstable private controls or changed TCP evidence")
+    medians = []
+    for name in paths[1:]:
+        ratios = []
+        for pair in range(1, 6):
+            group = {a["arm"]: cost for a, cost in zip(arms, costs, strict=True) if a["pair"] == pair}
+            ratios.append(group[name] / group["rustls"])
+        require(len(summary[name]["ratios"]) == 5
+                and all(math.isclose(actual, saved) for actual, saved in zip(ratios, summary[name]["ratios"]))
+                and math.isclose(median(ratios), summary[name]["median"]), "private CPU ratio mismatch")
+        if name == "ktls-sendfile":
+            require(max(ratios) <= 0.85, "reassess private file-send CPU result")
+        medians.append(median(ratios))
+    return medians
 
 
 def check_write_qualification(report):
@@ -1102,6 +1145,7 @@ def verdicts():
     check_equal_cpu_attempt(evidence("equal-cpu")["arms"])
     check_shared_pacing(evidence("slate-pacing")["arms"], builds)
     check_private_control(evidence("mumbai-warmup"), builds)
+    wire_stream, wire_send = check_private_campaign(evidence("mumbai-fixed"), builds)
     replay = evidence("native-negotiated")["arms"]
     require(len(replay) == 15 and all(r["tls_alpn"] == "http/1.1" and
             r["scored_netns_active_opens"] == 0 and r["object_bytes"] == 1048576 for r in replay),
@@ -1131,8 +1175,9 @@ def verdicts():
         ("Failed acceptance", f"direct CPU/GiB {direct-1:+.1%}, replay {plain_cpu-1:+.1%}; "
                               f"mixed sends {sends} → {recovered}/{eligible}, prototype PUT p99 {put_tail-1:+.1%}"),
         ("Failed acceptance", f"1 MiB serial {serial-1:+.1%}, concurrent {concurrent-1:+.1%}"),
-        ("Failed acceptance", f"streaming CPU/GiB: 1 MiB {stream_cpu-1:+.1%}, 8 MiB {bulk_stream-1:+.1%}"),
-        ("Failed acceptance", f"native 1/8 MiB {file_cpu-1:+.1%}/{bulk_file-1:+.1%}; "
+        ("Failed acceptance", f"streaming CPU/GiB: 1 MiB {stream_cpu-1:+.1%}, 8 MiB {bulk_stream-1:+.1%}; "
+                              f"private 1 MiB {wire_stream-1:+.2%}"),
+        ("Failed acceptance", f"private 1 MiB {wire_send-1:+.2%} (5/5); loopback 1/8 MiB {file_cpu-1:+.1%}/{bulk_file-1:+.1%}; "
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5)"),
         ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "
                                "production power-loss and sizing gates open"),

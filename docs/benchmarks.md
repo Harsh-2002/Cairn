@@ -3785,5 +3785,44 @@ verdict and no p99 claim.**
 [Private-path controls and failed phase](performance-evidence/2026-12/mumbai-warmup-2026-12-30.json)
 SHA-256 `fe1ef16a99163ec95742bc906377c055db5e5a7fb9322716478e6b47a5d83c32`.
 
+## 59. Mumbai private network fixed-rate comparison
+
+**File sends passed this CPU screen; kTLS streaming did not.** The §58
+guest rules excluded Cairn's server-local TCP capability probe on
+`127.0.0.1`. The corrected server unit allowed loopback self-communication.
+The client still connected only to the server's internal IPv4 on TCP 31494.
+An independent preflight verified eight kTLS stream completions and one
+successful offload before starting the matrix. The earlier failed warm-up
+did not retain its counters, so the original failure cannot be attributed
+to that rule alone.
+
+The `044c4ae` binaries from §40 ran on a `c3-highcpu-4` Spot server with
+one thread per core. A `custom-1-1024` Spot client shared its Mumbai zone
+and subnet. Each 30 s arm used one warmed TLS 1.2 ChaCha20-Poly1305 socket
+with HTTP/1.1 ALPN, eight warm-up GETs, then 240 signed, byte-verified
+1 MiB GETs at 8/s. Two rustls controls preceded five alternating triplets.
+The controls' CPU ratio was 0.9881. All 4,080 scored GETs (4,080 MiB)
+matched the expected transport and request counters. No scored request
+errors, missed slots, reconnects or TCP retransmissions were recorded.
+
+| Path | Median server CPU s/GiB | CPU/GiB ratios vs paired rustls | Median paired change | Median arm p50 |
+|---|---:|---|---:|---:|
+| rustls | 1.842 | Reference | — | 6.033 ms |
+| kTLS stream | 1.862 | 1.002, 0.982, 1.011, 1.019, 1.027 | +1.06% | 6.011 ms |
+| kTLS sendfile | 1.517 | 0.828, 0.831, 0.816, 0.838, 0.830 | −16.99% | 5.986 ms |
+
+The table excludes A/A. Divide process CPU by verified GiB in each arm,
+then take the median of the five paired ratios. The high-resolution server
+process clock includes the full coordination interval; the server window
+was 6–223 ms longer than the client's. The largest gap occurred in the
+first paired rustls arm. All four other file-send pairs independently
+cleared 15%. Client CPU remained below 5% of one vCPU. This is not total
+host CPU, saturation throughput, a hardware NIC offload claim, or an
+equal-CPU test. At 240 requests per arm, p99 is unscored. The protected
+workloads and the §40 and §42 loopback rejections still apply.
+
+[Preflight, counters, process clocks and all 17 arms](performance-evidence/2026-12/mumbai-fixed-2026-12-30.json)
+SHA-256 `94caf9183299f270644ba2f81025b932f6744cfead169648c09f435eb3cb4fbe`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

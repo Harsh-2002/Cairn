@@ -40,8 +40,8 @@ ordinary TLS and local payloads. The PR is not a replacement for that release ye
 |---|---|---|---|
 | 1. Pooled plaintext sendfile | **Failed acceptance** | [GET-first CPU/GiB −48%](benchmarks.md#40-where-the-https-cpu-cost-moved). The [isolated prototype](benchmarks.md#46-mixed-http11-handback-prototype) recovered 20,000/20,000 eligible sends vs [0 previously](benchmarks.md#32-mixed-pooling-after-removing-forced-reconnects), but PUT p99 rose 63.8% on XFS and [7.0% in the interleaved control](benchmarks.md#462-short-interleaved-blocks). | Preserve socket reuse and engagement with ≤5% p99 regression in both orders on a repeatable host. Draft excluded. |
 | 2. Bounded io_uring staging | **Failed acceptance** | [Five pairs](benchmarks.md#23-local-write-qualification): median 1 MiB throughput −3.9% serial and +14.3% concurrent. Concurrent 8 MiB throughput −13.7%. [File sync](benchmarks.md#43-separating-file-sync-from-ring-handoff) dominated sampled finalization. | Require stable A/A storage controls, ≥20% at 1 MiB and no protected regression >10%. Retain file and directory barriers. |
-| 3. Kernel TLS | **Failed acceptance** | [1 MiB CPU split](benchmarks.md#40-where-the-https-cpu-cost-moved): 191 fewer user ticks, 255 more system ticks than rustls, +14.3% CPU/GiB. [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests): +14.7%. Eight times fewer requests barely changed the extra kernel cost at fixed bytes. | Profile bulk kernel work before changing dispatch. Demonstrate an end-to-end gain including handshakes while preserving negotiation and fallback. |
-| 4. HTTPS file transfers | **Failed acceptance** | [Matched 1 MiB](benchmarks.md#40-where-the-https-cpu-cost-moved) and [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests) file sends saved 10.0% and 10.1% CPU/GiB vs rustls. The earlier [8 MiB proxy](benchmarks.md#33-large-https-reads-and-fresh-connections) saved 23.4%. | Meet the native CPU or equal-CPU throughput gate. Qualify mixed proxy traffic, small requests, p99 and reset accounting. |
+| 3. Kernel TLS | **Failed acceptance** | Streaming cost [1.06% more CPU/GiB on the private network](benchmarks.md#59-mumbai-private-network-fixed-rate-comparison). Loopback: [1 MiB +14.3%](benchmarks.md#40-where-the-https-cpu-cost-moved), [8 MiB +14.7%](benchmarks.md#42-fixed-bytes-versus-fixed-requests). | Profile bulk kernel work before changing dispatch. Demonstrate an end-to-end gain including handshakes while preserving negotiation and fallback. |
+| 4. HTTPS file transfers | **Failed acceptance** | [Mumbai 1 MiB file sends](benchmarks.md#59-mumbai-private-network-fixed-rate-comparison) saved 16.99% CPU/GiB, clearing 15% in all five pairs. Loopback [1 MiB](benchmarks.md#40-where-the-https-cpu-cost-moved) and [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests) saved only 10.0% and 10.1%. The [8 MiB proxy](benchmarks.md#33-large-https-reads-and-fresh-connections) saved 23.4%. | Confirm repeatability across target workloads. Qualify mixed proxy traffic, small requests, p99 and reset accounting before promotion. |
 | 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability). [4 KiB through 16 MiB](benchmarks.md#48-real-peer-restore-size-and-eligibility) restored exactly; 16 MiB + 1 stayed local. [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load) and disconnected backup passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
 | 6. S3 over RDMA | **Passed — virtual scope** | [Five live Software RoCE runs](rdma-research.md#cancellation-and-queue-pair-teardown) after the shutdown fix. Zero bytes credited to cancelled readers, 24 MiB on the survivor and 48/8 MiB clean. Independent capture saw no guest-wire TCP. | [Hardware validation is externally blocked](rdma-research.md#deployment-and-alternatives): a Mumbai H4D pair needs 384 vCPUs against a 32-vCPU project limit. Production packaging and hardware speedups remain unverified. |
 
@@ -213,7 +213,7 @@ disk-backed run and 72-hour release-candidate soak.
   one core, so pinning the client and server to different logical CPUs
   cannot establish physical isolation. Keep shared-unit results distinct
   from dedicated-core qualification.
-- [ ] **Two-VM private-network screen.** Use a `c3-highcpu-4` server with
+- [x] **Two-VM private-network screen.** Use a `c3-highcpu-4` server with
   8 GiB and one thread per core, and a separate 1-vCPU, 1 GiB Python client
   in the same Mumbai zone and VPC. Reproduce the [§40 native fixed-rate
   comparison](benchmarks.md#40-where-the-https-cpu-cost-moved) over internal
@@ -229,6 +229,9 @@ disk-backed run and 72-hour release-candidate soak.
   [The second pair](benchmarks.md#58-private-two-vm-transfer-control) verified
   720 MiB in three rustls arms before the first kTLS stream warm-up missed
   the exact path counter. No paired result.
+  [The corrected run](benchmarks.md#59-mumbai-private-network-fixed-rate-comparison)
+  verified 4,080 MiB in 17 arms; file sends passed this CPU screen but
+  streaming did not. Do not pool the earlier partial measurements.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace

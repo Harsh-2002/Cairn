@@ -8,6 +8,24 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_private_file_send_needs_transfer_witness_after_successful_preflight(self):
+        report = gate.evidence("mumbai-fixed")
+        builds = {a["arm"]: a["binary_sha256"] for a in gate.evidence("handshakes-negotiated")["arms"]}
+        row = next(a for a in report["arms"] if a["arm"] == "ktls-sendfile")
+        row["scored_counters"] = [c for c in row["scored_counters"] if c["metric"] != "cairn_sendfile_get_total"]
+        with self.assertRaisesRegex(ValueError, "incorrect private transport"):
+            gate.check_private_campaign(report, builds)
+
+    def test_private_screen_cannot_drop_a_pair_or_claim_general_acceptance(self):
+        report = gate.evidence("mumbai-fixed")
+        report["summary"]["verdict"] = "accepted"
+        with self.assertRaisesRegex(ValueError, "wrong private screen scope"):
+            gate.check_private_campaign(report, {})
+        report["summary"]["verdict"] = "network_screen_only"
+        report["arms"].pop()
+        with self.assertRaisesRegex(ValueError, "missing or reordered"):
+            gate.check_private_campaign(report, {})
+
     def test_private_transfer_needs_independent_server_accounting(self):
         row = gate.evidence("mumbai-warmup")["arms"][0]
         counter = next(c for c in row["scored_counters"] if c["labels"].get("route") == "s3")
