@@ -2938,5 +2938,39 @@ pairs. These measurements do not identify a specific kernel function.
 [All 30 arms including the low-resolution controls](performance-evidence/2026-12/transport-attribution-8m-2026-12-30.json)
 SHA-256 `4d842a5583e1015893250441d7a7cf6ff4985235aae8be3b8e593172d659db62`.
 
+## 43. Separating file sync from ring handoff
+
+The §35 workload repeated on XFS with two optimized `01d4361` builds
+(default and `cairn-blob/io-uring` only), under the exclusive host lock.
+All 2,688 one-MiB uploads verified, with seven samples per stage in each
+of 12 arms. Both builds now report the individual finalization phases.
+One-minute load at arm start was 0.88–2.59. Each cell below is the mean
+of the two comparison arms for that build; A/A is excluded.
+
+| Wall ms | c1 blocking / ring | c16 blocking / ring |
+|---|---:|---:|
+| Inclusive finalization | 8.996 / 19.965 | 74.654 / 61.734 |
+| Residual flush | 0.118 / 0.094 | 0.272 / 0.854 |
+| Queue handoff | 0.036 / 0.041 | 0.028 / 0.030 |
+| File sync | 8.703 / 19.590 | 73.590 / 59.988 |
+| Rename | 0.030 / 0.033 | 0.570 / 0.040 |
+| Directory sync (outside finalization) | 3.328 / 4.982 | 27.200 / 31.136 |
+
+File sync accounted for 96.7–98.6% of the sampled finalization interval.
+This measures wall time waiting for sync completion, including scheduling;
+it is not a device latency or CPU measurement. Serial ring sync averaged
+8.016 ms in pair one but 31.163 ms in pair two. The full serial throughput
+ratios were much closer (0.988 and 0.980), demonstrating why seven timing
+observations cannot stand in for an arm's 224 completed PUTs.
+
+At c16 the ring won one pair (1.218) and lost the other (0.909); even
+unchanged c16 runs gave an A/A ratio of 0.640 (c1: 1.112). Handoff time
+alone is too small to explain this variance. Retain both durability barriers
+and the [original rejection](#23-local-write-qualification). A different
+batching design needs comparable storage and a repeatable control first.
+
+[Per-arm finalization and transport evidence](performance-evidence/2026-12/put-finalize-2026-12-30.json)
+SHA-256 `9a746f57ae75da3b900235c2f1b609b8d8b1fa13ca3bcff92ba995e150c5d8ad`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

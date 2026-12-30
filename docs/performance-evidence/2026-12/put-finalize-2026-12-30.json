@@ -1,0 +1,989 @@
+{
+  "arms": [
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "aa",
+        "order": 1,
+        "pair": 0,
+        "workload": "put-1m-c1"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 6.628003571428572,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.4992975714285715,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.13237042857142856,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 0.9777077142857143,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 2.9811895714285717,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 8.57453742857143,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.12465871428571428,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.041028285714285705,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.03138671428571428,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 8.265002285714285,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.138298142857143,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.0004595714285714285,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.12476771428571429,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 6.084727102075703,
+      "fixture_sha256": "bc45392eee2b64fb82487c9c6e6d9813efbe7c87181ddca96885cb4e097ff7b7",
+      "load": [
+        2.58935546875,
+        2.8662109375,
+        3.86474609375
+      ],
+      "mib_s": 36.81348337275243,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 29597696,
+      "server_cpu_s_per_gib": 8.365714285714285,
+      "server_cpu_ticks": 183,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "aa",
+        "order": 2,
+        "pair": 0,
+        "workload": "put-1m-c1"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 6.443623428571429,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.444107000000001,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.08757885714285715,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 0.895045,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 2.948533142857143,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 7.83505842857143,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.11612428571428571,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.046784,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.032552,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 7.4975578571428585,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.1391847142857142,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.00042785714285714264,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.1327547142857143,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 5.474289389094338,
+      "fixture_sha256": "bc45392eee2b64fb82487c9c6e6d9813efbe7c87181ddca96885cb4e097ff7b7",
+      "load": [
+        2.05859375,
+        2.7177734375,
+        3.78271484375
+      ],
+      "mib_s": 40.918552907751625,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 30597120,
+      "server_cpu_s_per_gib": 8.182857142857143,
+      "server_cpu_ticks": 179,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "ab",
+        "order": 1,
+        "pair": 1,
+        "workload": "put-1m-c1"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 6.422085428571429,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.500363142857144,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.07869699999999999,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 0.8166544285714286,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 3.476714285714285,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 9.838363714285716,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.12443857142857141,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.035189571428571424,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.031084857142857136,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 9.535690285714285,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.1430919999999998,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.0005534285714285716,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.12136442857142858,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 6.12644775910303,
+      "fixture_sha256": "bc45392eee2b64fb82487c9c6e6d9813efbe7c87181ddca96885cb4e097ff7b7",
+      "load": [
+        1.40185546875,
+        2.478515625,
+        3.662109375
+      ],
+      "mib_s": 36.5627862683017,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 31072256,
+      "server_cpu_s_per_gib": 8.137142857142857,
+      "server_cpu_ticks": 178,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "candidate",
+        "comparison": "ab",
+        "order": 2,
+        "pair": 1,
+        "workload": "put-1m-c1"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 6.230880857142858,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.454993428571426,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.08417414285714285,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 0.6719668571428571,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 5.520874142857143,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 8.383676999999999,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.0985657142857143,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.04230257142857143,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.030679428571428576,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 8.016298428571428,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.12327971428571435,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.00033971428571428575,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.18756342857142855,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 6.202794217970222,
+      "fixture_sha256": "bc45392eee2b64fb82487c9c6e6d9813efbe7c87181ddca96885cb4e097ff7b7",
+      "load": [
+        1.36083984375,
+        2.3798828125,
+        3.591796875
+      ],
+      "mib_s": 36.112756949286776,
+      "ring_fds_after": 1,
+      "ring_fds_before": 1,
+      "rss_high_water_bytes": 30031872,
+      "server_cpu_s_per_gib": 8.182857142857143,
+      "server_cpu_ticks": 179,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "candidate",
+        "comparison": "ab",
+        "order": 1,
+        "pair": 2,
+        "workload": "put-1m-c1"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 6.448357285714286,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.636520142857145,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.0896162857142857,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 0.7165365714285715,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 4.442719285714285,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 31.54622457142857,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.08899728571428571,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.03922757142857143,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.03482528571428572,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 31.162662714285712,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.18823200000000012,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.00027214285714285714,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.23591814285714285,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 6.318336887052283,
+      "fixture_sha256": "bc45392eee2b64fb82487c9c6e6d9813efbe7c87181ddca96885cb4e097ff7b7",
+      "load": [
+        0.87646484375,
+        2.16650390625,
+        3.4814453125
+      ],
+      "mib_s": 35.45236729289115,
+      "ring_fds_after": 1,
+      "ring_fds_before": 1,
+      "rss_high_water_bytes": 30605312,
+      "server_cpu_s_per_gib": 8.274285714285714,
+      "server_cpu_ticks": 181,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "ab",
+        "order": 2,
+        "pair": 2,
+        "workload": "put-1m-c1"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 6.31811657142857,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.294847142857143,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.12870171428571428,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 0.8770348571428571,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 3.179234714285714,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 8.154178714285715,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.11242528571428571,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.037436000000000004,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.028445000000000005,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 7.8708982857142855,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.14087257142857135,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.0005237142857142858,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.131979,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 6.1936466980259866,
+      "fixture_sha256": "bc45392eee2b64fb82487c9c6e6d9813efbe7c87181ddca96885cb4e097ff7b7",
+      "load": [
+        1.427734375,
+        2.15576171875,
+        3.43408203125
+      ],
+      "mib_s": 36.16609259798308,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 31182848,
+      "server_cpu_s_per_gib": 8.137142857142857,
+      "server_cpu_ticks": 178,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "aa",
+        "order": 1,
+        "pair": 0,
+        "workload": "put-1m-c16"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 14.14156085714286,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.4987325714285715,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 2.4209331428571423,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 6.204099142857143,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 17.34588171428571,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 63.83621228571428,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.837317,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.04292214285714285,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.03885657142857143,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 62.670571714285714,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.1912559999999999,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.0002735714285714285,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.9735767142857145,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 2.097188415005803,
+      "fixture_sha256": "047dc33ca1bd37e95105d44ab5837226da332273ae131a1a8cc319d82e0c3ac5",
+      "load": [
+        1.25830078125,
+        2.0400390625,
+        3.34716796875
+      ],
+      "mib_s": 106.80966879143293,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 43835392,
+      "server_cpu_s_per_gib": 8.045714285714286,
+      "server_cpu_ticks": 176,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "aa",
+        "order": 2,
+        "pair": 0,
+        "workload": "put-1m-c16"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 9.247048571428573,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.750872285714287,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.58689,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 2.9044498571428576,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 39.304761,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 88.51606142857143,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.11248357142857143,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.031589142857142864,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.04634528571428571,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 88.15684014285713,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.21459200000000017,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.0002238571428571428,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.5032204285714285,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 3.2753167030168697,
+      "fixture_sha256": "047dc33ca1bd37e95105d44ab5837226da332273ae131a1a8cc319d82e0c3ac5",
+      "load": [
+        0.98974609375,
+        1.8935546875,
+        3.25537109375
+      ],
+      "mib_s": 68.3903330000654,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 41877504,
+      "server_cpu_s_per_gib": 8.274285714285714,
+      "server_cpu_ticks": 181,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "ab",
+        "order": 1,
+        "pair": 1,
+        "workload": "put-1m-c16"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 9.374164000000002,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.492231142857143,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.8806208571428572,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 2.994704571428571,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 28.63005657142857,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 76.49883057142857,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.44199157142857143,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.028928285714285715,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.05974014285714286,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 75.70518257142858,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.4863434285714283,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.00028028571428571425,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.45456914285714284,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 2.6329554070252925,
+      "fixture_sha256": "047dc33ca1bd37e95105d44ab5837226da332273ae131a1a8cc319d82e0c3ac5",
+      "load": [
+        1.30419921875,
+        1.88623046875,
+        3.20947265625
+      ],
+      "mib_s": 85.07550086200462,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 43192320,
+      "server_cpu_s_per_gib": 8.137142857142857,
+      "server_cpu_ticks": 178,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "candidate",
+        "comparison": "ab",
+        "order": 2,
+        "pair": 1,
+        "workload": "put-1m-c16"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 13.468710285714286,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.64996442857143,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.305464,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 7.507289428571428,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 27.048037285714287,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 47.47325671428571,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 1.4578754285714286,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.03210671428571429,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.03734714285714286,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 45.25734628571428,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.5374557142857144,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.000248,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 1.7230848571428568,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 2.1612659490201622,
+      "fixture_sha256": "047dc33ca1bd37e95105d44ab5837226da332273ae131a1a8cc319d82e0c3ac5",
+      "load": [
+        1.54931640625,
+        1.9072265625,
+        3.17431640625
+      ],
+      "mib_s": 103.64295985949961,
+      "ring_fds_after": 1,
+      "ring_fds_before": 1,
+      "rss_high_water_bytes": 44683264,
+      "server_cpu_s_per_gib": 8.045714285714286,
+      "server_cpu_ticks": 176,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "candidate",
+        "comparison": "ab",
+        "order": 1,
+        "pair": 2,
+        "workload": "put-1m-c16"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 11.277541285714287,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.543550714285714,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 2.314861571428572,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 3.4135629999999995,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 35.223503,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 75.9947687142857,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.25003971428571425,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.027741999999999996,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 0.04352771428571429,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 74.71905185714286,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.5426062857142857,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.00028900000000000003,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 2.898722714285714,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 2.99730099493172,
+      "fixture_sha256": "047dc33ca1bd37e95105d44ab5837226da332273ae131a1a8cc319d82e0c3ac5",
+      "load": [
+        2.05419921875,
+        2.03271484375,
+        3.17724609375
+      ],
+      "mib_s": 74.73390239377771,
+      "ring_fds_after": 1,
+      "ring_fds_before": 1,
+      "rss_high_water_bytes": 42958848,
+      "server_cpu_s_per_gib": 8.045714285714286,
+      "server_cpu_ticks": 176,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    },
+    {
+      "arm": {
+        "build": "baseline",
+        "comparison": "ab",
+        "order": 2,
+        "pair": 2,
+        "workload": "put-1m-c16"
+      },
+      "blob_stage_delta": {
+        "body": {
+          "mean_ms": 8.82011257142857,
+          "samples": 7
+        },
+        "body_hash": {
+          "mean_ms": 5.541725857142857,
+          "samples": 7
+        },
+        "body_input_wait": {
+          "mean_ms": 0.03565242857142857,
+          "samples": 7
+        },
+        "body_sink": {
+          "mean_ms": 3.237858428571429,
+          "samples": 7
+        },
+        "directory_sync": {
+          "mean_ms": 25.76886157142857,
+          "samples": 7
+        },
+        "finalize": {
+          "mean_ms": 72.80832585714286,
+          "samples": 7
+        },
+        "finalize_flush": {
+          "mean_ms": 0.10231257142857143,
+          "samples": 7
+        },
+        "finalize_queue": {
+          "mean_ms": 0.027247999999999998,
+          "samples": 7
+        },
+        "finalize_rename": {
+          "mean_ms": 1.0799162857142857,
+          "samples": 7
+        },
+        "finalize_sync": {
+          "mean_ms": 71.47542999999999,
+          "samples": 7
+        },
+        "namespace": {
+          "mean_ms": 0.38199799999999995,
+          "samples": 7
+        },
+        "permit_wait": {
+          "mean_ms": 0.0002798571428571429,
+          "samples": 7
+        },
+        "staging_create": {
+          "mean_ms": 0.984322,
+          "samples": 7
+        }
+      },
+      "elapsed_s": 2.723528190050274,
+      "fixture_sha256": "047dc33ca1bd37e95105d44ab5837226da332273ae131a1a8cc319d82e0c3ac5",
+      "load": [
+        2.21533203125,
+        2.125,
+        3.16796875
+      ],
+      "mib_s": 82.24625719620884,
+      "ring_fds_after": 0,
+      "ring_fds_before": 0,
+      "rss_high_water_bytes": 44642304,
+      "server_cpu_s_per_gib": 8.22857142857143,
+      "server_cpu_ticks": 180,
+      "status": "ok",
+      "verified_bytes": 234881024,
+      "verified_objects": 224
+    }
+  ],
+  "plan": {
+    "budget": {
+      "arms": 12,
+      "peak_arm_payload_bytes": 235929600,
+      "required_free_bytes": 504365056,
+      "total_payload_write_bytes": 2831155200,
+      "total_upload_bytes": 2831155200
+    },
+    "builds": {
+      "baseline": {
+        "sha256": "9d93bfaff9665a99905e05f3330a8ca34f3ef922883f59fe63b7dafcb70e310e",
+        "version": "cairn 0.1.0-dev+g01d4361e"
+      },
+      "candidate": {
+        "sha256": "3ee0a4223c9f4950307c1fa77342e193e18bc092f1138f0eb8c56e9af01d610e",
+        "version": "cairn 0.1.0-dev+g01d4361e"
+      }
+    },
+    "kernel": "7.3.4+deb13-amd64",
+    "pairs": 2,
+    "profile": "attribution",
+    "revision": "01d4361e77213b222104e907f112c3c334ccf0d7",
+    "settings": {
+      "CAIRN_CONSOLE_ADDR": "off",
+      "CAIRN_ENCRYPT_AT_REST": "false",
+      "CAIRN_LOG_LEVEL": "warn",
+      "CAIRN_META_BACKEND": "sqlite",
+      "CAIRN_META_GROUP_COMMIT_LINGER_MICROS": "0",
+      "CAIRN_META_SHARDS": "1",
+      "CAIRN_META_SYNCHRONOUS": "full",
+      "CAIRN_REQUEST_TIMEOUT_SECS": "20",
+      "CAIRN_RUNTIME_WORKER_THREADS": "2",
+      "CAIRN_UPDATE_CHECK_ENABLED": "false",
+      "CAIRN_URING_THREADS": "1"
+    }
+  },
+  "raw_sha256": "a29f3d55cb7a38618fe539d034a12e18c43d8c51e8650d0bf1e7040fc71f33f6"
+}

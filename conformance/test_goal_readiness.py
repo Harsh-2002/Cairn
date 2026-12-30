@@ -132,6 +132,13 @@ class ReadinessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete stage timing"):
             gate.check_attribution(report, detailed=True)
 
+    def test_substage_must_fit_in_the_measured_finalize_interval(self):
+        report = gate.evidence("put-finalize")
+        times = report["arms"][-1]["blob_stage_delta"]
+        times["finalize_sync"]["mean_ms"] = times["finalize"]["mean_ms"]
+        with self.assertRaisesRegex(ValueError, "exceeds inclusive"):
+            gate.check_attribution(report, detailed=True)
+
     def test_ring_fallback_is_not_valid_write_evidence(self):
         rows = gate.evidence("writes-full")["arms"]
         candidate = next(row for row in rows if row["arm"]["build"] == "candidate")

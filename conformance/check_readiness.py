@@ -222,6 +222,16 @@ def check_attribution(report, *, detailed=False):
             times = row["blob_stage_delta"]
             require(stages <= times.keys() and all(t["samples"] == 7 and t["mean_ms"] >= 0
                     and math.isfinite(t["mean_ms"]) for t in times.values()), "incomplete stage timing")
+            if detailed:
+                total = times["finalize"]["mean_ms"]
+                components = sum(t["mean_ms"] for k, t in times.items() if k.startswith("finalize_"))
+                require(total > 0 and components <= total + 1e-6, "finalization exceeds inclusive timing")
+        if detailed:
+            for build in ("baseline", "candidate"):
+                samples = [r["blob_stage_delta"] for r in group[2:] if r["arm"]["build"] == build]
+                sync = sum(t["finalize_sync"]["mean_ms"] for t in samples)
+                total = sum(t["finalize"]["mean_ms"] for t in samples)
+                require(sync / total > 0.96, "reassess sampled file sync attribution")
 
 
 def check_soak(report):
@@ -424,6 +434,7 @@ def verdicts():
     sends, eligible = mixed_evidence(evidence("mixed-pooling", "jsonl"))
     writes = evidence("writes-full")["arms"]
     check_attribution(evidence("put-stages"))
+    check_attribution(evidence("put-finalize"), detailed=True)
     serial, concurrent, large = (write_ratio(writes, name) for name in
                                  ("put-1m-c1", "put-1m-c16", "put-8m-c16"))
     require(min(serial, concurrent) < 1.20 or large < 0.90, "reassess the PUT rejection")
