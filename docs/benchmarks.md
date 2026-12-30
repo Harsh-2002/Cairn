@@ -3824,5 +3824,36 @@ workloads and the §40 and §42 loopback rejections still apply.
 [Preflight, counters, process clocks and all 17 arms](performance-evidence/2026-12/mumbai-fixed-2026-12-30.json)
 SHA-256 `94caf9183299f270644ba2f81025b932f6744cfead169648c09f435eb3cb4fbe`.
 
+## 60. Repeat load on one process
+
+**Memory hold.** The uninstrumented §47.3 static executable ran two
+1,200 s phases on the same UUID-checked ext4 filesystem, each followed
+by 120 s idle. PID and process start ticks matched throughout. Phase 2
+used five fresh buckets alongside the original five. There was no trim,
+cache reset or restart. Each phase's request count subtracts its starting
+counter; counting the second cumulative total would double-count phase 1.
+
+| Metric | First load | Second load |
+|---|---:|---:|
+| Operations / requests | 39,591 / 55,855 | 39,370 / 55,509 |
+| Terminal cleanups verified | 1,230 / 1,230 | 1,222 / 1,222 |
+| Mean RSS per 200 s window, MiB | 49.24, 60.05, 63.40, 65.48, 72.12, 76.90 | 85.87, 94.39, 99.95, 109.04, 113.34, 115.05 |
+| First to last window, anonymous RSS | +28.33 MiB | +29.55 MiB |
+| Idle RSS, first → last | 81.37 → 80.94 MiB | 116.38 → 117.48 MiB |
+| Activity rows, first → last disk sample | 3,425 → 35,374 | 41,949 → 73,657 |
+
+Both phases passed the mixed-workload checks, including byte verification,
+expired session refusal, sweeper reclamation and zero HTTP 5xx responses.
+The six fixed wall-time windows exclude samples outside `[0, 1200)` and
+the idle observations. Their first-to-last RSS changes were +27.66 and
++29.18 MiB. The second phase showed no early plateau. Activity rows and
+bucket count also grew; this does not establish an allocator leak or a
+specific cause. A fixed-cardinality replay would separate key and bucket
+growth from repeated operations. The first phase's idle interval alone
+did not predict the second phase's memory use.
+
+[Both workload reports, process identities, storage and RSS samples](performance-evidence/2026-12/reuse-phases-2026-12-30.json)
+SHA-256 `2daddc7e084e23dea9a3fafd95a15c072f127384b51348d5fe1b47c6a7300f0d`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

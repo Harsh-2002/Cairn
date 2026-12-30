@@ -8,6 +8,19 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_reuse_requires_same_process_not_just_same_pid(self):
+        report = gate.evidence("reuse-phases")
+        report["phases"][1]["server_before"][1] += 1
+        with self.assertRaisesRegex(ValueError, "server restarted"):
+            gate.check_memory_reuse(report, report["inputs_sha256"]["cairn"])
+
+    def test_second_phase_cannot_count_first_phase_requests_again(self):
+        report = gate.evidence("reuse-phases")
+        second = report["phases"][1]
+        second["request_count_delta"] = second["original_gates_report"]["requests"]
+        with self.assertRaisesRegex(ValueError, "cumulative request"):
+            gate.check_memory_reuse(report, report["inputs_sha256"]["cairn"])
+
     def test_private_file_send_needs_transfer_witness_after_successful_preflight(self):
         report = gate.evidence("mumbai-fixed")
         builds = {a["arm"]: a["binary_sha256"] for a in gate.evidence("handshakes-negotiated")["arms"]}

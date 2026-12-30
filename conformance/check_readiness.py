@@ -794,6 +794,60 @@ def check_bucket_isolation(report, binary_sha):
             and sum(row[-1] for row in report["intervals"]) == 500, "reassess deferred cleanup attribution")
 
 
+def check_memory_reuse(report, binary):
+    backing = report["backing"]
+    require(report["original_gates_passed"] is True and report["exits"] == [0, 0, 0]
+            and report["inputs_sha256"]["cairn"] == binary and backing["uuid_match"] is True
+            and backing["filesystem"] == "ext4" and backing["guest_ext4_loop_image_bytes"] == 6 * 1024**3
+            and [p["phase"] for p in report["phases"]] == [1, 2], "invalid memory reuse fixture")
+    process = [report["process"]["pid"], report["process"]["start_ticks"]]
+    buckets = {"soak-lc", "soak-lock", "soak-mp", "soak-sse", "soak-ver"}
+    growth = []
+    previous = None
+    last_request = 0
+    for phase in report["phases"]:
+        run, windows = phase["original_gates_report"], phase["wall_windows"]
+        check_memory(run)
+        require(run["elapsed_secs"] >= 1200 and len(windows) == 6
+                and phase["load_disk_delta"]["flushes"] > 0
+                and phase["load_disk_delta"]["sectors_written"] > 0,
+                "incomplete memory reuse phase")
+        require(phase["requests_before"] >= last_request
+                and run["requests"] - phase["requests_before"] == phase["request_count_delta"] > 0,
+                "cumulative request count used as phase count")
+        last_request = run["requests"]
+        idle = run["post_load"]
+        require(phase["server_before"] == phase["server_after"] == process
+                and all([r["pid"], r["start_ticks"]] == process for r in idle),
+                "server restarted during memory reuse trial")
+        require([round(r["elapsed_s"]) for r in idle] == list(range(0, 121, 10))
+                and all(r["VmRSS"] == r["RssAnon"] + r["RssFile"] + r["RssShmem"] for r in idle),
+                "incomplete reuse idle evidence")
+        if phase["phase"] == 2:
+            buckets |= {name + "-p2" for name in buckets}
+        for i, window in enumerate(windows):
+            point = window["disk_sample"]
+            require(window["elapsed_s"] == [200*i, 200*(i+1)] and window["samples"] >= 100
+                    and abs(point["elapsed_s"] - (200*i + 100)) <= 5
+                    and point["start_ticks"] == process[1] and set(point["buckets"]) == buckets,
+                    "missing load window or fresh bucket set")
+            if previous:
+                require(previous["activity_rows"] < point["activity_rows"]
+                        and previous["process_io"]["write_bytes"] < point["process_io"]["write_bytes"]
+                        and previous["guest_disk"]["written_sectors"] < point["guest_disk"]["written_sectors"],
+                        "missing same-process disk progress")
+            previous = point
+        means = [w["mean"] for w in windows]
+        delta = (means[-1]["rss_kib"] - means[0]["rss_kib"]) / 1024
+        anon = (means[-1]["anonymous_kib"] - means[0]["anonymous_kib"]) / 1024
+        require(round(delta, 2) == phase["rss_first_to_last_mib"]
+                and round(anon, 2) == phase["anon_first_to_last_mib"]
+                and anon > delta > 0 and all(a["rss_kib"] < b["rss_kib"] for a, b in zip(means, means[1:])),
+                "reassess repeat-load RSS growth")
+        growth.append(delta)
+    return growth
+
+
 def check_live_pager_timeout(report):
     check_disk_activity(report)
     require(report["probe_eligible"] is False and report["server_exit_code"] == 0
@@ -1221,6 +1275,8 @@ if __name__ == "__main__":
         check_live_pager_timeout(evidence("live-pager-timeout"))
         released, resident_drop = check_live_pager_v2(evidence("live-pager-v2"))
         print(f"Static musl: SQLite released {released / 1024**2:.2f} MiB; anonymous RSS fell {resident_drop} KiB.")
+        first, second = check_memory_reuse(evidence("reuse-phases"), disk["backing"]["binary_sha256"])
+        print(f"Same process, 120 s idle between loads: RSS windows grew {first:+.2f} and {second:+.2f} MiB.")
         print(f"Memory HOLD: glibc trim reclaimed {reclaimed} KiB in a separate run; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:
