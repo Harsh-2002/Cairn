@@ -255,27 +255,29 @@ def private_arm_cost(row, builds):
     return usage * 1024**3 / row["verified_bytes"]
 
 
-def private_small_tails(rows, builds):
+def private_read_tails(rows, builds, *, file_send):
     """A/A, A/B and B/A, without combining observations from separate sockets."""
     from goal_reads import WALL_RATE_TOLERANCE
 
-    expected = [(0, "rustls"), (0, "rustls"), (1, "rustls"), (1, "ktls-stream"),
-                (2, "ktls-stream"), (2, "rustls")]
-    require([(r["pair"], r["arm"]) for r in rows] == expected, "incomplete private small-read order")
+    candidate, size, rate = ("ktls-sendfile", 1048576, 80) if file_send else ("ktls-stream", 4096, 100)
+    duration = 10_000 / rate
+    expected = [(0, "rustls"), (0, "rustls"), (1, "rustls"), (1, candidate),
+                (2, candidate), (2, "rustls")]
+    require([(r["pair"], r["arm"]) for r in rows] == expected, "incomplete private latency order")
     tails = []
     for i, row in enumerate(rows):
         check_private_socket(row, builds)
         count = row["verified_gets"]
         samples = row["latency_ns"]
         require(row["index"] == i and row["warmup_gets"] == 8
-                and row["verified_bytes"] == count * 4096 and count + row["missed_slots"] == 10_000
+                and row["verified_bytes"] == count * size and count + row["missed_slots"] == 10_000
                 and len(samples) == count <= 10_000 and all(type(t) is int and t > 0 for t in samples),
-                "incomplete private small-read samples")
+                "incomplete private latency samples")
         check_private_counters(row["warmup_counters"], 8, row["arm"], warmup=True)
         check_private_counters(row["scored_counters"], count, row["arm"], warmup=False)
-        valid = (count == 10_000 and row["scored_request_errors"] == 0 and row["elapsed_s"] >= 100
-                 and abs(100 / row["elapsed_s"] - 1) <= WALL_RATE_TOLERANCE)
-        require(row["rate_valid"] is valid, "incorrect private small-read rate verdict")
+        valid = (count == 10_000 and row["scored_request_errors"] == 0 and row["elapsed_s"] >= duration
+                 and abs(duration / row["elapsed_s"] - 1) <= WALL_RATE_TOLERANCE)
+        require(row["rate_valid"] is valid, "incorrect private latency rate verdict")
         tails.append(sorted(samples)[9899] if valid else None)
     if None in tails:
         return tails, "unmatched"
@@ -299,21 +301,21 @@ def check_private_control(report, builds):
             "unstable private controls")
 
 
-def check_private_preflight(preflight):
+def check_private_preflight(preflight, path="ktls-stream"):
     from goal_reads import probe
 
     client = preflight["client"]
     require(preflight["warmup_gets"] == 8 and client["private_peer_verified"] and client["one_socket"]
             and client["tls_alpn"] == "http/1.1" and client["tls_version"] == "TLSv1.2"
             and client["tls_cipher"] in probe.TLS12_CHACHA, "missing private kTLS preflight")
-    check_private_counters(preflight["warmup_counters"], 8, "ktls-stream", warmup=True)
+    check_private_counters(preflight["warmup_counters"], 8, path, warmup=True)
 
 
 def check_private_small(report, builds):
     require(report["zone"] == "asia-south1-c" and report["object_bytes"] == 4096
             and report["slots"] == 10_000 and report["rate"] == 100, "wrong private small-read profile")
     check_private_preflight(report["preflight"])
-    tails, verdict = private_small_tails(report["arms"], builds)
+    tails, verdict = private_read_tails(report["arms"], builds, file_send=False)
     require(verdict == report["verdict"] == "passed" and tails == report["p99_ns"]
             and all(r["retransmits"] == 0 for r in report["arms"]), "reassess private small-read p99")
     return tails[3] / tails[2], tails[4] / tails[5]

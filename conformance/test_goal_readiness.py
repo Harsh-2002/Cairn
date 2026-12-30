@@ -8,6 +8,11 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_small_stream_cannot_stand_in_for_large_file_send_tail(self):
+        rows = gate.evidence("mumbai-small", date="2026-12-31")["arms"]
+        with self.assertRaisesRegex(ValueError, "private latency order"):
+            gate.private_read_tails(rows, {}, file_send=True)
+
     def test_constant_key_count_does_not_prove_constant_keyset(self):
         report = gate.evidence("fixed-memory", date="2026-12-31")
         report["boundaries"][3]["keyset_sha256"] = "0" * 64
@@ -20,15 +25,15 @@ class ReadinessTests(unittest.TestCase):
         for row in rows:
             row["latency_ns"] = [1000] * 10_000
         rows[3]["latency_ns"][-100:] = [9999] * 100
-        self.assertEqual(gate.private_small_tails(rows, builds)[1], "passed")
+        self.assertEqual(gate.private_read_tails(rows, builds, file_send=False)[1], "passed")
         rows[4]["latency_ns"][:101] = [1051] * 101
-        self.assertEqual(gate.private_small_tails(rows, builds)[1], "tail-regression")
+        self.assertEqual(gate.private_read_tails(rows, builds, file_send=False)[1], "tail-regression")
         rows[1]["latency_ns"][:101] = [1100] * 101
-        self.assertEqual(gate.private_small_tails(rows, builds)[1], "unstable-controls")
+        self.assertEqual(gate.private_read_tails(rows, builds, file_send=False)[1], "unstable-controls")
         rows[1]["latency_ns"].pop()
         rows[1].update(verified_gets=9999, verified_bytes=9999 * 4096, missed_slots=1, rate_valid=False)
         next(c for c in rows[1]["scored_counters"] if c["labels"].get("route") == "s3")["delta"] -= 1
-        tails, verdict = gate.private_small_tails(rows, builds)
+        tails, verdict = gate.private_read_tails(rows, builds, file_send=False)
         self.assertIsNone(tails[1])
         self.assertEqual(verdict, "unmatched")
 

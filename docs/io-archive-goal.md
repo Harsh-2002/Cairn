@@ -248,6 +248,12 @@ disk-backed run and 72-hour release-candidate soak.
   This measures the small-response path, not large file-send tail latency.
   [All 60,000 GETs verified](benchmarks.md#62-private-small-read-latency-guard).
   Control p99 differed by −0.97%; paired p99 changed +3.03% and −5.58%.
+- [ ] **Private file-send p99 guard.** Repeat the same six-arm ordering
+  and p99 limits at 1 MiB, now requiring a kTLS file send per experimental
+  GET and no fast-stream substitution. Use the §44 limit of 80 launches/s
+  for 125 s per arm. No retries or pooling: a single missed slot prevents
+  that arm from reaching the 10,000-observation minimum. This fixed-rate
+  guard cannot establish saturation throughput or mixed-operation safety.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace
