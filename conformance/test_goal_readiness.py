@@ -8,6 +8,19 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_trailer_timings_cannot_override_a_failed_null_control(self):
+        report = gate.evidence("put-trailer")
+        report["result"]["trailer_verdict"] = "trailer_job_wall"
+        with self.assertRaisesRegex(ValueError, "failed null control"):
+            gate.check_put_boundary(report, trailer=True)
+
+    def test_rejected_capture_still_requires_properly_nested_worker_times(self):
+        report = gate.evidence("put-trailer")
+        row = report["joined"][0]
+        row[4] = row[1] + 1
+        with self.assertRaisesRegex(ValueError, "invalid trailer job"):
+            gate.check_put_boundary(report, trailer=True)
+
     def test_equal_trace_count_cannot_hide_a_duplicate_ordinal(self):
         report = gate.evidence("put-boundary")
         report["joined"][1][0] = report["joined"][0][0]

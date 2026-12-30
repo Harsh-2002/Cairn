@@ -3583,5 +3583,33 @@ identify a specific queue or qualify any transport change.
 [All client durations, joined handler intervals and block order](performance-evidence/2026-12/put-boundary-2026-12-30.json)
 SHA-256 `b3be5610ebce5861a7eb810ec209a1a403aabab6fb41eb8a95fbddfe4b286e49`.
 
+### 53.2 Inline trailer job timing
+
+The third scratch build kept the §53.1 schedule and recorded submission,
+worker entry and completion of the committed inline-trailer job. It
+reconciled 10,000 ordered, nested spans with the captured requests.
+All 30,000 PUTs, 30,000 HEADs and 60,000 byte-verified GETs completed on
+one socket.
+
+| Mode | p50 ms | p99 ms |
+|---|---:|---:|
+| Off A | 1.284 | 3.479 |
+| Off B | 1.289 | 4.720 |
+| Capture | 1.291 | 3.541 |
+
+**Inconclusive.** The identical off arms differed by +35.69% at p99.
+Capture vs A was +1.79%, but capture vs B was −24.99%. Both signs matter
+for the absolute 5% measurement guard. No timing attribution qualified.
+
+The 100 slowest captured PUTs spanned 41 blocks. Their descriptive mean
+excess was 3.886 ms, including 0.268 ms from submission to worker entry,
+0.008 ms in the trailer job and 3.364 ms elsewhere in the handler. These
+intervals include scheduling. The result neither isolates file-sync latency
+nor rules it out on disk. A new experiment needs a demonstrably stable
+control or an independent timing source.
+
+[Three arms, client timings and nested job boundaries](performance-evidence/2026-12/put-trailer-2026-12-30.json)
+SHA-256 `43606a1b34421e5823dcfd28ef0f017c5bff255244677238561775967b70875c`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
