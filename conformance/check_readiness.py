@@ -529,6 +529,35 @@ def check_bucket_isolation(report, binary_sha):
             and sum(row[-1] for row in report["intervals"]) == 500, "reassess deferred cleanup attribution")
 
 
+def check_terminal_release(report):
+    check_disk_activity(report)
+    require(report["lab_build"]["binary_sha256"] == report["backing"]["binary_sha256"]
+            and report["dependency_check"]["only_r2d2_path_source_changed"]
+            and report["server_exit_code"] == 0 and report["terminal"]["complete"],
+            "invalid terminal probe build or shutdown")
+    sample = report["terminal"]["sample"]
+    rows = sample["releases"]
+    require(len(rows) == 9 and sample["readers"] == 8 and rows[0]["role"] == "writer"
+            and rows[0]["reader_id"] is None and all(r["role"] == "reader" for r in rows[1:])
+            and len({r["reader_id"] for r in rows[1:]}) == 8,
+            "incomplete SQLite handle inventory")
+    start, end = sample["before_control"], sample["after_control"]
+    require(start["anonymous_kib"] == rows[0]["before"]["anonymous_kib"]
+            and end["anonymous_kib"] == rows[-1]["after"]["anonymous_kib"],
+            "nonzero terminal control drift")
+    times = [sample["queue_and_pool_us"], start["sample_start_us"], start["sample_end_us"]]
+    for row in rows:
+        before, after = row["before"], row["after"]
+        times.extend((before["sample_start_us"], before["sample_end_us"],
+                      row["pragma_start_us"], row["pragma_end_us"],
+                      after["sample_start_us"], after["sample_end_us"]))
+        require(before["swap_kib"] == after["swap_kib"] == 0, "swap affected terminal RSS")
+    times.extend((end["sample_start_us"], end["sample_end_us"]))
+    require(0 <= min(times) and times == sorted(times) and max(times) < 2_000_000,
+            "invalid terminal sample timing")
+    return start["anonymous_kib"] - end["anonymous_kib"]
+
+
 def check_heap(report):
     require(check_endurance(report), "reassess default heap trend")
     heap = report["glibc_heap"]
@@ -837,6 +866,7 @@ if __name__ == "__main__":
               f"{disk['terminal_cleanup']['verified']} cleanups, anonymous RSS {growth:+.1%}.")
         disk_control = check_disk_cache_control(disk, evidence("disk-limited"))
         print(f"4 MiB cache: anonymous RSS {disk_control:+.1%}; peak and idle total RSS above default.")
+        require(check_terminal_release(evidence("sqlite-release")) == 792, "reassess SQLite resident drop")
         print(f"Memory HOLD: {reclaimed} KiB reclaimable after idle; sustained plateau unproven.")
         print("PASS: retained evidence supports the matrix. Production promotion remains on hold.")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as error:

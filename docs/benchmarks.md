@@ -3484,5 +3484,36 @@ sync count alone does not justify a separate cleanup path.
 [All intervals, per-arm sync counts and build digests](performance-evidence/2026-12/cleanup-batches-2026-12-30.json)
 SHA-256 `8fb8498f4ef1bc4c19321b2806189489cc1cf1c89e059af36b067bc8a47ad3a8`.
 
+## 52. Terminal SQLite memory release
+
+**Inconclusive for live cache size.** A non-shipping instrumented musl build
+of `d3a0419` repeated the §47.3 workload and default cache budget on ext4.
+The diagnostic borrowed all idle SQLite connections after shutdown drains
+without checking out, replacing or opening readers. The lab used a private
+copy of the locked pool library to observe its inventory. The dependency
+check matched all other packages and features. The probe was not included
+in the release executable.
+
+The 2,400.7 s workload verified 79,212 operations and 111,579 requests with
+no reported errors, mismatches or 5xx. All 2,446 terminal cleanups verified;
+2,397 health probes succeeded. Anonymous RSS rose from 67,279 to 91,140 KiB
+between the middle and final thirds (+23,861 KiB, +35.5%). Over the next
+120 seconds idle it fell from 107,596 to 106,692 KiB.
+
+Only after the last idle measurement, the probe ran `PRAGMA shrink_memory`
+once per handle. It measured resident memory around each call. The Writer
+returned 88 KiB and each of eight distinct readers returned 88 KiB, for a
+total of **792 KiB**. Anonymous RSS went from 106,692 to 105,900 KiB.
+Both no-SQL control intervals had zero change, swap stayed at zero,
+and the server exited successfully. The full sample took 20.314 ms.
+
+The resident drop was only 3.3% of the earlier growth in magnitude.
+That does not assign 3.3% of the growth to SQLite: its allocations can be
+freed internally without a corresponding RSS drop. Measure current SQLite
+allocations separately from resident pages before changing memory policy.
+
+[Load, idle, per-handle samples and build provenance](performance-evidence/2026-12/sqlite-release-2026-12-30.json)
+SHA-256 `113d478546b010116021a8e8fcb248c559c5396f37cc1c88faeb4f96dae91028`.
+
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.

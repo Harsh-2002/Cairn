@@ -8,6 +8,13 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_repeated_reader_cannot_stand_in_for_the_full_pool(self):
+        report = gate.evidence("sqlite-release")
+        rows = report["terminal"]["sample"]["releases"]
+        rows[-1]["reader_id"] = rows[1]["reader_id"]
+        with self.assertRaisesRegex(ValueError, "handle inventory"):
+            gate.check_terminal_release(report)
+
     def test_a_deferred_wipe_cannot_count_as_a_cleanup_saving(self):
         report = gate.evidence("cleanup-batches")
         report["arms"][3]["debt_after_drain"] = 1
