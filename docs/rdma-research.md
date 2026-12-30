@@ -59,6 +59,34 @@ DMA. The relay copies bytes and uses a fixed server-local TCP hop. It does not q
 source-IP policy forwarding, a production client, multi-tenant capacity or a speedup.
 The protocol and deployment alternatives below remain separate hardware decisions.
 
+### Two concurrent decode workers
+
+The follow-up used two independent member identities, private buckets and different
+tenant-bound tensors for the same tokens. Each worker performed three passes of
+eight pinned 1 MiB GETs on its own reliable connected QP. Every pass checked
+cross-tenant denial, invalid credentials, misses and replacement identity. The
+relay SHA-256 was `e93c1fc70c0425a3cd479233f7d3bea6f7a41fe5429d6da321389bce028e03b5`.
+
+| Scenario | Verified bytes and CQ results | Virtual-wire and readiness results |
+|---|---|---|
+| Both readers active | 48 MiB total; 444/43 and 445/43 matching completions by direction | 52,737 RoCEv2 packets, no TCP; 67 successful readiness probes |
+| Kill lane zero after one byte | No success on the cancelled lane; lane one verified 24 MiB, 448/43 completions | 26,288 RoCEv2 packets, no TCP; 57 successful readiness probes |
+
+The four relays in the clean trial consumed 13.802 guest CPU seconds combined.
+Peak individual RSS was 30,444 KiB; each guest registered two 64 KiB buffers per
+lane (256 KiB total). These are relay-only observations in a software emulator.
+They establish neither a cost saving nor an end-to-end CPU budget. A physical
+trial must account for the model worker, server, transport and kernel together.
+
+The [repeat with the corrected kernel TLS build](performance-evidence/2026-12/rdma-pressure-2026-12-30.txt)
+also passed. Lane one verified 24 MiB during cancellation (66 readiness probes);
+both verified 48 MiB on the next boot (80 probes). Captures recorded 26,974
+and 53,281 RoCEv2 packets respectively, with zero guest-wire TCP. The clean
+trial used 20.501 guest CPU seconds across the relays, demonstrating substantial
+variability under concurrent host work. These trials use TLS 1.3 in userspace;
+the separate kernel TLS test does not accelerate this path. Evidence SHA-256:
+`078e968fe25bf011f3357a35f0c38034c49774bbf1490193f2a82221183ce197`.
+
 ## Which workloads are worth testing?
 
 **First: a shared, read-mostly KV cache.** A prefill worker publishes complete immutable

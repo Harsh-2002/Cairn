@@ -1,6 +1,6 @@
 """Isolated prefill/decode peers. Fabric carries end-to-end TLS, not cleartext KV."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import http.client
 import json
@@ -19,11 +19,12 @@ import kv
 
 
 PORT = 17443
-BUCKET = "/kv-tenant-a"
-DENIED = "/kv-tenant-b/private"
+BUCKETS = ("/kv-tenant-a", "/kv-tenant-b")
 TOKENS = list(range(kv.BLOCK_TOKENS * kv.MAX_BLOCKS))
 CERT = "/lab/tls_a.crt"
 INTERRUPT = "cairn_interrupt" in Path("/proc/cmdline").read_text().split()
+LANES = 2 if "cairn_pressure" in Path("/proc/cmdline").read_text().split() else 1
+ROUNDS = 3 if LANES == 2 else 1
 
 
 def check(condition, reason):
@@ -57,12 +58,16 @@ def request(client, secret, method, path, body=None, query=(), expected=200, hea
         return response.getheader("x-amz-version-id"), payload
 
 
-def prepare(admin, bearer):
+def profile(lane):
+    return {**kv.PROFILE, "tenant": BUCKETS[lane][1:]}
+
+
+def prepare(bearer, lane):
+    bucket = BUCKETS[lane]
+    binding = profile(lane)
     with closing(connection()) as client:
-        request(client, admin, "PUT", "/kv-tenant-b", b"")
-        request(client, admin, "PUT", DENIED, b"not readable by the decoder")
         client.request("POST", "/api/v1/users",
-                       json.dumps({"display_name": "kv-reader", "role": "member"}),
+                       json.dumps({"display_name": f"kv-reader-{lane}", "role": "member"}),
                        {"authorization": "Bearer " + bearer, "content-type": "application/json"})
         with client.getresponse() as response:
             check(response.status == 201, f"fixture member creation failed: {response.status}")
@@ -70,24 +75,50 @@ def prepare(admin, bearer):
     signer.ACCESS = user["s3_access_key_id"]
     secret = user["s3_secret_key"]
     with closing(connection()) as client:
-        request(client, secret, "PUT", BUCKET, b"")
-        request(client, secret, "PUT", BUCKET,
+        request(client, secret, "PUT", bucket, b"")
+        request(client, secret, "PUT", bucket,
                 b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
                 (("versioning", ""),))
-        manifest = {"profile": kv.identity(kv.PROFILE), "blocks": []}
-        for key in kv.block_keys(kv.PROFILE, TOKENS):
+        manifest = {"profile": kv.identity(binding), "blocks": []}
+        for key in kv.block_keys(binding, TOKENS):
             body = kv.tensor(key)
-            version, _ = request(client, secret, "PUT", BUCKET + "/" + key, body)
+            version, _ = request(client, secret, "PUT", bucket + "/" + key, body)
             check(version and version != "null", "cache did not publish a named version")
             manifest["blocks"].append({"key": key, "version": version,
                                        "sha256": hashlib.sha256(body).hexdigest()})
-        request(client, secret, "PUT", BUCKET + "/manifest", json.dumps(manifest).encode())
+        request(client, secret, "PUT", bucket + "/manifest", json.dumps(manifest).encode())
         # A later generation must never be joined to the pinned prefix.
-        request(client, secret, "PUT", BUCKET + "/" + manifest["blocks"][0]["key"], b"replacement")
-    # Out-of-band, ephemeral guest provisioning. Never write credentials to the console.
-    with open("/dev/ttyS1", "wb", buffering=0) as channel:
-        channel.write(json.dumps([signer.ACCESS, secret]).encode("ascii") + b"\n")
-    return secret
+        request(client, secret, "PUT", bucket + "/" + manifest["blocks"][0]["key"], b"replacement")
+    return signer.ACCESS, secret
+
+
+def run_relays(members):
+    # Fixed lanes cap the whole lab. The two decoders are independent processes.
+    with ExitStack() as stack:
+        processes = []
+        for lane in range(LANES):
+            child = stack.enter_context(subprocess.Popen(["/lab/relay", "server", str(lane)]))
+            stack.callback(child.kill)
+            processes.append(child)
+        deadline = time.monotonic() + 135
+        probes = 0
+        while any(child.poll() is None for child in processes):
+            check(time.monotonic() < deadline, "relay deadline")
+            with closing(connection()) as conn:
+                conn.request("GET", "/readyz")
+                with conn.getresponse() as reply:
+                    check(reply.status == 200, "readiness failed under load")
+            probes += 1
+            time.sleep(0.5)
+        for lane, child in enumerate(processes):
+            expected = int(INTERRUPT and lane == 0)
+            check(child.returncode == expected, "unexpected server relay status")
+    for lane, (access, secret) in enumerate(members):
+        signer.ACCESS = access
+        with closing(connection()) as conn:
+            _, raw = request(conn, secret, "GET", BUCKETS[lane] + "/manifest")
+            check(len(json.loads(raw)["blocks"]) == kv.MAX_BLOCKS, "ordinary HTTPS failed")
+    print(f"HTTPS_OK probes={probes}", flush=True)
 
 
 def server():
@@ -117,14 +148,15 @@ def server():
                 time.sleep(0.1)
             else:
                 raise RuntimeError("Cairn did not become ready")
-            secret = prepare(admin, bearer)
-            print("PREFILL_OK blocks=8", flush=True)
-            relay = subprocess.run(["/lab/relay", "server"], timeout=135)
-            check(relay.returncode == (1 if INTERRUPT else 0), "unexpected server relay status")
-            with closing(connection()) as conn:
-                _, raw = request(conn, secret, "GET", BUCKET + "/manifest")
-                check(len(json.loads(raw)["blocks"]) == kv.MAX_BLOCKS, "ordinary HTTPS failed")
-            print("HTTPS_OK", flush=True)
+            if LANES == 1:
+                with closing(connection()) as client:
+                    request(client, admin, "PUT", BUCKETS[1], b"")
+                    request(client, admin, "PUT", BUCKETS[1] + "/manifest", b"private")
+            members = [prepare(bearer, lane) for lane in range(LANES)]
+            with open("/dev/ttyS1", "wb", buffering=0) as channel:
+                channel.write(json.dumps(members).encode("ascii") + b"\n")
+            print(f"PREFILL_OK blocks={kv.MAX_BLOCKS * LANES}", flush=True)
+            run_relays(members)
         finally:
             process.terminate()
             try:
@@ -135,33 +167,34 @@ def server():
         check(process.returncode == 0, "unclean Cairn shutdown")
 
 
-def decode(conn, secret):
-    _, raw = request(conn, secret, "GET", BUCKET + "/manifest")
+def decode(conn, secret, lane):
+    bucket, binding = BUCKETS[lane], profile(lane)
+    _, raw = request(conn, secret, "GET", bucket + "/manifest")
     manifest = json.loads(raw)
-    request(conn, secret, "GET", DENIED, expected=403)
-    request(conn, secrets.token_hex(32), "GET", BUCKET + "/manifest", expected=403)
-    request(conn, secret, "GET", BUCKET + "/uncached", expected=404)
-    print("AUTH_OK tenant_denied=1 bad_signature=1 miss=1", flush=True)
+    request(conn, secret, "GET", BUCKETS[1-lane] + "/manifest", expected=403)
+    request(conn, secrets.token_hex(32), "GET", bucket + "/manifest", expected=403)
+    request(conn, secret, "GET", bucket + "/uncached", expected=404)
+    print(f"AUTH_OK lane={lane} tenant_denied=1 bad_signature=1 miss=1", flush=True)
 
     def fetch(key, version):
-        actual, payload = request(conn, secret, "GET", BUCKET + "/" + key,
+        actual, payload = request(conn, secret, "GET", bucket + "/" + key,
                                   query=(("versionId", version),))
         check(actual == version, "wrong generation")
         return payload
 
-    blocks = kv.reuse(kv.PROFILE, TOKENS, manifest, fetch)
-    keys = kv.block_keys(kv.PROFILE, TOKENS)
+    blocks = kv.reuse(binding, TOKENS, manifest, fetch)
+    keys = kv.block_keys(binding, TOKENS)
     check(len(blocks) == len(keys) == kv.MAX_BLOCKS, "missing KV blocks")
     check(all(block == kv.tensor(key) for key, block in zip(keys, blocks)), "wrong tensor bytes")
-    _, latest = request(conn, secret, "GET", BUCKET + "/" + keys[0])
+    _, latest = request(conn, secret, "GET", bucket + "/" + keys[0])
     check(latest == b"replacement", "overwrite did not take effect")
-    print(f"KV_OK blocks={len(blocks)} tokens={len(TOKENS)} bytes={sum(map(len, blocks))}", flush=True)
+    print(f"KV_OK lane={lane} blocks={len(blocks)} tokens={len(TOKENS)} bytes={sum(map(len, blocks))}", flush=True)
 
 
 def interrupt(conn, secret, process):
-    _, raw = request(conn, secret, "GET", BUCKET + "/manifest")
+    _, raw = request(conn, secret, "GET", BUCKETS[0] + "/manifest")
     block = json.loads(raw)["blocks"][0]
-    path = BUCKET + "/" + block["key"]
+    path = BUCKETS[0] + "/" + block["key"]
     headers, params = signer.signed_headers(conn, secret, "GET", path, (("versionId", block["version"]),))
     conn.request("GET", path + "?" + params, headers=headers)
     with conn.getresponse() as response:
@@ -179,18 +212,19 @@ def interrupt(conn, secret, process):
         print("CANCEL_OK incomplete=1", flush=True)
 
 
-def client():
-    signer.ACCESS, secret = json.loads(Path("/lab/member").read_bytes())
+def decoder(lane):
+    signer.ACCESS, secret = json.loads(sys.stdin.buffer.readline())
     local, relay = socket.socketpair()
     with local, relay:
-        with subprocess.Popen(["/lab/relay", "client"], stdin=relay) as process:
+        with subprocess.Popen(["/lab/relay", "client", str(lane)], stdin=relay) as process:
             relay.close()
             try:
                 with closing(connection(local)) as conn:
-                    if INTERRUPT:
+                    if INTERRUPT and lane == 0:
                         interrupt(conn, secret, process)
                         return
-                    decode(conn, secret)
+                    for _ in range(ROUNDS):
+                        decode(conn, secret, lane)
                     # Finish TLS in both directions before closing the socketpair.
                     # Otherwise the peer's close_notify can hit a broken pipe and
                     # a verified body would mask a failed transport completion.
@@ -203,5 +237,26 @@ def client():
                     process.kill()
 
 
+def client():
+    path = Path("/lab/member")
+    members = json.loads(path.read_bytes())
+    path.unlink()
+    check(len(members) == LANES, "wrong credential count")
+    with ExitStack() as stack:
+        workers = []
+        for lane, member in enumerate(members):
+            worker = stack.enter_context(subprocess.Popen(
+                [sys.executable, "-Bu", __file__, "decode", str(lane)], stdin=subprocess.PIPE))
+            stack.callback(worker.kill)
+            worker.stdin.write(json.dumps(member).encode("ascii") + b"\n")
+            worker.stdin.close()
+            workers.append(worker)
+        for worker in workers:
+            check(worker.wait(timeout=135) == 0, "decoder failed")
+
+
 if __name__ == "__main__":
-    {"server": server, "client": client}[sys.argv[1]]()
+    if sys.argv[1] == "decode":
+        decoder(int(sys.argv[2]))
+    else:
+        {"server": server, "client": client}[sys.argv[1]]()

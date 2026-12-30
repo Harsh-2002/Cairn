@@ -16,12 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
 enum { WINDOW = 65536, API_PORT = 17443, DATA = 0, FIN = 1, IDLE_SECONDS = 8 };
-static unsigned char tx[WINDOW], rx[WINDOW];
+_Alignas(4096) static unsigned char tx[WINDOW], rx[WINDOW];
 static const char *server_ip = "192.0.2.1", *client_ip = "192.0.2.2";
 
 static int local_api(void) {
@@ -138,8 +139,10 @@ static int relay(struct rdma_cm_id *id, struct ibv_mr *out, struct ibv_mr *in,
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (strcmp(argv[1], "server") && strcmp(argv[1], "client")))
+    if (argc != 3 || (strcmp(argv[1], "server") && strcmp(argv[1], "client")) ||
+        (strcmp(argv[2], "0") && strcmp(argv[2], "1")))
         return 2;
+    const int lane = argv[2][0] - '0';
     const bool server = !strcmp(argv[1], "server");
     const char *role = argv[1], *stage = "resolve";
     struct rdma_addrinfo hints = {.ai_port_space = RDMA_PS_TCP, .ai_qp_type = IBV_QPT_RC,
@@ -154,7 +157,7 @@ int main(int argc, char **argv) {
     /* A wedged provider or peer cannot hold pinned buffers indefinitely. */
     alarm(120);
     signal(SIGPIPE, SIG_IGN);
-    if (rdma_getaddrinfo((char *)server_ip, "7471", &hints, &addr))
+    if (rdma_getaddrinfo((char *)server_ip, lane ? "7472" : "7471", &hints, &addr))
         goto done;
     stage = "create";
     if (rdma_create_ep(server ? &listener : &id, addr, NULL, &attr))
@@ -163,7 +166,7 @@ int main(int argc, char **argv) {
         stage = "listen";
         if (rdma_listen(listener, 1))
             goto done;
-        fprintf(stderr, "RDMA_LISTEN\n");
+        fprintf(stderr, "RDMA_LISTEN lane=%d\n", lane);
         stage = "accept request";
         if (rdma_get_request(listener, &id))
             goto done;
@@ -179,6 +182,7 @@ int main(int argc, char **argv) {
     in = rdma_reg_msgs(id, rx, WINDOW);
     if (!out || !in || rdma_post_recv(id, rx, rx, WINDOW, in))
         goto done;
+    fprintf(stderr, "RDMA_REGISTERED lane=%d bytes=%u\n", lane, 2U * WINDOW);
     stage = "connect";
     if (server ? rdma_accept(id, NULL) : rdma_connect(id, NULL))
         goto done;
@@ -189,7 +193,7 @@ int main(int argc, char **argv) {
     result = 0;
 done:
     if (result)
-        fprintf(stderr, "RDMA_FAIL role=%s stage=%s errno=%d\n", role, stage, errno);
+        fprintf(stderr, "RDMA_FAIL role=%s stage=%s lane=%d\n", role, stage, lane);
     if (fd >= 0)
         close(fd);
     /* Destroy the QP before deregistering a posted receive, even on failure. */
@@ -205,9 +209,15 @@ done:
         rdma_destroy_ep(listener);
     if (addr)
         rdma_freeaddrinfo(addr);
-    if (!result)
-        fprintf(stderr, "RDMA_OK role=%s device=rxe0 tx=%" PRIu64 " rx=%" PRIu64
-                " send_cq=%" PRIu64 " recv_cq=%" PRIu64 "\n",
-                role, counts.sent, counts.received, counts.send_cq, counts.recv_cq);
+    if (!result) {
+        struct rusage usage;
+        if (getrusage(RUSAGE_SELF, &usage))
+            return 1;
+        fprintf(stderr, "RDMA_OK role=%s lane=%d device=rxe0 tx=%" PRIu64 " rx=%" PRIu64
+                " send_cq=%" PRIu64 " recv_cq=%" PRIu64 " cpu_us=%ld rss_kib=%ld\n",
+                role, lane, counts.sent, counts.received, counts.send_cq, counts.recv_cq,
+                (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000L +
+                usage.ru_utime.tv_usec + usage.ru_stime.tv_usec, usage.ru_maxrss);
+    }
     return result;
 }

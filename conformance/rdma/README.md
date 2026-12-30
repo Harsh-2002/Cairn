@@ -1,6 +1,6 @@
 # Cairn Software RoCE lab
 
-This is a virtual, one-connection transport for a synthetic KV prefix reader.
+This is a virtual, bounded transport for synthetic KV prefix readers.
 The **fabric** is two Linux kernels joined only by a virtual Ethernet cable.
 The client speaks SigV4 S3 over verified TLS 1.3 to the normal Cairn listener.
 Its local socket pair and the server's fixed loopback API socket are bridged
@@ -39,6 +39,8 @@ msb exec "$vm" -- chmod 700 /lab/cairn
 msb exec "$vm" -- bash /lab/build.sh
 msb exec "$vm" -- python3 -B /lab/run.py
 msb exec "$vm" -- python3 -B /lab/run.py --interrupt
+msb exec "$vm" -- python3 -B /lab/run.py --pressure
+msb exec "$vm" -- python3 -B /lab/run.py --pressure --interrupt
 ```
 
 Run the pure cache tests separately:
@@ -52,16 +54,23 @@ python3 -B -m unittest discover -s conformance/rdma -p 'test_*.py'
 `run.py` requires both guest verdicts, cross-matched byte and completion counts,
 independent RoCEv2 packets and zero TCP packets **on the virtual wire**. The
 QEMU process uses a private socket to carry Ethernet frames. The peer profile
-is fixed to `192.0.2.1` and `192.0.2.2`, with one QP, two 64 KiB local-only
+is fixed to `192.0.2.1` and `192.0.2.2`. Each lane uses one QP, two 64 KiB local-only
 message registrations per endpoint, one outstanding operation in each direction,
 an eight-second idle limit checked at one-second granularity and a 120-second
 hard process deadline. The 128 KiB refers to data buffers, not provider
 bookkeeping or CQ memory. No per-request memory descriptors are exchanged.
-Only one synthetic tenant runs at once. A temporary second serial port provisions
-the member credential; do not export initrds, the provisioning channel or raw traces.
+The default is one lane. `--pressure` runs two independently authenticated readers
+on ports 7471 and 7472, each reading its own manifest and three 8 MiB prefixes.
+The controller limits each guest to two relays and 256 KiB of registered message
+buffers. This is a static lab allocation, not a general tenant scheduler.
+A temporary second serial port provisions the member credentials; do not export
+initrds, the provisioning channel or raw traces.
 The `--interrupt` run kills the decoder's verbs relay after reading one byte of
 a pinned tensor. It requires an incomplete read, a failed server-side transfer,
 no successful transport receipt and a fresh, successful local HTTPS request.
+Under pressure, only lane zero is interrupted. Lane one must still verify all
+24 MiB. CPU microseconds and peak RSS describe individual successful relays only,
+not Cairn, the model, the kernel or QEMU.
 
 The prefill guest publishes a manifest last and overwrites one object to prove the
 decoder reads a pinned generation. The decoder verifies each length, named version,

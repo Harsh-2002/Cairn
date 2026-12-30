@@ -1,0 +1,12 @@
+e1c8a8c9928f86a717c8b7a6fdc21ce56dd61d5a840d4bd43a21e06df24e2bf0  cairn
+e93c1fc70c0425a3cd479233f7d3bea6f7a41fe5429d6da321389bce028e03b5  relay
+RDMA_OK role=server lane=1 device=rxe0 tx=25227654 rx=22657 send_cq=450 recv_cq=43 cpu_us=3297038 rss_kib=30532
+RDMA_OK role=client lane=1 device=rxe0 tx=22657 rx=25227654 send_cq=43 recv_cq=450 cpu_us=3709997 rss_kib=26756
+HTTPS probes=66 interrupted=True
+PASS: 24 MiB verified, 26974 RoCEv2 packets, 0 guest TCP packets
+RDMA_OK role=server lane=0 device=rxe0 tx=25227654 rx=22657 send_cq=448 recv_cq=43 cpu_us=4875963 rss_kib=30164
+RDMA_OK role=server lane=1 device=rxe0 tx=25227654 rx=22657 send_cq=450 recv_cq=43 cpu_us=4889532 rss_kib=30164
+RDMA_OK role=client lane=0 device=rxe0 tx=22657 rx=25227654 send_cq=43 recv_cq=448 cpu_us=5453584 rss_kib=26840
+RDMA_OK role=client lane=1 device=rxe0 tx=22657 rx=25227654 send_cq=43 recv_cq=450 cpu_us=5282226 rss_kib=26180
+HTTPS probes=80 interrupted=False
+PASS: 48 MiB verified, 53281 RoCEv2 packets, 0 guest TCP packets
