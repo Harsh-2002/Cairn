@@ -8,6 +8,14 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_fd_samples_in_other_thirds_cannot_fill_a_missing_window(self):
+        report = gate.evidence("fd-sampling", date="2027-01-01")
+        counts = report["validation"][0]["fd_window_counts"]
+        counts[0] += counts[2]
+        counts[2] = 0
+        with self.assertRaisesRegex(ValueError, "incomplete FD coverage"):
+            gate.check_fd_sampling(report, gate.evidence("retention", date="2026-12-31"))
+
     def test_short_seeded_pass_does_not_qualify_endurance(self):
         report = gate.evidence("seeded-builds", date="2027-01-01")
         with self.assertRaisesRegex(ValueError, "incomplete load interval"):

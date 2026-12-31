@@ -1306,6 +1306,35 @@ def check_seeded_builds(report, builds):
     return requests, cleanups
 
 
+def check_fd_sampling(report, retention):
+    """Keep the original failure visible; the independent observer cannot reclassify that run."""
+    failure, history, observer = report["failed_ci"], report["historic"], report["observer"]
+    require(failure["fd_late"] - failure["fd_mid"] > 32
+            and failure["fd_late"] > 1.25 * failure["fd_mid"]
+            and history["sha256"] == retention["partial"]["sha256"]["samples.tsv"],
+            "missing original FD growth failure or history")
+    example = history["example"]
+    require(len(example) == failure["sample_count"] == 165
+            and sum(v > 200 for v in example[55:110]) == 1 and sum(v > 200 for v in example[110:]) == 10,
+            "missing sparse FD comparison")
+    peak, idle = observer["peak"], observer["last_idle_five_seconds"]
+    require(observer["unmounted"] and all(code == 0 for code in observer["exit_status"].values())
+            and sum(x["count"] for x in observer["thirds"]) == observer["samples"]
+            and sum(peak["classes"].values()) == peak["n"] > 200 and not peak["done"]
+            and idle["count"] > 0 and 0 < idle["sum"] <= idle["max"] * idle["count"]
+            and idle["max"] < 100 and len(observer["burst_seconds"]) == 99, "invalid FD burst evidence")
+    for arm in report["validation"]:
+        counts = arm["fd_window_counts"]
+        require(len(counts) == 3 and sum(counts) == arm["fd_observations"]
+                and min(counts) >= 2400 and 0 < arm["fd_max_gap_ms"] <= 1000
+                and 0 < arm["fd_scrape_peak"] <= arm["fd_peak"] <= 4096
+                and not (arm["fd_late"] - arm["fd_mid"] > 32 and arm["fd_climb_pct"] > 25)
+                and arm["driver_rc"] == arm["http_5xx"] == 0 and arm["gates"] == "none",
+                "incomplete FD coverage, missing peak or failed soak")
+    require([r["profile"] for r in report["validation"]] == ["debug", "release"],
+            "missing FD validation profile")
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1854,6 +1883,7 @@ if __name__ == "__main__":
         print(f"Fixed 64 keys: RSS change (MiB) GET / overwrite+GET / GET: {fixed}.")
         retention = evidence("retention", date="2026-12-31")
         growth, requests, residual = check_retention(retention)
+        check_fd_sampling(evidence("fd-sampling", date="2027-01-01"), retention)
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         builds = evidence("build-memory", date="2026-12-31")

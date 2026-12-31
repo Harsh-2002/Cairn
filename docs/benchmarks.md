@@ -4294,3 +4294,44 @@ on the intended release profile, including the other supported architecture.
 
 [Both orders, binary identities, resource windows, expiry and cleanup results](performance-evidence/2027-01/seeded-builds-2027-01-01.json)
 SHA-256 `6430b9a903e7e06f89498108ccc9448493f1acb2171e96342b74b40ad39ed109`.
+
+## 73. Mixed-soak file descriptors
+
+**The original CI failure stands.** On `d751cca` the 165 resource
+observations gave 69 → 104 mean open descriptors, +50.8% and +35.
+Both limits tripped. The peak was 265 and all 892 terminal cleanups
+verified. The job did not record descriptor classes, so it cannot establish
+which handles caused that specific increase.
+
+The §69 prefix had 2,696 samples above 200 descriptors. In 2,690 cases
+the next sample was below 100. Means by third were 84.57, 84.80 and
+84.77. A selected 165-sample window starting at index 2,863 illustrates
+the problem: the middle third caught one spike above 200 and the last
+third caught ten. Their means rose by 33 while their medians moved from
+72 to 75. This is a sensitivity example, not an independent run.
+
+An independent observer on the `5ee9981` release-profile fixture recorded
+8,973 load samples at a nominal 20 ms interval. It saw 99 bursts at or
+above 200 descriptors (median 101.4 ms, longest 345.7 ms). The peak of
+277 included 66 root handles, 72 bucket handles and 59 unlinked files.
+The last five idle seconds averaged 30.96 descriptors, maximum 31.
+This is consistent with the one-second cleanup loop holding directory
+and file handles through a shared barrier for up to 64 concurrent rows.
+It does not prove that every transient came from cleanup.
+
+The [revised measurement](testing-performance.md#296-benchmarks-and-load)
+uses a separate clock for the FD means and retains both peak sources.
+A deterministic 1.01-second burst cycle moves the sparse means from 69
+to 108.2 without a growing baseline. A persistent 69 → 104 step must
+still fail. No claim about RSS or the other readiness gates follows.
+
+The revised driver passed two 180-second ext4 runs. The GNU debug arm
+reported 82 → 82 FDs over 8,997 samples (longest gap 47.03 ms), with a
+275 peak versus 266 on the sparse clock. The static release-profile arm
+reported 83 → 82 over 9,000 samples (36.20 ms), with a 272 peak versus
+265. The sparse means were 80 → 84 and 81 → 89. All 366 terminal cleanups
+verified and neither run returned a 5xx. These are separate local runs,
+not a reconstruction of the failed runner's missing observations.
+
+[Original failure, sparse window, burst attribution and validation results](performance-evidence/2027-01/fd-sampling-2027-01-01.json)
+SHA-256 `27f10dc94a6f502f5053eb329445047878d5e23f0892e2dec53809fb47954360`.
