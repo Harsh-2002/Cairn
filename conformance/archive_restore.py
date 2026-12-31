@@ -248,7 +248,8 @@ def wait_for(description, probe, process, timeout):
 
 
 @contextmanager
-def serving(binary, env, port, *, crash_on_exit=False):
+def serving(binary, env, port, *, crash_on_exit=False, expected_exit=None):
+    require(not (crash_on_exit and expected_exit is not None), "conflicting crash modes")
     with subprocess.Popen(
         [binary, "serve"], env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -264,7 +265,11 @@ def serving(binary, env, port, *, crash_on_exit=False):
         try:
             wait_for("local node readiness", ready, process, 20)
             yield process
-            require(process.poll() is None, f"Cairn exited unexpectedly: {process.returncode}")
+            if expected_exit is None:
+                require(process.poll() is None, f"Cairn exited unexpectedly: {process.returncode}")
+            else:
+                require(process.wait(timeout=30) == expected_exit,
+                        f"expected archive exit {expected_exit}, got {process.returncode}")
         finally:
             if crash_on_exit and process.poll() is None:
                 process.kill()

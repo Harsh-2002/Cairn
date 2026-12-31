@@ -177,6 +177,8 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   Use the guarded transport, verify the entire pinned version, and check the exact Writer receipt.
   Keep local payloads by default. Opt-in `CRNA` exchange needs FULL single-shard SQLite, exact
   receipt ownership, verified remote bytes and durable backup materialization before detachment.
+  The `failpoints` build alone exposes archive process exits after restored file sync (86),
+  restore receipt commit (87) and eviction sync (88); see `conformance/goal_archive_crash.py`.
 - `fast_get.rs` / `sendfile.rs` / `ktls.rs` — plaintext and qualified kTLS `sendfile(2)` GETs; **`#[cfg(all(feature =
   "fast-io", target_os = "linux"))]` only** (modules absent otherwise). Its blocking socket work
   must go through `interruptible_blocking_socket`: the async owner keeps a duplicate fd, shutdowns

@@ -505,6 +505,9 @@ impl Archive {
                     .exchange_archive(bucket, source, Some(restored), archive_lease(stack))
                     .await
                     .map_err(|_| Failure::Source)?;
+                // Crash tests distinguish durable bytes from permission to serve them.
+                #[cfg(feature = "failpoints")]
+                fail::fail_point!("archive_restore_synced", |_| std::process::exit(86));
             }
             let until = restore_expiry(clock.now(), days)?;
             state.restore = if matches!(state.restore, RestoreState::Restoring { .. }) {
@@ -513,6 +516,8 @@ impl Archive {
                 RestoreState::Ready { until }
             };
             publish(stack, bucket, source, &state, None).await?;
+            #[cfg(feature = "failpoints")]
+            fail::fail_point!("archive_restore_published", |_| std::process::exit(87));
             return Ok(Some("restore"));
         }
         let Some((xml, rules)) = rule else {
@@ -690,6 +695,8 @@ impl Archive {
             .await
             .map_err(|_| Failure::Source)?
         {
+            #[cfg(feature = "failpoints")]
+            fail::fail_point!("archive_eviction_synced", |_| std::process::exit(88));
             metrics::counter!("cairn_archive_operations_total", "result" => "evicted").increment(1);
             metrics::counter!("cairn_archive_payload_bytes_evicted_total")
                 .increment(current.size_logical);

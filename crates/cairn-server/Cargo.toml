@@ -11,9 +11,7 @@ default-run = "cairn"
 workspace = true
 
 [features]
-# Arms the fault-injection seams in the durable commit path (via cairn-blob) so a sibling
-# crash-harness/verification agent can build the server with the fail seams active. No
-# production code path depends on this; it only enables `cairn-blob`'s `failpoints` feature.
+# Test-only fault seams for blob commits and archive receipt publication.
 failpoints = ["cairn-blob/failpoints", "dep:fail"]
 
 # Compiles in the async libSQL + Turso metadata backends so CAIRN_META_BACKEND=libsql|turso work.

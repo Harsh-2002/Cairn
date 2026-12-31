@@ -943,7 +943,7 @@ jobs:
         web-artifact: web-dist
     - name: Arm the durability fault seam, crash in the window, assert reconcile reclaims
       run: bash conformance/crash_consistency.sh
-    - name: Kill archive eviction and restore before and after atomic replacement
+    - name: Interrupt archive rename, restore publication and expiry reclamation
       run: python3 -B conformance/goal_archive_crash.py --bin target/debug/cairn
     if: ${{ inputs.profile == 'full' }}
     needs:

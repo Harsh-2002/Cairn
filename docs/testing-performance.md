@@ -45,6 +45,21 @@ The chunked decoder is the foremost fuzz target, fed arbitrary bytes and arbitra
 
 A test-only fault seam injects a failure in the window between blob durability and metadata commit. The process-crash harness proves that a blob left after a true process exit is reclaimed on restart. The multi-point task-panic harness covers both ordinary PUT and multipart assembly and accepts only the two safe outcomes: the retained exact-path cancellation worker reclaims the blob before shutdown, or startup reconciliation reclaims the observable orphan. In either case no half-committed object or unreferenced final blob may remain; when an encrypted orphan is observable before reconciliation, the harness additionally proves it is a current authenticated CRNB container with no plaintext marker. Multipart regressions make `RecordPart` commit and then lose or withhold its acknowledgement for both UploadPart and UploadPartCopy, proving that error and request cancellation preserve the authoritative attempt. Exact resolver contract suites cover SQLite, libSQL/Turso, the in-memory double, and nonzero-shard routing; a delayed old recovery after a same-number retry deletes only the old artifact, and a capacity-one retained queue proves admission stays bounded until worker resolution. Reconciliation tests also create an unrecorded attempt beside an authoritative path in a live session and require deletion of only the former, after which orphaned accounting recovery is permitted. These tests make the durability claims real rather than asserted (F-4).
 
+`conformance/goal_archive_crash.py` uses a failpoints build and disposable TLS
+archive. In addition to SIGKILL around rename, it exits without graceful
+shutdown at three boundaries. Inspect both receipt copies and quota **before**
+restarting, so startup repair cannot hide a bad commit.
+
+| Exit | Last completed step | Required recovery |
+|---|---|---|
+| 86 | Restored `CRNI` and both directory barriers | `Restoring`; a wrong remote version cannot authorize GET even with all local bytes present. |
+| 87 | Writer published the temporary read grant | `Temporary`; full and ranged GET work offline with original version and ETag. The deadline survives restart. |
+| 88 | Expired payload exchanged for a durable `CRNA` | `Expired`; cold metadata remains available offline, GET stays denied and another restore succeeds after rule removal. |
+
+Expiry uses a backdated deadline in a stopped fixture. Revalidation,
+reclamation and grant publication use the live server. These are process
+failure tests, not a device power-loss test.
+
 Offline recovery conformance exercises the canonical SQLite/one-shard snapshot with complete
 metadata rows, encrypted history and multipart parts, tags/ACLs/Object Lock, and an interrupted
 replication claim. An admitted partial UploadPart supplies non-empty staging reservations;

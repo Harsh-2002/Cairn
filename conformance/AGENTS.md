@@ -484,7 +484,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   Verify version identity and access after restart.
 - `goal_archive_crash.py --bin target/debug/cairn` — requires a `failpoints` build. Pauses
   on locked inodes around each archive rename, races a versioning change against eviction,
-  sends SIGKILL and verifies recovery from the durable receipt.
+  sends SIGKILL and verifies recovery from the durable receipt. Separate process exits after
+  both directory barriers, after restore publication and after expiry reclamation verify both
+  receipt copies before restart, wrong-version rejection and disconnected reads.
 - `goal_control.py` — separate Cairn A/A, A/B and B/A matrix for the exact builds. Use
   the same constrained namespace and driver as `goal_compare.py`, a new private root and
   trusted hashes. Its controls never contribute scores to the competitor table.
