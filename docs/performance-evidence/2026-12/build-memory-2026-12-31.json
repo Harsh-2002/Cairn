@@ -1,0 +1,1574 @@
+{
+  "census": {
+    "revision": "434d9c6624f011a38ebba77132b0f04f564e8b5f",
+    "executable": "b6b74628ac555fc41cd664d6beb8a6606c1f9b4238504eb5fbd79870e91163d7",
+    "evidence": "8fce1e0874bd4be57e5fb0204747ecec49c0fb435879023ba57a09a96d25d260",
+    "observer_sources": {
+      "instrument.py": "c161303249fd4a78f6754d4997f2627823007d091c0a7920c7959a716fc368bc",
+      "observer.rs": "30fffeb042a7321866a5af12cd806cd625663160dd18518d8073405aef86cf57",
+      "tap.c": "9e5d12b5f106dd6582dac26e7e04e1174d41d156012add9355e8634aa1d51186",
+      "account.c": "50b25a8149bb7322b60df01014e2992cff604f80e0320cdc42700ca3c4cefa7f",
+      "link.sh": "3deeaaaf29ff47345cadc04096d1ed983202ad1cae3ea1dfb90d0c955f63ae9d"
+    },
+    "control": "7ead306a49d07ee674603d5755d1a4134cb0e00625deb2329df6ec5c34347453",
+    "sample_count": 1026,
+    "sum_operations": 86016,
+    "late_starts": 3882,
+    "wrapped_peak_bytes": 33595463,
+    "peak_blocks": 22472,
+    "final_counts": {
+      "added": 54623497,
+      "removed": 54604910,
+      "missing": 0,
+      "duplicates": 0,
+      "failed": 0
+    },
+    "phases": [
+      {
+        "rows": 1385536,
+        "bytes": 260501504,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.642,
+        "late": 713,
+        "after": {
+          "rss": 40.281,
+          "anon": 27.152,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 32,
+          "rust": 16.31,
+          "sqlite": 6.268,
+          "requested": 22.679,
+          "blocks": 18301,
+          "spanned": 24.105
+        }
+      },
+      {
+        "rows": 1388608,
+        "bytes": 261083136,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.562,
+        "late": 32,
+        "after": {
+          "rss": 39.602,
+          "anon": 26.473,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 32,
+          "rust": 14.166,
+          "sqlite": 6.277,
+          "requested": 20.545,
+          "blocks": 18378,
+          "spanned": 21.961
+        }
+      },
+      {
+        "rows": 1391680,
+        "bytes": 261644288,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.472,
+        "late": 4,
+        "after": {
+          "rss": 40.812,
+          "anon": 27.684,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 32,
+          "rust": 16.003,
+          "sqlite": 6.277,
+          "requested": 22.382,
+          "blocks": 18388,
+          "spanned": 23.848
+        }
+      },
+      {
+        "rows": 1394752,
+        "bytes": 262250496,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.376,
+        "late": 352,
+        "after": {
+          "rss": 41.035,
+          "anon": 27.906,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 20,
+          "fd": 32,
+          "rust": 15.413,
+          "sqlite": 6.291,
+          "requested": 21.807,
+          "blocks": 18469.0,
+          "spanned": 23.273
+        }
+      },
+      {
+        "rows": 1397824,
+        "bytes": 262860800,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.773,
+        "late": 350,
+        "after": {
+          "rss": 41.852,
+          "anon": 28.723,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 20,
+          "fd": 33,
+          "rust": 18.158,
+          "sqlite": 6.332,
+          "requested": 24.595,
+          "blocks": 18768,
+          "spanned": 26.059
+        }
+      },
+      {
+        "rows": 1400896,
+        "bytes": 263491584,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.841,
+        "late": 398,
+        "after": {
+          "rss": 41.828,
+          "anon": 28.699,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 20,
+          "fd": 33,
+          "rust": 17.894,
+          "sqlite": 6.43,
+          "requested": 24.435,
+          "blocks": 19560,
+          "spanned": 25.91
+        }
+      },
+      {
+        "rows": 1403968,
+        "bytes": 264089600,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.703,
+        "late": 113,
+        "after": {
+          "rss": 40.969,
+          "anon": 27.84,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 33,
+          "rust": 15.814,
+          "sqlite": 6.472,
+          "requested": 22.398,
+          "blocks": 19852.0,
+          "spanned": 23.904
+        }
+      },
+      {
+        "rows": 1407040,
+        "bytes": 264675328,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 98.443,
+        "late": 1120,
+        "after": {
+          "rss": 40.746,
+          "anon": 27.617,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 33,
+          "rust": 15.336,
+          "sqlite": 6.495,
+          "requested": 21.945,
+          "blocks": 20036,
+          "spanned": 23.449
+        }
+      },
+      {
+        "rows": 1410112,
+        "bytes": 265265152,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.458,
+        "late": 133,
+        "after": {
+          "rss": 40.734,
+          "anon": 27.605,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 33,
+          "rust": 15.821,
+          "sqlite": 6.495,
+          "requested": 22.43,
+          "blocks": 20036,
+          "spanned": 23.93
+        }
+      },
+      {
+        "rows": 1413184,
+        "bytes": 265859072,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.272,
+        "late": 319,
+        "after": {
+          "rss": 41.605,
+          "anon": 28.477,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 34,
+          "rust": 16.452,
+          "sqlite": 6.364,
+          "requested": 22.924,
+          "blocks": 19048,
+          "spanned": 24.547
+        }
+      },
+      {
+        "rows": 1416256,
+        "bytes": 266452992,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.363,
+        "late": 109,
+        "after": {
+          "rss": 40.883,
+          "anon": 27.754,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 34,
+          "rust": 15.831,
+          "sqlite": 6.412,
+          "requested": 22.352,
+          "blocks": 19421,
+          "spanned": 23.973
+        }
+      },
+      {
+        "rows": 1419328,
+        "bytes": 267071488,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.347,
+        "late": 23,
+        "after": {
+          "rss": 41.848,
+          "anon": 28.719,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 34,
+          "rust": 15.485,
+          "sqlite": 6.444,
+          "requested": 22.041,
+          "blocks": 19709.0,
+          "spanned": 23.633
+        }
+      },
+      {
+        "rows": 1422400,
+        "bytes": 267657216,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.308,
+        "late": 99,
+        "after": {
+          "rss": 41.504,
+          "anon": 28.375,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 19,
+          "fd": 34,
+          "rust": 15.231,
+          "sqlite": 6.467,
+          "requested": 21.811,
+          "blocks": 19822,
+          "spanned": 23.379
+        }
+      },
+      {
+        "rows": 1425472,
+        "bytes": 268292096,
+        "keys": [
+          64,
+          64
+        ],
+        "pairs": 3072,
+        "seconds": 96.599,
+        "late": 117,
+        "after": {
+          "rss": 42.262,
+          "anon": 29.133,
+          "file": 13.129,
+          "db_rss": 0.0,
+          "db_pss": 0.0,
+          "threads": 20,
+          "fd": 34,
+          "rust": 17.657,
+          "sqlite": 6.467,
+          "requested": 24.237,
+          "blocks": 19848,
+          "spanned": 25.84
+        },
+        "long_idle": {
+          "60": {
+            "rss": 40.41,
+            "anon": 27.281,
+            "file": 13.129,
+            "db_rss": 0.0,
+            "db_pss": 0.0,
+            "threads": 19,
+            "fd": 34,
+            "rust": 14.768,
+            "sqlite": 6.481,
+            "requested": 21.363,
+            "blocks": 19961,
+            "spanned": 22.945
+          },
+          "120": {
+            "rss": 39.078,
+            "anon": 25.949,
+            "file": 13.129,
+            "db_rss": 0.0,
+            "db_pss": 0.0,
+            "threads": 19,
+            "fd": 34,
+            "rust": 13.031,
+            "sqlite": 6.351,
+            "requested": 19.487,
+            "blocks": 18891,
+            "spanned": 21.156
+          },
+          "180": {
+            "rss": 39.055,
+            "anon": 25.926,
+            "file": 13.129,
+            "db_rss": 0.0,
+            "db_pss": 0.0,
+            "threads": 19,
+            "fd": 34,
+            "rust": 12.989,
+            "sqlite": 6.371,
+            "requested": 19.466,
+            "blocks": 18997,
+            "spanned": 21.125
+          },
+          "240": {
+            "rss": 39.0,
+            "anon": 25.871,
+            "file": 13.129,
+            "db_rss": 0.0,
+            "db_pss": 0.0,
+            "threads": 19,
+            "fd": 34,
+            "rust": 12.832,
+            "sqlite": 6.325,
+            "requested": 19.261,
+            "blocks": 18584,
+            "spanned": 20.949
+          },
+          "300": {
+            "rss": 38.945,
+            "anon": 25.816,
+            "file": 13.129,
+            "db_rss": 0.0,
+            "db_pss": 0.0,
+            "threads": 19,
+            "fd": 34,
+            "rust": 13.015,
+            "sqlite": 6.325,
+            "requested": 19.443,
+            "blocks": 18587,
+            "spanned": 21.125
+          }
+        }
+      }
+    ],
+    "idle_deltas": {
+      "anon": {
+        "first": 27.152,
+        "last": 29.133,
+        "delta": 1.981,
+        "median_pairwise_slope": 0.1147,
+        "end_300s": 25.816
+      },
+      "file": {
+        "first": 13.129,
+        "last": 13.129,
+        "delta": 0.0,
+        "median_pairwise_slope": 0.0,
+        "end_300s": 13.129
+      },
+      "rust": {
+        "first": 16.31,
+        "last": 17.657,
+        "delta": 1.347,
+        "median_pairwise_slope": -0.0202,
+        "end_300s": 13.015
+      },
+      "sqlite": {
+        "first": 6.268,
+        "last": 6.467,
+        "delta": 0.199,
+        "median_pairwise_slope": 0.0167,
+        "end_300s": 6.325
+      },
+      "requested": {
+        "first": 22.679,
+        "last": 24.237,
+        "delta": 1.558,
+        "median_pairwise_slope": 0.0004,
+        "end_300s": 19.443
+      },
+      "blocks": {
+        "first": 18301,
+        "last": 19848,
+        "delta": 1547,
+        "median_pairwise_slope": 129.125,
+        "end_300s": 18587
+      },
+      "spanned": {
+        "first": 24.105,
+        "last": 25.84,
+        "delta": 1.735,
+        "median_pairwise_slope": 0.014,
+        "end_300s": 21.125
+      },
+      "slack": {
+        "first": 1.426,
+        "last": 1.603,
+        "delta": 0.177,
+        "median_pairwise_slope": 0.0138,
+        "end_300s": 1.682
+      }
+    },
+    "calibration_bytes": [
+      1153,
+      1049729,
+      2098305,
+      1153,
+      5249,
+      1153
+    ],
+    "native_calibration_bytes": [
+      1345,
+      1049921,
+      2098497,
+      1345,
+      5441,
+      1345
+    ],
+    "scope": "link_interposed_requests_only",
+    "rejected_preflight": {
+      "duplicates": 5294,
+      "eligible": false
+    },
+    "unmounted": true,
+    "exit": 0
+  },
+  "build_trials": [
+    {
+      "commit": "5ee99818bb1ec62137e418818348e7503f33c17f",
+      "inputs": {
+        "original": "eddf25d40735af01e6438b3e0ceb6b82c04d624213e66b3a12aab7894ec1f9c0",
+        "lab_seed": "25a352fd7a5aad1025f9cf5d88d28c2d81a9ca3fcddb752747466c4a27e5c91f",
+        "cairn": "be6ec4f55dd460ead1b396688d0a9502b82d9dbbf0ecab17ebf6902d2f574216",
+        "guest.sh": "a9db3c4dd2add33564442ba177e6d6d7171f1fbb8aa464b14c2ca30ea5f8db4f",
+        "measure.py": "9c2bff9e6f88d264e8da870a80a08177d93330291b2c28af950230c4464dd040",
+        "driver.tar": "6a892d365ff849ae39608b8c4be012b43b137fba71a7c2b2045bd1ca6113b1a2",
+        "revision": "f96a4e5890132c3d3030b61f29ef2d98f59dc38bf44ace3b1cf61a0360877d03"
+      },
+      "seed": {
+        "rows": 1382400,
+        "bytes": 259710976,
+        "keys": [
+          0,
+          0
+        ]
+      },
+      "seed_sha256": "ebc88980162244f3bd997df1c4e392554fb99604ed20c6c7d35f0567832e444c",
+      "results_sha256": "3c34ede92b81fba7f4c965af16b7d391f510c9bb6178ed902d3b6adbce75115d",
+      "server_settings": {
+        "mmap_bytes": 0,
+        "cache_per_conn": 4194304
+      },
+      "arms": {
+        "zig1": {
+          "binary": "original",
+          "written_sectors": {
+            "disk": 4155880,
+            "loop": 3296008
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 13956,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260407296,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.32,
+              "late": 435,
+              "rss_kib": 42704,
+              "anon_kib": 30148,
+              "file_kib": 12556,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 28836
+            },
+            {
+              "rows": 1388608,
+              "bytes": 261005312,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.387,
+              "late": 1,
+              "rss_kib": 45828,
+              "anon_kib": 33272,
+              "file_kib": 12556,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 30872
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261586944,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.489,
+              "late": 77,
+              "rss_kib": 49576,
+              "anon_kib": 37020,
+              "file_kib": 12556,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 35628
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262164480,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 99.692,
+              "late": 603,
+              "rss_kib": 52224,
+              "anon_kib": 39668,
+              "file_kib": 12556,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 38008
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262758400,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.2,
+              "late": 3,
+              "rss_kib": 56660,
+              "anon_kib": 44104,
+              "file_kib": 12556,
+              "threads": 19,
+              "fd": 32,
+              "smaps_small_kib": 42488
+            }
+          ]
+        },
+        "lld1": {
+          "binary": "cairn",
+          "written_sectors": {
+            "disk": 4231168,
+            "loop": 3355600
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 736,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260370432,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.685,
+              "late": 381,
+              "rss_kib": 35120,
+              "anon_kib": 21764,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 17896
+            },
+            {
+              "rows": 1388608,
+              "bytes": 260968448,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.807,
+              "late": 134,
+              "rss_kib": 36168,
+              "anon_kib": 22812,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 18724
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261599232,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.824,
+              "late": 145,
+              "rss_kib": 35948,
+              "anon_kib": 22592,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 20320
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262180864,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.288,
+              "late": 97,
+              "rss_kib": 34376,
+              "anon_kib": 21020,
+              "file_kib": 13356,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 18344
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262774784,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 97.124,
+              "late": 200,
+              "rss_kib": 35856,
+              "anon_kib": 22500,
+              "file_kib": 13356,
+              "threads": 19,
+              "fd": 32,
+              "smaps_small_kib": 21792
+            }
+          ]
+        },
+        "lld2": {
+          "binary": "cairn",
+          "written_sectors": {
+            "disk": 4175224,
+            "loop": 3309768
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 488,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260382720,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.385,
+              "late": 72,
+              "rss_kib": 35324,
+              "anon_kib": 21968,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 17776
+            },
+            {
+              "rows": 1388608,
+              "bytes": 260960256,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.802,
+              "late": 506,
+              "rss_kib": 34996,
+              "anon_kib": 21640,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 17972
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261517312,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.379,
+              "late": 650,
+              "rss_kib": 35236,
+              "anon_kib": 21880,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 18392
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262057984,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.943,
+              "late": 218,
+              "rss_kib": 34336,
+              "anon_kib": 20980,
+              "file_kib": 13356,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 17856
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262639616,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 97.659,
+              "late": 139,
+              "rss_kib": 35812,
+              "anon_kib": 22456,
+              "file_kib": 13356,
+              "threads": 18,
+              "fd": 33,
+              "smaps_small_kib": 20184
+            }
+          ]
+        },
+        "zig2": {
+          "binary": "original",
+          "written_sectors": {
+            "disk": 4232624,
+            "loop": 3354136
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 3340,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260390912,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.163,
+              "late": 51,
+              "rss_kib": 44996,
+              "anon_kib": 32440,
+              "file_kib": 12556,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 31052
+            },
+            {
+              "rows": 1388608,
+              "bytes": 261017600,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.507,
+              "late": 130,
+              "rss_kib": 45444,
+              "anon_kib": 32888,
+              "file_kib": 12556,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 30076
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261595136,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.308,
+              "late": 336,
+              "rss_kib": 46200,
+              "anon_kib": 33644,
+              "file_kib": 12556,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 32188
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262144000,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.404,
+              "late": 11,
+              "rss_kib": 46616,
+              "anon_kib": 34060,
+              "file_kib": 12556,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 33496
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262758400,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.26,
+              "late": 40,
+              "rss_kib": 48336,
+              "anon_kib": 35780,
+              "file_kib": 12556,
+              "threads": 19,
+              "fd": 33,
+              "smaps_small_kib": 34180
+            }
+          ]
+        }
+      },
+      "requests": 122880,
+      "contrasts_kib": [
+        13220,
+        2852
+      ],
+      "direction_repeated": true,
+      "order": [
+        "zig1",
+        "lld1",
+        "lld2",
+        "zig2"
+      ],
+      "filesystem": "ext4",
+      "unmounted": true,
+      "exit": 0
+    },
+    {
+      "commit": "5ee99818bb1ec62137e418818348e7503f33c17f",
+      "inputs": {
+        "original": "eddf25d40735af01e6438b3e0ceb6b82c04d624213e66b3a12aab7894ec1f9c0",
+        "lab_seed": "25a352fd7a5aad1025f9cf5d88d28c2d81a9ca3fcddb752747466c4a27e5c91f",
+        "cairn": "be6ec4f55dd460ead1b396688d0a9502b82d9dbbf0ecab17ebf6902d2f574216",
+        "guest.sh": "a9db3c4dd2add33564442ba177e6d6d7171f1fbb8aa464b14c2ca30ea5f8db4f",
+        "measure.py": "d05ba140417bf43e2bdd7cf5af5523c1bde641b24123ca22b2c1e415694f29c7",
+        "driver.tar": "6a892d365ff849ae39608b8c4be012b43b137fba71a7c2b2045bd1ca6113b1a2",
+        "revision": "f96a4e5890132c3d3030b61f29ef2d98f59dc38bf44ace3b1cf61a0360877d03"
+      },
+      "seed": {
+        "rows": 1382400,
+        "bytes": 259866624,
+        "keys": [
+          0,
+          0
+        ]
+      },
+      "seed_sha256": "c1b6c40cc7dc4a51bb1b1d597f84cb75efbe9ae591f72acca02798663cc20848",
+      "results_sha256": "f14789b691cc0d0483519e0e046e3592bcfd13ea9e579ee4e04109a13a000adb",
+      "server_settings": {
+        "mmap_bytes": 268435456,
+        "cache_per_conn": 67108864
+      },
+      "arms": {
+        "lld1": {
+          "binary": "cairn",
+          "written_sectors": {
+            "disk": 4112264,
+            "loop": 3261080
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 35516,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260554752,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.298,
+              "late": 924,
+              "rss_kib": 204892,
+              "anon_kib": 35272,
+              "file_kib": 169620,
+              "mapped_db_kib": 156624,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 29324
+            },
+            {
+              "rows": 1388608,
+              "bytes": 261120000,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.501,
+              "late": 9,
+              "rss_kib": 267212,
+              "anon_kib": 46392,
+              "file_kib": 220820,
+              "mapped_db_kib": 207824,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 44064
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261697536,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.426,
+              "late": 0,
+              "rss_kib": 299416,
+              "anon_kib": 56772,
+              "file_kib": 242644,
+              "mapped_db_kib": 229648,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 54440
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262270976,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.515,
+              "late": 313,
+              "rss_kib": 316896,
+              "anon_kib": 63436,
+              "file_kib": 253460,
+              "mapped_db_kib": 240464,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 59844
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262844416,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.438,
+              "late": 10,
+              "rss_kib": 328664,
+              "anon_kib": 70788,
+              "file_kib": 257876,
+              "mapped_db_kib": 244880,
+              "threads": 19,
+              "fd": 32,
+              "smaps_small_kib": 67932
+            }
+          ]
+        },
+        "zig1": {
+          "binary": "original",
+          "written_sectors": {
+            "disk": 4201848,
+            "loop": 3327360
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 68956,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260526080,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.318,
+              "late": 30,
+              "rss_kib": 219668,
+              "anon_kib": 52664,
+              "file_kib": 167004,
+              "mapped_db_kib": 154448,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 51176
+            },
+            {
+              "rows": 1388608,
+              "bytes": 261124096,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.858,
+              "late": 41,
+              "rss_kib": 296440,
+              "anon_kib": 77660,
+              "file_kib": 218780,
+              "mapped_db_kib": 206224,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 75616
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261685248,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 97.064,
+              "late": 347,
+              "rss_kib": 337336,
+              "anon_kib": 95964,
+              "file_kib": 241372,
+              "mapped_db_kib": 228816,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 94592
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262270976,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.644,
+              "late": 114,
+              "rss_kib": 360364,
+              "anon_kib": 108304,
+              "file_kib": 252060,
+              "mapped_db_kib": 239504,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 106664
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262832128,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.756,
+              "late": 14,
+              "rss_kib": 379440,
+              "anon_kib": 121620,
+              "file_kib": 257820,
+              "mapped_db_kib": 245264,
+              "threads": 19,
+              "fd": 32,
+              "smaps_small_kib": 119784
+            }
+          ]
+        },
+        "zig2": {
+          "binary": "original",
+          "written_sectors": {
+            "disk": 4144992,
+            "loop": 3292152
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 73844,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260526080,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 98.281,
+              "late": 2014,
+              "rss_kib": 228004,
+              "anon_kib": 57608,
+              "file_kib": 170396,
+              "mapped_db_kib": 157840,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 56228
+            },
+            {
+              "rows": 1388608,
+              "bytes": 261103616,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.745,
+              "late": 60,
+              "rss_kib": 306084,
+              "anon_kib": 85448,
+              "file_kib": 220636,
+              "mapped_db_kib": 208080,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 84056
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261697536,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 99.165,
+              "late": 1318,
+              "rss_kib": 347500,
+              "anon_kib": 104720,
+              "file_kib": 242780,
+              "mapped_db_kib": 230224,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 102680
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262279168,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.437,
+              "late": 46,
+              "rss_kib": 372392,
+              "anon_kib": 118796,
+              "file_kib": 253596,
+              "mapped_db_kib": 241040,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 117164
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262860800,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.3,
+              "late": 125,
+              "rss_kib": 390040,
+              "anon_kib": 131452,
+              "file_kib": 258588,
+              "mapped_db_kib": 246032,
+              "threads": 19,
+              "fd": 32,
+              "smaps_small_kib": 129924
+            }
+          ]
+        },
+        "lld2": {
+          "binary": "cairn",
+          "written_sectors": {
+            "disk": 4261248,
+            "loop": 3386664
+          },
+          "server_processes": 1,
+          "server_exit": 0,
+          "delta_kib": 36664,
+          "cycles": [
+            {
+              "rows": 1385536,
+              "bytes": 260501504,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.368,
+              "late": 37,
+              "rss_kib": 203640,
+              "anon_kib": 33704,
+              "file_kib": 169936,
+              "mapped_db_kib": 157008,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 26236
+            },
+            {
+              "rows": 1388608,
+              "bytes": 261054464,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.367,
+              "late": 3,
+              "rss_kib": 266812,
+              "anon_kib": 46188,
+              "file_kib": 220624,
+              "mapped_db_kib": 207696,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 38292
+            },
+            {
+              "rows": 1391680,
+              "bytes": 261677056,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.356,
+              "late": 165,
+              "rss_kib": 298412,
+              "anon_kib": 56412,
+              "file_kib": 242000,
+              "mapped_db_kib": 229072,
+              "threads": 18,
+              "fd": 31,
+              "smaps_small_kib": 47888
+            },
+            {
+              "rows": 1394752,
+              "bytes": 262246400,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.318,
+              "late": 3,
+              "rss_kib": 316396,
+              "anon_kib": 63004,
+              "file_kib": 253392,
+              "mapped_db_kib": 240464,
+              "threads": 19,
+              "fd": 31,
+              "smaps_small_kib": 53428
+            },
+            {
+              "rows": 1397824,
+              "bytes": 262868992,
+              "keys": [
+                64,
+                64
+              ],
+              "pairs": 3072,
+              "seconds": 96.521,
+              "late": 361,
+              "rss_kib": 328944,
+              "anon_kib": 70368,
+              "file_kib": 258576,
+              "mapped_db_kib": 245648,
+              "threads": 19,
+              "fd": 32,
+              "smaps_small_kib": 64484
+            }
+          ]
+        }
+      },
+      "requests": 122880,
+      "contrasts_kib": [
+        33440,
+        37180
+      ],
+      "direction_repeated": true,
+      "order": [
+        "lld1",
+        "zig1",
+        "zig2",
+        "lld2"
+      ],
+      "filesystem": "ext4",
+      "unmounted": true,
+      "exit": 0
+    }
+  ],
+  "scope": "fixed_key_memory_only",
+  "toolchain": {
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "target": "x86_64-unknown-linux-musl",
+    "rust_channel_manifest_sha256": "467c462cb4cf8c6b12d7050045d8b5cba3ca1a5a407a23ea92c71b19d23c9c9d",
+    "rust_musl_std_manifest_sha256": "eaa29e4ef504fef3cf708e7142a5e2d72f944487fe05fc80085c5e497eb259af",
+    "zig_version": "0.16.0",
+    "zig_wheel_sha256": "9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b",
+    "cargo_zigbuild_version": "0.23.0",
+    "cargo_zigbuild_crate_sha256": "68c7df45b9d9934aaed5987fbf422b31419f81827b13a52251a61e1e772c6ff7",
+    "cargo_zigbuild_binary_sha256": "898b9d53860cfcc291bbce7627b63fbb412d49ce27c226d978fd6f28a28ef190",
+    "cargo_build_jobs": 2
+  },
+  "recipe_sha256": "5039dc72f0b9245198f7b6d4e908081b6c152e7872a16d6bff14712971d40a8f",
+  "symbol_rebuilds": {
+    "original": {
+      "measured_sha256": "eddf25d40735af01e6438b3e0ceb6b82c04d624213e66b3a12aab7894ec1f9c0",
+      "unstripped_sha256": "3863c277b3e5946c0fa0f5fd18913313650654178985943a697a5a0e02d683bf",
+      "same_text": false,
+      "measured_text": {
+        "size": 16776022,
+        "sha256": "8ba8ec7db35a360b821385301220c73347e0c75aaefc69f2c4c78d48af59a6f6"
+      },
+      "unstripped_text": {
+        "size": 16776022,
+        "sha256": "9f4a6bb37d6b602334257d3156c6c6618187fd0eda44b5e377d88b7760d3f8c3"
+      },
+      "symbols": [
+        "c.malloc.free",
+        "c.malloc.malloc",
+        "free",
+        "heap.SmpAllocator.alloc",
+        "heap.SmpAllocator.global",
+        "malloc"
+      ],
+      "malloc_aliases": [
+        "c.malloc.malloc"
+      ]
+    },
+    "cairn": {
+      "measured_sha256": "be6ec4f55dd460ead1b396688d0a9502b82d9dbbf0ecab17ebf6902d2f574216",
+      "unstripped_sha256": "7c25e3e4b624acb75f444216a6d18eeb4c94e6536e3876a91cb8a6711a3c4fa9",
+      "same_text": true,
+      "measured_text": {
+        "size": 17543877,
+        "sha256": "fc9df032a46c83d522c080ec352b1b6ad1283196f095c79e84470dd563c056b8"
+      },
+      "unstripped_text": {
+        "size": 17543877,
+        "sha256": "fc9df032a46c83d522c080ec352b1b6ad1283196f095c79e84470dd563c056b8"
+      },
+      "symbols": [
+        "__libc_free",
+        "__libc_malloc_impl",
+        "__malloc_context",
+        "__malloc_size_classes",
+        "free",
+        "malloc"
+      ],
+      "malloc_aliases": []
+    }
+  },
+  "release_allocator_ranges": {
+    "different_bytes": 10616,
+    "same_layout": true,
+    "first_difference": 15100535,
+    "last_difference": 16738914,
+    "spans": [
+      {
+        "symbol": "calloc",
+        "text_offset": 16772000,
+        "length": 149,
+        "measured": "b8728a85cd100c4c0b68e7c7cc35dd4bf0493216cea611c2cef5ed62f1a1ffaf",
+        "with_symbols": "b8728a85cd100c4c0b68e7c7cc35dd4bf0493216cea611c2cef5ed62f1a1ffaf"
+      },
+      {
+        "symbol": "c.malloc.calloc",
+        "text_offset": 16772000,
+        "length": 149,
+        "measured": "b8728a85cd100c4c0b68e7c7cc35dd4bf0493216cea611c2cef5ed62f1a1ffaf",
+        "with_symbols": "b8728a85cd100c4c0b68e7c7cc35dd4bf0493216cea611c2cef5ed62f1a1ffaf"
+      },
+      {
+        "symbol": "c.malloc.free",
+        "text_offset": 16770912,
+        "length": 277,
+        "measured": "e8e1fadfa496b92f2c0d7ef87402f0e25fb39e9b13b0b5d379c6a27aa45b3fc3",
+        "with_symbols": "e8e1fadfa496b92f2c0d7ef87402f0e25fb39e9b13b0b5d379c6a27aa45b3fc3"
+      },
+      {
+        "symbol": "c.malloc.malloc",
+        "text_offset": 16769664,
+        "length": 97,
+        "measured": "82c833024678dc024bf3cb35c7d465923af48f1eaf7cf4e14c89d3aebf4af431",
+        "with_symbols": "82c833024678dc024bf3cb35c7d465923af48f1eaf7cf4e14c89d3aebf4af431"
+      },
+      {
+        "symbol": "c.malloc.posix_memalign",
+        "text_offset": 16772160,
+        "length": 158,
+        "measured": "218f6127e617bfdef83eb6e856ee8c48121ac51139fd98c64c132d529d8c9d57",
+        "with_symbols": "218f6127e617bfdef83eb6e856ee8c48121ac51139fd98c64c132d529d8c9d57"
+      },
+      {
+        "symbol": "c.malloc.realloc",
+        "text_offset": 16771200,
+        "length": 786,
+        "measured": "b57e0e7787a9467095e7f516114ed499280d2dcbbb1066195bb15c25289e9374",
+        "with_symbols": "b57e0e7787a9467095e7f516114ed499280d2dcbbb1066195bb15c25289e9374"
+      },
+      {
+        "symbol": "free",
+        "text_offset": 16770912,
+        "length": 277,
+        "measured": "e8e1fadfa496b92f2c0d7ef87402f0e25fb39e9b13b0b5d379c6a27aa45b3fc3",
+        "with_symbols": "e8e1fadfa496b92f2c0d7ef87402f0e25fb39e9b13b0b5d379c6a27aa45b3fc3"
+      },
+      {
+        "symbol": "heap.SmpAllocator.alloc",
+        "text_offset": 16770192,
+        "length": 390,
+        "measured": "25aef0c3505bffbf469dd56ca9f3cb94b9442cba4158ac5599f88433e7895722",
+        "with_symbols": "25aef0c3505bffbf469dd56ca9f3cb94b9442cba4158ac5599f88433e7895722"
+      },
+      {
+        "symbol": "heap.SmpAllocator.getCpuCount",
+        "text_offset": 16769824,
+        "length": 359,
+        "measured": "17a634dffdd7adb97915887c44e208b7af8c4660b1f6e9637f5350dc33668c19",
+        "with_symbols": "17a634dffdd7adb97915887c44e208b7af8c4660b1f6e9637f5350dc33668c19"
+      },
+      {
+        "symbol": "malloc",
+        "text_offset": 16769664,
+        "length": 97,
+        "measured": "82c833024678dc024bf3cb35c7d465923af48f1eaf7cf4e14c89d3aebf4af431",
+        "with_symbols": "82c833024678dc024bf3cb35c7d465923af48f1eaf7cf4e14c89d3aebf4af431"
+      },
+      {
+        "symbol": "posix_memalign",
+        "text_offset": 16772160,
+        "length": 158,
+        "measured": "218f6127e617bfdef83eb6e856ee8c48121ac51139fd98c64c132d529d8c9d57",
+        "with_symbols": "218f6127e617bfdef83eb6e856ee8c48121ac51139fd98c64c132d529d8c9d57"
+      },
+      {
+        "symbol": "realloc",
+        "text_offset": 16771200,
+        "length": 786,
+        "measured": "b57e0e7787a9467095e7f516114ed499280d2dcbbb1066195bb15c25289e9374",
+        "with_symbols": "b57e0e7787a9467095e7f516114ed499280d2dcbbb1066195bb15c25289e9374"
+      }
+    ],
+    "source_digests": {
+      "c-malloc.zig": "9b2b3111800ed6102e1545838f59daa170626c183c1342068d3616067f0bd889",
+      "SmpAllocator.zig": "7fd45dd7c8df7a4cd160d794f262bcf6057ecccc8d718552125db0eb5351065b"
+    }
+  }
+}

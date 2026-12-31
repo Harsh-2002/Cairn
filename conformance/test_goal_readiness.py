@@ -8,6 +8,34 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_matching_allocator_code_does_not_prove_whole_executable_equivalence(self):
+        report = gate.evidence("build-memory", date="2026-12-31")
+        report["symbol_rebuilds"]["original"]["same_text"] = True
+        with self.assertRaisesRegex(ValueError, "symbol rebuild"):
+            gate.check_build_memory(report, gate.evidence("retention", date="2026-12-31"))
+
+    def test_duplicate_allocator_events_disqualify_census(self):
+        report = gate.evidence("build-memory", date="2026-12-31")
+        report["census"]["final_counts"]["duplicates"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete allocation census"):
+            gate.check_build_memory(report, gate.evidence("retention", date="2026-12-31"))
+
+    def test_build_comparison_requires_same_executables_at_default_cache_size(self):
+        report = gate.evidence("build-memory", date="2026-12-31")
+        report["build_trials"][1]["inputs"]["cairn"] = report["census"]["executable"]
+        with self.assertRaisesRegex(ValueError, "different builds"):
+            gate.check_build_memory(report, gate.evidence("retention", date="2026-12-31"))
+
+    def test_lower_total_rss_cannot_replace_a_missing_anonymous_memory_contrast(self):
+        report = gate.evidence("build-memory", date="2026-12-31")
+        trial = report["build_trials"][1]
+        arm = trial["arms"]["lld2"]
+        arm["delta_kib"] = trial["arms"]["zig2"]["delta_kib"]
+        arm["cycles"][-1]["anon_kib"] = arm["cycles"][0]["anon_kib"] + arm["delta_kib"]
+        trial["contrasts_kib"][1] = 0
+        with self.assertRaisesRegex(ValueError, "each order"):
+            gate.check_build_memory(report, gate.evidence("retention", date="2026-12-31"))
+
     def test_early_stop_cannot_be_a_successful_soak(self):
         report = gate.evidence("retention", date="2026-12-31")
         report["partial"]["driver_verdict"] = "pass"

@@ -71,7 +71,10 @@ stages. The [13-hour prefix](benchmarks.md#69-partial-endurance-and-allocation-c
 exceeded both RSS growth thresholds. It was stopped by request; no final
 workload verdict exists. The [allocation controls](benchmarks.md#691-fixed-key-controls)
 distinguish resident mappings from live allocations but do not establish
-a plateau. Keep the memory hold and the 72-hour release-candidate soak open.
+a plateau. [Uninstrumented builds](benchmarks.md#711-build-profiles-without-the-observer)
+showed lower anonymous growth with an alternate static link in both orders,
+but both builds still grew with defaults. Keep the memory hold and the
+72-hour release-candidate soak open.
 
 ### Milestone log
 
@@ -178,6 +181,7 @@ a plateau. Keep the memory hold and the 72-hour release-candidate soak open.
 | `434d9c6` [partial endurance and separate allocation controls](benchmarks.md#69-partial-endurance-and-allocation-controls) | 44,923 mixed-load samples; middle to late RSS +83.6%. Separate fixed-key trials verified 153,600 requests. With mappings disabled and 4 MiB caches, anonymous RSS still rose 23.17 MiB over 14 cycles. | No leak attribution or tuning change. Distinguish allocator retention and native allocations from stacks before another long soak. |
 | `5a4888b` [validation](https://github.com/Harsh-2002/Cairn/actions/runs/52924420689) | All 66 jobs passed, including standard and fast logging and transfer accounting, key rotation and stress. | No repeat of the earlier READ stall; its cause is unresolved. This receipt predates the new archive crash cuts. |
 | `fc1aa2f` [archive recovery](benchmarks.md#70-archive-grant-and-reclamation-boundaries) | The armed build passed all seven interruption points. The ordinary build passed disconnected recovery and quota checks. Rust 1.101.0 on ext4: formatting, both Clippy profiles, 1,896 workspace tests, two doctests and overlapping 388 default / 418 fast server tests passed. | Process recovery only. Representative storage power loss and site sizing still block production eviction. |
+| `5ee9981` [CI](https://github.com/Harsh-2002/Cairn/actions/runs/52984399459) and [build controls](benchmarks.md#71-allocation-census-and-uninstrumented-build-controls) | All 66 jobs and CodeQL passed. Across 245,760 verified fixed-key requests, the alternate static profile reduced anonymous growth by 33,440 and 37,180 KiB in the default-cache pairs. | Check the linked runtime and seeded mixed workload before considering a build change. No throughput or sustained stability verdict. |
 | [Independent scheduling control](benchmarks.md#55-independent-scheduling-control) | 40,000 PUTs and 80,000 byte-verified GETs. Null p99s differed by 5.91%; snapshot cost reached 6.08% of observer-phase time. | Inconclusive. Disjoint affinity alone did not provide repeatable control tails. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |

@@ -1185,6 +1185,80 @@ def check_retention(report):
     return late / middle - 1, 2 * pairs, last["anon"] - first["anon"]
 
 
+def check_build_memory(report, retention):
+    """Reconcile allocation coverage separately from the two uninstrumented build comparisons."""
+    probe = report["census"]
+    baseline = retention["allocation_trials"][1]
+    require(report["scope"] == "fixed_key_memory_only" and probe["scope"] == "link_interposed_requests_only"
+            and probe["control"] == baseline["results_sha256"] and probe["exit"] == 0 and probe["unmounted"]
+            and probe["revision"] == retention["partial"]["revision"]
+            and probe["rejected_preflight"]["eligible"] is False, "invalid allocation probe scope")
+    for key in ("calibration_bytes", "native_calibration_bytes"):
+        samples = probe[key]
+        require(len(samples) == 6 and [n - samples[0] for n in samples] == [0, 2**20, 2**21, 0, 4096, 0],
+                "allocation calibration failed")
+    counts = probe["final_counts"]
+    phases = probe["phases"]
+    require(len(phases) == 14 and probe["sample_count"] == 1026
+            and counts["missing"] == counts["duplicates"] == counts["failed"] == 0
+            and 0 < counts["added"] - counts["removed"] <= probe["peak_blocks"]
+            and all(p["pairs"] == 3072 and p["keys"] == [64, 64]
+                    and p["after"]["spanned"] >= p["after"]["requested"] > 0 for p in phases)
+            and sum(p["pairs"] * 2 for p in phases) == probe["sum_operations"] == 86_016,
+            "incomplete allocation census")
+
+    limited, defaults = report["build_trials"]
+    require(limited["commit"] == defaults["commit"] != probe["revision"]
+            and all(limited["inputs"][k] == defaults["inputs"][k]
+                    for k in ("original", "cairn", "lab_seed", "driver.tar"))
+            and len({limited["inputs"]["original"], limited["inputs"]["cairn"], probe["executable"]}) == 3,
+            "different builds or probe substituted for uninstrumented executable")
+    symbols = report["symbol_rebuilds"]
+    ranges = report["release_allocator_ranges"]
+    for role in ("original", "cairn"):
+        build = symbols[role]
+        require(build["measured_sha256"] == limited["inputs"][role]
+                and build["same_text"] == (build["measured_text"] == build["unstripped_text"]),
+                "symbol rebuild does not match the reported comparison")
+    spans = {s["symbol"]: s for s in ranges["spans"]}
+    require(not symbols["original"]["same_text"] and symbols["cairn"]["same_text"]
+            and ranges["different_bytes"] > 0 and ranges["same_layout"]
+            and {"malloc", "c.malloc.malloc", "free", "heap.SmpAllocator.alloc"} <= spans.keys()
+            and spans["malloc"]["text_offset"] == spans["c.malloc.malloc"]["text_offset"]
+            and len({s["text_offset"] for s in spans.values()}) == 7
+            and all(s["length"] > 0 and s["measured"] == s["with_symbols"]
+                    and ranges["last_difference"] < s["text_offset"]
+                    and s["text_offset"] + s["length"] <= symbols["original"]["measured_text"]["size"]
+                    for s in spans.values()), "invalid allocator range evidence")
+    for trial, order, mapping, cache in (
+        (limited, ["zig1", "lld1", "lld2", "zig2"], 0, 4),
+        (defaults, ["lld1", "zig1", "zig2", "lld2"], 256, 64),
+    ):
+        require(trial["order"] == order and set(trial["arms"]) == set(order)
+                and trial["server_settings"] == {"mmap_bytes": mapping * 2**20, "cache_per_conn": cache * 2**20}
+                and trial["seed"]["rows"] == 1_382_400 and trial["seed"]["keys"] == [0, 0]
+                and trial["filesystem"] == "ext4" and trial["unmounted"] and trial["exit"] == 0,
+                "wrong memory control order, history or cache profile")
+        growth = {}
+        for name, arm in trial["arms"].items():
+            cycles = arm["cycles"]
+            require(arm["binary"] == ("original" if name.startswith("zig") else "cairn")
+                    and arm["server_processes"] == 1 and arm["server_exit"] == 0
+                    and min(arm["written_sectors"][k] for k in ("loop", "disk")) > 0
+                    and len(cycles) == 5 and all(
+                        c["keys"] == [64, 64] and c["pairs"] == 3072 and 0 <= c["late"] <= c["pairs"]
+                        and c["rows"] == trial["seed"]["rows"] + 64 + i * 3072
+                        and c["rss_kib"] >= c["anon_kib"] > 0 for i, c in enumerate(cycles, 1)),
+                    f"{name}: incomplete uninstrumented memory arm")
+            growth[name] = cycles[-1]["anon_kib"] - cycles[0]["anon_kib"]
+            require(growth[name] == arm["delta_kib"], "wrong anonymous memory delta")
+        contrasts = [growth["zig" + i] - growth["lld" + i] for i in ("1", "2")]
+        require(contrasts == trial["contrasts_kib"] and min(contrasts) > 0
+                and trial["direction_repeated"] and trial["requests"] == 122_880,
+                "reassess build memory comparison in each order")
+    return defaults["contrasts_kib"]
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1731,9 +1805,12 @@ if __name__ == "__main__":
         print(f"Same process, 120 s idle between loads: RSS windows grew {first:+.2f} and {second:+.2f} MiB.")
         fixed = check_fixed_memory(evidence("fixed-memory", date="2026-12-31"), disk["backing"]["binary_sha256"])
         print(f"Fixed 64 keys: RSS change (MiB) GET / overwrite+GET / GET: {fixed}.")
-        growth, requests, residual = check_retention(evidence("retention", date="2026-12-31"))
+        retention = evidence("retention", date="2026-12-31")
+        growth, requests, residual = check_retention(retention)
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
+        gaps = check_build_memory(evidence("build-memory", date="2026-12-31"), retention)
+        print(f"Default-cache build comparison: anonymous growth differences {gaps} KiB; no throughput verdict.")
         saving = check_recorder_upkeep(evidence("recorder-upkeep", date="2026-12-31"))
         print(f"Standalone recorder, no scrapes: pre-scrape RSS savings at least {saving:.1%} across two pairs.")
         check_server_recorder(evidence("server-upkeep", date="2026-12-31"))

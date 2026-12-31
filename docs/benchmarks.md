@@ -4191,3 +4191,71 @@ No real bucket or remote version participated.
 
 [Build hashes, fixture checks and process-only scope](performance-evidence/2026-12/archive-publication-2026-12-31.json)
 SHA-256 `2166089a20c4d50b9b5e55052663eaa7f049eb5673246126d25c16e5f9d80755`.
+
+## 71. Allocation census and uninstrumented build controls
+
+**Build profile matters; no release change qualified.** A diagnostic
+`434d9c6` executable repeated the combined control in §69.1. It counted
+requests to the wrapped allocation functions and the union of 4 KiB pages
+spanned by their live byte ranges. That is not a residency measurement.
+The first smoke test double-counted nested allocation calls (5,294 duplicate
+registrations); it was discarded. The corrected census tracked only outermost
+calls and passed the 1 MiB, 2 MiB, release and aligned 4 KiB calibration.
+Across 1,026 observations and 86,016 verified workload requests it registered
+54,623,497 allocations and 54,604,910 removals, with zero duplicates, unknown
+frees or failed allocations. The remaining blocks were live at the final
+sample, not a count of leaks.
+
+From cycle one to fourteen, anonymous RSS rose 1.98 MiB, live requested
+bytes rose 1.56 MiB and the spanned pages grew 1.74 MiB. This did **not**
+reproduce the 23.17 MiB rise in §69.1. The new observer added a fixed table
+and serialized accounting. It also required a different static link. The
+census cannot explain the earlier run by itself.
+
+### 71.1 Build profiles without the observer
+
+Two uninstrumented optimized Linux x86-64 builds of `5ee9981` used the
+same source, dependency lock, embedded console, Rust 1.101.0 and Zig 0.16.0.
+A used the release recipe (`cargo zigbuild` 0.23.0, static executable).
+B compiled native inputs with Zig and linked with `rust-lld` (static PIE).
+Code generation, runtime selection and executable layout can all differ.
+
+Each arm used a fresh server and a copy of the same stopped 1,382,400-row
+history fixture within that trial. Five cycles per process repeated §69.1's
+3,072 PUT/GET pairs and 30-second idle windows. The table shows the change
+in **anonymous** RSS from the first to fifth idle median, in KiB. Neither
+binary contained the allocation probe.
+
+| Metadata settings | Run order | Pair 1: A / B | Pair 2: A / B |
+|---|---|---:|---:|
+| 4 MiB per connection, mapping off | A B B A | +13,956 / +736 | +3,340 / +488 |
+| Defaults: 64 MiB per connection, 256 MiB mapping limit | B A A B | +68,956 / +35,516 | +73,844 / +36,664 |
+
+Both orders favored B within each trial. With defaults, B still grew
+34.68 and 35.80 MiB. The final database mapping alone occupied 239–241 MiB
+RSS in each default arm. The two trials verified 245,760 requests in total,
+excluding setup, smoke and census traffic. Starts over 500 ms late occurred
+in every arm. Do not use this as a throughput, p99 or endurance result.
+The comparison isolates the build profile from the observer; it does not
+isolate a single linker flag or justify changing the shipping toolchain.
+
+[Census calibration, input hashes, arm order and every cycle](performance-evidence/2026-12/build-memory-2026-12-31.json)
+SHA-256 `1cdf653c1357a5132e9c45a71cad8336474b783f2319a560aeed6902519b3fc7`.
+
+### 71.2 Allocator identity and limits of attribution
+
+Rebuilt the same inputs with symbols retained on the final link. B's entire
+`.text` matched its measured executable. It contains musl's `__malloc_context`,
+`__malloc_size_classes` and `__libc_malloc_impl`. **A failed the whole-section
+match** (10,616 differing bytes of 16,776,022). A narrower check at the same
+section offsets matched all seven distinct allocator code ranges (2,216 bytes;
+12 names including aliases). In that symbol build `malloc` aliases
+`c.malloc.malloc`; the ranges include `heap.SmpAllocator.alloc` and the free
+path. This supports allocator identification, not whole-binary equivalence.
+
+In the pinned Zig 0.16.0 sources, `lib/c/malloc.zig` selects `SmpAllocator`
+on threaded x86-64. `lib/std/heap/SmpAllocator.zig` returns smaller freed
+slots to size-class free lists and unmaps large allocations. Retained slots
+are a plausible contributor to resident growth. The census in §71 measured
+the alternate link, not the release allocator. Neither the byte comparison
+nor the build comparison proves that all growth comes from those lists.
