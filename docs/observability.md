@@ -280,6 +280,10 @@ shard groups new bucket labels under `__other__`. Its byte fields use
 declared lengths, not verification by the client. Infrastructure probes,
 console assets and public share downloads do not enter these rollups.
 
+After admission, the middleware classifies the borrowed request target.
+Only the operation and bucket labels needed for accounting survive dispatch
+in the metrics path. A failed delete keeps the bucket's history. A successful
+bucket delete forgets pending entries and records itself without a bucket.
 At response-head time, the server increments in-memory totals keyed by
 window, operation, bucket and HTTP status class. It records latency as a
 sum and a fixed-bucket histogram. The hot path does no database I/O for

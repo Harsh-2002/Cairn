@@ -4373,3 +4373,39 @@ memory hold. Reduce allocation demand in the existing paths instead.
 
 [Build, mapping, seed and timing hashes, per-arm counts and rejection gates](performance-evidence/2027-01/allocator-isolation-2027-01-01.json)
 SHA-256 `8ef92dee18157ecc3f60f95e317b455ec53f24341f954f505a1f120a12bf3b89`.
+
+## 75. Request labels and cleanup ownership
+
+`945dfa3` classifies admitted requests while the adapter's path and query are
+still borrowed. It moves the bucket label into the usage rollup instead of
+copying the entire target and then cloning the label. Cleanup groups successful
+completions directly and moves the original rows into the Writer in batches
+of at most 64. All physical jobs still finish before retirement begins.
+The claim, quota, generation, lease and directory-sync checks are unchanged.
+
+**Allocation counts only.** A was the `d751cca` GNU debug executable
+(same server inputs as `ec5daaa`); B was the revised server. A disposable
+Linux guest used `libmemusage` on tmpfs, in A/B then B/A order. Each GET
+arm verified 1,024 signed 4 KiB responses over one connection and reconciled
+the completed-body count. Short requests used a five-byte key and no query.
+Long requests used a 900-byte key and a 2,055-byte query. The cleanup arms
+started from copies of one stopped fixture after a 512-key batch deletion.
+All four retired all 1,024 pending rows and left no version rows or bucket
+files. No retries or production data were involved.
+
+| Whole-process difference (A minus B) | A/B | B/A |
+|---|---:|---:|
+| Short GET: fewer allocation calls | 2,051 | 2,064 |
+| Short GET: requested bytes saved | −50,717 | −62,311 |
+| Long GET: fewer allocation calls | 3,076 | 4,148 |
+| Long GET: requested bytes saved | 3,087,325 | 3,024,011 |
+| Cleanup: fewer allocation calls | 5,429 | 5,480 |
+| Cleanup: requested bytes saved | 560,420 | 399,725 |
+
+Calls sum `malloc`, `calloc` and `realloc`. Totals include startup, workers
+and shutdown. Short GETs used fewer calls but slightly **more** cumulative
+bytes; there is no universal byte saving. These diagnostics do not establish
+lower RSS, throughput, latency or a steady-state plateau on the release build.
+
+[Per-arm heap counters and executable identities](performance-evidence/2027-01/owned-request-cleanup-2027-01-01.json)
+SHA-256 `761004cef143569e5491a9e756f04be58e0579dc161b7e79561f58723b4a12c1`.

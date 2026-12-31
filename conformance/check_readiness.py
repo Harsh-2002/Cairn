@@ -1380,6 +1380,36 @@ def check_allocator_isolation(report):
     return [round(100 * (m["cpu_per_gib"] / z["cpu_per_gib"] - 1), 2) for z, m in pairs]
 
 
+def check_owned_allocations(report):
+    """Allocation calls and cumulative heap bytes are distinct from live memory."""
+    arms = report["arms"]
+    require(report["scope"] == "whole_process_glibc_debug_call_counts_only"
+            and report["base_sha256"] != report["candidate_sha256"]
+            and [(a["case"], a["role"]) for a in arms]
+            == [(case, role) for case in ("short", "long", "cleanup") for role in "ABBA"],
+            "missing or reordered allocation comparison")
+    calls = []
+    for arm in arms:
+        counters = arm["calls"]
+        require(arm["checked"] == 1024 and set(counters) == {"malloc", "calloc", "realloc"}
+                and all(n > 0 and size > 0 and errors == 0 for n, size, errors in counters.values())
+                and sum(c[1] for c in counters.values()) == arm["heap_total"],
+                "incomplete allocation counters")
+        if arm["case"] != "cleanup":
+            require(arm["requests"] == arm["checked"] and (arm["key_bytes"], arm["query_bytes"])
+                    == ((5, 0) if arm["case"] == "short" else (900, 2055)), "changed GET workload")
+        calls.append(sum(c[0] for c in counters.values()))
+    require(len({a["seed"] for a in arms[8:]}) == 1, "cleanup snapshots differ")
+    savings = []
+    for offset in (0, 4, 8):
+        for old, new in ((offset, offset + 1), (offset + 3, offset + 2)):
+            require(calls[old] > calls[new], "reassess allocation count reduction")
+            saved = arms[old]["heap_total"] - arms[new]["heap_total"]
+            require(saved < 0 if offset == 0 else saved > 0, "reassess cumulative heap bytes")
+            savings.append(calls[old] - calls[new])
+    return savings
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1931,6 +1961,9 @@ if __name__ == "__main__":
         check_fd_sampling(evidence("fd-sampling", date="2027-01-01"), retention)
         penalties = check_allocator_isolation(evidence("allocator-isolation", date="2027-01-01"))
         print(f"Allocator switch rejected: CPU/GiB increases (%) {penalties}; unstable GET p99 control.")
+        savings = check_owned_allocations(evidence("owned-request-cleanup", date="2027-01-01"))
+        print(f"Fewer allocation calls (short GET, long GET, cleanup; both orders): {savings}. "
+              "Short GET cumulative bytes increased.")
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         builds = evidence("build-memory", date="2026-12-31")

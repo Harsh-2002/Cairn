@@ -8,6 +8,19 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_ownership_comparison_requires_identical_cleanup_snapshot(self):
+        report = gate.evidence("owned-request-cleanup", date="2027-01-01")
+        report["arms"][-1]["seed"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "cleanup snapshots differ"):
+            gate.check_owned_allocations(report)
+
+    def test_cumulative_bytes_cannot_be_inferred_from_allocation_counts(self):
+        report = gate.evidence("owned-request-cleanup", date="2027-01-01")
+        report["arms"][1]["heap_total"] -= 100_000
+        report["arms"][1]["calls"]["malloc"][1] -= 100_000
+        with self.assertRaisesRegex(ValueError, "cumulative heap bytes"):
+            gate.check_owned_allocations(report)
+
     def test_allocator_control_must_use_the_same_executable_mapping(self):
         report = gate.evidence("allocator-isolation", date="2027-01-01")
         report["arms"][3]["selection"]["layout"] = "0" * 64

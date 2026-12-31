@@ -1,0 +1,321 @@
+{
+  "scope": "whole_process_glibc_debug_call_counts_only",
+  "baseline": "d751ccab5fcd0cc8464dc2f8bb0e2328d03616f0",
+  "candidate": "945dfa3b7449b85eaafb99ae03dc88921224c81b",
+  "profile": "GNU/Linux debug, libmemusage, tmpfs",
+  "base_sha256": "1904a95ba4b2e283a5a605d67843fab73c11d88fa4345142441b9acce76904f7",
+  "candidate_sha256": "0d66986cec38f596e1f656d717b8522061470e7334b6ea891db0d1900525c325",
+  "request_driver_sha256": "e578b2460e3d9ffca0b2453e77f1909c9f901a3f79922c01a19da76a3577e508",
+  "cleanup_driver_sha256": "d100d8d5481e6142eb84d8a4a37a4eae4edf4502a119ba60f0b0037083f001d2",
+  "fields": [
+    "calls",
+    "total_memory",
+    "failed_calls"
+  ],
+  "arms": [
+    {
+      "case": "short",
+      "role": "A",
+      "requests": 1024,
+      "key_bytes": 5,
+      "query_bytes": 0,
+      "calls": {
+        "malloc": [
+          218144,
+          24184053,
+          0
+        ],
+        "realloc": [
+          34852,
+          2257345,
+          0
+        ],
+        "calloc": [
+          1072,
+          4201782,
+          0
+        ]
+      },
+      "heap_total": 30643180,
+      "checked": 1024
+    },
+    {
+      "case": "short",
+      "role": "B",
+      "requests": 1024,
+      "key_bytes": 5,
+      "query_bytes": 0,
+      "calls": {
+        "malloc": [
+          216094,
+          24178966,
+          0
+        ],
+        "realloc": [
+          34851,
+          2313149,
+          0
+        ],
+        "calloc": [
+          1072,
+          4201782,
+          0
+        ]
+      },
+      "heap_total": 30693897,
+      "checked": 1024
+    },
+    {
+      "case": "short",
+      "role": "B",
+      "requests": 1024,
+      "key_bytes": 5,
+      "query_bytes": 0,
+      "calls": {
+        "malloc": [
+          216100,
+          24181236,
+          0
+        ],
+        "realloc": [
+          34854,
+          2292736,
+          0
+        ],
+        "calloc": [
+          1076,
+          4202318,
+          0
+        ]
+      },
+      "heap_total": 30676290,
+      "checked": 1024
+    },
+    {
+      "case": "short",
+      "role": "A",
+      "requests": 1024,
+      "key_bytes": 5,
+      "query_bytes": 0,
+      "calls": {
+        "malloc": [
+          218156,
+          24157873,
+          0
+        ],
+        "realloc": [
+          34858,
+          2253252,
+          0
+        ],
+        "calloc": [
+          1080,
+          4202854,
+          0
+        ]
+      },
+      "heap_total": 30613979,
+      "checked": 1024
+    },
+    {
+      "case": "long",
+      "role": "A",
+      "requests": 1024,
+      "key_bytes": 900,
+      "query_bytes": 2055,
+      "calls": {
+        "malloc": [
+          237823,
+          58530382,
+          0
+        ],
+        "realloc": [
+          37942,
+          10527205,
+          0
+        ],
+        "calloc": [
+          1080,
+          4202854,
+          0
+        ]
+      },
+      "heap_total": 73260441,
+      "checked": 1024
+    },
+    {
+      "case": "long",
+      "role": "B",
+      "requests": 1024,
+      "key_bytes": 900,
+      "query_bytes": 2055,
+      "calls": {
+        "malloc": [
+          234749,
+          55432812,
+          0
+        ],
+        "realloc": [
+          37940,
+          10537450,
+          0
+        ],
+        "calloc": [
+          1080,
+          4202854,
+          0
+        ]
+      },
+      "heap_total": 70173116,
+      "checked": 1024
+    },
+    {
+      "case": "long",
+      "role": "B",
+      "requests": 1024,
+      "key_bytes": 900,
+      "query_bytes": 2055,
+      "calls": {
+        "malloc": [
+          234737,
+          55444659,
+          0
+        ],
+        "realloc": [
+          37937,
+          10542953,
+          0
+        ],
+        "calloc": [
+          1072,
+          4201782,
+          0
+        ]
+      },
+      "heap_total": 70189394,
+      "checked": 1024
+    },
+    {
+      "case": "long",
+      "role": "A",
+      "requests": 1024,
+      "key_bytes": 900,
+      "query_bytes": 2055,
+      "calls": {
+        "malloc": [
+          237834,
+          58475082,
+          0
+        ],
+        "realloc": [
+          38972,
+          10534397,
+          0
+        ],
+        "calloc": [
+          1088,
+          4203926,
+          0
+        ]
+      },
+      "heap_total": 73213405,
+      "checked": 1024
+    },
+    {
+      "case": "cleanup",
+      "role": "A",
+      "seed": "30f99340b717bea8cdbc6681353c522d345f87dde33e9b43a74a4826884b9df6",
+      "checked": 1024,
+      "calls": {
+        "malloc": [
+          159176,
+          24187364,
+          0
+        ],
+        "realloc": [
+          21442,
+          1560345,
+          0
+        ],
+        "calloc": [
+          887,
+          495785,
+          0
+        ]
+      },
+      "heap_total": 26243494
+    },
+    {
+      "case": "cleanup",
+      "role": "B",
+      "seed": "30f99340b717bea8cdbc6681353c522d345f87dde33e9b43a74a4826884b9df6",
+      "checked": 1024,
+      "calls": {
+        "malloc": [
+          153770,
+          23620831,
+          0
+        ],
+        "realloc": [
+          21415,
+          1565922,
+          0
+        ],
+        "calloc": [
+          891,
+          496321,
+          0
+        ]
+      },
+      "heap_total": 25683074
+    },
+    {
+      "case": "cleanup",
+      "role": "B",
+      "seed": "30f99340b717bea8cdbc6681353c522d345f87dde33e9b43a74a4826884b9df6",
+      "checked": 1024,
+      "calls": {
+        "malloc": [
+          154236,
+          23853999,
+          0
+        ],
+        "realloc": [
+          21456,
+          1556602,
+          0
+        ],
+        "calloc": [
+          891,
+          496321,
+          0
+        ]
+      },
+      "heap_total": 25906922
+    },
+    {
+      "case": "cleanup",
+      "role": "A",
+      "seed": "30f99340b717bea8cdbc6681353c522d345f87dde33e9b43a74a4826884b9df6",
+      "checked": 1024,
+      "calls": {
+        "malloc": [
+          159661,
+          24253886,
+          0
+        ],
+        "realloc": [
+          21519,
+          1557512,
+          0
+        ],
+        "calloc": [
+          883,
+          495249,
+          0
+        ]
+      },
+      "heap_total": 26306647
+    }
+  ]
+}
