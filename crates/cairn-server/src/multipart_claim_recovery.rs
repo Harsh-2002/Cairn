@@ -3,7 +3,9 @@
 //! Request Drop only cancels child-I/O admission and queues the exact plan. The worker waits for
 //! actual userspace and kernel quiescence before resolving durable ownership through the Writer.
 
+use crate::background::metadata_error_code;
 use cairn_protocol::{StorageRecoveryAdmission, StorageRecoveryPermit, StorageWriteRecovery};
+use cairn_types::error::BlobError;
 use cairn_types::meta::{ClaimReleaseOutcome, Mutation, MutationOutcome};
 use cairn_types::storage::io::StorageIoWatch;
 use cairn_types::storage::{StorageCleanup, StorageMutation, StorageToken, StorageWriteTarget};
@@ -95,9 +97,13 @@ impl MultipartClaimRecoveryQueue {
             while let Some(command) = receiver.recv().await {
                 match command {
                     Command::Resolve(record) => {
-                        if let Err(error) = recover_one(&*meta, &*blob, *record).await {
+                        if let Err((stage, error)) = recover_one(&*meta, &*blob, *record).await {
                             failed.store(true, Ordering::Release);
-                            tracing::error!(%error, "storage ownership remains unresolved; exclusive startup recovery is required");
+                            tracing::error!(
+                                stage,
+                                error,
+                                "Storage ownership remains unresolved; exclusive startup recovery is required"
+                            );
                         }
                     }
                     Command::DrainAndStop => return,
@@ -126,7 +132,7 @@ async fn recover_one(
     meta: &dyn MetadataStore,
     blob: &dyn BlobStore,
     mut record: StorageWriteRecovery,
-) -> Result<(), String> {
+) -> Result<(), (&'static str, &'static str)> {
     // Ordinary object plans are never journaled, so there is no intent to cancel. Their FIFO
     // ordering against publication is the proof: the publication either already committed (the
     // final path is referenced and stays authoritative) or was never enqueued and never will be.
@@ -155,11 +161,11 @@ async fn recover_one(
     );
     blob.confirm_storage_quiescence(&record.plan, lease)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ("confirm_quiescence", blob_error_code(&error)))?;
     if let Some(cancellation) = cancellation {
-        match cancellation.map_err(|error| error.to_string())? {
+        match cancellation.map_err(|error| ("cancel_write", metadata_error_code(&error)))? {
             MutationOutcome::StorageUpdated { .. } => {}
-            _ => return Err("unexpected storage cancellation outcome".into()),
+            _ => return Err(("cancel_write", "unexpected_outcome")),
         }
     }
     if let StorageWriteTarget::Completion {
@@ -174,12 +180,12 @@ async fn recover_one(
                 claim_token: cairn_types::id::MultipartClaimToken::from_string(claim_token.clone()),
             })
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ("release_multipart_claim", metadata_error_code(&error)))?
         {
             MutationOutcome::MultipartClaimRelease(
                 ClaimReleaseOutcome::Released | ClaimReleaseOutcome::NotOwner,
             ) => {}
-            _ => return Err("unexpected storage completion release outcome".into()),
+            _ => return Err(("release_multipart_claim", "unexpected_outcome")),
         }
     }
     let resolution = if is_object {
@@ -195,9 +201,19 @@ async fn recover_one(
         })
         .await
     };
-    match resolution.map_err(|error| error.to_string())? {
+    match resolution.map_err(|error| ("resolve_write", metadata_error_code(&error)))? {
         MutationOutcome::StorageUpdated { .. } => Ok(()),
-        _ => Err("unexpected storage resolution outcome".into()),
+        _ => Err(("resolve_write", "unexpected_outcome")),
+    }
+}
+
+fn blob_error_code(error: &BlobError) -> &'static str {
+    match error {
+        BlobError::Io(_) => "blob_io_error",
+        BlobError::OutOfSpace => "blob_out_of_space",
+        BlobError::NotFound => "blob_not_found",
+        BlobError::Corruption(_) => "blob_integrity_error",
+        BlobError::Body(_) | BlobError::SizeExceeded => "unexpected_blob_error",
     }
 }
 
@@ -261,12 +277,18 @@ pub(crate) async fn drain_storage_cleanup(
             let node_lifetime = node_lifetime.clone();
             async move {
                 let (_watch, lease) = StorageIoWatch::new(
-                    cleanup.id.clone(), cleanup.generation.clone(), node_lifetime,
+                    cleanup.id.clone(),
+                    cleanup.generation.clone(),
+                    node_lifetime,
                 );
                 match blob.cleanup_storage(&cleanup, lease).await {
                     Ok(()) => Ok::<Option<StorageCleanup>, String>(Some(cleanup)),
                     Err(error) => {
-                        tracing::warn!(%error, cleanup_id = %cleanup.id.as_str(), "storage cleanup remains pending");
+                        tracing::warn!(
+                            error = blob_error_code(&error),
+                            cleanup_id = cleanup.id.as_str(),
+                            "Storage cleanup remains pending"
+                        );
                         Ok(None)
                     }
                 }

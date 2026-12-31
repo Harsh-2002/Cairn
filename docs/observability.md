@@ -6,9 +6,48 @@
 
 ### 26.1 Tracing and logging
 
-The system is instrumented with structured tracing throughout, with one span per request that carries the method, the route, the bucket and key, the principal, the request identifier, the resulting status, and the duration, and with structured logs that can be emitted as human-readable text or as machine-readable JSON depending on configuration, filtered by a configurable level. A failed log write is dropped: the subscriber does not fall back to writing the error onto the same broken stream, so a full log volume cannot abort or stall the server. Errors are logged at the boundary with their request identifier so they correlate with the client-visible identifier and with the trace. This is the baseline of being able to see what the server is doing, which Cairn provides in full.
+Use `CAIRN_LOG_FORMAT=text` (default) for local reading or `json` for one
+structured event per line. `CAIRN_LOG_LEVEL` defaults to `info`. Redirected
+text has no terminal colors. A failed log write is dropped rather than
+printing the formatter error to a potentially broken stream.
+
+To investigate a client error, search for the response's `x-amz-request-id`
+as `request_id` in the server log. The request span carries that identifier,
+a bounded method (`OTHER` for unrecognized verbs) and a route class such as
+`s3`, `api` or `share`. It omits the raw request target, query, peer address,
+bucket, object key and credentials. Keep request IDs out of metric labels.
+
+| Event | Level | Interpretation |
+|---|---|---|
+| HTTP response ready | INFO | `status` and `elapsed_ms` describe the response head. Check body counters for later failures. |
+| HTTP request returned a client error | INFO | A 4xx response includes a standard HTTP `reason`, not a reflected error body. |
+| Probe succeeded | DEBUG | Successful `/healthz`, `/readyz` and `/metrics` GETs stay out of routine logs. |
+| HTTP request failed | WARN | A handler returned a server error. Correlate related errors by request ID. |
+| `request_budget_exhausted` | WARN | A concurrency limit rejected the request before dispatch. |
+| `handler_timed_out` | WARN | The handler did not produce a response before its deadline. Verify the result before retrying a write. |
+
+CLI failure diagnostics include the HTTP status and a validated Cairn
+request ID when available, rather than echoing a remote error body.
+[`--show-headers`](control-plane.md#242-remote-administration-commands)
+displays only selected, validated response headers.
+The [audit log](#263-audit-log) records attributed actions separately.
 
 ### 26.2 Metrics
+
+**Pull only.** Scrape `GET /metrics` on the S3/API listener, normally
+`:7373`. A successful scrape returns Prometheus text (`text/plain; version=0.0.4`).
+No S3 signature is required; keep this path internal at the ingress. The console
+listener is not a scrape target. Cairn does not send OTLP metrics, push to a
+gateway or export distributed traces. An external OpenTelemetry Collector can
+scrape Cairn and forward the data. See the [collector example](../dashboards/README.md#getting-cairns-metrics-into-openobserve).
+
+The [console request history](#265-request-metrics-and-usage-analytics)
+is a separate, persisted rollup. `CAIRN_REQUEST_METRICS_ENABLED` controls
+that rollup, not the scrape endpoint. Scraped counters reset on process
+restart. Some series first appear when their code path runs. The exporter
+exposes duration distributions as summaries: use `_sum` and `_count`
+for a combined mean; per-series quantiles cannot be averaged into a
+fleet-wide percentile.
 
 The server drains pending Prometheus histogram samples into distributions
 every five seconds, independently of the metadata refresh and external
@@ -17,7 +56,39 @@ one drain at a time on the blocking pool, off the request workers.
 Scrapes still include observations since the latest drain. The cadence
 limits accumulation between drains; it is not a fixed byte budget.
 
-A metrics endpoint in the widely-supported text exposition format publishes the series an operator needs to run Cairn in production (F-18). The set includes request counts and a latency histogram labelled by route and method and status; declared request-body bytes and response `Content-Length` bytes; gauges for object, bucket, and version counts and the logical and physical stored-byte totals refreshed from the store and on mutation; counters for metadata cache hits and misses; the depth of the metadata writer's queue, which is the key early-warning signal for the single-writer write-rate ceiling so an operator can see write saturation before it becomes latency; the write-ahead-log checkpoint runs, the count of checkpoints that returned busy against a live reader, the log size, and whether WAL backpressure is holding new metadata writes; the replication queue depth, lag, completed and failed counts, and bytes replicated; the count of replication attempts rescheduled because the *source* object's data key could not be unsealed on this node's master ring (`cairn_replication_dek_resolve_failed_total`, which is the only durable signal for that condition — such reschedules never consume the attempt budget and so never appear in the failed count); the count of metadata-declared plaintext reads refused because file and trusted logical lengths differ (`cairn_blob_plaintext_length_mismatch_total`, alertable evidence of missing/inconsistent metadata or truncated local storage); the count of object versions that are encrypted, stamped terminally replicated, and created before an operator-supplied cutoff (`cairn_replication_encrypted_suspect_versions` for those the mirror accepted — present and possibly ciphertext — `cairn_replication_encrypted_absent_versions` for those it refused, and `cairn_replication_encrypted_repair_pending_versions` for those a forced repair has re-queued but not yet re-shipped, alongside `cairn_replication_encrypted_non_current_suspect_versions` for the part of the suspect population no repair command reaches — the resync backfill enumerates current versions only, and a forced requeue deliberately does not mark a superseded version whose outbox row has been pruned as queued, since nothing would ever ship it and the repair-pending series could then never return to zero), which is the only signal for the pre-release-X plaintext-seam damage because those versions read as *completed* and are therefore invisible to `cairn_replication_unreplicated`; the cutoff is what makes the series convergent, since a version encrypted and replicated after the fix is equally encrypted and equally completed and would otherwise be counted forever, and it is applied to two clocks rather than one — a version's creation time and its `replicated_at` completion stamp (schema v23, written by the replication engine in the same step that marks a version replicated) — because creation time alone can never let a *repaired* version out of the population, its creation time being immutable, so the gauge would return to its pre-repair value precisely because the repair succeeded; a version whose completion stamp is missing (never shipped, or written before that migration) is counted as suspect, which means a node upgraded mid-incident over-reports its healthy old versions on the first pass and resolves that as they are re-shipped, an over-report costing one wasted re-ship where an under-report would leave a garbage replica nobody looks for; the repair-pending series is what makes the whole thing readable, since a requeue moves damaged rows into a state the suspect predicate excludes and the suspect count therefore falls to zero before any byte re-ships — the repair is complete when the repair-pending series is zero and the suspect series has fallen to the non-current floor, which is why that floor is published as its own series rather than left for an operator to infer; these are **opt-in and emitted only when the cutoff is configured** (`CAIRN_REPLICATION_AUDIT_BEFORE`), and are recomputed on a slow six-hour background pass rather than per scrape, since the underlying replication-status column carries no index, the pass costs one point query per version in a replicating bucket, and a scrape must never trigger a table walk (`cairn_replication_audit_pass_seconds` reports what the pass costs); and the logical-versus-physical byte totals that express the compression ratio. These series make every subsystem specified in this document observable, which is what turns the design into something operable. A ready-to-import dashboard for an external stack ships in [`dashboards/`](../dashboards) (OpenObserve schema, generated rather than hand-maintained), covering traffic, stored bytes and compression, the group-committing metadata writer, and replication; Cairn does not push metrics, so any Prometheus-compatible collector scrapes this endpoint and forwards them.
+| Question | Start with | Interpretation |
+|---|---|---|
+| Are requests failing? | `cairn_requests_total{method,route,status}` | Compare status counts with total traffic; use `cairn_request_duration_seconds{method,route}` for handler latency. |
+| Did a transfer finish? | `cairn_response_body_completed_total`, `cairn_response_body_bytes_total` | Check `error` and `dropped` even after a successful HTTP status. See separate fast-path counters below. |
+| What is stored? | `cairn_buckets`, `cairn_objects`, `cairn_versions`, `cairn_logical_bytes`, `cairn_physical_bytes` | Visible objects differ from all retained versions. Byte totals span versions. `cairn_compression_ratio` is logical divided by physical, or 1 when physical is zero. |
+| Is the writer falling behind? | `cairn_writer_queue_depth`, `cairn_writer_stage_seconds`, `cairn_wal_bytes`, `cairn_wal_write_paused` | Compare queue delay with commit time. Check busy checkpoints and cache hit/miss rates. |
+| Is replication caught up? | `cairn_replication_unreplicated`, `cairn_replication_queue_depth`, `cairn_replication_lag_seconds` | Outstanding entries include pending, claimed and failed. Lag and queue depth alone can be zero when retries are exhausted. |
+| Is a read unsafe? | `cairn_blob_plaintext_length_mismatch_total`, `cairn_scrub_corruption_total` | Investigate the failed consistency check; also verify scrub coverage. |
+
+Replication retries caused by a source data-key unseal failure increment
+`cairn_replication_dek_resolve_failed_total` without consuming the retry
+budget. They may never enter the failed count. For historical encrypted
+replicas, setting `CAIRN_REPLICATION_AUDIT_BEFORE` enables a six-hour
+background audit. The cutoff applies to creation and replication time;
+missing replication timestamps are conservatively suspect. A scrape never
+starts this scan. `cairn_replication_audit_pass_seconds` tracks its cost.
+
+`cairn_replication_encrypted_suspect_versions` counts accepted, possibly
+incorrect replicas; `cairn_replication_encrypted_absent_versions` counts
+refused ones. Re-queuing can lower these counts before a byte ships. Check
+`cairn_replication_encrypted_repair_pending_versions` reaches zero and the
+suspect count reaches `cairn_replication_encrypted_non_current_suspect_versions`.
+The latter is the noncurrent floor that a current-version-only resync
+cannot repair.
+
+The per-target replication gauges use the configured destination label.
+They reset to zero when the destination drops out of the queue. No source
+bucket, object key, user or request ID is used as a Prometheus label.
+
+`cairn_requests_total` and request duration include early HTTP 503
+rejections. A rejected request does not enter the handler's body, declared
+byte or usage-history accounting. Connection rejections before HTTP are
+tracked separately in `cairn_connections_rejected_total`.
 
 Request-level duration and byte series describe the **response head**, because bodies stream to the
 socket after the handler returns. `cairn_response_body_completed_total{method,route,outcome}`,
@@ -43,7 +114,10 @@ connections; the default build always goes through the wrapper.
 `cairn_ktls_offload_total{result}` counts handshake outcomes when a kernel handoff is considered.
 The `ok` count is a connection count, not a count of GETs. `cairn_sendfile_get_total{result,transport}`
 counts file transfers by `plain` or `ktls`, and `cairn_fastio_stream_get_total{result}` counts
-resolved portable bodies written from the same loop. A fallback is a connection handoff; one
+resolved portable bodies written from the same loop. Each uses `ok`, `error`
+or `shutdown` for the local outcome. Status, declared bytes and handler
+latency are recorded when the fast path commits to a response, before
+writing to the socket. A fallback is a connection handoff; one
 handoff can precede many requests. For engagement use client-confirmed eligible responses.
 The plaintext non-GET handoff preserves the connection and no longer emits forced-close
 increments. A local send completion never proves receipt by the remote application:
@@ -69,6 +143,10 @@ receipts after originating ownership ends; `cairn_replication_multipart_cleanup_
 counts failed aborts and cleanup ownership/heartbeat failures. Workers drain these counters even
 when the pass returns an error. Outstanding debt and its latest reason remain in
 `replication_uploads`; counters are process-lifetime signals, not durable debt totals.
+
+`cairn_writer_commit_seconds_count` counts retained successful commit
+timings. Under pressure the sampling buffer may evict older measurements.
+Use it as a diagnostic rate, not an exact transaction ledger.
 
 The SQLite writer additionally exposes `cairn_writer_stage_seconds`, with fixed `stage`
 labels `admission`, `queue`, `begin`, `apply`, `commit`, and `checkpoint`, and `result=ok|error`.
@@ -188,9 +266,32 @@ Because a scrub that quietly verifies nothing is indistinguishable from a clean 
 
 ### 26.5 Request metrics and usage analytics
 
-Distinct from the scrape-only Prometheus series of Section 26.2, which are in-memory counters an external monitoring system samples, Cairn keeps a **stored, queryable time-series of API request activity** so the console can present a self-contained usage-analytics view without an external metrics stack. The two design constraints are that the request hot path must do no database work, and that a rolling month of history must stay bounded. Both are met by aggregating in memory and flushing in batches. Every completed request is classified into an operation name — `GetObject`, `PutObject`, `ListObjects`, the multipart operations, the coarse `Management` bucket for the control plane, and so on — and the request's target bucket and HTTP status class are noted; this tuple, floored to a configurable time window, indexes an in-process sharded counter that the request increments under a microsecond-held lock and nothing more. Alongside the count, each request also folds its **transferred bytes** (received and sent) and its **latency** — both as a running sum and into a small fixed-bucket histogram — into the same accumulated cell, so the hot path stays a single in-memory update. A background task periodically drains the accumulated cells and submits them as a single batched mutation through the same single writer that owns every other write, where they upsert-accumulate into a rollup table keyed by window, operation, bucket, and status class; the same flush prunes rows older than the retention horizon, so the table is self-bounding. Because storage is one row per active tuple per window rather than one row per request, a busy node costs a bounded number of rows per window, and the flush amortises all of a window's traffic into one transaction regardless of request rate.
+`GET /api/v1/metrics/requests?range=1d` serves the console's stored
+request history through the authenticated management API. By default
+the server groups requests into 60-second windows, flushes every 15 seconds
+and retains 31 days. A nonempty flush prunes expired rows. A rising
+`cairn_request_metrics_flush_failures_total` means the metadata writer
+did not acknowledge a nonempty batch. History may have gaps even if
+Prometheus scrapes continue to succeed. This counts failed batch writes,
+not failed S3 requests or an exact number of lost records.
 
-The query side answers a range — one day, one week, two weeks, or one month — by reading the rollup since that range's lower bound and **downsampling the timeline into a window chosen for the range** (five minutes for a day, an hour for a week, three hours for a fortnight, six hours for a month), so the returned series has a bounded number of points whatever the underlying row count. Each timeline point carries its requests, errors, bytes, and average latency, and the query also returns the breakdown by operation (with bytes and latency), by bucket, and by status class, plus range-wide totals: request and error counts, bytes moved, the average and a histogram-estimated 95th-percentile latency, the busiest window, and the number of active buckets. From these the console renders a Grafana-style responsive dashboard — stat tiles for volume, throughput, error rate, and latency alongside system storage figures, and time-series and breakdown panels — that reflows from three columns on a desktop to one on a phone. The whole subsystem is gated by configuration and, when disabled, neither accumulates nor spawns its flush, and its window granularity, flush cadence, and retention are operator-tunable (Section 28.2). This is the per-tenant, per-operation visibility an operator needs to understand the shape and cost of their traffic, provided from Cairn's own store rather than requiring a separate observability deployment.
+Bucket attribution uses path-style addressing. A saturated aggregation
+shard groups new bucket labels under `__other__`. Its byte fields use
+declared lengths, not verification by the client. Infrastructure probes,
+console assets and public share downloads do not enter these rollups.
+
+At response-head time, the server increments in-memory totals keyed by
+window, operation, bucket and HTTP status class. It records latency as a
+sum and a fixed-bucket histogram. The hot path does no database I/O for
+analytics. The background task drains the shards into one batched Writer
+mutation. Disabling [request metrics](configuration.md) stops accumulation
+and periodic flushes.
+
+The console queries `1d`, `1w`, `2w` or `1m`, with timeline intervals of
+five minutes, one hour, three hours or six hours respectively. It reports
+requests, errors, declared bytes, average and estimated p95 latency, busiest
+window and active buckets, with breakdowns by operation, bucket and status
+class. This is aggregate usage history, not a per-request audit trail.
 
 ---
 

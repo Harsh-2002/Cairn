@@ -272,11 +272,10 @@ impl AuthChain {
         let user_policy = match creds.inline_policy.as_deref() {
             Some(raw) => match cairn_authz::parse_user_policy(raw) {
                 Ok(policy) => Some(Arc::new(policy)),
-                Err(e) => {
+                Err(_) => {
                     tracing::warn!(
-                        access_key_id,
-                        error = ?e,
-                        "refusing session with malformed stored inline policy"
+                        error = "stored_session_policy_invalid",
+                        "Authentication refused: the stored session policy is invalid"
                     );
                     return Some(AuthOutcome::Denied(AuthError::PolicyUnavailable));
                 }
@@ -466,14 +465,13 @@ impl AuthChain {
                         .put_policy(&principal.user_id, Some(arc.clone()), observed);
                     principal.user_policy = Some(arc.clone());
                 }
-                Err(e) => {
+                Err(_) => {
                     // Never cache malformed as "absent": absence is authorization-significant for
                     // privileged principals. An operator fix bumps the epoch, but until then every
                     // request must fail rather than reuse a widening sentinel.
                     tracing::warn!(
-                        user_id = %principal.user_id,
-                        error = ?e,
-                        "refusing authentication with malformed stored user policy"
+                        error = "stored_user_policy_invalid",
+                        "Authentication refused: the stored user policy is invalid"
                     );
                     return Err(AuthError::PolicyUnavailable);
                 }
@@ -481,10 +479,10 @@ impl AuthChain {
             Ok(None) => self.cache.put_policy(&principal.user_id, None, observed),
             // A transient load error must not poison the cache and must not become policy absence.
             // Deny this request; the next request retries the read.
-            Err(e) => {
+            Err(_) => {
                 tracing::warn!(
-                    user_id = %principal.user_id, error = ?e,
-                    "refusing authentication because the user policy could not be loaded"
+                    error = "user_policy_read_failed",
+                    "Authentication refused: the user policy could not be loaded"
                 );
                 return Err(AuthError::PolicyUnavailable);
             }

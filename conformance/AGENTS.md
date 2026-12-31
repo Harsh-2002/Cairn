@@ -413,6 +413,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `warp_escalate.sh` — ramp warp concurrency to the single-writer ceiling; alive + zero errors.
 - `blob_limits.sh` (+`.py`) — out-of-space 507 on a small tmpfs, huge object, many objects paginated.
 - `load_profile.sh` (+`.py`) — throughput methodology, **NOT a gate**; see `../docs/benchmarks.md`.
+- `observability.py --bin target/debug/cairn` — exercise the text and JSON logs and scrape
+  `/metrics` on a private fixture. Run with `--fast` for the Linux `fast-io` build. Verify
+  request ID correlation, redaction, response status and body/fast-stream accounting.
 - `sendfile_keepalive.sh` — Python 3 pooled HTTP/1.1 and native HTTPS checks for a Linux `fast-io`
   build. Verify response bytes, TCP reuse across non-GET handoff, client-directed close and
   per-transport counters. Set

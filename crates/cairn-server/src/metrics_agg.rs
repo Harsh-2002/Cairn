@@ -1,8 +1,7 @@
-//! In-process request-metrics aggregator (ARCH 26.5). Every completed S3 and management API
-//! request is counted into a sharded set of maps with **zero database I/O on the hot path**: a
-//! request only takes one shard lock for the few microseconds it costs to bump a `u64`. A
-//! background flush periodically [`drain`](RequestMetricsAgg::drain)s the accumulated counts into a
-//! batched upsert through the single metadata writer.
+//! In-process usage analytics (ARCH 26.5). Classified S3 and management responses update
+//! sharded rollups at the response head, with **zero database I/O on the hot path**. A background
+//! flush periodically [`drain`](RequestMetricsAgg::drain)s the rollups into a batched upsert
+//! through the single metadata writer.
 //!
 //! The sharding mirrors the idiom in `cairn-meta`'s config cache: a fixed power-of-two number of
 //! independent `Mutex<HashMap<…>>` shards chosen by key hash, so concurrent recorders for different
@@ -18,12 +17,12 @@ use cairn_types::meta::RequestMetricRow;
 /// Number of lock shards. A power of two keeps the hash-to-shard reduction a single mask.
 const SHARDS: usize = 16;
 
-/// Per-shard cap on distinct metric keys (audit #22). The `bucket` dimension is derived from the
+/// Per-shard threshold for distinct metric keys (audit #22). The `bucket` dimension is derived from the
 /// request path, so a client can spray arbitrarily many distinct (even well-formed) bucket labels;
 /// without a cap that grows the in-process map and the flushed `request_metrics` time series
-/// without bound. Once a shard is saturated, a *new* key folds into [`OVERFLOW_BUCKET`] so total
-/// cardinality stays bounded by `SHARDS * MAX_KEYS_PER_SHARD`. Real deployments key by a bounded
-/// op × status × touched-bucket set per flush window, comfortably under this ceiling.
+/// without bound. Once a shard reaches the threshold, a new key folds into [`OVERFLOW_BUCKET`].
+/// Overflow rows are keyed by window, operation, and status class, so they can add more than one
+/// row per shard while preserving the aggregate breakdown.
 const MAX_KEYS_PER_SHARD: usize = 4096;
 
 /// Sentinel `bucket` label that overflow keys fold into once a shard is saturated. The additive
@@ -100,10 +99,10 @@ impl RequestMetricsAgg {
         }
     }
 
-    /// Count one completed request. `operation` is the classified op name, `bucket` the targeted
-    /// bucket (`""` for non-bucket ops), `status` the HTTP status code, `latency_ms` the request
-    /// duration in whole milliseconds, `bytes_in`/`bytes_out` the received/sent byte counts, and
-    /// `now_secs` the current epoch seconds. The lock is held only for the hashmap bump.
+    /// Count one response head. `operation` is the classified op name, `bucket` is the path-derived
+    /// bucket (`""` for non-bucket ops), and `status` is the response status. `latency_ms` is the
+    /// time to the head in whole milliseconds, `bytes_in`/`bytes_out` are declared lengths, and
+    /// `now_secs` is the current epoch seconds. The lock is held only for the hashmap update.
     // Each parameter is an independent dimension of the metric sample; bundling them into a struct
     // at this hot call site buys no clarity, so the eight-argument shape is deliberate.
     #[allow(clippy::too_many_arguments)]
@@ -122,9 +121,8 @@ impl RequestMetricsAgg {
         let key: MetricKey = (ts_bucket, operation, bucket.to_owned(), class);
         let shard = &self.shards[shard_of(&key)];
         let mut guard = shard.lock().unwrap();
-        // Cardinality guard (audit #22): once the shard is full, a new (attacker-influenceable)
-        // bucket label must not grow the map — fold it into the sentinel instead. An already-known
-        // key keeps accumulating in place.
+        // Cardinality guard (audit #22): once the shard reaches the threshold, stop adding
+        // distinct path-derived bucket labels. An already-known key keeps accumulating in place.
         let cell = if guard.len() >= MAX_KEYS_PER_SHARD && !guard.contains_key(&key) {
             let overflow: MetricKey = (ts_bucket, operation, OVERFLOW_BUCKET.to_owned(), class);
             guard.entry(overflow).or_default()
@@ -163,7 +161,7 @@ impl RequestMetricsAgg {
         }
     }
 
-    /// Atomically swap every shard's map out and flatten the accumulated counts into rows for a
+    /// Swap each shard's map out under its own lock and flatten the counts into rows for a
     /// batched upsert. Returns an empty vector when no traffic has been recorded since the last
     /// drain.
     #[must_use]

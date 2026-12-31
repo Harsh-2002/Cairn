@@ -368,7 +368,15 @@ impl SourceReader for HttpS3Source {
         let tags = match self.get_object_tags(bucket, key).await {
             Ok(tags) => tags,
             Err(e) => {
-                tracing::warn!(bucket, key, error = %e, "import: could not fetch object tags; continuing with no tags");
+                let cause = match e {
+                    ImportError::Retryable(_) => "retryable",
+                    ImportError::Unavailable(_) => "source_unavailable",
+                    ImportError::Terminal(_) => "terminal",
+                };
+                tracing::warn!(
+                    error = cause,
+                    "Import could not fetch object tags; continuing without them"
+                );
                 Vec::new()
             }
         };
@@ -467,8 +475,7 @@ fn build_client(config: &SourceConfig) -> Result<SourceClient, ImportError> {
     }
     let builder = if config.insecure_skip_verify {
         tracing::warn!(
-            endpoint = %config.endpoint,
-            "import source TLS certificate verification DISABLED (insecure_skip_verify)"
+            "Import source TLS certificate verification is disabled (insecure_skip_verify)"
         );
         let tls = ClientConfig::builder()
             .dangerous()

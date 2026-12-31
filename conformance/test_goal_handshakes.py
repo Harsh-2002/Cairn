@@ -60,6 +60,7 @@ class HandshakeChecks(unittest.TestCase):
             (probe.KTLS, "ok", 99, "ktls_offload_count_mismatch"),
             (probe.KTLS, "fallback", 3, "unexpected_ktls_fallback"),
             (probe.STREAMS, "error", 1, "tls_or_transfer_error"),
+            (probe.STREAMS, "shutdown", 1, "tls_or_transfer_error"),
             (probe.STREAMS, "ok", 99, "fast_stream_count_mismatch"),
             (probe.FALLBACK, "not_object", 1, "unexpected_get_path"),
         )

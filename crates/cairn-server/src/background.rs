@@ -80,7 +80,7 @@ impl TaskSet {
                     report.failed += 1;
                     tracing::warn!(
                         task = %task.name,
-                        error = %error,
+                        error = if error.is_cancelled() { "task_cancelled" } else { "task_panicked" },
                         "background task exited unexpectedly during shutdown"
                     );
                 }
@@ -105,11 +105,11 @@ impl TaskSet {
                         "background task exceeded the shutdown deadline and was cancelled"
                     );
                 }
-                Err(error) => {
+                Err(_) => {
                     report.failed += 1;
                     tracing::warn!(
                         task = %task.name,
-                        error = %error,
+                        error = "task_panicked",
                         "background task exited unexpectedly during shutdown"
                     );
                 }
@@ -300,7 +300,10 @@ impl StoppedBackgroundTasks {
                 && let Err(error) = overlay.shutdown().await
             {
                 overlay_failed = true;
-                tracing::error!(%error, "overlay fold task shutdown incomplete");
+                tracing::error!(
+                    error = metadata_error_code(&error),
+                    "Object index fold did not finish during shutdown"
+                );
             }
             let report = finalize_shutdown(&self.stack, self.request_metrics_retention_secs).await;
             (overlay_failed, report)
@@ -589,6 +592,7 @@ pub(crate) fn spawn(
     // hot path accumulates nothing and there is nothing to flush. Otherwise it periodically drains
     // the in-process aggregator into a batched upsert and prunes rows past the retention horizon.
     if cfg.request_metrics_enabled {
+        metrics::counter!("cairn_request_metrics_flush_failures_total").absolute(0);
         let flush_interval = Duration::from_secs(cfg.request_metrics_flush_secs.max(1));
         let retention_secs =
             request_metrics_retention_secs.expect("enabled request metrics have retention");
@@ -601,7 +605,11 @@ pub(crate) fn spawn(
                 shutdown.clone(),
             ),
         );
-        tracing::info!("request-metrics ingestion enabled");
+        tracing::info!(
+            flush_secs = flush_interval.as_secs(),
+            retention_days = cfg.request_metrics_retention_days,
+            "Request history enabled"
+        );
     }
 
     // The encrypted-suspect audit gauges (ARCH 20.5/26.4) — OPT-IN, and off unless the operator has
@@ -620,9 +628,11 @@ pub(crate) fn spawn(
         Some(raw) => match crate::replication_audit::parse_cutoff(raw) {
             // Config validation already rejected an unparseable value at load; this arm cannot fire
             // on a validated config, and refuses to guess a cutoff if it somehow does.
-            Err(e) => {
-                tracing::error!(error = %e, "CAIRN_REPLICATION_AUDIT_BEFORE is unusable; the \
-                 encrypted-suspect audit will not run")
+            Err(_) => {
+                tracing::error!(
+                    error = "invalid_replication_audit_cutoff",
+                    "CAIRN_REPLICATION_AUDIT_BEFORE must be an RFC 3339 timestamp or Unix epoch seconds; the audit will not run"
+                );
             }
             Ok(cutoff) => {
                 tracing::info!(
@@ -692,6 +702,18 @@ pub(crate) async fn wait_for_interval_or_shutdown(
     }
 }
 
+/// Bounded log code that never includes backend error text.
+pub(crate) fn metadata_error_code(error: &MetaError) -> &'static str {
+    match error {
+        MetaError::Engine(_) => "metadata_engine_error",
+        MetaError::OutOfSpace => "metadata_out_of_space",
+        MetaError::WriterClosed => "metadata_writer_closed",
+        MetaError::Integrity => "metadata_integrity_error",
+        MetaError::Conflict => "metadata_conflict",
+        _ => "metadata_operation_failed",
+    }
+}
+
 /// Drain one request-metrics snapshot through the writer. Background and final shutdown flushes
 /// share this seam so their retention and empty-drain behavior cannot drift.
 async fn flush_request_metrics_once(
@@ -709,7 +731,10 @@ async fn flush_request_metrics_once(
             rows,
             prune_before: Some(now_secs - retention_secs),
         })
-        .await?;
+        .await
+        .inspect_err(|_| {
+            metrics::counter!("cairn_request_metrics_flush_failures_total").increment(1);
+        })?;
     Ok(())
 }
 
@@ -728,7 +753,10 @@ async fn finalize_shutdown(
             Ok(()) => report.request_metric_flushes += 1,
             Err(error) => {
                 report.request_metric_failures += 1;
-                tracing::error!(%error, "final request-metrics flush failed");
+                tracing::error!(
+                    error = metadata_error_code(&error),
+                    "Could not save the final request history batch during shutdown"
+                );
             }
         }
     }
@@ -738,7 +766,11 @@ async fn finalize_shutdown(
             Ok(()) => report.seal_counter_flushes += 1,
             Err(error) => {
                 report.seal_counter_failures += 1;
-                tracing::error!(%error, shard, "final master-key seal-count flush failed");
+                tracing::error!(
+                    error = metadata_error_code(&error),
+                    shard,
+                    "Could not save the final master-key seal count"
+                );
             }
         }
     }
@@ -765,7 +797,11 @@ async fn finalize_shutdown(
             }
             Err(error) => {
                 report.checkpoint_failures += 1;
-                tracing::error!(%error, shard, "final SQLite checkpoint failed");
+                tracing::error!(
+                    error = metadata_error_code(&error),
+                    shard,
+                    "Could not run the final SQLite checkpoint"
+                );
             }
         }
     }
@@ -867,7 +903,10 @@ async fn replication_audit_loop(
                     );
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "replication encrypted-suspect audit failed"),
+            Err(_) => tracing::warn!(
+                error = "replication_audit_scan_failed",
+                "Encrypted-replica audit could not complete its scan"
+            ),
         }
         if !wait_for_interval_or_shutdown(AUDIT_INTERVAL, &mut shutdown).await {
             return;
@@ -877,10 +916,9 @@ async fn replication_audit_loop(
 
 /// Periodically flush the in-process request-metrics aggregator into the rollup table and prune
 /// rows past the retention horizon (ARCH 26.5). Each tick drains the accumulated counts and submits
-/// a single `RecordRequestMetrics` mutation through the single writer — the only DB touch the
-/// request-metrics subsystem makes, keeping the request hot path free of any DB I/O. `prune_before`
-/// is always supplied so old rows are reclaimed even on idle ticks, but a submit is skipped entirely
-/// when there is no traffic to flush to avoid a pointless write each interval.
+/// a single `RecordRequestMetrics` mutation through the single writer. Each nonempty flush also
+/// prunes older rows. Idle ticks do not submit a mutation, so idle history ages out on the next
+/// nonempty flush.
 async fn request_metrics_flush_loop(
     stack: Arc<AppStack>,
     interval: Duration,
@@ -889,7 +927,10 @@ async fn request_metrics_flush_loop(
 ) {
     while wait_for_interval_or_shutdown(interval, &mut shutdown).await {
         if let Err(e) = flush_request_metrics_once(&stack, retention_secs).await {
-            tracing::warn!(error = %e, "request metrics flush failed");
+            tracing::warn!(
+                error = metadata_error_code(&e),
+                "Could not save request history; the console may show a gap"
+            );
         }
     }
 }
@@ -914,7 +955,10 @@ async fn replication_prune_loop(
             .submit(Mutation::PruneReplicationOutbox { before_ms })
             .await
         {
-            tracing::warn!(error = %e, "replication outbox prune failed");
+            tracing::warn!(
+                error = metadata_error_code(&e),
+                "Could not prune the replication outbox"
+            );
         }
     }
 }
@@ -947,7 +991,10 @@ async fn events_outbox_prune_loop(
             .submit(Mutation::PruneEventsOutbox { before_ms })
             .await
         {
-            tracing::warn!(error = %e, "events outbox prune failed");
+            tracing::warn!(
+                error = metadata_error_code(&e),
+                "Could not prune the webhook outbox"
+            );
         }
     }
 }
@@ -1052,8 +1099,11 @@ async fn replication_loop(
         // than shipping to a default destination.
         let rule_destinations = match resolve_rule_destinations(&stack).await {
             Ok(map) => map,
-            Err(error) => {
-                tracing::warn!(%error, "replication: rule destination resolution failed; skipping drain");
+            Err(_) => {
+                tracing::warn!(
+                    error = "replication_bucket_list_failed",
+                    "Could not list buckets to resolve replication rule destinations; skipping this pass"
+                );
                 continue;
             }
         };
@@ -1068,8 +1118,11 @@ async fn replication_loop(
                         cached_default_sink = Some((rule_destinations, Arc::clone(&sink)));
                         Some(sink)
                     }
-                    Err(error) => {
-                        tracing::error!(%error, "replication sink construction failed; skipping drain");
+                    Err(_) => {
+                        tracing::error!(
+                            error = "default_replication_target_setup",
+                            "Could not configure the default replication target; check the endpoint and TLS settings"
+                        );
                         continue;
                     }
                 }
@@ -1108,23 +1161,29 @@ async fn resolve_rule_destinations(stack: &Arc<AppStack>) -> Result<RuleDestinat
             Ok(Some(doc)) => doc,
             Ok(None) => continue,
             Err(error) => {
-                tracing::warn!(bucket = %b.name.as_str(), %error,
-                    "replication: reading rule destinations failed; rule routes unavailable");
+                tracing::warn!(
+                    error = metadata_error_code(&error),
+                    "Could not read replication rules; routes for this bucket are unavailable"
+                );
                 continue;
             }
         };
         let cfg = match cairn_replication::parse_replication(doc.0.as_bytes()) {
             Ok(cfg) => cfg,
-            Err(error) => {
-                tracing::warn!(bucket = %b.name.as_str(), %error,
-                    "replication: parsing rule destinations failed; rule routes unavailable");
+            Err(_) => {
+                tracing::warn!(
+                    error = "replication_rules_invalid",
+                    "Stored replication rules are invalid; routes for this bucket are unavailable"
+                );
                 continue;
             }
         };
         for rule in cfg.rules.iter().filter(|rule| rule.enabled) {
             let Some(dest) = rule.destination.bucket() else {
-                tracing::warn!(bucket = %b.name.as_str(), rule = %rule.id,
-                    "replication: enabled rule has no destination bucket; rule route unavailable");
+                tracing::warn!(
+                    error = "replication_destination_missing",
+                    "An enabled replication rule has no destination bucket; its route is unavailable"
+                );
                 continue;
             };
             map.insert(
@@ -1166,7 +1225,7 @@ async fn multi_target_replication_loop(
     // Build a sink per named target once. A target whose sink fails to construct (a bad endpoint,
     // an unreadable CA bundle, conflicting trust knobs) is logged and dropped; the rest still run.
     let mut target_sinks: Vec<(ReplicationTarget, Arc<HttpS3Sink>)> = Vec::new();
-    for target in targets {
+    for (target_index, target) in targets.into_iter().enumerate() {
         match HttpS3Sink::new(
             target_sink_cfg(
                 &target,
@@ -1176,17 +1235,23 @@ async fn multi_target_replication_loop(
             sink_runtime.clone(),
         ) {
             Ok(sink) => target_sinks.push((target, Arc::new(sink))),
-            Err(e) => {
-                tracing::error!(target = %target.name, error = %e,
-                    "replication target sink construction failed; target disabled");
+            Err(_) => {
+                tracing::error!(
+                    target_index,
+                    error = "named_replication_target_setup",
+                    "Could not configure a named replication target; check its endpoint and TLS settings"
+                );
             }
         }
     }
     let default_sink = match default_cfg {
         Some(cfg) => match HttpS3Sink::new(cfg, sink_runtime.clone()) {
             Ok(s) => Some(Arc::new(s)),
-            Err(e) => {
-                tracing::error!(error = %e, "default replication sink construction failed");
+            Err(_) => {
+                tracing::error!(
+                    error = "default_replication_target_setup",
+                    "Could not configure the default replication target; check the endpoint and TLS settings"
+                );
                 None
             }
         },
@@ -1211,8 +1276,11 @@ async fn multi_target_replication_loop(
         .await
         {
             Ok(routes) => routes,
-            Err(error) => {
-                tracing::warn!(%error, "replication: target route resolution failed; skipping drain");
+            Err(_) => {
+                tracing::warn!(
+                    error = "replication_bucket_list_failed",
+                    "Could not list buckets to resolve replication target routes; skipping this pass"
+                );
                 continue;
             }
         };
@@ -1261,9 +1329,8 @@ async fn drain_with_router(
                 // Source-DEK resolve failures (ARCH 20/26/27). These are rescheduled as
                 // *unavailable*, which never consumes the attempt budget — so an object whose key
                 // id was permanently removed from the master ring retries forever and NEVER
-                // appears in `failed`. This counter is the only durable signal that such objects
-                // exist; a sustained non-zero rate means replication is silently stalled on local
-                // key material, not on the destination.
+                // appears in `failed`. This process-lifetime counter distinguishes that stall
+                // from a destination failure.
                 metrics::counter!("cairn_replication_dek_resolve_failed_total")
                     .increment(report.dek_resolve_failures as u64);
                 tracing::info!(
@@ -1274,7 +1341,10 @@ async fn drain_with_router(
                 );
             }
             Err(e) => {
-                tracing::warn!(error = %e, "replication run failed");
+                tracing::warn!(
+                    error = metadata_error_code(&e),
+                    "Replication could not complete the outbox pass"
+                );
                 return;
             }
         }
@@ -1307,7 +1377,10 @@ async fn resolve_stored_target_sinks(
     let buckets = match stack.meta.list_buckets(None).await {
         Ok(b) => b,
         Err(e) => {
-            tracing::warn!(error = %e, "replication: listing buckets for stored-target resolution failed");
+            tracing::warn!(
+                error = metadata_error_code(&e),
+                "Could not list buckets to resolve stored replication targets"
+            );
             return cache.sinks.clone().unwrap_or_default();
         }
     };
@@ -1323,17 +1396,21 @@ async fn resolve_stored_target_sinks(
             Ok(Some(doc)) => doc,
             Ok(None) => continue,
             Err(e) => {
-                tracing::warn!(bucket = %b.name.as_str(), error = %e,
-                    "replication: reading stored targets failed");
+                tracing::warn!(
+                    error = metadata_error_code(&e),
+                    "Could not read stored replication targets"
+                );
                 unstable = true;
                 continue;
             }
         };
         let targets = match cairn_replication::parse_targets(doc.0.as_bytes()) {
             Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(bucket = %b.name.as_str(), error = %e,
-                    "replication: parsing stored targets failed");
+            Err(_) => {
+                tracing::warn!(
+                    error = "stored_replication_targets_invalid",
+                    "Stored replication target configuration is invalid"
+                );
                 unstable = true;
                 continue;
             }
@@ -1357,9 +1434,11 @@ async fn resolve_stored_target_sinks(
             }
             let open = match cairn_replication::open_target(&stack.crypto, target) {
                 Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!(arn = %target.arn, error = %e,
-                        "replication: unsealing stored target failed");
+                Err(_) => {
+                    tracing::warn!(
+                        error = "replication_target_credentials_unavailable",
+                        "Could not open stored replication credentials; check the configured master-key ring"
+                    );
                     all_built = false;
                     continue;
                 }
@@ -1373,9 +1452,11 @@ async fn resolve_stored_target_sinks(
                 Ok(sink) => {
                     by_arn.insert(target.arn.clone(), Arc::new(sink));
                 }
-                Err(e) => {
-                    tracing::warn!(arn = %target.arn, error = %e,
-                        "replication: building sink for stored target failed");
+                Err(_) => {
+                    tracing::warn!(
+                        error = "stored_replication_target_setup",
+                        "Could not configure a stored replication target; check its endpoint and TLS settings"
+                    );
                     all_built = false;
                 }
             }
@@ -1464,35 +1545,39 @@ async fn resolve_target_routes(
                 continue;
             }
             Err(error) => {
-                tracing::warn!(bucket = %b.name.as_str(), %error,
-                    "replication: reading target routing config failed; failing closed");
+                tracing::warn!(
+                    error = metadata_error_code(&error),
+                    "Could not read replication rules; routes for this bucket are unavailable"
+                );
                 blocked.insert(b.name.as_str().to_owned());
                 continue;
             }
         };
         let cfg = match cairn_replication::parse_replication(doc.0.as_bytes()) {
             Ok(cfg) => cfg,
-            Err(error) => {
-                tracing::warn!(bucket = %b.name.as_str(), %error,
-                    "replication: parsing target routing config failed; failing closed");
+            Err(_) => {
+                tracing::warn!(
+                    error = "replication_rules_invalid",
+                    "Stored replication rules are invalid; routes for this bucket are unavailable"
+                );
                 blocked.insert(b.name.as_str().to_owned());
                 continue;
             }
         };
         for rule in cfg.rules.iter().filter(|rule| rule.enabled) {
             let Some(dest) = rule.destination.bucket() else {
-                tracing::warn!(bucket = %b.name.as_str(), rule = %rule.id,
-                    "replication: enabled rule has no destination bucket; failing closed");
+                tracing::warn!(
+                    error = "replication_destination_missing",
+                    "An enabled replication rule has no destination bucket; its route is unavailable"
+                );
                 blocked.insert(b.name.as_str().to_owned());
                 continue;
             };
             let sink = match_target(target_sinks, dest).or_else(|| {
                 default_sink.cloned().inspect(|_| {
                     tracing::warn!(
-                        bucket = %b.name.as_str(),
-                        rule = %rule.id,
-                        destination = %dest,
-                        "replication: no named target matches this bucket's destination; using default"
+                        outcome = "default_target_fallback",
+                        "No named replication target matches an enabled rule; using the default target"
                     );
                 })
             });
@@ -1500,10 +1585,8 @@ async fn resolve_target_routes(
                 routes.insert((b.name.as_str().to_owned(), rule.id.clone()), sink);
             } else {
                 tracing::warn!(
-                    bucket = %b.name.as_str(),
-                    rule = %rule.id,
-                    destination = %dest,
-                    "replication: no target matches this rule destination and no default sink is configured"
+                    error = "replication_target_missing",
+                    "No matching or default replication target is configured for an enabled rule"
                 );
                 blocked.insert(b.name.as_str().to_owned());
             }
@@ -1737,11 +1820,15 @@ async fn checkpoint_loop(
         let stores = stores.to_vec();
         async move {
             let mut sizes = Vec::with_capacity(stores.len());
-            for s in &stores {
+            for (shard, s) in stores.iter().enumerate() {
                 match s.wal_size_bytes().await {
                     Ok(bytes) => sizes.push(Some(bytes)),
                     Err(e) => {
-                        tracing::warn!(error = %e, "wal size probe failed");
+                        tracing::warn!(
+                            error = metadata_error_code(&e),
+                            shard,
+                            "Could not read the SQLite WAL size"
+                        );
                         sizes.push(None);
                     }
                 }
@@ -1818,7 +1905,7 @@ async fn checkpoint_loop(
         elapsed = Duration::ZERO;
 
         // Checkpoint every shard's WAL.
-        for store in &stores {
+        for (shard, store) in stores.iter().enumerate() {
             match store.checkpoint().await {
                 Ok(stats) => {
                     metrics::counter!("cairn_wal_checkpoints_total").increment(1);
@@ -1834,7 +1921,11 @@ async fn checkpoint_loop(
                         "wal checkpoint complete"
                     );
                 }
-                Err(e) => tracing::warn!(error = %e, "wal checkpoint failed"),
+                Err(e) => tracing::warn!(
+                    error = metadata_error_code(&e),
+                    shard,
+                    "Could not checkpoint the SQLite WAL"
+                ),
             }
         }
         // Refresh the gauge post-checkpoint so a truncating checkpoint's effect is visible, and
@@ -1916,19 +2007,8 @@ async fn metrics_loop(stack: Arc<AppStack>, mut shutdown: watch::Receiver<bool>)
     // permanently lagging/failing (audit: stale per-target gauges).
     let mut prev_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
     while wait_for_interval_or_shutdown(Duration::from_secs(15), &mut shutdown).await {
-        if let Ok(c) = stack.meta.aggregate_counts().await {
-            metrics::gauge!("cairn_buckets").set(c.buckets as f64);
-            metrics::gauge!("cairn_objects").set(c.objects as f64);
-            metrics::gauge!("cairn_versions").set(c.versions as f64);
-            metrics::gauge!("cairn_logical_bytes").set(c.logical_bytes as f64);
-            metrics::gauge!("cairn_physical_bytes").set(c.physical_bytes as f64);
-            let ratio = if c.physical_bytes > 0 {
-                c.logical_bytes as f64 / c.physical_bytes as f64
-            } else {
-                1.0
-            };
-            metrics::gauge!("cairn_compression_ratio").set(ratio);
-        }
+        // Drain bounded in-memory timing rings before waiting on metadata. The separate
+        // recorder upkeep drains only samples already handed to Prometheus.
 
         // Writer inbound queue depth (ARCH 26.2): the headline write-backpressure signal. Only the
         // concrete sqlite store exposes the writer handle; libSQL/Turso self-manage and have no
@@ -1937,14 +2017,8 @@ async fn metrics_loop(stack: Arc<AppStack>, mut shutdown: watch::Receiver<bool>)
             let depth: usize = stack.store.iter().map(|s| s.writer_queue_depth()).sum();
             metrics::gauge!("cairn_writer_queue_depth").set(depth as f64);
 
-            // Group-commit health (ARCH 26.2): the writer buffers a sample per durable batch off the
-            // fsync barrier; drain and record each into the histograms. commit_seconds climbing is a
-            // stall; batch_size collapsing to 1 under load means the batching broke. Sqlite-only,
-            // like the queue-depth gauge — libSQL/Turso self-manage and expose no writer handle.
-            let dropped = stack.store.iter().fold(0_u64, |total, store| {
-                total.saturating_add(store.dropped_writer_stage_samples())
-            });
-            metrics::counter!("cairn_writer_stage_samples_dropped_total").absolute(dropped);
+            // The separate commit/batch-size ring contains successful batches only and can
+            // evict old samples. The drop counter is for the completed-stage rings only.
             for s in &stack.store {
                 for sample in s.drain_writer_stage_samples() {
                     metrics::histogram!("cairn_writer_stage_seconds", "stage" => sample.stage,
@@ -1957,6 +2031,10 @@ async fn metrics_loop(stack: Arc<AppStack>, mut shutdown: watch::Receiver<bool>)
                     metrics::histogram!("cairn_writer_batch_size").record(sample.batch_size as f64);
                 }
             }
+            let dropped = stack.store.iter().fold(0_u64, |total, store| {
+                total.saturating_add(store.dropped_writer_stage_samples())
+            });
+            metrics::counter!("cairn_writer_stage_samples_dropped_total").absolute(dropped);
         }
 
         // Metadata config-cache effectiveness (ARCH 11.5). The cache is not a `metrics` dependency,
@@ -1989,8 +2067,8 @@ async fn metrics_loop(stack: Arc<AppStack>, mut shutdown: watch::Receiver<bool>)
         metrics::counter!("cairn_blob_object_write_timing_dropped_total")
             .absolute(stack.blob_local.object_write_timings_dropped_total());
         // Sampled ordinary PUT response-path waits share a selection decision within
-        // each request; unlike separate blob/Writer samples, their stage totals can
-        // be reconciled against the same sampled PUT handler population.
+        // each request, independently of blob/Writer samples. Stages may be bypassed or
+        // evicted, so even stages from a common sampler need not have equal counts.
         for sample in stack.s3.drain_put_timings() {
             metrics::histogram!(
                 "cairn_put_stage_seconds",
@@ -2005,27 +2083,38 @@ async fn metrics_loop(stack: Arc<AppStack>, mut shutdown: watch::Receiver<bool>)
         metrics::counter!("cairn_blob_plaintext_length_mismatch_total")
             .absolute(stack.blob_local.plaintext_length_mismatch_total());
 
+        if let Ok(c) = stack.meta.aggregate_counts().await {
+            metrics::gauge!("cairn_buckets").set(c.buckets as f64);
+            metrics::gauge!("cairn_objects").set(c.objects as f64);
+            metrics::gauge!("cairn_versions").set(c.versions as f64);
+            metrics::gauge!("cairn_logical_bytes").set(c.logical_bytes as f64);
+            metrics::gauge!("cairn_physical_bytes").set(c.physical_bytes as f64);
+            let ratio = if c.physical_bytes > 0 {
+                c.logical_bytes as f64 / c.physical_bytes as f64
+            } else {
+                1.0
+            };
+            metrics::gauge!("cairn_compression_ratio").set(ratio);
+        }
+
         // Replication health (ARCH 20/26) from the uncapped aggregate (no 10k probe cap). Lag is
         // the age of the oldest still-pending *enqueue* (not its backed-off next_attempt_at, which
         // a retry pushes into the future), so a fresh backlog raises lag immediately. Per-target
-        // gauges let an operator see which destination is lagging/failing (target cardinality is
-        // operator-bounded; per-bucket stays API-only to avoid unbounded label cardinality).
-        let now = clock.now();
+        // gauges let an operator see which destination is lagging/failing. The existing target
+        // label follows configured destinations; source bucket and key labels stay off the scrape.
         match stack.meta.replication_counts(None).await {
             Ok(c) => {
                 metrics::gauge!("cairn_replication_queue_depth").set(c.pending as f64);
                 metrics::gauge!("cairn_replication_claimed").set(c.claimed as f64);
                 metrics::gauge!("cairn_replication_failed").set(c.failed as f64);
-                // The honest "anything owed or stuck" signal: pending + in-flight + terminally
-                // failed. Unlike queue_depth/lag (which fall to 0 once a down target's backlog
-                // exhausts to `failed`), this is non-zero whenever ANY object is un-replicated, so a
-                // dashboard never reads "healthy" while objects are permanently un-shipped (audit:
-                // metrics read 0 once entries reach terminal failed).
+                // Include terminal failures while their rows are retained. This is an outbox
+                // entry count, not a durable census of versions that lack replicas.
                 metrics::gauge!("cairn_replication_unreplicated")
                     .set((c.pending + c.claimed + c.failed) as f64);
                 let lag_secs = if c.oldest_pending_at_ms == 0 {
                     0.0
                 } else {
+                    let now = clock.now();
                     ((now.as_millis() - c.oldest_pending_at_ms).max(0) as f64) / 1000.0
                 };
                 metrics::gauge!("cairn_replication_lag_seconds").set(lag_secs);
@@ -2048,7 +2137,10 @@ async fn metrics_loop(stack: Arc<AppStack>, mut shutdown: watch::Receiver<bool>)
                 }
                 prev_targets = seen;
             }
-            Err(e) => tracing::debug!(error = %e, "replication counts probe failed"),
+            Err(e) => tracing::debug!(
+                error = metadata_error_code(&e),
+                "Could not read replication counts"
+            ),
         }
     }
 }
@@ -2123,8 +2215,11 @@ async fn sweeper_loop(
                 Ok(Ok(batch)) => {
                     batch.claimed == MULTIPART_SWEEP_PAGE as usize && batch.retired == batch.claimed
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "storage cleanup batch failed");
+                Ok(Err(_)) => {
+                    tracing::warn!(
+                        error = "cleanup_batch_failed",
+                        "Storage cleanup could not complete the batch"
+                    );
                     false
                 }
                 Err(_) => {
@@ -2171,7 +2266,10 @@ async fn sweep_multipart_once(
         {
             Ok(sessions) => sessions,
             Err(error) => {
-                tracing::warn!(%error, "multipart sweeper could not list stale sessions");
+                tracing::warn!(
+                    error = metadata_error_code(&error),
+                    "Multipart sweeper could not list stale sessions"
+                );
                 break;
             }
         };
@@ -2197,15 +2295,13 @@ async fn sweep_multipart_once(
                     report.aborted += 1;
                 }
                 Ok(MutationOutcome::MultipartTerminal(MultipartTerminalOutcome::NotOwner)) => {}
-                Ok(outcome) => tracing::warn!(
-                    upload_id = %session.upload_id,
-                    ?outcome,
-                    "multipart sweeper received an unexpected abort outcome"
+                Ok(_) => tracing::warn!(
+                    error = "unexpected_multipart_abort_outcome",
+                    "Multipart sweeper received an unexpected abort outcome"
                 ),
                 Err(error) => tracing::warn!(
-                    upload_id = %session.upload_id,
-                    %error,
-                    "multipart sweeper failed to abort a stale session"
+                    error = metadata_error_code(&error),
+                    "Multipart sweeper could not abort a stale upload"
                 ),
             }
         }
@@ -2302,8 +2398,8 @@ enum ScrubOutcome {
 }
 
 /// The per-pass accounting. **INVARIANT: `scanned + skipped()` equals every version the pass
-/// walked.** `scanned` counts versions whose bytes were fully re-read AND hash-verified (`corrupt`
-/// is the subset of those that failed); `skipped` counts everything else, always with a reason. A
+/// walked.** `scanned` counts versions with a conclusive verified or corrupt result; a missing
+/// file can count as corrupt without a complete read. `skipped` counts everything else by reason. A
 /// pass that verifies nothing must be visibly distinguishable from a pass that verified everything
 /// and found nothing wrong — `scanned=0 skipped=N` says the first, `scanned=N skipped=0 corrupt=0`
 /// the second. Do not add an un-counted `continue`.
@@ -2401,7 +2497,10 @@ async fn scrub_loop(
         let buckets = match stack.meta.list_buckets(None).await {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(error = %e, "scrub: enumerating buckets failed");
+                tracing::warn!(
+                    error = metadata_error_code(&e),
+                    "Integrity scrub could not list buckets"
+                );
                 metrics::counter!("cairn_scrub_enumeration_errors_total", "stage" => "buckets")
                     .increment(1);
                 enum_errors += 1;
@@ -2430,7 +2529,10 @@ async fn scrub_loop(
                 let page = match stack.meta.list_versions(&bucket.name, &query).await {
                     Ok(p) => p,
                     Err(e) => {
-                        tracing::warn!(bucket = %bucket.name.as_str(), error = %e, "scrub: listing versions failed");
+                        tracing::warn!(
+                            error = metadata_error_code(&e),
+                            "Integrity scrub could not list object versions"
+                        );
                         metrics::counter!("cairn_scrub_enumeration_errors_total", "stage" => "versions")
                             .increment(1);
                         enum_errors += 1;
@@ -2441,6 +2543,7 @@ async fn scrub_loop(
                     if *shutdown.borrow() {
                         return;
                     }
+                    let mut row_id = None;
                     let outcome = if s.is_delete_marker {
                         ScrubOutcome::Skipped(SkipReason::DeleteMarker)
                     } else {
@@ -2450,19 +2553,26 @@ async fn scrub_loop(
                             .await
                         {
                             Ok(Some(row)) => {
-                                tokio::select! {
-                                outcome = scrub_local_version(&stack, bucket, &row, bytes_per_sec) => outcome,
+                                let outcome = tokio::select! {
+                                    outcome = scrub_local_version(&stack, bucket, &row, bytes_per_sec) => outcome,
                                     _ = shutdown.changed() => return,
+                                };
+                                if matches!(
+                                    outcome,
+                                    ScrubOutcome::Corrupt(_)
+                                        | ScrubOutcome::Skipped(SkipReason::KeyUnavailable)
+                                ) {
+                                    // The node-generated row ID identifies the blob without exposing
+                                    // a bucket, object key, or client-supplied version identifier.
+                                    row_id = uuid::Uuid::parse_str(&row.id).ok();
                                 }
+                                outcome
                             }
                             Ok(None) => ScrubOutcome::Skipped(SkipReason::MetadataUnavailable),
                             Err(e) => {
                                 tracing::warn!(
-                                    bucket = %bucket.name.as_str(),
-                                    key = ?s.key.as_str(),
-                                    version = %s.version_id.as_str(),
-                                    error = %e,
-                                    "scrub: re-reading version row failed"
+                                    error = metadata_error_code(&e),
+                                    "Integrity scrub could not read metadata for a listed object version"
                                 );
                                 ScrubOutcome::Skipped(SkipReason::MetadataUnavailable)
                             }
@@ -2474,21 +2584,18 @@ async fn scrub_loop(
                             metrics::counter!("cairn_scrub_corruption_total", "kind" => kind)
                                 .increment(1);
                             tracing::error!(
-                                bucket = %bucket.name.as_str(),
-                                key = ?s.key.as_str(),
-                                version = %s.version_id.as_str(),
+                                ?row_id,
                                 kind,
-                                "scrub: blob failed integrity verification"
+                                "Integrity scrub found a blob that failed verification"
                             );
                         }
                         ScrubOutcome::Skipped(SkipReason::KeyUnavailable) => {
                             // Loud but not an error: the operator needs to know a rotation window
                             // is shrinking coverage, without a corruption page.
                             tracing::warn!(
-                                bucket = %bucket.name.as_str(),
-                                key = ?s.key.as_str(),
-                                version = %s.version_id.as_str(),
-                                "scrub: data key unavailable, version not verified this pass"
+                                ?row_id,
+                                reason = SkipReason::KeyUnavailable.label(),
+                                "Integrity scrub skipped a blob because its data key is unavailable"
                             );
                         }
                         _ => {}
@@ -2789,7 +2896,10 @@ async fn lifecycle_loop(
         let buckets = match stack.meta.list_buckets(None).await {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(error = %e, "lifecycle: listing buckets failed");
+                tracing::warn!(
+                    error = metadata_error_code(&e),
+                    "Lifecycle could not list buckets"
+                );
                 continue;
             }
         };
@@ -2819,7 +2929,7 @@ async fn lifecycle_loop(
             .await
         {
             Ok(report) => tracing::info!(?report, "lifecycle scan complete"),
-            Err(e) => tracing::warn!(error = %e, "lifecycle scan failed"),
+            Err(e) => tracing::warn!(error = metadata_error_code(&e), "Lifecycle scan failed"),
         }
         // Expiration wins over transition. A pending restore must still run if the
         // lifecycle rule has since been removed.
@@ -2845,7 +2955,10 @@ async fn ttl_loop(stack: Arc<AppStack>, interval: Duration, mut shutdown: watch:
         let buckets = match stack.meta.list_buckets(None).await {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(error = %e, "object TTL: listing buckets failed");
+                tracing::warn!(
+                    error = metadata_error_code(&e),
+                    "Object TTL sweeper could not list buckets"
+                );
                 continue;
             }
         };
@@ -2882,7 +2995,7 @@ async fn ttl_loop(stack: Arc<AppStack>, interval: Duration, mut shutdown: watch:
                 metrics::counter!("cairn_object_ttl_sweep_errors_total").increment(report.errors);
                 tracing::info!(?report, "object TTL sweep complete");
             }
-            Err(e) => tracing::warn!(error = %e, "object TTL sweep failed"),
+            Err(e) => tracing::warn!(error = metadata_error_code(&e), "Object TTL sweep failed"),
         }
     }
 }
@@ -2925,7 +3038,10 @@ async fn webhook_loop(
                     dropped += report.dropped;
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "webhook drain failed");
+                    tracing::warn!(
+                        error = metadata_error_code(&e),
+                        "Webhook delivery could not complete the outbox pass"
+                    );
                     break;
                 }
             }

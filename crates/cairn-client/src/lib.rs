@@ -10,7 +10,8 @@
 //!
 //! It carries no privileged logic of its own: every command maps to one (occasionally two) HTTP
 //! calls, prints a concise human summary by default or the raw JSON under `--json`, and exits
-//! non-zero on any non-2xx response, surfacing the management API's `{error, request_id}` envelope.
+//! non-zero on any non-2xx response, reporting the HTTP status, known error categories, and
+//! validated Cairn request IDs on stderr.
 //!
 //! The wire response shapes are mirrored here as minimal `Deserialize` structs rather than reused
 //! from `cairn_control::wire`, whose `wire` module is private to that crate; mirroring keeps this
@@ -545,8 +546,7 @@ pub enum ObjectCmd {
 #[derive(Debug, Deserialize)]
 struct ErrorResp {
     error: String,
-    #[serde(default)]
-    request_id: String,
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -944,6 +944,7 @@ fn file_body(file: std::fs::File) -> ClientBody {
 /// A completed HTTP response: status plus the fully-buffered body.
 struct HttpResponse {
     status: u16,
+    request_id: Option<String>,
     body: Bytes,
 }
 
@@ -981,12 +982,21 @@ async fn send_raw(
     }
     let req = builder
         .body(body)
-        .map_err(|e| format!("failed to build request: {e}"))?;
+        .map_err(|_| "Could not build the Cairn request")?;
     client
         .request(req)
         .await
-        .map_err(|e| format!("transport error talking to {url}: {e}"))
+        .map_err(|error| transport_failure(&error).to_owned())
 }
+
+fn transport_failure(error: &hyper_util::client::legacy::Error) -> &'static str {
+    if error.is_connect() {
+        "Could not connect to Cairn; check the configured endpoint, network, and TLS"
+    } else {
+        "Did not receive an HTTP response from Cairn; check server logs and verify writes before retrying"
+    }
+}
+
 fn request_builder(cfg: &ClientConfig, method: Method, url: &str) -> http::request::Builder {
     let mut builder = Request::builder().method(method).uri(url);
     if let Some(token) = &cfg.token {
@@ -1019,58 +1029,176 @@ async fn send(
         full_body(body),
     )
     .await?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-        .map_err(|e| format!("failed to read response body: {e}"))?;
-    Ok(HttpResponse { status, body })
+    collect_api_response(resp).await
 }
 
-/// Collect a bounded prefix of an error response body (diagnostics only; CON-11 keeps streaming
-/// successes out of memory).
-async fn collect_error_body(mut body: hyper::body::Incoming) -> Result<Bytes, String> {
+async fn collect_api_response(
+    response: http::Response<hyper::body::Incoming>,
+) -> Result<HttpResponse, String> {
+    let status = response.status();
+    let request_id = wire::response_request_id(response.headers()).map(str::to_owned);
+    let body = response.into_body();
+    let body = if status.is_success() {
+        body.collect().await.map(|b| b.to_bytes()).map_err(|_| {
+            with_request_id(
+                "Could not read the Cairn response body".into(),
+                request_id.as_deref(),
+            )
+        })?
+    } else {
+        collect_diagnostic_body(body).await
+    };
+    Ok(HttpResponse {
+        status: status.as_u16(),
+        request_id,
+        body,
+    })
+}
+
+/// Error details are best-effort; preserve the HTTP status if the body is incomplete.
+async fn collect_diagnostic_body(mut body: hyper::body::Incoming) -> Bytes {
     const MAX_ERROR_BODY: usize = 64 * 1024;
-    let mut out = Vec::new();
-    while out.len() < MAX_ERROR_BODY {
-        let Some(frame) = body.frame().await else {
-            break;
-        };
-        let frame = frame.map_err(|error| format!("failed to read response body: {error}"))?;
-        if let Ok(data) = frame.into_data() {
-            let take = data.len().min(MAX_ERROR_BODY - out.len());
-            out.extend_from_slice(&data[..take]);
-            if take < data.len() {
-                break;
+    const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    tokio::time::timeout(ERROR_BODY_TIMEOUT, async move {
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else {
+                return Bytes::new();
+            };
+            if let Ok(data) = frame.into_data() {
+                if data.len() > MAX_ERROR_BODY - out.len() {
+                    return Bytes::new();
+                }
+                out.extend_from_slice(&data);
             }
         }
-    }
-    Ok(Bytes::from(out))
+        Bytes::from(out)
+    })
+    .await
+    .unwrap_or_default()
 }
 
-/// Render a non-2xx management-API response as a one-line error string, preferring the structured
-/// `{error, request_id}` envelope and falling back to the raw body.
-fn format_api_error(resp: &HttpResponse) -> String {
-    if let Ok(err) = serde_json::from_slice::<ErrorResp>(&resp.body) {
-        if err.request_id.is_empty() {
-            format!("server error ({}): {}", resp.status, err.error)
-        } else {
-            format!(
-                "server error ({}): {} (request id {})",
-                resp.status, err.error, err.request_id
-            )
-        }
-    } else {
-        let text = String::from_utf8_lossy(&resp.body);
-        format!("server error ({}): {}", resp.status, text.trim())
+fn with_request_id(mut message: String, request_id: Option<&str>) -> String {
+    if let Some(id) = request_id {
+        message.push_str(" (request ID ");
+        message.push_str(id);
+        message.push(')');
     }
+    message
+}
+
+fn response_failure(
+    operation: &str,
+    status: u16,
+    diagnostic: Option<&'static str>,
+    request_id: Option<&str>,
+) -> String {
+    let status_text = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|code| code.canonical_reason());
+    let mut message = match status_text {
+        Some(reason) => format!("{operation} failed: HTTP {status} {reason}"),
+        None => format!("{operation} failed: HTTP {status}"),
+    };
+    if let Some(diagnostic) = diagnostic {
+        message.push_str(": ");
+        message.push_str(diagnostic);
+    }
+    with_request_id(message, request_id)
+}
+
+/// Classify exact management error messages; never format the server's input as text.
+fn api_diagnostic(status: u16, error: &str) -> Option<&'static str> {
+    const SAFE_MESSAGES: &[(u16, &str)] = &[
+        (400, "invalid OIDC settings document"),
+        (400, "invalid OIDC discovery test document"),
+        (400, "OIDC issuer and client_id are required"),
+        (
+            400,
+            "OIDC display_name must contain at most 128 printable characters",
+        ),
+        (
+            400,
+            "OIDC client_id must be non-empty when enabled and at most 512 printable characters",
+        ),
+        (
+            400,
+            "OIDC scopes must contain unique tokens, including openid",
+        ),
+        (
+            400,
+            "OIDC group_claim must contain 1–128 printable characters",
+        ),
+        (
+            400,
+            "OIDC allowed_groups must contain unique names and cannot be empty when enabled",
+        ),
+        (400, "OIDC client_secret is required when enabled"),
+        (400, "OIDC client_secret exceeds 4096 bytes"),
+        (
+            400,
+            "saved OIDC client_secret cannot be opened; supply a replacement",
+        ),
+        (400, "policy must be valid UTF-8 JSON"),
+        (409, "bucket already exists"),
+        (409, "bucket is not empty"),
+        (409, "bucket contains Object Lock protected object versions"),
+        (409, "user changed concurrently; retry"),
+    ];
+    let message = match (status, error) {
+        (
+            400,
+            "invalid OIDC issuer"
+            | "OIDC issuer must be an absolute HTTPS URL without a query or fragment (loopback HTTP is allowed)",
+        ) => {
+            "Use an absolute HTTPS issuer URL without a query or fragment; loopback HTTP is also allowed"
+        }
+        (403, "forbidden") => "Check that the configured credentials have administrator access",
+        (
+            409,
+            "OIDC settings are managed by CAIRN_OIDC_* environment variables"
+            | "settings are managed by CAIRN_OIDC_*",
+        ) => OIDC_ENV_MANAGED,
+        (409, "OIDC settings changed; reload and retry" | "revision mismatch") => {
+            "Run 'cairn oidc status' and retry with the current revision"
+        }
+        (
+            502,
+            "OIDC provider discovery or signing keys could not be validated"
+            | "provider discovery failed",
+        ) => "OIDC provider discovery failed; check the issuer URL and signing keys",
+        (503, "OIDC settings are unavailable") => {
+            "OIDC settings are unavailable; check server logs"
+        }
+        _ => {
+            return SAFE_MESSAGES.iter().copied().find_map(|(code, message)| {
+                (code == status && message == error).then_some(message)
+            });
+        }
+    };
+    Some(message)
+}
+
+fn format_api_error(resp: &HttpResponse) -> String {
+    let error = serde_json::from_slice::<ErrorResp>(&resp.body).ok();
+    let diagnostic = error
+        .as_ref()
+        .and_then(|error| api_diagnostic(resp.status, &error.error));
+    let request_id = resp
+        .request_id
+        .as_deref()
+        .or_else(|| wire::validated_request_id(error.as_ref()?.request_id.as_deref()?));
+    response_failure("Management request", resp.status, diagnostic, request_id)
 }
 
 /// Decode a successful JSON body into `T`, mapping a decode failure to a printable error.
 fn decode<T: for<'de> Deserialize<'de>>(resp: &HttpResponse) -> Result<T, String> {
-    serde_json::from_slice(&resp.body).map_err(|e| format!("malformed server response: {e}"))
+    serde_json::from_slice(&resp.body).map_err(|_| {
+        with_request_id(
+            "Cairn returned a malformed JSON response".into(),
+            resp.request_id.as_deref(),
+        )
+    })
 }
 
 /// Pretty-print a JSON byte body, falling back to the raw bytes if it is not valid JSON.
@@ -1266,7 +1394,7 @@ async fn bucket_config(
                 )
             })?;
             let body = std::fs::read(&file)
-                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                .map_err(|e| format!("Could not read the bucket configuration file: {e}"))?;
             let resp =
                 api_send(client, cfg, Method::PUT, &subpath, Some(Bytes::from(body))).await?;
             if cfg.json {
@@ -1534,7 +1662,7 @@ fn parse_quota(value: &str) -> Result<Option<u64>, String> {
     value
         .parse::<u64>()
         .map(Some)
-        .map_err(|_| format!("invalid quota '{value}': expected a byte count or 'none'"))
+        .map_err(|_| "invalid quota: expected a byte count or 'none'".to_owned())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1581,7 +1709,7 @@ async fn import(client: &HttpClient, cfg: &ClientConfig, cmd: ImportCmd) -> Resu
             let ca_cert_pem = match &ca_cert {
                 Some(p) => Some(
                     std::fs::read_to_string(p)
-                        .map_err(|e| format!("reading CA certificate {}: {e}", p.display()))?,
+                        .map_err(|e| format!("Could not read the source CA certificate: {e}"))?,
                 ),
                 None => None,
             };
@@ -1731,9 +1859,9 @@ async fn poll_import(client: &HttpClient, cfg: &ClientConfig, id: &str) -> Resul
         match d.entry.state.as_str() {
             "completed" | "cancelled" => return Ok(()),
             "failed" => {
-                return Err(format!(
-                    "import failed: {}",
-                    d.last_error.as_deref().unwrap_or("(no error recorded)")
+                return Err(with_request_id(
+                    "Import failed; run 'cairn import status' for job details".to_owned(),
+                    resp.request_id.as_deref(),
                 ));
             }
             _ => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
@@ -1946,10 +2074,7 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
             )
             .await?;
             if !response.status().is_success() {
-                return Err(format!(
-                    "Cairn returned HTTP {}",
-                    response.status().as_u16()
-                ));
+                return Err(wire::format_s3_error("Object stat", response).await);
             }
             let stat = wire::ObjectStat::from_headers(response.headers())?;
             if cfg.json {
@@ -1988,16 +2113,15 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
                 full_body(Bytes::new()),
             )
             .await?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                let body = collect_error_body(resp.into_body()).await?;
-                return Err(format_api_error(&HttpResponse { status, body }));
+            if !resp.status().is_success() {
+                return Err(wire::format_s3_error("Object download", resp).await);
             }
-            let written = wire::write_body(resp.into_body(), output.as_deref()).await?;
-            if let Some(path) = output
-                && !cfg.json
-            {
-                eprintln!("wrote {written} bytes to {}", path.display());
+            let request_id = wire::response_request_id(resp.headers()).map(str::to_owned);
+            let written = wire::write_body(resp.into_body(), output.as_deref())
+                .await
+                .map_err(|error| with_request_id(error, request_id.as_deref()))?;
+            if output.is_some() && !cfg.json {
+                eprintln!("Downloaded {written} bytes");
             }
             Ok(())
         }
@@ -2023,10 +2147,8 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
                 file_body(opened),
             )
             .await?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                let body = collect_error_body(resp.into_body()).await?;
-                return Err(format_api_error(&HttpResponse { status, body }));
+            if !resp.status().is_success() {
+                return Err(wire::format_s3_error("Object upload", resp).await);
             }
             let version = wire::header_text(resp.headers(), "x-amz-version-id");
             let etag = wire::header_text(resp.headers(), "etag");
@@ -2063,10 +2185,8 @@ async fn object(client: &HttpClient, cfg: &ClientConfig, cmd: ObjectCmd) -> Resu
                 full_body(Bytes::new()),
             )
             .await?;
-            let status = resp.status().as_u16();
             if !resp.status().is_success() {
-                let body = collect_error_body(resp.into_body()).await?;
-                return Err(format_api_error(&HttpResponse { status, body }));
+                return Err(wire::format_s3_error("Object deletion", resp).await);
             }
             let version = wire::header_text(resp.headers(), "x-amz-version-id");
             let marker = wire::header_text(resp.headers(), "x-amz-delete-marker") == Some("true");
@@ -2365,9 +2485,8 @@ async fn oidc_set(
     let mut body = OidcRequestBody(Zeroizing::new(Vec::new()));
     serde_json::to_writer(&mut *body.0, &update)
         .map_err(|_| "could not encode OIDC settings".to_owned())?;
-    let sends_secret = client_secret.is_some();
     drop(secret);
-    let response = api_request(
+    let response = api_send(
         client,
         cfg,
         Method::PUT,
@@ -2375,23 +2494,7 @@ async fn oidc_set(
         Some(Bytes::from_owner(body)),
     )
     .await?;
-    match response.status {
-        200..300 => decode_oidc(&response),
-        409 => {
-            if let Ok(error) = serde_json::from_slice::<ErrorResp>(&response.body)
-                && error.error.contains("CAIRN_OIDC_")
-            {
-                return Err(OIDC_ENV_MANAGED.to_owned());
-            }
-            Err("OIDC settings conflict (HTTP 409); run 'cairn oidc status' and retry with the current revision".to_owned())
-        }
-        // A proxy or server that rejects the request could echo its body. When supplying
-        // a secret, report the HTTP status without relaying that response.
-        status if sends_secret => Err(format!(
-            "OIDC settings update failed (HTTP {status}); check the settings and server logs"
-        )),
-        _ => Err(format_api_error(&response)),
-    }
+    decode_oidc(&response)
 }
 
 // Let the HTTP body own a buffer that is scrubbed when the last reference is dropped.
@@ -2465,13 +2568,21 @@ async fn oidc_test(
     .await?;
     let discovery: OidcDiscovery = decode_oidc(&resp)?;
     if !discovery.ok {
-        return Err("OIDC provider discovery failed".to_owned());
+        return Err(with_request_id(
+            "OIDC provider discovery failed".to_owned(),
+            resp.request_id.as_deref(),
+        ));
     }
     Ok(discovery)
 }
 
 fn decode_oidc<T: for<'de> Deserialize<'de>>(response: &HttpResponse) -> Result<T, String> {
-    serde_json::from_slice(&response.body).map_err(|_| "malformed OIDC server response".to_owned())
+    serde_json::from_slice(&response.body).map_err(|_| {
+        with_request_id(
+            "malformed OIDC server response".to_owned(),
+            response.request_id.as_deref(),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2820,6 +2931,7 @@ mod tests {
 
     #[tokio::test]
     async fn oidc_test_posts_optional_issuer_and_surfaces_provider_failure() {
+        let request_id = "1234567890ab42cdcdef1234567890ab";
         let discovery = json!({
             "ok": true,
             "issuer": "https://id.test",
@@ -2841,7 +2953,7 @@ mod tests {
                 path: "/api/v1/settings/oidc/test",
                 request: Some(json!({"issuer": "https://other-id.test"})),
                 status: 502,
-                response: json!({"error": "provider discovery failed", "request_id": "req-502"}),
+                response: json!({"error": "provider discovery failed", "request_id": request_id}),
             },
         ])
         .await;
@@ -2853,7 +2965,7 @@ mod tests {
         };
         assert!(error.contains("502"));
         assert!(error.contains("provider discovery failed"));
-        assert!(error.contains("req-502"));
+        assert!(error.contains(&format!("(request ID {request_id})")));
         peer.await.unwrap();
     }
 
@@ -3002,26 +3114,164 @@ mod tests {
     }
 
     #[test]
-    fn format_api_error_prefers_envelope_with_request_id() {
+    fn format_api_error_uses_status_and_cairn_request_id_without_reflected_text() {
+        let request_id = "1234567890abcdef1234567890abcdef";
         let resp = HttpResponse {
             status: 404,
-            body: Bytes::from(r#"{"error":"not found","request_id":"abc123"}"#),
+            request_id: Some(request_id.to_owned()),
+            body: Bytes::from_static(
+                br#"{"error":"private-path\nforged line","request_id":"private-token"}"#,
+            ),
         };
-        let msg = format_api_error(&resp);
-        assert!(msg.contains("404"));
-        assert!(msg.contains("not found"));
-        assert!(msg.contains("abc123"));
+        assert_eq!(
+            format_api_error(&resp),
+            format!("Management request failed: HTTP 404 Not Found (request ID {request_id})")
+        );
     }
 
     #[test]
-    fn format_api_error_falls_back_to_raw_body() {
+    fn format_api_error_omits_unstructured_upstream_body() {
         let resp = HttpResponse {
             status: 502,
-            body: Bytes::from("upstream boom"),
+            request_id: None,
+            body: Bytes::from(
+                "proxy echoed https://user:password@example.test/private?token=secret",
+            ),
         };
-        let msg = format_api_error(&resp);
-        assert!(msg.contains("502"));
-        assert!(msg.contains("upstream boom"));
+        assert_eq!(
+            format_api_error(&resp),
+            "Management request failed: HTTP 502 Bad Gateway"
+        );
+    }
+
+    #[test]
+    fn api_error_allowlist_matches_complete_message_and_status() {
+        let header_id = "1234567890abcdef1234567890abcdef";
+        let body_id = "abcdef1234567890abcdef1234567890";
+        let message = "OIDC provider discovery or signing keys could not be validated";
+        let resp = HttpResponse {
+            status: 502,
+            request_id: Some(header_id.to_owned()),
+            body: Bytes::from(
+                json!({"error": message, "request_id": body_id, "extra": "private-data"})
+                    .to_string(),
+            ),
+        };
+        assert_eq!(
+            format_api_error(&resp),
+            format!(
+                "Management request failed: HTTP 502 Bad Gateway: OIDC provider discovery failed; check the issuer URL and signing keys (request ID {header_id})"
+            )
+        );
+
+        let resp = HttpResponse {
+            status: 400,
+            ..resp
+        };
+        assert_eq!(
+            format_api_error(&resp),
+            format!("Management request failed: HTTP 400 Bad Request (request ID {header_id})")
+        );
+
+        let reflected = "https://user:secret@private.test/issuer?token=secret\nforged line";
+        let resp = HttpResponse {
+            status: 502,
+            request_id: None,
+            body: Bytes::from(
+                json!({"error": format!("{message}: {reflected}"), "request_id": reflected})
+                    .to_string(),
+            ),
+        };
+        assert_eq!(
+            format_api_error(&resp),
+            "Management request failed: HTTP 502 Bad Gateway"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_api_request_preserves_status_and_request_id_when_error_body_stalls() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let request_id = "1234567890abcdef1234567890abcdef";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let cfg = ClientConfig::resolve(&opts(&endpoint, Some("admin"), Some("test-key"), false));
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0]).await.unwrap();
+            // Send a recognizable JSON prefix, but leave the declared response body incomplete.
+            let body_prefix = r#"{"error":"bucket is not empty"}"#;
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nx-amz-request-id: {request_id}\r\n\r\n{body_prefix}",
+                body_prefix.len() + 1
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wire::run(
+                &build_client(),
+                &cfg,
+                wire::Surface::Api,
+                wire::RequestCommand::Request {
+                    method: Method::GET,
+                    path: "/overview".to_owned(),
+                    header: Vec::new(),
+                    file: None,
+                    output: None,
+                    show_headers: false,
+                },
+            ),
+        )
+        .await;
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            result
+                .expect("the stalled error body delayed the request indefinitely")
+                .unwrap_err(),
+            format!("Management request failed: HTTP 409 Conflict (request ID {request_id})")
+        );
+    }
+
+    #[tokio::test]
+    async fn management_transport_error_omits_target_details() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let cfg =
+            ClientConfig::resolve(&opts(&endpoint, Some("admin"), Some("private-token"), true));
+        let url = format!("{endpoint}/private-bucket/private-key?versionId=private-version");
+        // Close the connection after the request arrives without sending an HTTP response.
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request_byte = [0u8; 1];
+            socket.read_exact(&mut request_byte).await.unwrap();
+        });
+        let client = build_client();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_raw(
+                &client,
+                &cfg,
+                Method::GET,
+                &url,
+                None,
+                None,
+                full_body(Bytes::new()),
+            ),
+        )
+        .await
+        .expect("transport regression exceeded its deadline");
+        peer.await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("Did not receive an HTTP response from Cairn"));
+        assert!(!error.contains("private-"));
+        assert!(!error.contains(&endpoint));
     }
 
     #[test]

@@ -65,7 +65,7 @@ def parse_counters(text):
             require(labels["transport"] in {"plain", "ktls"} and labels["result"] in {"ok", "error", "shutdown"},
                     f"unexpected sendfile series: {line!r}")
         if metric == STREAMS:
-            require(labels["result"] in {"ok", "error"}, f"unexpected fast-I/O stream series: {line!r}")
+            require(labels["result"] in {"ok", "error", "shutdown"}, f"unexpected fast-I/O stream series: {line!r}")
         if metric == KTLS:
             require(labels["result"] in {"ok", "fallback", "error"}, f"unexpected kTLS series: {line!r}")
         key = (metric, tuple(sorted(labels.items())))
@@ -103,6 +103,7 @@ def sendfile_delta(delta, eligible_count, exact=None, *, transport="plain"):
     require(errors == shutdown == 0,
             f"sendfile attempts={ok + errors + shutdown}: ok={ok} error={errors} shutdown={shutdown}")
     require(delta.get((STREAMS, (("result", "error"),)), 0) == 0, "fast-I/O streaming reported an error")
+    require(delta.get((STREAMS, (("result", "shutdown"),)), 0) == 0, "fast-I/O streaming interrupted by shutdown")
     require(ok <= eligible_count, f"sendfile reported {ok} successes for {eligible_count} eligible GETs")
     require(exact is None or ok == exact, f"expected {exact} successful sendfile GETs, got {ok}")
     return ok
@@ -219,7 +220,7 @@ class Node:
 
 @contextmanager
 def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tls_context=None,
-                 read_slots=None, prepare=None):
+                 read_slots=None, prepare=None, log_format=None, concurrency=None, request_metrics=True):
     require(os.access(binary, os.X_OK) and binary.is_file(), f"binary not executable: {binary}")
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -234,6 +235,12 @@ def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tl
                    CAIRN_MASTER_KEY=secrets.token_hex(32), CAIRN_ROOT_ACCESS_KEY=ACCESS,
                    CAIRN_ROOT_SECRET_KEY=secret, CAIRN_ENCRYPT_AT_REST="false",
                    CAIRN_UPDATE_CHECK_ENABLED="false", CAIRN_FASTIO_MIN_BYTES=str(floor))
+        if log_format is not None:
+            env.update(CAIRN_LOG_FORMAT=log_format, CAIRN_LOG_LEVEL="info")
+        if concurrency is not None:
+            env.update(CAIRN_CONCURRENCY_LIMIT=str(concurrency), CAIRN_REQUEST_TIMEOUT_SECS="3")
+        if not request_metrics:
+            env["CAIRN_REQUEST_METRICS_ENABLED"] = "false"
         if tls_cert is not None:
             env.update(CAIRN_TLS_CERT_PATH=str(tls_cert), CAIRN_TLS_KEY_PATH=str(tls_key))
         # Bootstrap stdout contains credentials. Do not place it in the report or failure output.

@@ -33,6 +33,13 @@ class OfflineSocket:
 
 
 class SendfileProbeTest(unittest.TestCase):
+    def test_stream_shutdown_is_not_a_successful_fallback(self):
+        shutdown = 'cairn_fastio_stream_get_total{result="shutdown"} 1\n'
+        before = parse_counters(metrics())
+        after = parse_counters(metrics(3, 1, shutdown))
+        with self.assertRaisesRegex(RuntimeError, "interrupted by shutdown"):
+            sendfile_delta(counter_delta(before, after), 1)
+
     def test_fallback_is_not_a_get_and_errors_do_not_count_as_success(self):
         before = parse_counters(metrics())
         fallback = 'cairn_sendfile_fallback_total{reason="method"} 7\n'

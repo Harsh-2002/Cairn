@@ -51,7 +51,7 @@ pub fn map(err: &Error) -> (StatusCode, &'static str) {
 pub fn error_response(err: &Error, resource: &str, request_id: &str) -> S3Response {
     let (status, code) = map(err);
     // Never surface internal error detail (crypto/blob/IO/internal messages) in the client-facing
-    // `<Message>` (audit #28): a 5xx logs the real cause server-side and returns a generic message,
+    // `<Message>` (audit #28): a 5xx is logged with its request ID and returns a generic message,
     // matching AWS's opaque InternalError. Client (4xx) errors keep their descriptive, S3-standard
     // message.
     //
@@ -63,7 +63,13 @@ pub fn error_response(err: &Error, resource: &str, request_id: &str) -> S3Respon
     // here — the audit-#28 guarantee still covers every genuine 5xx.
     let internal_fault = status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED;
     let message = if internal_fault {
-        tracing::error!(error = %err, request_id, resource, "internal error serving request");
+        // Both the internal detail and the resource can contain object keys or other secrets.
+        tracing::error!(
+            error = code,
+            status = status.as_u16(),
+            request_id,
+            "S3 request failed internally"
+        );
         "We encountered an internal error. Please try again.".to_owned()
     } else {
         err.to_string()

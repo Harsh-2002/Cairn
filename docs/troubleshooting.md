@@ -5,16 +5,21 @@
 > wrong data), so most "errors" are the system refusing to do the wrong thing — the table below tells
 > you which.
 
-Cairn exposes Prometheus metrics on the S3 port at `/metrics`, liveness at `/healthz`, and readiness
-at `/readyz`. Logs are structured (one line per request with status + latency). Start any
-investigation there.
+Start with the response's `x-amz-request-id`. Find that `request_id` in
+the [server log](observability.md#261-tracing-and-logging) and check
+`method`, `route`, `status`, `elapsed_ms` and `outcome`. For interrupted
+downloads, also check the body outcome counters: a 200 only describes
+the response head. The S3/API listener serves Prometheus metrics at
+`/metrics`, liveness at `/healthz` and readiness at `/readyz`.
 
 ## Quick reference
 
 | Symptom | Likely cause | Check | Fix |
 |---|---|---|---|
 | `507 Insufficient Storage` on PUT / CreateMultipartUpload / UploadPart | Disk full, byte quota exhausted, or a multipart session/part ceiling reached | `df` on `CAIRN_DATA_DIR`; bucket/principal quota and `CAIRN_MULTIPART_MAX_*` settings; `cairn_*` disk metrics | Free space / grow the volume, raise the intended quota/ceiling, or abort abandoned uploads. Cairn rejects before staging when admission fails; cleanup debt stays charged until its bytes are actually removed. |
-| `503 Service Unavailable` / `TooManyRequests` | Concurrency limiter shedding load | request-rate metrics; `cairn_writer_queue_depth` | You're at capacity. See [`scaling-limits.md`](./scaling-limits.md): raise the limit if hardware allows, or shard/replicate. `/healthz` + `/readyz` bypass the limiter, so probes stay green. |
+| `503` with `request_budget_exhausted` | No free request permit | `cairn_requests_total{status="503"}` by route and `cairn_writer_queue_depth` | Reduce concurrency and back off. Check [capacity limits](./scaling-limits.md) before tuning. Health and scrape requests use a separate bounded budget. |
+| `503` with `handler_timed_out` | No response was ready by the handler deadline | Request ID, writer stages, WAL pressure and storage latency | Check the result of a write before retrying it. |
+| Console request history has gaps but scrapes succeed | History disabled, not yet flushed or a failed batch | `CAIRN_REQUEST_METRICS_ENABLED`, flush interval and `cairn_request_metrics_flush_failures_total` | Check writer health and the request-history warning at the affected time. |
 | Writes slow, p99 climbing | At the single-writer ceiling | **`cairn_writer_queue_depth`** rising | The metadata write ceiling ([`scaling-limits.md`](./scaling-limits.md) §1). `synchronous=normal` (if storage is safe), group-commit linger, or shard. |
 | `403 AccessDenied` on a valid-looking request | Auth/authz refusing (fail-closed) | the request log line; the principal's policy/ACL | Check SigV4 clock skew (presigned expiry), the bucket policy/ACL, Block-Public-Access, and ownership mode. A deactivated/deleted user is denied immediately. |
 | `403` deleting an object | Object Lock / legal hold | `GetObjectRetention` / `GetObjectLegalHold` | COMPLIANCE is immutable until expiry (no bypass). GOVERNANCE yields only to `s3:BypassGovernanceRetention` + the bypass header. Release the legal hold first. |

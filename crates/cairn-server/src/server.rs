@@ -256,7 +256,8 @@ pub async fn serve(
     // handler atomically publishes a new one (a bad new cert is logged and the old config kept).
     let (tls_rx, tls_reload_task) = match (&config.tls_cert_path, &config.tls_key_path) {
         (Some(cert), Some(key)) => {
-            let cfg = crate::tls::load_server_config(cert, key).map_err(std::io::Error::other)?;
+            let cfg = crate::tls::load_server_config(cert, key)
+                .map_err(|cause| std::io::Error::new(std::io::ErrorKind::InvalidData, cause))?;
             let (tx, rx) = watch::channel(cfg);
             let task = RetainedTask::spawn(
                 "TLS reload",
@@ -295,7 +296,7 @@ pub async fn serve(
         state.metrics.clone(),
         shutdown_rx.clone(),
     );
-    tracing::info!(s3_api = %local, web_console = ?web_local, tls = tls_rx.is_some(), "cairn listening");
+    tracing::info!(s3_api = %local, web_console = ?web_local, tls = tls_rx.is_some(), "Cairn is ready to accept requests");
 
     // Run the API and optional console accept loops concurrently. Their roles are
     // values captured at wiring time, not a per-request decision.
@@ -879,7 +880,7 @@ async fn serve_io<S>(
             let _ = conn.await;
         }
         res = conn.as_mut() => {
-            if let Err(e) = res { tracing::debug!(error = %e, "connection ended"); }
+            if res.is_err() { tracing::debug!("HTTP connection ended with an error"); }
         }
     }
 }
@@ -902,15 +903,110 @@ fn next_request_id() -> String {
     format!("{salt:016x}{seq:016x}")
 }
 
-/// Redact the object-share token from a path before it is logged. `GET /share/{token}` carries a 256-bit
-/// revocable capability in the path, and the request span is recorded at info level — anyone with
-/// access-log access (a broader, less-trusted audience than DB/filesystem access) could otherwise
-/// extract and replay it until revoked (audit 2026-07). Correlation is preserved via the request_id.
-fn redact_log_path(path: &str) -> &str {
-    if path.starts_with("/share/") {
-        "/share/<redacted>"
+/// The route is a fixed label from `classify_route`; never attach a request target to this span.
+pub(crate) fn request_log_span(
+    method: &Method,
+    route: &'static str,
+    request_id: &str,
+) -> tracing::Span {
+    // Keep correlation on warnings and errors even when INFO events are filtered out.
+    tracing::error_span!("request", request_id, method = method_label(method), route)
+}
+
+pub(crate) enum ResponseLogOutcome {
+    Response,
+    SuccessfulProbe,
+    BudgetExhausted,
+    HandlerTimedOut,
+}
+
+/// Log response-head availability inside the request span; streaming delivery can still fail.
+pub(crate) fn log_response_head(
+    status: StatusCode,
+    elapsed: Duration,
+    outcome: ResponseLogOutcome,
+) {
+    let reason = status.canonical_reason().unwrap_or("Unknown status");
+    let status = status.as_u16();
+    let elapsed_ms = (elapsed.as_secs_f64() * 1_000_000.0).round() / 1000.0;
+    match outcome {
+        ResponseLogOutcome::SuccessfulProbe => {
+            tracing::debug!(status, elapsed_ms, outcome = "response", "Probe succeeded");
+        }
+        ResponseLogOutcome::Response if status >= 500 => {
+            tracing::warn!(
+                status,
+                reason,
+                elapsed_ms,
+                outcome = "response",
+                "HTTP request failed"
+            );
+        }
+        ResponseLogOutcome::Response if status >= 400 => {
+            tracing::info!(
+                status,
+                reason,
+                elapsed_ms,
+                outcome = "response",
+                "HTTP request returned a client error"
+            );
+        }
+        ResponseLogOutcome::Response => {
+            tracing::info!(
+                status,
+                elapsed_ms,
+                outcome = "response",
+                "HTTP response ready"
+            );
+        }
+        ResponseLogOutcome::BudgetExhausted => {
+            tracing::warn!(
+                status,
+                elapsed_ms,
+                outcome = "request_budget_exhausted",
+                "Request rejected: concurrency limit reached"
+            );
+        }
+        ResponseLogOutcome::HandlerTimedOut => {
+            tracing::warn!(
+                status,
+                elapsed_ms,
+                outcome = "handler_timed_out",
+                "Request timed out before the response was ready"
+            );
+        }
+    }
+}
+
+/// One observation per HTTP response head, including rejections before admission.
+pub(crate) fn record_http_head(
+    method: &'static str,
+    route: &'static str,
+    status: StatusCode,
+    elapsed: Duration,
+) {
+    metrics::counter!(
+        "cairn_requests_total",
+        "method" => method,
+        "status" => status_label(status),
+        "route" => route,
+    )
+    .increment(1);
+    metrics::histogram!(
+        "cairn_request_duration_seconds",
+        "method" => method,
+        "route" => route,
+    )
+    .record(elapsed.as_secs_f64());
+}
+
+fn response_log_outcome(timed_out: bool, infra: bool, status: StatusCode) -> ResponseLogOutcome {
+    if timed_out {
+        ResponseLogOutcome::HandlerTimedOut
+    } else if infra && status.is_success() {
+        ResponseLogOutcome::SuccessfulProbe
     } else {
-        path
+        ResponseLogOutcome::Response
     }
 }
 
@@ -938,16 +1034,8 @@ async fn handle(
     // Approximate inbound payload size from the declared content-length (the body itself is streamed
     // and never fully buffered here, so the header is the cheapest available proxy).
     let req_bytes = content_length(req.headers()).unwrap_or(0);
-    // Redact the share token from logs (see `redact_log_path`).
-    let log_path = redact_log_path(&path);
     let route = classify_route(role, &path);
-    let span = tracing::info_span!(
-        "request",
-        request_id = %request_id,
-        method = %method,
-        path = %log_path,
-        %peer,
-    );
+    let span = request_log_span(&method, route, &request_id);
 
     let infra = role.is_api()
         && method == Method::GET
@@ -959,7 +1047,7 @@ async fn handle(
     // the hot path does not clone every request header (PERF-17).
     let shed_wants_html = crate::error_page::wants_html_headers(&method, req.headers());
 
-    let response = async move {
+    let mut response = async {
         // Infra endpoints use a small dedicated budget, independent of saturated S3 traffic but
         // still bounded against unauthenticated probe/scrape floods. Metrics has a sub-budget so
         // rendering scrapes cannot occupy every infrastructure lane and starve `/readyz`.
@@ -969,12 +1057,21 @@ async fn handle(
         {
             Ok(permits) => permits,
             Err(_) => {
-                return shed_response(
+                let start = Instant::now();
+                let response = shed_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "TooManyRequests",
                     shed_wants_html,
                     &request_id,
                 );
+                let elapsed = start.elapsed();
+                record_http_head(method_label, route, response.status(), elapsed);
+                log_response_head(
+                    response.status(),
+                    elapsed,
+                    ResponseLogOutcome::BudgetExhausted,
+                );
+                return response;
             }
         };
         let start = Instant::now();
@@ -992,13 +1089,16 @@ async fn handle(
                 .await
             }
         };
-        let mut resp = match tokio::time::timeout(state.request_timeout, work).await {
-            Ok(r) => r,
-            Err(_) => shed_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "RequestTimeout",
-                shed_wants_html,
-                &request_id,
+        let (mut resp, timed_out) = match tokio::time::timeout(state.request_timeout, work).await {
+            Ok(r) => (r, false),
+            Err(_) => (
+                shed_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "RequestTimeout",
+                    shed_wants_html,
+                    &request_id,
+                ),
+                true,
             ),
         };
         let status = resp.status();
@@ -1020,22 +1120,7 @@ async fn handle(
             resp = Response::from_parts(parts, measured_body(body, method_label, route, expected));
         }
         let elapsed_dur = start.elapsed();
-        let elapsed = elapsed_dur.as_secs_f64();
-        // A low-cardinality `route` label (ARCH 26): the request is bucketed into a small fixed set
-        // of route classes rather than the raw path, so the time series stay bounded.
-        metrics::counter!(
-            "cairn_requests_total",
-            "method" => method_label,
-            "status" => status_label(status),
-            "route" => route,
-        )
-        .increment(1);
-        metrics::histogram!(
-            "cairn_request_duration_seconds",
-            "method" => method_label,
-            "route" => route,
-        )
-        .record(elapsed);
+        record_http_head(method_label, route, status, elapsed_dur);
         // Throughput counters (ARCH 26). Sizes are taken from the content-length declarations, the
         // only bounded-cost proxy at this layer (bodies stream past without being buffered).
         if req_bytes > 0 {
@@ -1086,19 +1171,19 @@ async fn handle(
                 );
             }
         }
-        tracing::info!(
-            status = status.as_u16(),
-            elapsed_ms = elapsed * 1000.0,
-            "handled"
+        log_response_head(
+            status,
+            elapsed_dur,
+            response_log_outcome(timed_out, infra, status),
         );
-        if let Ok(v) = request_id.parse() {
-            resp.headers_mut().insert("x-amz-request-id", v);
-        }
         resp
     }
     .instrument(span)
     .await;
 
+    if let Ok(value) = request_id.parse() {
+        response.headers_mut().insert("x-amz-request-id", value);
+    }
     Ok(response)
 }
 
@@ -1688,14 +1773,10 @@ async fn reload_tls_on_sighup(
             return;
         }
         match crate::tls::reload_into(&tls_tx, &cert_path, &key_path) {
-            Ok(_) => tracing::info!(
-                cert = %cert_path.display(),
-                key = %key_path.display(),
-                "TLS certificate reloaded on SIGHUP"
-            ),
-            Err(e) => tracing::error!(
-                error = %e,
-                "TLS reload failed; keeping the previously-served certificate"
+            Ok(_) => tracing::info!("TLS certificate and key reloaded on SIGHUP"),
+            Err(cause) => tracing::error!(
+                %cause,
+                "Could not reload the TLS certificate and key; continuing with the previous configuration"
             ),
         }
     }
@@ -2750,19 +2831,83 @@ mod redirect_tests {
 }
 
 #[cfg(test)]
-mod redact_tests {
-    use super::redact_log_path;
+mod request_log_tests {
+    use super::*;
+    use std::io::Seek;
 
     #[test]
-    fn share_token_is_redacted() {
-        // Audit 2026-07: the share capability must never reach the access log.
-        assert_eq!(
-            redact_log_path("/share/abc123deadbeef"),
-            "/share/<redacted>"
-        );
-        assert_eq!(redact_log_path("/share/"), "/share/<redacted>");
-        // Other paths pass through unchanged.
-        assert_eq!(redact_log_path("/bucket/key"), "/bucket/key");
-        assert_eq!(redact_log_path("/healthz"), "/healthz");
+    fn request_events_keep_correlation_without_logging_request_data() {
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(Arc::new(log.try_clone().unwrap()))
+            .finish();
+        let request_id = next_request_id();
+        tracing::subscriber::with_default(subscriber, || {
+            let request = Request::builder()
+                .method("PRIVATE-METHOD")
+                .uri("/private-bucket/private-object?X-Amz-Signature=private-signature")
+                .header("authorization", "private-authorization")
+                .body(())
+                .unwrap();
+            let route = classify_route(ListenerRole::Api, request.uri().path());
+            request_log_span(request.method(), route, &request_id).in_scope(|| {
+                let response = cairn_protocol::error_response(
+                    &cairn_types::error::Error::Internal("private-diagnostic\nforged line".into()),
+                    request.uri().path(),
+                    &request_id,
+                );
+                log_response_head(
+                    response.status,
+                    Duration::from_millis(1),
+                    ResponseLogOutcome::Response,
+                );
+            });
+            request_log_span(
+                &Method::GET,
+                classify_route(ListenerRole::Console, "/share/private-token"),
+                &request_id,
+            )
+            .in_scope(|| {
+                log_response_head(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Duration::ZERO,
+                    ResponseLogOutcome::BudgetExhausted,
+                );
+            });
+            request_log_span(&Method::GET, "metrics", &request_id).in_scope(|| {
+                log_response_head(
+                    StatusCode::OK,
+                    Duration::ZERO,
+                    response_log_outcome(false, true, StatusCode::OK),
+                );
+            });
+        });
+
+        log.rewind().unwrap();
+        let log = std::io::read_to_string(log).unwrap();
+        assert!(!log.contains("private-"));
+        assert!(!log.contains("PRIVATE-METHOD"));
+        assert!(!log.contains("forged line"));
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let [fault, response, rejected] = events.as_slice() else {
+            panic!("expected exactly three INFO-or-higher events, got {log}");
+        };
+        assert_eq!(fault["fields"]["request_id"], request_id);
+        assert_eq!(fault["fields"]["error"], "InternalError");
+        assert_eq!(response["span"]["method"], "OTHER");
+        assert_eq!(response["span"]["route"], "s3");
+        assert_eq!(response["span"]["request_id"], request_id);
+        assert_eq!(response["fields"]["status"], 500);
+        assert_eq!(rejected["span"]["method"], "GET");
+        assert_eq!(rejected["span"]["route"], "share");
+        assert_eq!(rejected["span"]["request_id"], request_id);
+        assert_eq!(rejected["fields"]["status"], 503);
+        assert_eq!(rejected["fields"]["outcome"], "request_budget_exhausted");
     }
 }

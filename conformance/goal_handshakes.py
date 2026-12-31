@@ -168,12 +168,14 @@ def verify_counters(delta, count, candidate, scrapes, row):
         tls13_metrics_scrapes=scrapes,
         fast_stream_gets=result(probe.STREAMS, "ok"),
         fast_stream_errors=result(probe.STREAMS, "error"),
+        fast_stream_shutdowns=result(probe.STREAMS, "shutdown"),
         sendfile_events=sum(value for (metric, _), value in delta.items() if metric == probe.SENDS),
         fast_get_fallbacks=sum(value for (metric, _), value in delta.items() if metric == probe.FALLBACK),
         ceded_closes=delta.get((probe.CEDED, ()), 0),
     )
     require(requests == Counter({("GET", 200): count}), "s3_request_count_mismatch")
-    require(row["ktls_errors"] == row["fast_stream_errors"] == 0, "tls_or_transfer_error")
+    require(row["ktls_errors"] == row["fast_stream_errors"] == row["fast_stream_shutdowns"] == 0,
+            "tls_or_transfer_error")
     require(row["ktls_offloads"] == (count if candidate else 0), "ktls_offload_count_mismatch")
     # Each verified TLS 1.3 metrics connection on the kTLS-enabled listener
     # increments fallback before it can serve /metrics. Any additional fallback

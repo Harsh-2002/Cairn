@@ -9,6 +9,7 @@
 //! reconciliation so its bytes are preserved for operator recovery (STO-20/NV-01); this pass never
 //! invents an object, and it never deletes anything.
 
+use crate::background::metadata_error_code;
 use cairn_types::archive::{ArchiveState, ArchiveStub, MAX_STUB_BYTES, RestoreState};
 use cairn_types::blob::IndexSpoolState;
 use cairn_types::error::MetaError;
@@ -127,7 +128,7 @@ pub(crate) async fn rebuild_missing_object_rows(
                         &mut report,
                         entry_ownership_path(bucket_name, &format!("{stem}.meta")),
                     );
-                    tracing::warn!(path = %path.display(), "object metadata sidecar has an invalid name");
+                    tracing::warn!("Object metadata sidecar has an invalid name");
                     continue;
                 }
                 let sidecar_ownership = entry_ownership_path(bucket_name, &format!("{stem}.meta"));
@@ -147,7 +148,7 @@ pub(crate) async fn rebuild_missing_object_rows(
                         {
                             fail_protected_path(&mut report, sidecar_ownership);
                             tracing::warn!(
-                                path = %path.display(),
+                                blob_id = stem,
                                 "object metadata sidecar disagrees with its bucket or data path"
                             );
                             continue;
@@ -160,7 +161,7 @@ pub(crate) async fn rebuild_missing_object_rows(
                             Ok(_) => {
                                 fail_protected_path(&mut report, sidecar_ownership);
                                 tracing::warn!(
-                                    path = %data_path.display(),
+                                    blob_id = stem,
                                     "object data file length disagrees with its metadata sidecar"
                                 );
                                 continue;
@@ -168,8 +169,8 @@ pub(crate) async fn rebuild_missing_object_rows(
                             Err(error) => {
                                 fail_protected_path(&mut report, sidecar_ownership);
                                 tracing::warn!(
-                                    path = %data_path.display(),
-                                    %error,
+                                    blob_id = stem,
+                                    error = ?error.kind(),
                                     "metadata sidecar has no readable data file"
                                 );
                                 continue;
@@ -179,7 +180,11 @@ pub(crate) async fn rebuild_missing_object_rows(
                     }
                     Err(error) => {
                         fail_protected_path(&mut report, sidecar_ownership);
-                        tracing::warn!(path = %path.display(), %error, "unreadable object metadata sidecar");
+                        tracing::warn!(
+                            blob_id = stem,
+                            error = metadata_error_code(&error),
+                            "Could not read the object metadata sidecar"
+                        );
                     }
                 }
                 continue;
@@ -214,7 +219,11 @@ pub(crate) async fn rebuild_missing_object_rows(
                 Ok(None) => report.skipped += 1,
                 Err(error) => {
                     fail_protected_path(&mut report, expected_path);
-                    tracing::warn!(path = %path.display(), %error, "unreadable inline metadata trailer");
+                    tracing::warn!(
+                        blob_id = name,
+                        error = metadata_error_code(&error),
+                        "Could not read the inline metadata trailer"
+                    );
                 }
             }
         }
@@ -293,7 +302,7 @@ pub(crate) async fn rebuild_missing_object_rows(
                 RebuildPublish::Inserted => report.inserted += 1,
                 RebuildPublish::AlreadyIndexed => report.already_indexed += 1,
                 RebuildPublish::Skipped => report.skipped += 1,
-                RebuildPublish::Failed(reason) => return Err(MetaError::Engine(reason)),
+                RebuildPublish::Failed { detail, .. } => return Err(MetaError::Engine(detail)),
             }
             continue;
         }
@@ -301,14 +310,14 @@ pub(crate) async fn rebuild_missing_object_rows(
         // must belong to the current bucket owner and cannot predate the current bucket
         // incarnation. An old orphan from a deleted/recreated same-name bucket is skipped rather
         // than published into the new bucket (STO-05).
+        let row_id = special_object_name(&record.row_id).then_some(record.row_id.as_str());
         if record.owner_id != bucket.owner_id
             || record.created_at < bucket.created_at
             || record.updated_at < bucket.created_at
         {
             report.skipped += 1;
             tracing::warn!(
-                bucket = record.bucket.as_str(),
-                key = record.key.as_str(),
+                ?row_id,
                 "metadata record predates or belongs to another bucket incarnation"
             );
             continue;
@@ -338,7 +347,7 @@ pub(crate) async fn rebuild_missing_object_rows(
         if !data_file_exists(data_dir, &record.storage_path) {
             fail_protected_path(&mut report, record.storage_path.clone());
             tracing::warn!(
-                path = record.storage_path.as_str(),
+                ?row_id,
                 "metadata sidecar has no data file; preserving it for operator recovery"
             );
             continue;
@@ -347,12 +356,11 @@ pub(crate) async fn rebuild_missing_object_rows(
             RebuildPublish::Inserted => report.inserted += 1,
             RebuildPublish::AlreadyIndexed => report.already_indexed += 1,
             RebuildPublish::Skipped => report.skipped += 1,
-            RebuildPublish::Failed(reason) => {
+            RebuildPublish::Failed { code, .. } => {
                 fail_protected_path(&mut report, record.storage_path.clone());
                 tracing::warn!(
-                    key = record.key.as_str(),
-                    version = record.version_id.as_str(),
-                    error = %reason,
+                    ?row_id,
+                    error = code,
                     "could not rebuild object index row; preserving its durable metadata"
                 );
             }
@@ -742,7 +750,7 @@ enum RebuildPublish {
     Inserted,
     AlreadyIndexed,
     Skipped,
-    Failed(String),
+    Failed { code: &'static str, detail: String },
 }
 
 /// Build the exact five-name plan the ordinary planner would have produced and publish the row
@@ -766,7 +774,12 @@ async fn publish_rebuilt(
         .to_owned();
     let attempt = match StorageToken::try_from(name) {
         Ok(attempt) => attempt,
-        Err(error) => return Ok(RebuildPublish::Failed(error.to_string())),
+        Err(error) => {
+            return Ok(RebuildPublish::Failed {
+                code: "invalid_storage_name",
+                detail: error.to_string(),
+            });
+        }
     };
     let paths = sidecar_rebuild_paths(&record.storage_path, &attempt);
     let plan = StorageWritePlan {
@@ -804,7 +817,10 @@ async fn publish_rebuilt(
         replication: Vec::new(),
     };
     if let Err(error) = plan.validate_object_publication(&operation) {
-        return Ok(RebuildPublish::Failed(error.to_string()));
+        return Ok(RebuildPublish::Failed {
+            code: "invalid_storage_publication",
+            detail: error.to_string(),
+        });
     }
     match meta
         .submit(Mutation::PublishObjectWrite {
@@ -823,9 +839,10 @@ async fn publish_rebuilt(
         // The plan's names are owned by an intent, a cleanup claim, or another row. The live
         // recovery/reconcile path owns that state; leave it untouched.
         MutationOutcome::StoragePublicationNotApplied => Ok(RebuildPublish::Skipped),
-        other => Ok(RebuildPublish::Failed(format!(
-            "unexpected rebuild publication outcome: {other:?}"
-        ))),
+        other => Ok(RebuildPublish::Failed {
+            code: "unexpected_publication_outcome",
+            detail: format!("unexpected rebuild publication outcome: {other:?}"),
+        }),
     }
 }
 

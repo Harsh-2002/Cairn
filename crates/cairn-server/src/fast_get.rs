@@ -17,7 +17,9 @@
 //! would not.
 
 use crate::adapter::{ListenerRole, service_worker_scope_for_path};
+use crate::metrics_agg::RequestMetricsAgg;
 use crate::proxy::TrustedProxies;
+use crate::server::{ResponseLogOutcome, log_response_head, record_http_head, request_log_span};
 use crate::stack::AppStack;
 use cairn_protocol::{S3Body, S3Request};
 use cairn_types::auth::{AuthOutcome, ClientSource, RequestView};
@@ -418,6 +420,7 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
         request_timeout,
         header_timeout,
     } = config;
+    let request_metrics = request_metrics_enabled.then_some(stack.request_metrics.as_ref());
     // Bytes read past one request's head (a pipelined next request) are carried into the next
     // iteration. The fast path only ever fully consumes bodyless GET heads, so `carry` is always a
     // clean request boundary.
@@ -552,8 +555,11 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
                 Err(_) => {
                     let body = "RequestTimeout";
                     let response = format!("HTTP/1.1 503 Service Unavailable\r\nx-amz-request-id: {request_id}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    record_response_head(
+                        request_metrics, &path, &query, http::StatusCode::SERVICE_UNAVAILABLE,
+                        body.len() as u64, start.elapsed(), &request_id,
+                    );
                     let _ = tokio::time::timeout(FAST_WRITE_TIMEOUT, stream.write_all(response.as_bytes())).await;
-                    record_request_metrics(stack, request_metrics_enabled, &path, &query, http::StatusCode::SERVICE_UNAVAILABLE, body.len() as u64, start.elapsed());
                     return Fast::Handled;
                 }
             },
@@ -584,7 +590,6 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
         // Bytes read past this (bodyless) GET head are the start of the next pipelined request; carry
         // them to the next iteration when we keep the connection alive.
         let leftover = buf[head_len..].to_vec();
-        let resp_bytes = length;
         if resp.headers.iter().any(|(name, value)| {
             http::header::HeaderName::from_bytes(name.as_bytes()).is_err()
                 || http::HeaderValue::from_str(value).is_err()
@@ -592,23 +597,30 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
             return fallback(stream, buf, "invalid_header");
         }
         let out = format_head(status, &resp.headers, &request_id, &path, keep_alive);
+        record_response_head(
+            request_metrics,
+            &path,
+            &query,
+            status,
+            length,
+            start.elapsed(),
+            &request_id,
+        );
         let Some(zero_copy) = file else {
             let result = tokio::select! {
                 biased;
-                _ = shutdown.changed() => return Fast::Handled,
-                result = stream_exact(&mut stream, out.as_bytes(), portable, length) => result,
+                _ = shutdown.changed() => None,
+                result = stream_exact(&mut stream, out.as_bytes(), portable, length) => Some(result),
             };
-            metrics::counter!("cairn_fastio_stream_get_total", "result" => if result.is_ok() { "ok" } else { "error" }).increment(1);
-            record_request_metrics(
-                stack,
-                request_metrics_enabled,
-                &path,
-                &query,
-                status,
-                length,
-                start.elapsed(),
-            );
-            if result.is_err() {
+            let ok = matches!(result, Some(Ok(())));
+            let outcome = match result {
+                None => "shutdown",
+                Some(Ok(())) => "ok",
+                Some(Err(_)) => "error",
+            };
+            metrics::counter!("cairn_fastio_stream_get_total", "result" => outcome).increment(1);
+            if !ok {
+                tracing::debug!(%request_id, outcome, "Fast GET stream stopped before completion");
                 return Fast::Handled;
             }
             if !keep_alive {
@@ -621,51 +633,48 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
 
         // The connection task exclusively owns the async transport and does not poll it while
         // the duplicate descriptor is blocking. kTLS remains installed on the shared socket.
-        let std_stream = match stream.socket().as_fd().try_clone_to_owned() {
-            Ok(fd) => std::net::TcpStream::from(fd),
-            Err(_) => return Fast::Handled,
-        };
-        let (blocking, interrupted) = interruptible_blocking_socket(
-            std_stream,
-            shutdown,
-            move |std_stream| -> std::io::Result<()> {
-                // The lazy stream owns the blob read permit. Keep it through the actual
-                // blocking transfer, even if the connection task is cancelled.
-                let _read_guard = portable;
-                use std::io::Write;
-                std_stream.set_nonblocking(false)?;
-                std_stream.set_write_timeout(Some(FAST_WRITE_TIMEOUT))?;
-                let mut s = std_stream;
-                s.write_all(out.as_bytes())?;
-                crate::sendfile::sendfile_all(
-                    s.as_raw_fd(),
-                    zero_copy.file.as_raw_fd(),
-                    zero_copy.offset,
-                    length,
-                )?;
-                s.flush()?;
-                // Linux software kTLS can finish accepting a blocked sendfile
-                // while TCP has already recorded the peer's reset. Do not count
-                // or reuse a known-failed connection on that local byte count.
-                if S::SECURE {
-                    if let Some(error) = s.take_error()? {
-                        return Err(error);
-                    }
-                    s.peer_addr()?;
+        let send = move |std_stream: std::net::TcpStream| -> std::io::Result<()> {
+            // The lazy stream owns the blob read permit. Keep it through the actual
+            // blocking transfer, even if the connection task is cancelled.
+            let _read_guard = portable;
+            use std::io::Write;
+            std_stream.set_nonblocking(false)?;
+            std_stream.set_write_timeout(Some(FAST_WRITE_TIMEOUT))?;
+            let mut s = std_stream;
+            s.write_all(out.as_bytes())?;
+            crate::sendfile::sendfile_all(
+                s.as_raw_fd(),
+                zero_copy.file.as_raw_fd(),
+                zero_copy.offset,
+                length,
+            )?;
+            s.flush()?;
+            // Linux software kTLS can finish accepting a blocked sendfile
+            // while TCP has already recorded the peer's reset. Do not count
+            // or reuse a known-failed connection on that local byte count.
+            if S::SECURE {
+                if let Some(error) = s.take_error()? {
+                    return Err(error);
                 }
-                s.set_nonblocking(true)
-            },
-        )
-        .await;
+                s.peer_addr()?;
+            }
+            s.set_nonblocking(true)
+        };
+        let (blocking, interrupted) = match stream.socket().as_fd().try_clone_to_owned() {
+            Ok(fd) => {
+                interruptible_blocking_socket(std::net::TcpStream::from(fd), shutdown, send).await
+            }
+            Err(error) => (Ok(Err(error)), false),
+        };
 
         let operation_ok = match blocking {
             Ok(Ok(())) => true,
             Ok(Err(e)) => {
-                tracing::debug!(error = %e, "sendfile fast path failed mid-write");
+                tracing::debug!(%request_id, cause = ?e.kind(), "File send failed");
                 false
             }
             Err(e) => {
-                tracing::debug!(error = %e, "sendfile blocking task panicked");
+                tracing::debug!(%request_id, panicked = e.is_panic(), "File send worker stopped");
                 false
             }
         };
@@ -682,17 +691,6 @@ pub(crate) async fn try_sendfile_get<S: FileTransport>(
             "transport" => if S::SECURE { "ktls" } else { "plain" },
         )
         .increment(1);
-        // Parity with `server::handle` (ARCH 26): the fast path bypasses that middleware, so emit the
-        // same request/throughput metrics and usage-analytics ingestion here.
-        record_request_metrics(
-            stack,
-            request_metrics_enabled,
-            &path,
-            &query,
-            status,
-            resp_bytes,
-            start.elapsed(),
-        );
 
         if !ok {
             return Fast::Handled;
@@ -717,38 +715,31 @@ async fn finish_connection(stream: &mut impl FileTransport) {
     .await;
 }
 
-/// Emit the per-request metrics + usage-analytics ingestion a fast-pathed GET would otherwise miss by
-/// bypassing `server::handle` (ARCH 26). The response was authorized and its status/size are known
-/// regardless of whether the body transfer later truncated — the hyper path likewise counts at the
-/// declared header level rather than on body completion.
-fn record_request_metrics(
-    stack: &AppStack,
-    request_metrics_enabled: bool,
+/// Mirror `server::handle` (ARCH 26) once the fast path owns the response head. Status, length,
+/// and latency describe the head independent of the later body transfer outcome.
+fn record_response_head(
+    request_metrics: Option<&RequestMetricsAgg>,
     path: &str,
     query: &str,
     status: hyper::StatusCode,
     resp_bytes: u64,
     elapsed: Duration,
+    request_id: &str,
 ) {
     let status_code = status.as_u16();
     let route = crate::server::classify_route(FAST_PATH_LISTENER_ROLE, path);
-    metrics::counter!(
-        "cairn_requests_total",
-        "method" => "GET",
-        "status" => status_code.to_string(),
-        "route" => route,
-    )
-    .increment(1);
-    metrics::histogram!(
-        "cairn_request_duration_seconds",
-        "method" => "GET",
-        "route" => route,
-    )
-    .record(elapsed.as_secs_f64());
+    record_http_head("GET", route, status, elapsed);
+    let outcome = if status == http::StatusCode::SERVICE_UNAVAILABLE {
+        ResponseLogOutcome::HandlerTimedOut
+    } else {
+        ResponseLogOutcome::Response
+    };
+    request_log_span(&http::Method::GET, route, request_id)
+        .in_scope(|| log_response_head(status, elapsed, outcome));
     if resp_bytes > 0 {
         metrics::counter!("cairn_bytes_sent_total").increment(resp_bytes);
     }
-    if request_metrics_enabled
+    if let Some(request_metrics) = request_metrics
         && let Some((op, bucket)) =
             // The sendfile fast path is data-plane only (S3 object GET), never the console listener.
             crate::server::classify_operation(
@@ -761,7 +752,7 @@ fn record_request_metrics(
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        stack.request_metrics.record(
+        request_metrics.record(
             op,
             &bucket,
             status_code,
@@ -815,6 +806,53 @@ mod tests {
             ),
             Some(("GetObject", "photos".to_owned()))
         );
+    }
+
+    #[test]
+    fn fast_range_head_records_declared_bytes_and_head_latency() {
+        let analytics = RequestMetricsAgg::new(60);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            record_response_head(
+                Some(&analytics),
+                "/photos/cat.jpg",
+                "",
+                http::StatusCode::PARTIAL_CONTENT,
+                42,
+                Duration::from_millis(25),
+                "fixture",
+            );
+        });
+
+        let scrape = recorder.handle().render();
+        assert!(scrape.lines().any(|line| {
+            line.starts_with("cairn_requests_total{")
+                && line.contains("method=\"GET\"")
+                && line.contains("route=\"s3\"")
+                && line.contains("status=\"206\"")
+                && line.ends_with(" 1")
+        }));
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == "cairn_bytes_sent_total 42")
+        );
+        assert!(scrape.lines().any(|line| {
+            line.starts_with("cairn_request_duration_seconds_sum{")
+                && line.contains("method=\"GET\"")
+                && line.contains("route=\"s3\"")
+                && line.ends_with(" 0.025")
+        }));
+        assert!(!scrape.contains("cairn_response_body_"));
+        let rows = analytics.drain();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.operation, "GetObject");
+        assert_eq!(row.bucket, "photos");
+        assert_eq!(row.status_class, "2xx");
+        assert_eq!(row.count, 1);
+        assert_eq!(row.bytes_out, 42);
+        assert_eq!(row.lat_sum_ms, 25);
     }
 
     #[test]

@@ -641,11 +641,19 @@ async fn settle(
         }
         Ok(_) => true,
         Err(error) => {
+            let error = match error {
+                MetaError::Engine(_) => "metadata_engine_error",
+                MetaError::OutOfSpace => "metadata_out_of_space",
+                MetaError::WriterClosed => "metadata_writer_closed",
+                MetaError::Integrity => "metadata_integrity_error",
+                MetaError::Conflict => "metadata_conflict",
+                _ => "metadata_operation_failed",
+            };
             tracing::warn!(
-                bucket = item.bucket.as_str(),
-                key = item.key.as_str(),
-                %error,
-                "object index fold failed; retrying"
+                row_id = item.row_id.as_str(),
+                error,
+                attempt = attempts + 1,
+                "Object index fold attempt failed"
             );
             false
         }
@@ -669,9 +677,8 @@ async fn settle(
     active_keys.remove(&key);
     metrics::counter!("cairn_overlay_fold_failures_total").increment(1);
     tracing::error!(
-        bucket = item.bucket.as_str(),
-        key = item.key.as_str(),
-        "object index fold failed after retries; retaining the overlay entry"
+        row_id = item.row_id.as_str(),
+        "Object index fold exhausted retries; retaining the overlay entry"
     );
 }
 

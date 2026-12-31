@@ -129,6 +129,9 @@ Docker's `--env-file` supplies those variables; Cairn itself does not read a con
 
 The container sets its data root and database to `/data` and `/data/cairn.db`.
 Health (`/healthz`), readiness (`/readyz`) and metrics (`/metrics`) use the S3 port.
+Scrape `GET /metrics` with Prometheus or an external OpenTelemetry Collector.
+Cairn does not push telemetry. To investigate a failed request, match its
+`x-amz-request-id` to `request_id` in the [server logs](docs/observability.md#261-tracing-and-logging).
 
 ### API and console endpoints
 
