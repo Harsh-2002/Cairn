@@ -219,7 +219,7 @@ CLI. This is the **only crate that names concrete impls** — everything else is
   Exact debt authorizes physical cleanup only after owning I/O quiesces. `NotOwner` preserves
   a concurrent Complete's parts and is not a sweep failure. Reservation age never authorizes
   deleting an admitted active attempt. This same task drains exact cleanup on a one-second idle
-  cadence, immediately continuing full successful 1,000-path batches with eight concurrent
+  cadence, immediately continuing full successful 1,000-path batches with 64 concurrent
   cleanups and a 30-second batch deadline. It yields/checks shutdown between batches and checks
   the separately configured stale-session/credential deadline, so sustained cleanup cannot
   suppress those passes. Failed or cancelled claims remain durable.

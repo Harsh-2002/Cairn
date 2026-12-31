@@ -1,11 +1,15 @@
 """Exercise operator logs and the actual Prometheus endpoint on a disposable node."""
 
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import re
 import socket
+import sqlite3
+import xml.etree.ElementTree as ET
 
+from delete_single_key import signed_request
 from sendfile_probe import PooledConnection, READ_FLOOR, require, running_node, signed_headers
 
 
@@ -57,6 +61,42 @@ def check_rejections(node):
                 "cannot distinguish rejected and timed-out requests")
 
 
+def exercise_history(node, bucket, key):
+    """Exercise query-based classification and both outcomes of DeleteBucket."""
+    empty = bucket + "-empty"
+    with PooledConnection(node.port) as client:
+        def call(method, path, expected, query=()):
+            status, body = signed_request(client, node.secret, method, path, query)
+            require(status == expected, f"unexpected history fixture status: {status}")
+            return body
+
+        path = f"/{bucket}/{key}"
+        upload = ET.fromstring(call("POST", path, 200, [("uploads", "")])).findtext("{*}UploadId")
+        require(upload, "missing upload ID")
+        call("DELETE", path, 204, [("uploadId", upload)])
+        call("DELETE", f"/{bucket}", 409)
+        call("PUT", f"/{empty}", 200)
+        call("DELETE", f"/{empty}", 204)
+
+
+def check_history(node):
+    """Read the final Writer flush before the disposable store is removed."""
+    bucket = node.bucket_path.removeprefix("/")
+    uri = (node.fixture_data / "cairn.db").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        rows = {(op, name, status): count for op, name, status, count in db.execute(
+            "SELECT operation, bucket_name, status_class, SUM(count) FROM request_metrics "
+            "GROUP BY operation, bucket_name, status_class"
+        )}
+    for op, status in (("GetObject", "2xx"), ("GetObject", "4xx"), ("CreateMultipartUpload", "2xx"),
+                       ("AbortMultipartUpload", "2xx"), ("DeleteBucket", "4xx")):
+        require(rows.get((op, bucket, status)) == 1, f"lost or duplicated history for {op} {status}")
+    require(rows.get(("DeleteBucket", "", "2xx")) == 1 and all(name != bucket + "-empty" for _, name, _ in rows),
+            "successful deletion recreated per-bucket history")
+    require(("GetObject", bucket, "5xx") not in rows and rows.get(("PutObject", bucket, "5xx")) == 1,
+            "early rejection and admitted timeout history were not distinguished")
+
+
 def check(log_format, binary, fast):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -65,7 +105,7 @@ def check(log_format, binary, fast):
     payload = b"fixture" * 1024
     history = log_format == "json"
     with running_node(binary, port, bucket, READ_FLOOR, log_format=log_format, concurrency=1,
-                      request_metrics=history) as node:
+                      request_metrics=history, after_stop=check_history if history else None) as node:
         with PooledConnection(port) as setup:
             node.request(setup, "PUT", "", 200)
             node.request(setup, "PUT", key, 200, body=payload)
@@ -112,6 +152,7 @@ def check(log_format, binary, fast):
                     "GET body bytes disagree with the client")
         if log_format == "json":
             check_rejections(node)
+            exercise_history(node, bucket, key)
         logs = (node.fixture_data.parent / "server.log").read_text()
         require("Probe succeeded" not in logs, "successful probes should not emit routine info logs")
         for marker in (bucket, key, "missing-key-canary", "private-query-canary", node.secret, "AWS4-HMAC-SHA256"):

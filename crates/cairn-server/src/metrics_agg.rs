@@ -109,7 +109,7 @@ impl RequestMetricsAgg {
     pub fn record(
         &self,
         operation: &'static str,
-        bucket: &str,
+        bucket: impl Into<String>,
         status: u16,
         latency_ms: u64,
         bytes_in: u64,
@@ -118,7 +118,7 @@ impl RequestMetricsAgg {
     ) {
         let ts_bucket = (now_secs / self.bucket_secs) * self.bucket_secs;
         let class = status_class(status);
-        let key: MetricKey = (ts_bucket, operation, bucket.to_owned(), class);
+        let key: MetricKey = (ts_bucket, operation, bucket.into(), class);
         let shard = &self.shards[shard_of(&key)];
         let mut guard = shard.lock().unwrap();
         // Cardinality guard (audit #22): once the shard reaches the threshold, stop adding
@@ -215,7 +215,9 @@ mod tests {
         let agg = RequestMetricsAgg::new(60);
         // Three requests in the same minute window for the same key coalesce into one row.
         // Latency samples 3/30/300 ms land in distinct histogram buckets (indexes 0/2/3).
-        agg.record("GetObject", "b", 200, 3, 10, 100, 125);
+        let bucket = String::from("b");
+        let original = bucket.as_ptr();
+        agg.record("GetObject", bucket, 200, 3, 10, 100, 125);
         agg.record("GetObject", "b", 204, 30, 20, 200, 150);
         agg.record("GetObject", "b", 299, 300, 30, 300, 179);
         let rows = agg.drain();
@@ -227,6 +229,7 @@ mod tests {
         );
         assert_eq!(row.operation, "GetObject");
         assert_eq!(row.bucket, "b");
+        assert_eq!(row.bucket.as_ptr(), original, "reuse the classified label");
         assert_eq!(row.status_class, "2xx");
         assert_eq!(row.count, 3);
         // Bytes and latency accumulate across the coalesced requests.
@@ -264,7 +267,7 @@ mod tests {
         let agg = RequestMetricsAgg::new(60);
         let n = SHARDS * MAX_KEYS_PER_SHARD + 5_000;
         for i in 0..n {
-            agg.record("GetObject", &format!("bucket-{i}"), 200, 1, 0, 0, 0);
+            agg.record("GetObject", format!("bucket-{i}"), 200, 1, 0, 0, 0);
         }
         let rows = agg.drain();
         // Every recorded request is still counted (real key or sentinel) — nothing dropped.

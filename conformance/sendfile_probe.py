@@ -220,7 +220,8 @@ class Node:
 
 @contextmanager
 def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tls_context=None,
-                 read_slots=None, prepare=None, log_format=None, concurrency=None, request_metrics=True):
+                 read_slots=None, prepare=None, log_format=None, concurrency=None, request_metrics=True,
+                 after_stop=None):
     require(os.access(binary, os.X_OK) and binary.is_file(), f"binary not executable: {binary}")
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -255,6 +256,8 @@ def running_node(binary, port, bucket, floor, *, tls_cert=None, tls_key=None, tl
             env.update(CAIRN_BLOB_IO_READ_POOL_SIZE=str(read_slots), CAIRN_REQUEST_TIMEOUT_SECS="2")
         with serve_fixture(binary, port, bucket, tls_context, data, secret, env, directory) as node:
             yield node
+        if after_stop is not None:
+            after_stop(node)
 
 
 @contextmanager

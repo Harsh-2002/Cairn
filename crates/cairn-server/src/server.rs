@@ -1023,23 +1023,17 @@ async fn handle(
     let request_id = next_request_id();
     let method = req.method().clone();
     let method_label = method_label(&method);
-    let path = req.uri().path().to_owned();
-    // Capture the raw query before `req` is consumed by the router only when request metrics need
-    // it; otherwise avoid the per-request allocation (PERF-17).
-    let query = if state.request_metrics_enabled {
-        req.uri().query().unwrap_or("").to_owned()
-    } else {
-        String::new()
-    };
+    let path = req.uri().path();
     // Approximate inbound payload size from the declared content-length (the body itself is streamed
     // and never fully buffered here, so the header is the cheapest available proxy).
     let req_bytes = content_length(req.headers()).unwrap_or(0);
-    let route = classify_route(role, &path);
+    let route = classify_route(role, path);
     let span = request_log_span(&method, route, &request_id);
 
     let infra = role.is_api()
         && method == Method::GET
-        && matches!(path.as_str(), "/healthz" | "/readyz" | "/metrics");
+        && matches!(path, "/healthz" | "/readyz" | "/metrics");
+    let scrape = infra && path == "/metrics";
     // Load-shed and timeout are the two failures a person is most likely to meet under load, and
     // both answer before the request ever reaches the S3 adapter. Decide here, while the head is
     // still in hand, whether this caller is a browser navigating (ARCH 25.1.1); machine clients keep
@@ -1051,10 +1045,7 @@ async fn handle(
         // Infra endpoints use a small dedicated budget, independent of saturated S3 traffic but
         // still bounded against unauthenticated probe/scrape floods. Metrics has a sub-budget so
         // rendering scrapes cannot occupy every infrastructure lane and starve `/readyz`.
-        let _permits = match state
-            .budgets
-            .try_acquire(infra, infra && path == "/metrics")
-        {
+        let _permits = match state.budgets.try_acquire(infra, scrape) {
             Ok(permits) => permits,
             Err(_) => {
                 let start = Instant::now();
@@ -1074,10 +1065,19 @@ async fn handle(
                 return response;
             }
         };
+        // Keep only the labels needed after dispatch. The adapter consumes the request; copying
+        // its full path and signed query here would retain both across a potentially long upload.
+        let usage = state.request_metrics_enabled.then(|| {
+            let uri = req.uri();
+            let operation =
+                classify_operation(role, &method, uri.path(), uri.query().unwrap_or(""));
+            let deletion = deleted_bucket_label(&method, uri.path()).map(str::to_owned);
+            (operation, deletion)
+        });
         let start = Instant::now();
         let work = async {
             if infra {
-                route_infra(&state, &path).await
+                route_infra(&state, req.uri().path()).await
             } else {
                 adapter::handle(
                     state.stack.clone(),
@@ -1134,7 +1134,7 @@ async fn handle(
         // aggregator. This is a single sharded hashmap bump — zero DB I/O on the hot path; the
         // background flush loop drains it periodically. Gated on the subsystem being enabled, and
         // skipped for infra/web console/share/root paths the classifier returns `None` for.
-        if state.request_metrics_enabled {
+        if let Some((operation, deletion)) = usage {
             // A successful bucket deletion — whether through the raw S3 path (`DELETE /{bucket}`) or
             // the management console/CLI (`DELETE /api/v1/buckets/{name}`) — removes the bucket and
             // its persisted analytics (cleared in the delete's own metadata commit). Evict the
@@ -1143,16 +1143,16 @@ async fn handle(
             // resurrect a per-bucket series. Both delete paths reach this shared handler, so one
             // check here covers console, CLI, bulk, and S3 uniformly.
             if status.is_success()
-                && let Some(deleted) = deleted_bucket_label(&method, &path)
+                && let Some(deleted) = deletion
             {
-                state.stack.request_metrics.forget_bucket(deleted);
+                state.stack.request_metrics.forget_bucket(&deleted);
             }
-            if let Some((op, mut bucket)) = classify_operation(role, &method, &path, &query) {
+            if let Some((op, mut bucket)) = operation {
                 // The raw S3 DeleteBucket request itself: attribute it to the non-bucket sentinel so
                 // it does not re-create a per-bucket row for the bucket just deleted. (The management
                 // delete is already classified as Management/"".)
                 if op == "DeleteBucket" && status.is_success() {
-                    bucket.clear();
+                    bucket = String::new();
                 }
                 let now_secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1162,7 +1162,7 @@ async fn handle(
                 let latency_ms = elapsed_dur.as_millis() as u64;
                 state.stack.request_metrics.record(
                     op,
-                    &bucket,
+                    bucket,
                     status.as_u16(),
                     latency_ms,
                     req_bytes,

@@ -754,7 +754,7 @@ fn record_response_head(
             .map_or(0, |d| d.as_secs() as i64);
         request_metrics.record(
             op,
-            &bucket,
+            bucket,
             status_code,
             elapsed.as_millis() as u64,
             0,

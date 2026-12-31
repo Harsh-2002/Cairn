@@ -420,7 +420,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
 - `load_profile.sh` (+`.py`) — throughput methodology, **NOT a gate**; see `../docs/benchmarks.md`.
 - `observability.py --bin target/debug/cairn` — exercise the text and JSON logs and scrape
   `/metrics` on a private fixture. Run with `--fast` for the Linux `fast-io` build. Verify
-  request ID correlation, redaction, response status and body/fast-stream accounting.
+  request ID correlation, redaction, response status and body/fast-stream accounting. After
+  graceful shutdown check the Writer's persisted request history for query operations, early
+  rejections versus timeouts, and successful versus failed bucket deletion.
 - `sendfile_keepalive.sh` — Python 3 pooled HTTP/1.1 and native HTTPS checks for a Linux `fast-io`
   build. Verify response bytes, TCP reuse across non-GET handoff, client-directed close and
   per-transport counters. Set
