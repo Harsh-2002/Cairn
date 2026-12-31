@@ -8,6 +8,24 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_early_stop_cannot_be_a_successful_soak(self):
+        report = gate.evidence("retention", date="2026-12-31")
+        report["partial"]["driver_verdict"] = "pass"
+        with self.assertRaisesRegex(ValueError, "not an endurance pass"):
+            gate.check_retention(report)
+
+    def test_fixed_key_traffic_cannot_mask_a_server_restart(self):
+        report = gate.evidence("retention", date="2026-12-31")
+        report["allocation_trials"][1]["arms"]["both"]["server_processes"] = 2
+        with self.assertRaisesRegex(ValueError, "allocation control changed"):
+            gate.check_retention(report)
+
+    def test_mapping_control_requires_unmapped_pages(self):
+        report = gate.evidence("retention", date="2026-12-31")
+        report["allocation_trials"][0]["arms"]["nomap"]["phases"][1]["after"]["db_rss"] = 1
+        with self.assertRaisesRegex(ValueError, "invalid residency"):
+            gate.check_retention(report)
+
     def test_successful_response_heads_cannot_hide_dropped_bodies(self):
         report = gate.evidence("body-accounting", date="2026-12-31")
         outcomes = report["arms"][0]["metrics"]["outcomes"]
@@ -39,6 +57,16 @@ class ReadinessTests(unittest.TestCase):
         row["dispatch_offsets_ns"][0] += 1
         with self.assertRaisesRegex(ValueError, "rolling cap breach"):
             gate.check_private_dispatch(row)
+
+    def test_dispatch_delay_excludes_waiting_for_the_previous_get_and_rolling_cap(self):
+        # One late wake, then a long GET. Both offsets persist at the 80-start fence.
+        offsets = [i * 12_500_000 + {0: 2_000_000, 1: 3_000_000}.get(i % 80, 0)
+                   for i in range(10_000)]
+        row = dict(dispatch_slot_indices=list(range(10_000)), verified_gets=10_000,
+                   dispatch_offsets_ns=offsets, skipped_slots=[], missed_slots=0,
+                   latency_ns=[13_500_000] + [5_000_000] * 9999,
+                   max_dispatch_lag_ms=3, elapsed_s=125, scored_request_errors=0)
+        self.assertEqual(gate.check_private_dispatch(row), (1, 1))
 
     def test_one_miss_per_file_arm_cannot_be_rounded_up_to_a_tail(self):
         report = gate.evidence("mumbai-file", date="2026-12-31")

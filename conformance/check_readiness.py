@@ -329,13 +329,18 @@ def check_private_dispatch(row):
             and len(skipped) == row["missed_slots"] == 10_000 - len(slots)
             and row["scored_request_errors"] == 0, "missing dispatch evidence")
     launch = miss = finished = max_lag = 0
+    late_dispatches = long_gets = 0
     for slot in range(10_000):
         due = slot * 12_500_000
         expires = due + 12_500_000
         fence = offsets[launch - 80] + 1_000_000_000 if launch >= 80 else 0
         if launch < len(slots) and slots[launch] == slot:
             stamp = offsets[launch]
-            require(max(due, finished, fence) <= stamp < expires, "overlap, expired launch or rolling cap breach")
+            earliest = max(due, finished, fence)
+            require(earliest <= stamp < expires, "overlap, expired launch or rolling cap breach")
+            # Count only new delay. A late request can move the rolling fence for later slots.
+            late_dispatches += stamp - earliest > 1_000_000
+            long_gets += samples[launch] > 12_500_000
             finished = stamp + samples[launch]
             max_lag = max(max_lag, stamp - due)
             launch += 1
@@ -352,6 +357,7 @@ def check_private_dispatch(row):
     require(launch == len(slots) and miss == len(skipped)
             and max_lag / 1e6 == row["max_dispatch_lag_ms"]
             and finished <= round(row["elapsed_s"] * 1e9), "dispatch window does not reconcile")
+    return late_dispatches, long_gets
 
 
 def check_private_file_misses(report, builds):
@@ -372,8 +378,9 @@ def check_timed_file_guard(report, builds):
     check_private_preflight(report["preflight"], "ktls-sendfile")
     rows = report["arms"]
     tails, verdict = private_read_tails(rows, builds, file_send=True)
-    for row in rows:
-        check_private_dispatch(row)
+    delays = [check_private_dispatch(row) for row in rows]
+    require(delays == [(17, 4), (48, 6), (0, 0), (0, 0), (2, 0), (0, 0)],
+            "reassess control versus paired dispatch delays")
     require(verdict == report["verdict"] == "unmatched" and tails == report["p99_ns"]
             and [r["missed_slots"] for r in rows] == [0, 1, 0, 0, 0, 0]
             and all(r["retransmits"] == 0 for r in rows), "missing timed control cannot qualify p99")
@@ -1106,6 +1113,78 @@ def check_fixed_memory(report, binary):
     return deltas
 
 
+def check_retention(report):
+    """Partial mixed load and fixed-key allocation probes cannot qualify endurance."""
+    partial = report["partial"]
+    require(partial["status"] == "owner_requested_early_stop" and partial["driver_verdict"] is None
+            and partial["stop_epoch"] - partial["start_epoch"] == partial["seconds"] == 47_187
+            and partial["server_exit"] == 0 and partial["supervisor_exit"] == 1
+            and partial["filesystem"] == "ext4" and partial["unmounted"],
+            "incomplete mixed run is not an endurance pass")
+    thirds = partial["thirds"]
+    require(len(thirds) == 3 and sum(t["samples"] for t in thirds) == partial["sample_count"] == 44_923
+            and all(t["rss_kib_sum"] == t["anon_kib_sum"] + t["file_kib_sum"] and t["samples"] > 0
+                    for t in thirds), "invalid partial RSS windows")
+    middle, late = (t["rss_kib_sum"] / t["samples"] for t in thirds[1:])
+    require(late > middle * 1.10 and late - middle > 64 * 1024, "reassess partial RSS growth")
+
+    trials = report["allocation_trials"]
+    require(len(trials) == 2 and set(trials[0]["arms"]) == {"large", "fresh", "nomap", "smallcache", "original"}
+            and set(trials[1]["arms"]) == {"both"}, "incomplete allocation controls")
+    pairs = 0
+    for trial in trials:
+        binaries = trial["inputs_sha256"]
+        require(trial["filesystem"] == "ext4" and trial["unmounted"] and trial["exit_status"] == 0
+                and binaries["original"] == partial["binary_sha256"] != binaries["cairn"]
+                and binaries["cairn"] == trials[0]["inputs_sha256"]["cairn"]
+                and trial["seed"]["rows"] == 1_382_400, "allocation fixture or binary mismatch")
+        for name, arm in trial["arms"].items():
+            phases = arm["phases"]
+            rows = 64 if name == "fresh" else trial["seed"]["rows"] + 64
+            require(arm["binary"] == ("original" if name == "original" else "cairn")
+                    and arm["cache_mib_per_connection"] == (4 if name in ("both", "smallcache") else 64)
+                    and arm["mmap_mib"] == (0 if name in ("both", "nomap") else 256)
+                    and arm["server_processes"] == 1 and arm["server_exit"] == 0
+                    and min(arm["written_sectors"][k] for k in ("loop", "guest")) > 0
+                    and len(phases) == {"both": 14, "large": 3}.get(name, 2)
+                    and arm["initial"]["rows"] == rows and arm["initial"]["keys"] == [64, 64],
+                    f"{name}: allocation control changed")
+            for phase in phases:
+                pairs += phase["pairs"]
+                rows += phase["pairs"]
+                require(phase["pairs"] == 3072 and phase["rows"] == rows and phase["keys"] == [64, 64]
+                        and 0 <= phase["late"] <= phase["pairs"], f"{name}: missing fixed-key operations")
+                sample = phase["after"]
+                require(sample["rss"] >= sample["anon"] > 0 and sample["file"] >= sample["db_rss"] >= 0
+                        and (arm["mmap_mib"] or sample["db_rss"] == 0)
+                        and (name == "original" or min(sample["rust"], sample["sqlite"]) > 0),
+                        f"{name}: invalid residency or allocation sample")
+
+    controls = trials[0]["arms"]
+    large = controls["large"]["phases"][1]
+    mapped = large["after"]["db_rss"]
+    require(mapped > 190 and controls["original"]["phases"][1]["after"]["db_rss"] > 190
+            and large["long_idle"]["900"]["db_rss"] > 190
+            and controls["nomap"]["phases"][1]["after"]["rss"] < 100, "reassess mapping control")
+    combined = trials[1]["arms"]["both"]
+    cycles = combined["phases"]
+    checkpoints = combined["anon_mapping_checkpoints"]
+    require([(p["phase"], p["idle_seconds"]) for p in checkpoints]
+            == [(i, 30) for i in range(1, 15)] + [(14, 300)]
+            and all(p["anon_kib"] == p["small_anon_kib"] + p["large_anon_kib"] for p in checkpoints),
+            "missing or inconsistent mapping checkpoints")
+    start, end = checkpoints[0], checkpoints[-2]
+    require(start["threads"] == end["threads"] and end["small_vmas"] > start["small_vmas"]
+            and end["small_anon_kib"] - start["small_anon_kib"] > .95 * (end["anon_kib"] - start["anon_kib"]),
+            "reassess small mapping growth")
+    first, last = cycles[0]["after"], cycles[-1]["after"]
+    require(cycles[-1]["long_idle"]["300"]["anon"] > first["anon"] + 15
+            and last["anon"] > first["anon"] + 20
+            and all(abs(last[k] - first[k]) < 1 for k in ("rust", "sqlite")),
+            "reassess residual anonymous growth")
+    return late / middle - 1, 2 * pairs, last["anon"] - first["anon"]
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1631,6 +1710,9 @@ if __name__ == "__main__":
         print(f"Same process, 120 s idle between loads: RSS windows grew {first:+.2f} and {second:+.2f} MiB.")
         fixed = check_fixed_memory(evidence("fixed-memory", date="2026-12-31"), disk["backing"]["binary_sha256"])
         print(f"Fixed 64 keys: RSS change (MiB) GET / overwrite+GET / GET: {fixed}.")
+        growth, requests, residual = check_retention(evidence("retention", date="2026-12-31"))
+        print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
+              f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         saving = check_recorder_upkeep(evidence("recorder-upkeep", date="2026-12-31"))
         print(f"Standalone recorder, no scrapes: pre-scrape RSS savings at least {saving:.1%} across two pairs.")
         check_server_recorder(evidence("server-upkeep", date="2026-12-31"))

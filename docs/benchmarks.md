@@ -4025,6 +4025,17 @@ the delay came from scheduling, the network or server execution. Successful
 comparison arms cannot replace the missing A/A control. Do not rerun the
 same setup until a change addresses the source of variability.
 
+**Dispatch replay.** For each actual launch, subtract the latest of its
+scheduled start, the previous GET's completion, and the launch 80 requests
+back plus one second. This excludes delay carried forward by the rolling
+limit. New delays above 1 ms occurred 17 and 48 times in the two A/A arms
+and 0, 0, 2 and 0 times in the paired arms, respectively. All ten GETs
+exceeding a full 12.5 ms slot were in A/A (4 and 6). These counts are
+diagnostic, not additional acceptance thresholds. The paired arms cannot
+stand in for the noisier controls. Before another qualification, isolate
+driver scheduling from startup work and record wake, dispatch and thread
+CPU clocks separately. Do not drop initial samples from scored windows.
+
 [All launch offsets, slot indices, ordered durations and counters](performance-evidence/2026-12/mumbai-timed-2026-12-31.json)
 SHA-256 `474a8d3c6a5123b09baa50121d45c3d65d33f1360a56b3ec1c24495471ec484f`.
 
@@ -4097,3 +4108,66 @@ SHA-256 `2a2154c4a76da4a13967c43cb01868ffe7693a030cdd2fd5b03b6742fb8e2b02`.
 
 [Per-arm resource and Writer evidence](performance-evidence/2026-12/xfs-stability-2026-12-30.jsonl)
 SHA-256: `23d9043125399713084287011c1b341e16f22232e7526d601af6d7b0b80aec16`.
+
+## 69. Partial endurance and allocation controls
+
+**Hold.** The operator stopped the disk-backed mixed run on `434d9c6`
+after 47,187 s (13 h 6 min 27 s). Its 44,923 samples are usable, but there
+is no final workload verdict, verified operation total or terminal idle
+window. The server exited cleanly; the interrupted supervisor exited 1.
+The ext4 fixture unmounted and the disposable VM was removed.
+
+The middle and last thirds **of this prefix** averaged 340.05 and 624.36 MiB
+RSS (+83.6%, +284.31 MiB), above both growth thresholds (10% and 64 MiB).
+The 954.12 MiB peak was below 1 GiB. Peak compliance does not establish a
+plateau. At ten hours, activity and its indexes occupied 185.96 MiB, but
+only 0.95 MiB of the database mapping was resident. The last sample had
+729.79 MiB anonymous and 224.20 MiB file-backed; there is no corresponding
+per-mapping census at shutdown.
+
+### 69.1 Fixed-key controls
+
+Separate ext4 runs used the original static musl binary and a lab-only
+build of the same revision with `stats_alloc` 0.1.10 over the system
+allocator and a two-second SQLite `SQLITE_STATUS_MEMORY_USED` probe.
+Each cycle ran eight workers, 3,072 signed 4 KiB overwrites and 3,072
+byte-checked GETs. At each boundary the HTTP counts, 64 keys, 64 versions
+and one new activity row per PUT reconciled. The history fixture seeded
+1,382,400 synthetic activity entries through the Writer before server
+startup. Each arm kept one process across cycles. The table uses the
+median of samples at 20, 25 and 30 seconds idle after cycle two; the
+allocation columns use the matching final observation window.
+
+| History / setting | RSS MiB | Database mapping RSS MiB | Live Rust MiB | Live SQLite MiB |
+|---|---:|---:|---:|---:|
+| Fresh, defaults | 49.13 | 1.82 | 14.61 | 3.64 |
+| Seeded, defaults | 295.58 | 201.83 | 15.50 | 28.74 |
+| Seeded, mapping disabled | 88.94 | 0 | 15.03 | 28.76 |
+| Seeded, 4 MiB cache per connection | 251.75 | 199.65 | 15.86 | 6.25 |
+| Seeded, original executable | 288.32 | 202.50 | — | — |
+| Seeded separately, mapping disabled and 4 MiB cache | 49.21 | 0 | 16.28 | 6.29 |
+
+The default seeded arm retained 201.33 MiB of database mappings after
+900 seconds idle. That explains most of **this arm's** file-backed RSS;
+it does not explain the earlier mixed workload's anonymous growth.
+
+In the separate 14-cycle combined control, anonymous RSS rose 31.63 →
+54.79 MiB. Live Rust and SQLite allocations increased only 0.42 and
+0.18 MiB between these boundaries. After 300 seconds idle, anonymous RSS
+was still 52.02 MiB.
+
+At the individual 30-second checkpoints, the first and last cycles both
+had 19 threads. Virtual mappings no larger than 1 MiB containing anonymous
+pages increased from 218 to 373, accounting for 23,976 of the 24,440 KiB
+increase in anonymous RSS at those two instants. Mapping size does not
+identify the allocator or the number of live objects. These snapshots
+are distinct from the three-sample medians above. Profile the pages still
+occupied by live allocations before changing cache policy.
+
+The 153,600 verified workload requests exclude
+setup, census calls and smoke tests. Some starts lagged the 32 pairs/s
+schedule by over 500 ms. No throughput or latency claim, production tuning
+change or endurance qualification follows from these controls.
+
+[Partial sample sums, process and disk checks, per-cycle measurements and build hashes](performance-evidence/2026-12/retention-2026-12-31.json)
+SHA-256 `b5afee062ee3b0b2c5fd7a87d496da2e31f0e5f19690d58c0ac328615bfd18e1`.

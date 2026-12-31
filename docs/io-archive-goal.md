@@ -42,7 +42,7 @@ ordinary TLS and local payloads. The PR is not a replacement for that release ye
 | 2. Bounded io_uring staging | **Failed acceptance** | [Five pairs](benchmarks.md#23-local-write-qualification): median 1 MiB throughput −3.9% serial and +14.3% concurrent. Concurrent 8 MiB throughput −13.7%. [File sync](benchmarks.md#43-separating-file-sync-from-ring-handoff) dominated sampled finalization. | Require stable A/A storage controls, ≥20% at 1 MiB and no protected regression >10%. Retain file and directory barriers. |
 | 3. Kernel TLS | **Failed acceptance** | Streaming cost [1.06% more CPU/GiB on the private network](benchmarks.md#59-mumbai-private-network-fixed-rate-comparison). Loopback: [1 MiB +14.3%](benchmarks.md#40-where-the-https-cpu-cost-moved), [8 MiB +14.7%](benchmarks.md#42-fixed-bytes-versus-fixed-requests). | Profile bulk kernel work before changing dispatch. Demonstrate an end-to-end gain including handshakes while preserving negotiation and fallback. |
 | 4. HTTPS file transfers | **Failed acceptance** | [Mumbai 1 MiB file sends](benchmarks.md#59-mumbai-private-network-fixed-rate-comparison) saved 16.99% CPU/GiB in the median. [4 KiB stream p99 passed](benchmarks.md#62-private-small-read-latency-guard); [1 MiB p99 lacked a complete control](benchmarks.md#66-file-send-guard-with-dispatch-timestamps). Loopback [1 MiB](benchmarks.md#40-where-the-https-cpu-cost-moved) and [8 MiB](benchmarks.md#42-fixed-bytes-versus-fixed-requests) saved only 10.0% and 10.1%. | Confirm repeatability across target workloads. Qualify mixed proxy traffic, large file-send p99 and reset accounting before promotion. |
-| 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability). [4 KiB through 16 MiB](benchmarks.md#48-real-peer-restore-size-and-eligibility) restored exactly; 16 MiB + 1 stayed local. [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load) and disconnected backup passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
+| 5. Remote archive and restore | **Externally blocked** | **Interoperability passed** on [two real Cairn nodes](benchmarks.md#39-two-node-archive-interoperability). [4 KiB through 16 MiB](benchmarks.md#48-real-peer-restore-size-and-eligibility) restored exactly; 16 MiB + 1 stayed local. [272 restores plus eight lost replies](benchmarks.md#29-archive-backlog-under-foreground-load), disconnected backup and [process exits across restore publication and expiry](testing-performance.md#294-crash-consistency-tests) passed. | Production eviction requires a representative power-loss test, retention and cost evidence and recovery objectives. No commercial S3 account is required for functional testing. |
 | 6. S3 over RDMA | **Passed — virtual scope** | [Five live Software RoCE runs](rdma-research.md#cancellation-and-queue-pair-teardown) after the shutdown fix. Zero bytes credited to cancelled readers, 24 MiB on the survivor and 48/8 MiB clean. Independent capture saw no guest-wire TCP. | [Hardware validation is externally blocked](rdma-research.md#deployment-and-alternatives): a Mumbai H4D pair needs 384 vCPUs against a 32-vCPU project limit. Production packaging and hardware speedups remain unverified. |
 
 **Decision rules.** Production-ready requires all applicable gates on the candidate,
@@ -67,8 +67,11 @@ returned only 788 KiB of anonymous RSS. [Two loads on the same process](benchmar
 showed +27.66 and +29.18 MiB RSS growth across their load windows despite
 120 seconds idle in between. At [64 fixed keys](benchmarks.md#61-fixed-key-memory-control)
 RSS grew 10.02 MiB during overwrites and 1.82/0.67 MiB during read-only
-stages. The short runs do not qualify the proposed 24-hour
-disk-backed run and 72-hour release-candidate soak.
+stages. The [13-hour prefix](benchmarks.md#69-partial-endurance-and-allocation-controls)
+exceeded both RSS growth thresholds. It was stopped by request; no final
+workload verdict exists. The [allocation controls](benchmarks.md#691-fixed-key-controls)
+distinguish resident mappings from live allocations but do not establish
+a plateau. Keep the memory hold and the 72-hour release-candidate soak open.
 
 ### Milestone log
 
@@ -172,6 +175,8 @@ disk-backed run and 72-hour release-candidate soak.
 | [Server recorder trial](benchmarks.md#67-server-recorder-trial-and-body-accounting) | 180,000 scored GETs verified. The reverse control missed setup; the first upkeep arm used 3,128 KiB more RSS than its control. All complete responses were wrongly classified as dropped. | No server memory or p99 verdict. Recheck actual completion counters and compare memory over a longer interval. |
 | `ea85b6c` [real HTTP response accounting](benchmarks.md#68-corrected-response-accounting-on-live-servers) | 960,004 GETs including warm-ups and eight PUTs matched outcome, byte and histogram counters. RSS slope changed −880 then +435 KiB/min with upkeep. | Completion accounting passed on HTTP/1.1. No repeatable RSS benefit; retain the memory hold. |
 | `ea85b6c` pinned validation | Rust 1.101.0 on ext4: formatting and both workspace Clippy profiles passed. Cargo test passed 1,887 default workspace cases (5 ignored), two doctests and 385 default / 414 fast server cases (2/3 ignored). | The workspace total includes server tests. The manual Linux kTLS case was ignored; the Mumbai transfer results apply to their frozen binaries only. Hosted CI must check the PR revision. |
+| `434d9c6` [partial endurance and separate allocation controls](benchmarks.md#69-partial-endurance-and-allocation-controls) | 44,923 mixed-load samples; middle to late RSS +83.6%. Separate fixed-key trials verified 153,600 requests. With mappings disabled and 4 MiB caches, anonymous RSS still rose 23.17 MiB over 14 cycles. | No leak attribution or tuning change. Distinguish allocator retention and native allocations from stacks before another long soak. |
+| `5a4888b` [validation](https://github.com/Harsh-2002/Cairn/actions/runs/52924420689) | All 66 jobs passed, including standard and fast logging and transfer accounting, key rotation and stress. | No repeat of the earlier READ stall; its cause is unresolved. This receipt predates the new archive crash cuts. |
 | [Independent scheduling control](benchmarks.md#55-independent-scheduling-control) | 40,000 PUTs and 80,000 byte-verified GETs. Null p99s differed by 5.91%; snapshot cost reached 6.08% of observer-phase time. | Inconclusive. Disjoint affinity alone did not provide repeatable control tails. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
@@ -265,6 +270,9 @@ disk-backed run and 72-hour release-candidate soak.
   [Timed follow-up](benchmarks.md#66-file-send-guard-with-dispatch-timestamps):
   59,999 verified reads. One late start and long GET overlapped the next
   slot in control B. Both fast arms completed; control stability remains unknown.
+  Offline replay found 17 and 48 dispatch delays over 1 ms beyond the
+  earliest legal start in A/A, versus 0, 0, 2 and 0 in the paired arms.
+  Separate driver wake delay from work after wake before another run.
 - [ ] **Three-core reference.** The local development host has no isolated
   CPUs, no `cpuset` delegation to the benchmark user and no active kTLS module.
   For a dedicated-core claim, use a quiet Linux host with kTLS active, a private loopback network namespace
@@ -301,6 +309,9 @@ disk-backed run and 72-hour release-candidate soak.
   delete/restart, changed version permissions, generation and quota repair, and ENOSPC.
   The exchange tests are in `crates/cairn-blob/src/archive.rs`; the recovery test is in
   `crates/cairn-server/src/sidecar_rebuild.rs`.
+- [x] [Interrupt restore after directory sync, after Writer publication and after expiry reclamation](testing-performance.md#294-crash-consistency-tests).
+  Check the projection against the receipt before repair, retry with a wrong remote version,
+  boot disconnected on both sides of expiry and restore again after lifecycle removal.
 - [ ] Qualify full crash/race coverage at Writer commit, reclamation, restore publication and
   expiry, including concurrent bucket recreation, Object Lock, TTL, tags, replication and
   target rotation. Keep unsupported combinations ineligible.
