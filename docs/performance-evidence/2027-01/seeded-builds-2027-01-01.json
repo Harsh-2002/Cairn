@@ -1,0 +1,2395 @@
+{
+  "scope": "seeded_mixed_screen_only",
+  "runs": [
+    {
+      "source": "5ee99818bb1ec62137e418818348e7503f33c17f",
+      "seed_sha256": "b46813e247a25416869f519cbf6797b2d4433b7895932b3f5eb64f077b4f4db7",
+      "harness_sha256": "fe0777213a8c5098b2f7304464a5c1eb62a4dcd4ad918e57e84c16f72c48bb68",
+      "bundle_sha256": "777ed2bebbc931edace463fe8b4bb8840851ee1392b43a679b807b5e6a979b35",
+      "exit": 0,
+      "arms": {
+        "original": {
+          "binary_sha256": "eddf25d40735af01e6438b3e0ceb6b82c04d624213e66b3a12aab7894ec1f9c0",
+          "result": {
+            "sweeper": "ok",
+            "sts_expiry": "ok (refused 403)",
+            "healthz_probes": 1109,
+            "healthz_worst_ms": 31,
+            "lc_expiring_puts": 1822,
+            "sts_mints": 55,
+            "sts_sessions_usable": 55,
+            "sts_tampered_refused": 55,
+            "sse_puts": 9129,
+            "sts_driven_ops": 2292,
+            "ver_puts": 6512,
+            "lock_versions_locked": 883,
+            "worm_delete_attempts": 3529,
+            "worm_delete_refused": 3529,
+            "lc_keep_puts": 1822,
+            "lc_expirations_observed": 1819,
+            "sse_deletes": 3042,
+            "mp_completes": 850,
+            "mp_composite_ok": 850,
+            "sse_verified": 2281,
+            "ver_delete_markers": 1302,
+            "mp_verified": 284,
+            "lc_keep_verified": 455,
+            "ver_verified": 1622,
+            "mp_aborts": 283,
+            "ver_marker_reaped": 1286,
+            "ver_version_deletes": 6416,
+            "worm_bypass_deletes": 819,
+            "terminal_cleanup": {
+              "registered": 1133,
+              "verified": 1133,
+              "failed": 0,
+              "pending": 0,
+              "peak": 4,
+              "first_failure": ""
+            },
+            "elapsed_secs": 1110.9,
+            "total_ops": 36639,
+            "ops_per_sec": 33.0,
+            "complete_wall_min": 0.376,
+            "complete_wall_med": 0.646,
+            "complete_wall_max": 1.14,
+            "workers": 14,
+            "mismatches": [],
+            "errors_sample": [],
+            "failures": [],
+            "declared_5xx": 0,
+            "rss_mid_kib": 412135,
+            "rss_late_kib": 448874,
+            "rss_climb_pct": 8.9,
+            "rss_peak_kib": 462020,
+            "fd_mid": 82,
+            "fd_late": 83,
+            "fd_climb_pct": 1.8,
+            "fd_peak": 275,
+            "thread_mid": 97,
+            "thread_late": 98,
+            "thread_climb_pct": 1.3,
+            "thread_peak": 98,
+            "thread_min_late": 98,
+            "thread_max_mid": 98,
+            "wal_mid_bytes": 13571498,
+            "wal_late_bytes": 13505485,
+            "wal_climb_pct": -0.5,
+            "wal_peak_bytes": 30282032,
+            "wal_min_late": 32,
+            "wal_max_mid": 28506312,
+            "staging_mid_bytes": 11601168,
+            "staging_late_bytes": 12201927,
+            "staging_climb_pct": 5.2,
+            "staging_peak_bytes": 26437761,
+            "staging_min_late": 5258440,
+            "staging_max_mid": 26437761,
+            "session_rows_mid": 28,
+            "session_rows_late": 43,
+            "session_rows_peak": 45,
+            "cpu_secs": 145.3,
+            "cpu_secs_per_gib": 17.8,
+            "gib_moved": 8.17,
+            "http_5xx": 0,
+            "requests": 51651,
+            "commit_p99": 0.447217827,
+            "batch_mean": 2.72,
+            "wq_peak": 9,
+            "samples": 1061,
+            "rss_anon_mid_kib": 152344,
+            "rss_anon_late_kib": 184178,
+            "rss_file_mid_kib": 259791,
+            "rss_file_late_kib": 264696,
+            "rss_shmem_mid_kib": 0,
+            "rss_shmem_late_kib": 0,
+            "driver_rc": 0,
+            "gates": "none",
+            "load_windows": [
+              {
+                "rss_kib": 202803,
+                "fds": 77,
+                "threads": 85,
+                "anonymous_kib": 57365,
+                "file_kib": 145438,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 346332,
+                "fds": 84,
+                "threads": 95,
+                "anonymous_kib": 107871,
+                "file_kib": 238460,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 398717,
+                "fds": 83,
+                "threads": 95,
+                "anonymous_kib": 141729,
+                "file_kib": 256989,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 425553,
+                "fds": 81,
+                "threads": 98,
+                "anonymous_kib": 162958,
+                "file_kib": 262594,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 441875,
+                "fds": 85,
+                "threads": 98,
+                "anonymous_kib": 177426,
+                "file_kib": 264450,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 455873,
+                "fds": 81,
+                "threads": 98,
+                "anonymous_kib": 190930,
+                "file_kib": 264943,
+                "shared_kib": 0
+              }
+            ],
+            "post_load": [
+              {
+                "elapsed_s": 0.0,
+                "VmRSS": 461360,
+                "RssAnon": 196048,
+                "RssFile": 265312,
+                "RssShmem": 0,
+                "Threads": 98
+              },
+              {
+                "elapsed_s": 10.0,
+                "VmRSS": 460940,
+                "RssAnon": 195436,
+                "RssFile": 265504,
+                "RssShmem": 0,
+                "Threads": 75
+              },
+              {
+                "elapsed_s": 20.0,
+                "VmRSS": 457720,
+                "RssAnon": 192216,
+                "RssFile": 265504,
+                "RssShmem": 0,
+                "Threads": 68
+              },
+              {
+                "elapsed_s": 30.0,
+                "VmRSS": 456880,
+                "RssAnon": 191376,
+                "RssFile": 265504,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 40.0,
+                "VmRSS": 457160,
+                "RssAnon": 191400,
+                "RssFile": 265760,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 50.0,
+                "VmRSS": 456632,
+                "RssAnon": 190872,
+                "RssFile": 265760,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 60.0,
+                "VmRSS": 456720,
+                "RssAnon": 190832,
+                "RssFile": 265888,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 70.0,
+                "VmRSS": 456400,
+                "RssAnon": 190832,
+                "RssFile": 265568,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 80.0,
+                "VmRSS": 455516,
+                "RssAnon": 189948,
+                "RssFile": 265568,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 90.0,
+                "VmRSS": 455600,
+                "RssAnon": 189904,
+                "RssFile": 265696,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 100.0,
+                "VmRSS": 455668,
+                "RssAnon": 189908,
+                "RssFile": 265760,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 110.0,
+                "VmRSS": 455528,
+                "RssAnon": 189832,
+                "RssFile": 265696,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 120.0,
+                "VmRSS": 456504,
+                "RssAnon": 189848,
+                "RssFile": 266656,
+                "RssShmem": 0,
+                "Threads": 67
+              }
+            ]
+          },
+          "status": 0,
+          "server_exit": 0,
+          "activity_rows": 1418071,
+          "write_sector_delta": {
+            "guest": 33169240,
+            "loop": 31589248
+          },
+          "sample_sha256": "b1618d9fc1a51ee22dc89d3715a415671d7f7237bb274bdf9c9bd5b95684b2c0",
+          "maps": [
+            {
+              "tick": 1,
+              "db_size": 259870720,
+              "rss": 19164,
+              "anon": 4656,
+              "db_rss": 3264,
+              "db_pss": 512,
+              "small": 3568
+            },
+            {
+              "tick": 31,
+              "db_size": 260116480,
+              "rss": 113140,
+              "anon": 31700,
+              "db_rss": 68692,
+              "db_pss": 66702,
+              "small": 28092
+            },
+            {
+              "tick": 61,
+              "db_size": 260395008,
+              "rss": 176812,
+              "anon": 50828,
+              "db_rss": 113236,
+              "db_pss": 111185,
+              "small": 46520
+            },
+            {
+              "tick": 91,
+              "db_size": 260636672,
+              "rss": 223588,
+              "anon": 62660,
+              "db_rss": 148180,
+              "db_pss": 146193,
+              "small": 57700
+            },
+            {
+              "tick": 121,
+              "db_size": 260763648,
+              "rss": 258216,
+              "anon": 72072,
+              "db_rss": 173396,
+              "db_pss": 171345,
+              "small": 66960
+            },
+            {
+              "tick": 151,
+              "db_size": 260931584,
+              "rss": 289072,
+              "anon": 83024,
+              "db_rss": 193300,
+              "db_pss": 191118,
+              "small": 77832
+            },
+            {
+              "tick": 181,
+              "db_size": 261095424,
+              "rss": 310020,
+              "anon": 90148,
+              "db_rss": 207124,
+              "db_pss": 205073,
+              "small": 84896
+            },
+            {
+              "tick": 211,
+              "db_size": 261275648,
+              "rss": 326664,
+              "anon": 97256,
+              "db_rss": 216660,
+              "db_pss": 214479,
+              "small": 91952
+            },
+            {
+              "tick": 241,
+              "db_size": 261480448,
+              "rss": 339980,
+              "anon": 103532,
+              "db_rss": 223700,
+              "db_pss": 221629,
+              "small": 98204
+            },
+            {
+              "tick": 271,
+              "db_size": 261656576,
+              "rss": 349568,
+              "anon": 108640,
+              "db_rss": 228180,
+              "db_pss": 226129,
+              "small": 103296
+            },
+            {
+              "tick": 301,
+              "db_size": 261824512,
+              "rss": 360320,
+              "anon": 115808,
+              "db_rss": 231764,
+              "db_pss": 230096,
+              "small": 110452
+            },
+            {
+              "tick": 331,
+              "db_size": 262037504,
+              "rss": 371416,
+              "anon": 122168,
+              "db_rss": 236500,
+              "db_pss": 234641,
+              "small": 116804
+            },
+            {
+              "tick": 361,
+              "db_size": 262221824,
+              "rss": 380076,
+              "anon": 128652,
+              "db_rss": 238676,
+              "db_pss": 237008,
+              "small": 123260
+            },
+            {
+              "tick": 391,
+              "db_size": 262352896,
+              "rss": 389288,
+              "anon": 135496,
+              "db_rss": 241044,
+              "db_pss": 239376,
+              "small": 130096
+            },
+            {
+              "tick": 421,
+              "db_size": 262537216,
+              "rss": 395708,
+              "anon": 139868,
+              "db_rss": 243092,
+              "db_pss": 241296,
+              "small": 134468
+            },
+            {
+              "tick": 451,
+              "db_size": 262713344,
+              "rss": 402452,
+              "anon": 144308,
+              "db_rss": 245396,
+              "db_pss": 243728,
+              "small": 138908
+            },
+            {
+              "tick": 481,
+              "db_size": 262918144,
+              "rss": 405400,
+              "anon": 145976,
+              "db_rss": 246676,
+              "db_pss": 245008,
+              "small": 140576
+            },
+            {
+              "tick": 511,
+              "db_size": 263065600,
+              "rss": 411540,
+              "anon": 151028,
+              "db_rss": 247764,
+              "db_pss": 245902,
+              "small": 145396
+            },
+            {
+              "tick": 541,
+              "db_size": 263233536,
+              "rss": 416648,
+              "anon": 155624,
+              "db_rss": 248276,
+              "db_pss": 246608,
+              "small": 149968
+            },
+            {
+              "tick": 571,
+              "db_size": 263397376,
+              "rss": 418216,
+              "anon": 156552,
+              "db_rss": 248916,
+              "db_pss": 247248,
+              "small": 150888
+            },
+            {
+              "tick": 601,
+              "db_size": 263655424,
+              "rss": 423044,
+              "anon": 160036,
+              "db_rss": 250260,
+              "db_pss": 248339,
+              "small": 154364
+            },
+            {
+              "tick": 631,
+              "db_size": 263831552,
+              "rss": 429008,
+              "anon": 166064,
+              "db_rss": 250196,
+              "db_pss": 249278,
+              "small": 160380
+            },
+            {
+              "tick": 661,
+              "db_size": 263995392,
+              "rss": 432224,
+              "anon": 169152,
+              "db_rss": 250324,
+              "db_pss": 249402,
+              "small": 163468
+            },
+            {
+              "tick": 691,
+              "db_size": 264138752,
+              "rss": 433664,
+              "anon": 169632,
+              "db_rss": 251284,
+              "db_pss": 250002,
+              "small": 163940
+            },
+            {
+              "tick": 721,
+              "db_size": 264298496,
+              "rss": 436256,
+              "anon": 172416,
+              "db_rss": 251092,
+              "db_pss": 250064,
+              "small": 166716
+            },
+            {
+              "tick": 751,
+              "db_size": 264462336,
+              "rss": 439304,
+              "anon": 175144,
+              "db_rss": 251412,
+              "db_pss": 250447,
+              "small": 169372
+            },
+            {
+              "tick": 781,
+              "db_size": 264626176,
+              "rss": 442252,
+              "anon": 177772,
+              "db_rss": 251732,
+              "db_pss": 250832,
+              "small": 172000
+            },
+            {
+              "tick": 811,
+              "db_size": 264802304,
+              "rss": 444836,
+              "anon": 180292,
+              "db_rss": 251796,
+              "db_pss": 250959,
+              "small": 174580
+            },
+            {
+              "tick": 841,
+              "db_size": 264998912,
+              "rss": 445824,
+              "anon": 181088,
+              "db_rss": 251988,
+              "db_pss": 250960,
+              "small": 175376
+            },
+            {
+              "tick": 871,
+              "db_size": 265187328,
+              "rss": 444640,
+              "anon": 179968,
+              "db_rss": 251924,
+              "db_pss": 251024,
+              "small": 174256
+            },
+            {
+              "tick": 901,
+              "db_size": 265338880,
+              "rss": 447488,
+              "anon": 182816,
+              "db_rss": 251924,
+              "db_pss": 251087,
+              "small": 177100
+            },
+            {
+              "tick": 931,
+              "db_size": 265510912,
+              "rss": 453464,
+              "anon": 188472,
+              "db_rss": 252244,
+              "db_pss": 251153,
+              "small": 182756
+            },
+            {
+              "tick": 961,
+              "db_size": 265695232,
+              "rss": 455700,
+              "anon": 190900,
+              "db_rss": 252052,
+              "db_pss": 251215,
+              "small": 185184
+            },
+            {
+              "tick": 991,
+              "db_size": 265838592,
+              "rss": 458008,
+              "anon": 193208,
+              "db_rss": 252052,
+              "db_pss": 251215,
+              "small": 187492
+            },
+            {
+              "tick": 1021,
+              "db_size": 266039296,
+              "rss": 460820,
+              "anon": 195700,
+              "db_rss": 252372,
+              "db_pss": 251343,
+              "small": 189984
+            },
+            {
+              "tick": 1051,
+              "db_size": 266219520,
+              "rss": 461400,
+              "anon": 196216,
+              "db_rss": 252436,
+              "db_pss": 251599,
+              "small": 190500
+            }
+          ]
+        },
+        "cairn": {
+          "binary_sha256": "be6ec4f55dd460ead1b396688d0a9502b82d9dbbf0ecab17ebf6902d2f574216",
+          "result": {
+            "sweeper": "ok",
+            "sts_expiry": "ok (refused 403)",
+            "healthz_probes": 1109,
+            "healthz_worst_ms": 27,
+            "lc_expiring_puts": 1837,
+            "sts_mints": 55,
+            "sts_sessions_usable": 55,
+            "sts_tampered_refused": 55,
+            "sse_puts": 9170,
+            "sts_driven_ops": 2292,
+            "ver_puts": 6517,
+            "lock_versions_locked": 879,
+            "worm_delete_attempts": 3513,
+            "worm_delete_refused": 3513,
+            "lc_keep_puts": 1837,
+            "lc_expirations_observed": 1834,
+            "sse_deletes": 3055,
+            "sse_verified": 2290,
+            "mp_completes": 854,
+            "mp_composite_ok": 854,
+            "ver_delete_markers": 1302,
+            "mp_verified": 286,
+            "lc_keep_verified": 459,
+            "ver_verified": 1624,
+            "mp_aborts": 284,
+            "ver_marker_reaped": 1286,
+            "ver_version_deletes": 6421,
+            "worm_bypass_deletes": 815,
+            "terminal_cleanup": {
+              "registered": 1138,
+              "verified": 1138,
+              "failed": 0,
+              "pending": 0,
+              "peak": 4,
+              "first_failure": ""
+            },
+            "elapsed_secs": 1110.9,
+            "total_ops": 36751,
+            "ops_per_sec": 33.1,
+            "complete_wall_min": 0.37,
+            "complete_wall_med": 0.638,
+            "complete_wall_max": 1.188,
+            "workers": 14,
+            "mismatches": [],
+            "errors_sample": [],
+            "failures": [],
+            "declared_5xx": 0,
+            "rss_mid_kib": 345907,
+            "rss_late_kib": 364885,
+            "rss_climb_pct": 5.5,
+            "rss_peak_kib": 369836,
+            "fd_mid": 80,
+            "fd_late": 83,
+            "fd_climb_pct": 4,
+            "fd_peak": 275,
+            "thread_mid": 93,
+            "thread_late": 98,
+            "thread_climb_pct": 4.9,
+            "thread_peak": 100,
+            "thread_min_late": 93,
+            "thread_max_mid": 93,
+            "wal_mid_bytes": 13641504,
+            "wal_late_bytes": 13248050,
+            "wal_climb_pct": -2.9,
+            "wal_peak_bytes": 33038312,
+            "wal_min_late": 32,
+            "wal_max_mid": 28761752,
+            "staging_mid_bytes": 12382708,
+            "staging_late_bytes": 11758388,
+            "staging_climb_pct": -5,
+            "staging_peak_bytes": 26407088,
+            "staging_min_late": 97459,
+            "staging_max_mid": 21130625,
+            "session_rows_mid": 28,
+            "session_rows_late": 43,
+            "session_rows_peak": 45,
+            "cpu_secs": 155.1,
+            "cpu_secs_per_gib": 18.9,
+            "gib_moved": 8.21,
+            "http_5xx": 0,
+            "requests": 51770,
+            "commit_p99": 0.377251173,
+            "batch_mean": 2.73,
+            "wq_peak": 9,
+            "samples": 1058,
+            "rss_anon_mid_kib": 85892,
+            "rss_anon_late_kib": 99670,
+            "rss_file_mid_kib": 260015,
+            "rss_file_late_kib": 265215,
+            "rss_shmem_mid_kib": 0,
+            "rss_shmem_late_kib": 0,
+            "driver_rc": 0,
+            "gates": "none",
+            "load_windows": [
+              {
+                "rss_kib": 197980,
+                "fds": 78,
+                "threads": 88,
+                "anonymous_kib": 41047,
+                "file_kib": 156933,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 308364,
+                "fds": 77,
+                "threads": 93,
+                "anonymous_kib": 67516,
+                "file_kib": 240848,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 338263,
+                "fds": 80,
+                "threads": 93,
+                "anonymous_kib": 81151,
+                "file_kib": 257112,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 353594,
+                "fds": 81,
+                "threads": 93,
+                "anonymous_kib": 90660,
+                "file_kib": 262934,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 362346,
+                "fds": 85,
+                "threads": 95,
+                "anonymous_kib": 97510,
+                "file_kib": 264837,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 367409,
+                "fds": 82,
+                "threads": 100,
+                "anonymous_kib": 101818,
+                "file_kib": 265591,
+                "shared_kib": 0
+              }
+            ],
+            "post_load": [
+              {
+                "elapsed_s": 0.0,
+                "VmRSS": 368160,
+                "RssAnon": 102260,
+                "RssFile": 265900,
+                "RssShmem": 0,
+                "Threads": 100
+              },
+              {
+                "elapsed_s": 10.0,
+                "VmRSS": 367892,
+                "RssAnon": 101608,
+                "RssFile": 266284,
+                "RssShmem": 0,
+                "Threads": 75
+              },
+              {
+                "elapsed_s": 20.0,
+                "VmRSS": 365976,
+                "RssAnon": 99756,
+                "RssFile": 266220,
+                "RssShmem": 0,
+                "Threads": 68
+              },
+              {
+                "elapsed_s": 30.0,
+                "VmRSS": 365348,
+                "RssAnon": 98936,
+                "RssFile": 266412,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 40.0,
+                "VmRSS": 365476,
+                "RssAnon": 98936,
+                "RssFile": 266540,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 50.0,
+                "VmRSS": 364632,
+                "RssAnon": 98156,
+                "RssFile": 266476,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 60.0,
+                "VmRSS": 364800,
+                "RssAnon": 98132,
+                "RssFile": 266668,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 70.0,
+                "VmRSS": 364672,
+                "RssAnon": 98132,
+                "RssFile": 266540,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 80.0,
+                "VmRSS": 363976,
+                "RssAnon": 97500,
+                "RssFile": 266476,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 90.0,
+                "VmRSS": 364416,
+                "RssAnon": 97748,
+                "RssFile": 266668,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 100.0,
+                "VmRSS": 364280,
+                "RssAnon": 97740,
+                "RssFile": 266540,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 110.0,
+                "VmRSS": 364424,
+                "RssAnon": 97948,
+                "RssFile": 266476,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 120.0,
+                "VmRSS": 364320,
+                "RssAnon": 97268,
+                "RssFile": 267052,
+                "RssShmem": 0,
+                "Threads": 67
+              }
+            ]
+          },
+          "status": 0,
+          "server_exit": 0,
+          "activity_rows": 1418161,
+          "write_sector_delta": {
+            "guest": 33321712,
+            "loop": 31698736
+          },
+          "sample_sha256": "355e5f387c6f0ecedda43967ea87eaf7bbfa0dd5b21aa142f62df0d322916f36",
+          "maps": [
+            {
+              "tick": 1,
+              "db_size": 259870720,
+              "rss": 18544,
+              "anon": 3768,
+              "db_rss": 3008,
+              "db_pss": 506,
+              "small": 2840
+            },
+            {
+              "tick": 31,
+              "db_size": 260259840,
+              "rss": 123460,
+              "anon": 25112,
+              "db_rss": 85012,
+              "db_pss": 83472,
+              "small": 21208
+            },
+            {
+              "tick": 61,
+              "db_size": 260497408,
+              "rss": 184676,
+              "anon": 39288,
+              "db_rss": 132052,
+              "db_pss": 130448,
+              "small": 33444
+            },
+            {
+              "tick": 91,
+              "db_size": 260661248,
+              "rss": 222212,
+              "anon": 46296,
+              "db_rss": 162580,
+              "db_pss": 161040,
+              "small": 41804
+            },
+            {
+              "tick": 121,
+              "db_size": 260829184,
+              "rss": 246236,
+              "anon": 50288,
+              "db_rss": 182612,
+              "db_pss": 180952,
+              "small": 46724
+            },
+            {
+              "tick": 151,
+              "db_size": 261017600,
+              "rss": 266836,
+              "anon": 55272,
+              "db_rss": 198228,
+              "db_pss": 196688,
+              "small": 51172
+            },
+            {
+              "tick": 181,
+              "db_size": 261193728,
+              "rss": 284500,
+              "anon": 60136,
+              "db_rss": 211028,
+              "db_pss": 209360,
+              "small": 56476
+            },
+            {
+              "tick": 211,
+              "db_size": 261353472,
+              "rss": 295404,
+              "anon": 63232,
+              "db_rss": 218836,
+              "db_pss": 217168,
+              "small": 58172
+            },
+            {
+              "tick": 241,
+              "db_size": 261517312,
+              "rss": 303464,
+              "anon": 65340,
+              "db_rss": 224788,
+              "db_pss": 223120,
+              "small": 61616
+            },
+            {
+              "tick": 271,
+              "db_size": 261705728,
+              "rss": 311080,
+              "anon": 67260,
+              "db_rss": 230484,
+              "db_pss": 228816,
+              "small": 63528
+            },
+            {
+              "tick": 301,
+              "db_size": 261885952,
+              "rss": 318556,
+              "anon": 71024,
+              "db_rss": 234196,
+              "db_pss": 232528,
+              "small": 66292
+            },
+            {
+              "tick": 331,
+              "db_size": 262094848,
+              "rss": 324484,
+              "anon": 74264,
+              "db_rss": 236884,
+              "db_pss": 235344,
+              "small": 69488
+            },
+            {
+              "tick": 361,
+              "db_size": 262246400,
+              "rss": 327984,
+              "anon": 75204,
+              "db_rss": 239444,
+              "db_pss": 237648,
+              "small": 70756
+            },
+            {
+              "tick": 391,
+              "db_size": 262402048,
+              "rss": 333728,
+              "anon": 78836,
+              "db_rss": 241556,
+              "db_pss": 240016,
+              "small": 73492
+            },
+            {
+              "tick": 421,
+              "db_size": 262586368,
+              "rss": 336572,
+              "anon": 79952,
+              "db_rss": 243284,
+              "db_pss": 241744,
+              "small": 75048
+            },
+            {
+              "tick": 451,
+              "db_size": 262774784,
+              "rss": 340500,
+              "anon": 82664,
+              "db_rss": 244500,
+              "db_pss": 242655,
+              "small": 78724
+            },
+            {
+              "tick": 481,
+              "db_size": 262926336,
+              "rss": 341400,
+              "anon": 82412,
+              "db_rss": 245652,
+              "db_pss": 244112,
+              "small": 77612
+            },
+            {
+              "tick": 511,
+              "db_size": 263155712,
+              "rss": 345888,
+              "anon": 85940,
+              "db_rss": 246612,
+              "db_pss": 245072,
+              "small": 82192
+            },
+            {
+              "tick": 541,
+              "db_size": 263360512,
+              "rss": 347764,
+              "anon": 86600,
+              "db_rss": 247828,
+              "db_pss": 246288,
+              "small": 82852
+            },
+            {
+              "tick": 571,
+              "db_size": 263503872,
+              "rss": 352316,
+              "anon": 90064,
+              "db_rss": 248916,
+              "db_pss": 247376,
+              "small": 86316
+            },
+            {
+              "tick": 601,
+              "db_size": 263692288,
+              "rss": 352504,
+              "anon": 89676,
+              "db_rss": 249492,
+              "db_pss": 247953,
+              "small": 84380
+            },
+            {
+              "tick": 631,
+              "db_size": 263868416,
+              "rss": 354020,
+              "anon": 90552,
+              "db_rss": 250132,
+              "db_pss": 248509,
+              "small": 85828
+            },
+            {
+              "tick": 661,
+              "db_size": 264052736,
+              "rss": 357404,
+              "anon": 93552,
+              "db_rss": 250516,
+              "db_pss": 248893,
+              "small": 88828
+            },
+            {
+              "tick": 691,
+              "db_size": 264224768,
+              "rss": 357952,
+              "anon": 93908,
+              "db_rss": 250708,
+              "db_pss": 249338,
+              "small": 89108
+            },
+            {
+              "tick": 721,
+              "db_size": 264368128,
+              "rss": 359312,
+              "anon": 94820,
+              "db_rss": 251156,
+              "db_pss": 249806,
+              "small": 90020
+            },
+            {
+              "tick": 751,
+              "db_size": 264556544,
+              "rss": 361800,
+              "anon": 97372,
+              "db_rss": 251092,
+              "db_pss": 249872,
+              "small": 93176
+            },
+            {
+              "tick": 781,
+              "db_size": 264732672,
+              "rss": 362740,
+              "anon": 97928,
+              "db_rss": 251476,
+              "db_pss": 250123,
+              "small": 94180
+            },
+            {
+              "tick": 811,
+              "db_size": 264908800,
+              "rss": 362268,
+              "anon": 97264,
+              "db_rss": 251668,
+              "db_pss": 250384,
+              "small": 92424
+            },
+            {
+              "tick": 841,
+              "db_size": 265027584,
+              "rss": 363172,
+              "anon": 98104,
+              "db_rss": 251732,
+              "db_pss": 250577,
+              "small": 92160
+            },
+            {
+              "tick": 871,
+              "db_size": 265195520,
+              "rss": 365792,
+              "anon": 100468,
+              "db_rss": 251988,
+              "db_pss": 250704,
+              "small": 94940
+            },
+            {
+              "tick": 901,
+              "db_size": 265367552,
+              "rss": 365216,
+              "anon": 99956,
+              "db_rss": 251924,
+              "db_pss": 250769,
+              "small": 94592
+            },
+            {
+              "tick": 931,
+              "db_size": 265523200,
+              "rss": 367084,
+              "anon": 101504,
+              "db_rss": 252244,
+              "db_pss": 250897,
+              "small": 95868
+            },
+            {
+              "tick": 961,
+              "db_size": 265691136,
+              "rss": 367872,
+              "anon": 102356,
+              "db_rss": 252180,
+              "db_pss": 251025,
+              "small": 96276
+            },
+            {
+              "tick": 991,
+              "db_size": 265994240,
+              "rss": 367788,
+              "anon": 102272,
+              "db_rss": 252180,
+              "db_pss": 251025,
+              "small": 97860
+            },
+            {
+              "tick": 1021,
+              "db_size": 266158080,
+              "rss": 368764,
+              "anon": 102800,
+              "db_rss": 252628,
+              "db_pss": 251219,
+              "small": 98388
+            },
+            {
+              "tick": 1051,
+              "db_size": 266301440,
+              "rss": 368844,
+              "anon": 103072,
+              "db_rss": 252436,
+              "db_pss": 251216,
+              "small": 98660
+            }
+          ]
+        }
+      },
+      "order": [
+        "original",
+        "cairn"
+      ],
+      "guest_sha256": "0874cfabbeded1d40af2b56078ec6277c5d9ceebb7651e073e42d1097b3499fa",
+      "driver_sha256": "225c04cf68d3c97f2a25aee2dc41d439ace655b80eea318ade60c013813ed2f0",
+      "observer_sha256": "967c43e3b5967f627ea66c77206ad4435d7b4a4afd49eebf6b4cb3c6260e31a9",
+      "unmounted": true,
+      "filesystem": "ext4",
+      "seed_activity_rows": 1382400
+    },
+    {
+      "source": "5ee99818bb1ec62137e418818348e7503f33c17f",
+      "seed_sha256": "4cf6fed7a60e008f13b1336e1de4428572e56ab6579d1e53721a8d4627c43777",
+      "harness_sha256": "fe0777213a8c5098b2f7304464a5c1eb62a4dcd4ad918e57e84c16f72c48bb68",
+      "bundle_sha256": "8b1ca6ba2578d81ac70747cdca0dcafb9dbec7ed5d96c0a27a7549f1bdb2b568",
+      "exit": 0,
+      "arms": {
+        "original": {
+          "binary_sha256": "eddf25d40735af01e6438b3e0ceb6b82c04d624213e66b3a12aab7894ec1f9c0",
+          "result": {
+            "sweeper": "ok",
+            "sts_expiry": "ok (refused 403)",
+            "healthz_probes": 1109,
+            "healthz_worst_ms": 21,
+            "lc_expiring_puts": 1811,
+            "sts_mints": 55,
+            "sts_sessions_usable": 55,
+            "sts_tampered_refused": 55,
+            "sse_puts": 9052,
+            "sts_driven_ops": 2292,
+            "ver_puts": 6460,
+            "lock_versions_locked": 874,
+            "worm_delete_attempts": 3495,
+            "worm_delete_refused": 3495,
+            "lc_keep_puts": 1811,
+            "lc_expirations_observed": 1808,
+            "sse_deletes": 3016,
+            "sse_verified": 2261,
+            "ver_delete_markers": 1291,
+            "mp_completes": 841,
+            "mp_composite_ok": 841,
+            "lc_keep_verified": 452,
+            "mp_verified": 281,
+            "ver_verified": 1610,
+            "mp_aborts": 279,
+            "ver_marker_reaped": 1275,
+            "ver_version_deletes": 6364,
+            "worm_bypass_deletes": 810,
+            "terminal_cleanup": {
+              "registered": 1120,
+              "verified": 1120,
+              "failed": 0,
+              "pending": 0,
+              "peak": 4,
+              "first_failure": ""
+            },
+            "elapsed_secs": 1111.3,
+            "total_ops": 36339,
+            "ops_per_sec": 32.7,
+            "complete_wall_min": 0.369,
+            "complete_wall_med": 0.649,
+            "complete_wall_max": 1.686,
+            "workers": 14,
+            "mismatches": [],
+            "errors_sample": [],
+            "failures": [],
+            "declared_5xx": 0,
+            "rss_mid_kib": 414793,
+            "rss_late_kib": 453861,
+            "rss_climb_pct": 9.4,
+            "rss_peak_kib": 470920,
+            "fd_mid": 82,
+            "fd_late": 84,
+            "fd_climb_pct": 2.1,
+            "fd_peak": 273,
+            "thread_mid": 103,
+            "thread_late": 105,
+            "thread_climb_pct": 2,
+            "thread_peak": 105,
+            "thread_min_late": 105,
+            "thread_max_mid": 105,
+            "wal_mid_bytes": 13564092,
+            "wal_late_bytes": 13096453,
+            "wal_climb_pct": -3.4,
+            "wal_peak_bytes": 33627472,
+            "wal_min_late": 32,
+            "wal_max_mid": 28984232,
+            "staging_mid_bytes": 11692276,
+            "staging_late_bytes": 12364064,
+            "staging_climb_pct": 5.7,
+            "staging_peak_bytes": 24541184,
+            "staging_min_late": 16384,
+            "staging_max_mid": 21327363,
+            "session_rows_mid": 28,
+            "session_rows_late": 43,
+            "session_rows_peak": 45,
+            "cpu_secs": 145.1,
+            "cpu_secs_per_gib": 17.9,
+            "gib_moved": 8.09,
+            "http_5xx": 0,
+            "requests": 51229,
+            "commit_p99": 1.583863786,
+            "batch_mean": 2.71,
+            "wq_peak": 8,
+            "samples": 1061,
+            "rss_anon_mid_kib": 156251,
+            "rss_anon_late_kib": 190313,
+            "rss_file_mid_kib": 258542,
+            "rss_file_late_kib": 263548,
+            "rss_shmem_mid_kib": 0,
+            "rss_shmem_late_kib": 0,
+            "driver_rc": 0,
+            "gates": "none",
+            "load_windows": [
+              {
+                "rss_kib": 215712,
+                "fds": 79,
+                "threads": 86,
+                "anonymous_kib": 62076,
+                "file_kib": 153636,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 356237,
+                "fds": 85,
+                "threads": 95,
+                "anonymous_kib": 116778,
+                "file_kib": 239459,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 404042,
+                "fds": 81,
+                "threads": 101,
+                "anonymous_kib": 148012,
+                "file_kib": 256030,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 425544,
+                "fds": 83,
+                "threads": 105,
+                "anonymous_kib": 164489,
+                "file_kib": 261055,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 444261,
+                "fds": 83,
+                "threads": 105,
+                "anonymous_kib": 181276,
+                "file_kib": 262984,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 463461,
+                "fds": 85,
+                "threads": 105,
+                "anonymous_kib": 199350,
+                "file_kib": 264111,
+                "shared_kib": 0
+              }
+            ],
+            "post_load": [
+              {
+                "elapsed_s": 0.0,
+                "VmRSS": 469936,
+                "RssAnon": 205664,
+                "RssFile": 264272,
+                "RssShmem": 0,
+                "Threads": 105
+              },
+              {
+                "elapsed_s": 10.0,
+                "VmRSS": 469576,
+                "RssAnon": 204856,
+                "RssFile": 264720,
+                "RssShmem": 0,
+                "Threads": 75
+              },
+              {
+                "elapsed_s": 20.0,
+                "VmRSS": 467568,
+                "RssAnon": 202528,
+                "RssFile": 265040,
+                "RssShmem": 0,
+                "Threads": 68
+              },
+              {
+                "elapsed_s": 30.0,
+                "VmRSS": 466028,
+                "RssAnon": 201308,
+                "RssFile": 264720,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 40.0,
+                "VmRSS": 466348,
+                "RssAnon": 201308,
+                "RssFile": 265040,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 50.0,
+                "VmRSS": 465676,
+                "RssAnon": 200700,
+                "RssFile": 264976,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 60.0,
+                "VmRSS": 465824,
+                "RssAnon": 200656,
+                "RssFile": 265168,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 70.0,
+                "VmRSS": 465696,
+                "RssAnon": 200656,
+                "RssFile": 265040,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 80.0,
+                "VmRSS": 465076,
+                "RssAnon": 200100,
+                "RssFile": 264976,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 90.0,
+                "VmRSS": 465588,
+                "RssAnon": 200612,
+                "RssFile": 264976,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 100.0,
+                "VmRSS": 465404,
+                "RssAnon": 200620,
+                "RssFile": 264784,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 110.0,
+                "VmRSS": 465508,
+                "RssAnon": 200788,
+                "RssFile": 264720,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 120.0,
+                "VmRSS": 466212,
+                "RssAnon": 200532,
+                "RssFile": 265680,
+                "RssShmem": 0,
+                "Threads": 67
+              }
+            ]
+          },
+          "status": 0,
+          "server_exit": 0,
+          "activity_rows": 1417775,
+          "write_sector_delta": {
+            "guest": 32822232,
+            "loop": 31224696
+          },
+          "sample_sha256": "3751688694423f53982f430b1e855ce6d27443ccccef1ac155d80317955734ae",
+          "maps": [
+            {
+              "tick": 1,
+              "db_size": 259821568,
+              "rss": 19116,
+              "anon": 4608,
+              "db_rss": 3264,
+              "db_pss": 511,
+              "small": 3536
+            },
+            {
+              "tick": 31,
+              "db_size": 260210688,
+              "rss": 128240,
+              "anon": 34464,
+              "db_rss": 80996,
+              "db_pss": 79392,
+              "small": 30848
+            },
+            {
+              "tick": 61,
+              "db_size": 260431872,
+              "rss": 196336,
+              "anon": 56800,
+              "db_rss": 126756,
+              "db_pss": 125088,
+              "small": 52380
+            },
+            {
+              "tick": 91,
+              "db_size": 260665344,
+              "rss": 243772,
+              "anon": 70380,
+              "db_rss": 160612,
+              "db_pss": 158755,
+              "small": 65780
+            },
+            {
+              "tick": 121,
+              "db_size": 260804608,
+              "rss": 272572,
+              "anon": 78252,
+              "db_rss": 181540,
+              "db_pss": 179872,
+              "small": 73568
+            },
+            {
+              "tick": 151,
+              "db_size": 260997120,
+              "rss": 296048,
+              "anon": 87328,
+              "db_rss": 195940,
+              "db_pss": 194336,
+              "small": 82604
+            },
+            {
+              "tick": 181,
+              "db_size": 261193728,
+              "rss": 317784,
+              "anon": 96968,
+              "db_rss": 208036,
+              "db_pss": 206432,
+              "small": 91904
+            },
+            {
+              "tick": 211,
+              "db_size": 261324800,
+              "rss": 335468,
+              "anon": 105244,
+              "db_rss": 217444,
+              "db_pss": 215840,
+              "small": 100044
+            },
+            {
+              "tick": 241,
+              "db_size": 261521408,
+              "rss": 350480,
+              "anon": 112704,
+              "db_rss": 224996,
+              "db_pss": 223328,
+              "small": 107472
+            },
+            {
+              "tick": 271,
+              "db_size": 261685248,
+              "rss": 362324,
+              "anon": 119748,
+              "db_rss": 229796,
+              "db_pss": 228064,
+              "small": 114500
+            },
+            {
+              "tick": 301,
+              "db_size": 261853184,
+              "rss": 371408,
+              "anon": 125312,
+              "db_rss": 233316,
+              "db_pss": 231712,
+              "small": 120048
+            },
+            {
+              "tick": 331,
+              "db_size": 262033408,
+              "rss": 380376,
+              "anon": 131144,
+              "db_rss": 236452,
+              "db_pss": 234848,
+              "small": 125856
+            },
+            {
+              "tick": 361,
+              "db_size": 262193152,
+              "rss": 386756,
+              "anon": 135668,
+              "db_rss": 238308,
+              "db_pss": 236704,
+              "small": 130364
+            },
+            {
+              "tick": 391,
+              "db_size": 262381568,
+              "rss": 397348,
+              "anon": 143764,
+              "db_rss": 240804,
+              "db_pss": 239136,
+              "small": 138460
+            },
+            {
+              "tick": 421,
+              "db_size": 262561792,
+              "rss": 402132,
+              "anon": 146564,
+              "db_rss": 242788,
+              "db_pss": 240929,
+              "small": 141112
+            },
+            {
+              "tick": 451,
+              "db_size": 262701056,
+              "rss": 406384,
+              "anon": 149792,
+              "db_rss": 243812,
+              "db_pss": 242144,
+              "small": 144076
+            },
+            {
+              "tick": 481,
+              "db_size": 262856704,
+              "rss": 409936,
+              "anon": 151808,
+              "db_rss": 245348,
+              "db_pss": 243680,
+              "small": 146080
+            },
+            {
+              "tick": 511,
+              "db_size": 263041024,
+              "rss": 414856,
+              "anon": 155704,
+              "db_rss": 246372,
+              "db_pss": 244447,
+              "small": 149956
+            },
+            {
+              "tick": 541,
+              "db_size": 263278592,
+              "rss": 417004,
+              "anon": 157404,
+              "db_rss": 246820,
+              "db_pss": 245152,
+              "small": 151624
+            },
+            {
+              "tick": 571,
+              "db_size": 263471104,
+              "rss": 422336,
+              "anon": 161712,
+              "db_rss": 247844,
+              "db_pss": 246115,
+              "small": 155840
+            },
+            {
+              "tick": 601,
+              "db_size": 263606272,
+              "rss": 423716,
+              "anon": 162388,
+              "db_rss": 248548,
+              "db_pss": 246880,
+              "small": 156504
+            },
+            {
+              "tick": 631,
+              "db_size": 263774208,
+              "rss": 426324,
+              "anon": 165572,
+              "db_rss": 247972,
+              "db_pss": 247329,
+              "small": 159672
+            },
+            {
+              "tick": 661,
+              "db_size": 263954432,
+              "rss": 429064,
+              "anon": 167864,
+              "db_rss": 248420,
+              "db_pss": 247777,
+              "small": 161900
+            },
+            {
+              "tick": 691,
+              "db_size": 264142848,
+              "rss": 433536,
+              "anon": 171568,
+              "db_rss": 249188,
+              "db_pss": 248383,
+              "small": 165540
+            },
+            {
+              "tick": 721,
+              "db_size": 264306688,
+              "rss": 436588,
+              "anon": 174300,
+              "db_rss": 249508,
+              "db_pss": 248738,
+              "small": 168272
+            },
+            {
+              "tick": 751,
+              "db_size": 264478720,
+              "rss": 440672,
+              "anon": 177808,
+              "db_rss": 250084,
+              "db_pss": 249119,
+              "small": 171736
+            },
+            {
+              "tick": 781,
+              "db_size": 264663040,
+              "rss": 443300,
+              "anon": 180692,
+              "db_rss": 249828,
+              "db_pss": 249122,
+              "small": 174620
+            },
+            {
+              "tick": 811,
+              "db_size": 264802304,
+              "rss": 445020,
+              "anon": 181964,
+              "db_rss": 250276,
+              "db_pss": 249633,
+              "small": 175924
+            },
+            {
+              "tick": 841,
+              "db_size": 264949760,
+              "rss": 448656,
+              "anon": 185216,
+              "db_rss": 250660,
+              "db_pss": 249981,
+              "small": 179176
+            },
+            {
+              "tick": 871,
+              "db_size": 265093120,
+              "rss": 452896,
+              "anon": 189264,
+              "db_rss": 250852,
+              "db_pss": 250082,
+              "small": 183224
+            },
+            {
+              "tick": 901,
+              "db_size": 265285632,
+              "rss": 455544,
+              "anon": 191720,
+              "db_rss": 251044,
+              "db_pss": 250274,
+              "small": 185680
+            },
+            {
+              "tick": 931,
+              "db_size": 265474048,
+              "rss": 458820,
+              "anon": 194740,
+              "db_rss": 251300,
+              "db_pss": 250467,
+              "small": 188700
+            },
+            {
+              "tick": 961,
+              "db_size": 265617408,
+              "rss": 462200,
+              "anon": 198120,
+              "db_rss": 251300,
+              "db_pss": 250594,
+              "small": 192080
+            },
+            {
+              "tick": 991,
+              "db_size": 265797632,
+              "rss": 465448,
+              "anon": 201496,
+              "db_rss": 251172,
+              "db_pss": 250594,
+              "small": 195456
+            },
+            {
+              "tick": 1021,
+              "db_size": 265977856,
+              "rss": 468400,
+              "anon": 204320,
+              "db_rss": 251300,
+              "db_pss": 250722,
+              "small": 198280
+            },
+            {
+              "tick": 1051,
+              "db_size": 266190848,
+              "rss": 469440,
+              "anon": 205040,
+              "db_rss": 251620,
+              "db_pss": 250979,
+              "small": 198976
+            }
+          ]
+        },
+        "cairn": {
+          "binary_sha256": "be6ec4f55dd460ead1b396688d0a9502b82d9dbbf0ecab17ebf6902d2f574216",
+          "result": {
+            "sweeper": "ok",
+            "sts_expiry": "ok (refused 403)",
+            "healthz_probes": 1109,
+            "healthz_worst_ms": 23,
+            "lc_expiring_puts": 1784,
+            "sse_puts": 8901,
+            "sts_mints": 55,
+            "sts_sessions_usable": 55,
+            "sts_tampered_refused": 55,
+            "sts_driven_ops": 2278,
+            "ver_puts": 6341,
+            "lock_versions_locked": 855,
+            "worm_delete_attempts": 3417,
+            "worm_delete_refused": 3417,
+            "lc_keep_puts": 1784,
+            "lc_expirations_observed": 1781,
+            "sse_deletes": 2966,
+            "sse_verified": 2223,
+            "mp_completes": 827,
+            "mp_composite_ok": 827,
+            "ver_delete_markers": 1266,
+            "mp_verified": 276,
+            "lc_keep_verified": 446,
+            "ver_verified": 1580,
+            "mp_aborts": 275,
+            "ver_marker_reaped": 1250,
+            "ver_version_deletes": 6245,
+            "worm_bypass_deletes": 791,
+            "terminal_cleanup": {
+              "registered": 1102,
+              "verified": 1102,
+              "failed": 0,
+              "pending": 0,
+              "peak": 4,
+              "first_failure": ""
+            },
+            "elapsed_secs": 1110.7,
+            "total_ops": 35705,
+            "ops_per_sec": 32.1,
+            "complete_wall_min": 0.369,
+            "complete_wall_med": 0.663,
+            "complete_wall_max": 1.248,
+            "workers": 14,
+            "mismatches": [],
+            "errors_sample": [],
+            "failures": [],
+            "declared_5xx": 0,
+            "rss_mid_kib": 344320,
+            "rss_late_kib": 363367,
+            "rss_climb_pct": 5.5,
+            "rss_peak_kib": 367808,
+            "fd_mid": 85,
+            "fd_late": 84,
+            "fd_climb_pct": -1.1,
+            "fd_peak": 274,
+            "thread_mid": 103,
+            "thread_late": 103,
+            "thread_climb_pct": 0,
+            "thread_peak": 103,
+            "thread_min_late": 103,
+            "thread_max_mid": 103,
+            "wal_mid_bytes": 13271941,
+            "wal_late_bytes": 13454213,
+            "wal_climb_pct": 1.4,
+            "wal_peak_bytes": 28502192,
+            "wal_min_late": 32,
+            "wal_max_mid": 28073712,
+            "staging_mid_bytes": 11032656,
+            "staging_late_bytes": 11687468,
+            "staging_climb_pct": 5.9,
+            "staging_peak_bytes": 21338474,
+            "staging_min_late": 147844,
+            "staging_max_mid": 21227855,
+            "session_rows_mid": 28,
+            "session_rows_late": 43,
+            "session_rows_peak": 45,
+            "cpu_secs": 150.8,
+            "cpu_secs_per_gib": 19,
+            "gib_moved": 7.95,
+            "http_5xx": 0,
+            "requests": 50356,
+            "commit_p99": 0.400616854,
+            "batch_mean": 2.74,
+            "wq_peak": 8,
+            "samples": 1058,
+            "rss_anon_mid_kib": 85477,
+            "rss_anon_late_kib": 99681,
+            "rss_file_mid_kib": 258843,
+            "rss_file_late_kib": 263686,
+            "rss_shmem_mid_kib": 0,
+            "rss_shmem_late_kib": 0,
+            "driver_rc": 0,
+            "gates": "none",
+            "load_windows": [
+              {
+                "rss_kib": 180826,
+                "fds": 82,
+                "threads": 82,
+                "anonymous_kib": 38274,
+                "file_kib": 142552,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 301784,
+                "fds": 82,
+                "threads": 95,
+                "anonymous_kib": 65850,
+                "file_kib": 235934,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 336374,
+                "fds": 84,
+                "threads": 103,
+                "anonymous_kib": 80413,
+                "file_kib": 255961,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 352312,
+                "fds": 85,
+                "threads": 103,
+                "anonymous_kib": 90570,
+                "file_kib": 261742,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 361030,
+                "fds": 83,
+                "threads": 103,
+                "anonymous_kib": 97715,
+                "file_kib": 263314,
+                "shared_kib": 0
+              },
+              {
+                "rss_kib": 365691,
+                "fds": 84,
+                "threads": 103,
+                "anonymous_kib": 101635,
+                "file_kib": 264056,
+                "shared_kib": 0
+              }
+            ],
+            "post_load": [
+              {
+                "elapsed_s": 0.0,
+                "VmRSS": 366428,
+                "RssAnon": 102004,
+                "RssFile": 264424,
+                "RssShmem": 0,
+                "Threads": 103
+              },
+              {
+                "elapsed_s": 10.0,
+                "VmRSS": 365784,
+                "RssAnon": 101168,
+                "RssFile": 264616,
+                "RssShmem": 0,
+                "Threads": 75
+              },
+              {
+                "elapsed_s": 20.0,
+                "VmRSS": 363888,
+                "RssAnon": 99272,
+                "RssFile": 264616,
+                "RssShmem": 0,
+                "Threads": 68
+              },
+              {
+                "elapsed_s": 30.0,
+                "VmRSS": 363508,
+                "RssAnon": 98892,
+                "RssFile": 264616,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 40.0,
+                "VmRSS": 363508,
+                "RssAnon": 98892,
+                "RssFile": 264616,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 50.0,
+                "VmRSS": 363000,
+                "RssAnon": 98256,
+                "RssFile": 264744,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 60.0,
+                "VmRSS": 363000,
+                "RssAnon": 98256,
+                "RssFile": 264744,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 70.0,
+                "VmRSS": 363320,
+                "RssAnon": 98256,
+                "RssFile": 265064,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 80.0,
+                "VmRSS": 362804,
+                "RssAnon": 97740,
+                "RssFile": 265064,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 90.0,
+                "VmRSS": 362852,
+                "RssAnon": 97276,
+                "RssFile": 265576,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 100.0,
+                "VmRSS": 362332,
+                "RssAnon": 97268,
+                "RssFile": 265064,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 110.0,
+                "VmRSS": 362516,
+                "RssAnon": 97324,
+                "RssFile": 265192,
+                "RssShmem": 0,
+                "Threads": 67
+              },
+              {
+                "elapsed_s": 120.0,
+                "VmRSS": 362448,
+                "RssAnon": 97000,
+                "RssFile": 265448,
+                "RssShmem": 0,
+                "Threads": 66
+              }
+            ]
+          },
+          "status": 0,
+          "server_exit": 0,
+          "activity_rows": 1417147,
+          "write_sector_delta": {
+            "guest": 32248544,
+            "loop": 30713240
+          },
+          "sample_sha256": "8c040db2b1cfff7791867c4a5682f7b32ecf7b43f65472bb38fe395c9020bccf",
+          "maps": [
+            {
+              "tick": 1,
+              "db_size": 259821568,
+              "rss": 18528,
+              "anon": 3772,
+              "db_rss": 3008,
+              "db_pss": 508,
+              "small": 2976
+            },
+            {
+              "tick": 31,
+              "db_size": 260157440,
+              "rss": 106480,
+              "anon": 23560,
+              "db_rss": 69860,
+              "db_pss": 67809,
+              "small": 21000
+            },
+            {
+              "tick": 61,
+              "db_size": 260354048,
+              "rss": 163104,
+              "anon": 37560,
+              "db_rss": 112484,
+              "db_pss": 110111,
+              "small": 32840
+            },
+            {
+              "tick": 91,
+              "db_size": 260534272,
+              "rss": 199792,
+              "anon": 42120,
+              "db_rss": 144612,
+              "db_pss": 142558,
+              "small": 37160
+            },
+            {
+              "tick": 121,
+              "db_size": 260710400,
+              "rss": 229212,
+              "anon": 47348,
+              "db_rss": 168804,
+              "db_pss": 166814,
+              "small": 43672
+            },
+            {
+              "tick": 151,
+              "db_size": 260878336,
+              "rss": 252668,
+              "anon": 52436,
+              "db_rss": 187172,
+              "db_pss": 185056,
+              "small": 48744
+            },
+            {
+              "tick": 181,
+              "db_size": 261021696,
+              "rss": 267900,
+              "anon": 54740,
+              "db_rss": 200100,
+              "db_pss": 198110,
+              "small": 49824
+            },
+            {
+              "tick": 211,
+              "db_size": 261197824,
+              "rss": 284256,
+              "anon": 59960,
+              "db_rss": 211236,
+              "db_pss": 209246,
+              "small": 54296
+            },
+            {
+              "tick": 241,
+              "db_size": 261419008,
+              "rss": 298160,
+              "anon": 64712,
+              "db_rss": 220388,
+              "db_pss": 218337,
+              "small": 58648
+            },
+            {
+              "tick": 271,
+              "db_size": 261591040,
+              "rss": 305832,
+              "anon": 65792,
+              "db_rss": 226980,
+              "db_pss": 225018,
+              "small": 60640
+            },
+            {
+              "tick": 301,
+              "db_size": 261767168,
+              "rss": 314468,
+              "anon": 70076,
+              "db_rss": 231332,
+              "db_pss": 229406,
+              "small": 62740
+            },
+            {
+              "tick": 331,
+              "db_size": 261943296,
+              "rss": 320644,
+              "anon": 72348,
+              "db_rss": 235236,
+              "db_pss": 233310,
+              "small": 66776
+            },
+            {
+              "tick": 361,
+              "db_size": 262082560,
+              "rss": 325808,
+              "anon": 74696,
+              "db_rss": 238052,
+              "db_pss": 236387,
+              "small": 70680
+            },
+            {
+              "tick": 391,
+              "db_size": 262238208,
+              "rss": 330780,
+              "anon": 77556,
+              "db_rss": 240164,
+              "db_pss": 238302,
+              "small": 70888
+            },
+            {
+              "tick": 421,
+              "db_size": 262451200,
+              "rss": 334976,
+              "anon": 79704,
+              "db_rss": 242212,
+              "db_pss": 240608,
+              "small": 75420
+            },
+            {
+              "tick": 451,
+              "db_size": 262582272,
+              "rss": 338776,
+              "anon": 82096,
+              "db_rss": 243620,
+              "db_pss": 241952,
+              "small": 77872
+            },
+            {
+              "tick": 481,
+              "db_size": 262746112,
+              "rss": 339820,
+              "anon": 81412,
+              "db_rss": 245348,
+              "db_pss": 243519,
+              "small": 77324
+            },
+            {
+              "tick": 511,
+              "db_size": 262942720,
+              "rss": 343888,
+              "anon": 84648,
+              "db_rss": 246180,
+              "db_pss": 244512,
+              "small": 80560
+            },
+            {
+              "tick": 541,
+              "db_size": 263204864,
+              "rss": 346004,
+              "anon": 85676,
+              "db_rss": 247268,
+              "db_pss": 245567,
+              "small": 80916
+            },
+            {
+              "tick": 571,
+              "db_size": 263401472,
+              "rss": 349252,
+              "anon": 88220,
+              "db_rss": 247972,
+              "db_pss": 246240,
+              "small": 83664
+            },
+            {
+              "tick": 601,
+              "db_size": 263565312,
+              "rss": 350764,
+              "anon": 89348,
+              "db_rss": 248356,
+              "db_pss": 247293,
+              "small": 85252
+            },
+            {
+              "tick": 631,
+              "db_size": 263729152,
+              "rss": 353596,
+              "anon": 91668,
+              "db_rss": 248868,
+              "db_pss": 247805,
+              "small": 87556
+            },
+            {
+              "tick": 661,
+              "db_size": 263897088,
+              "rss": 355772,
+              "anon": 93460,
+              "db_rss": 249252,
+              "db_pss": 248253,
+              "small": 89348
+            },
+            {
+              "tick": 691,
+              "db_size": 264073216,
+              "rss": 356792,
+              "anon": 94096,
+              "db_rss": 249636,
+              "db_pss": 248583,
+              "small": 89984
+            },
+            {
+              "tick": 721,
+              "db_size": 264269824,
+              "rss": 358396,
+              "anon": 95700,
+              "db_rss": 249636,
+              "db_pss": 248766,
+              "small": 91588
+            },
+            {
+              "tick": 751,
+              "db_size": 264462336,
+              "rss": 359888,
+              "anon": 97000,
+              "db_rss": 249828,
+              "db_pss": 249084,
+              "small": 91892
+            },
+            {
+              "tick": 781,
+              "db_size": 264634368,
+              "rss": 361404,
+              "anon": 98324,
+              "db_rss": 250020,
+              "db_pss": 249343,
+              "small": 93244
+            },
+            {
+              "tick": 811,
+              "db_size": 264781824,
+              "rss": 362208,
+              "anon": 98424,
+              "db_rss": 250724,
+              "db_pss": 249790,
+              "small": 93284
+            },
+            {
+              "tick": 841,
+              "db_size": 264925184,
+              "rss": 361828,
+              "anon": 98300,
+              "db_rss": 250468,
+              "db_pss": 249791,
+              "small": 94216
+            },
+            {
+              "tick": 871,
+              "db_size": 265076736,
+              "rss": 364992,
+              "anon": 101272,
+              "db_rss": 250660,
+              "db_pss": 249983,
+              "small": 97188
+            },
+            {
+              "tick": 901,
+              "db_size": 265289728,
+              "rss": 363644,
+              "anon": 99604,
+              "db_rss": 250980,
+              "db_pss": 250044,
+              "small": 94660
+            },
+            {
+              "tick": 931,
+              "db_size": 265469952,
+              "rss": 364032,
+              "anon": 100184,
+              "db_rss": 250788,
+              "db_pss": 250176,
+              "small": 94120
+            },
+            {
+              "tick": 961,
+              "db_size": 265605120,
+              "rss": 365996,
+              "anon": 102212,
+              "db_rss": 250724,
+              "db_pss": 250175,
+              "small": 98260
+            },
+            {
+              "tick": 991,
+              "db_size": 265736192,
+              "rss": 365408,
+              "anon": 101368,
+              "db_rss": 250980,
+              "db_pss": 250366,
+              "small": 97416
+            },
+            {
+              "tick": 1021,
+              "db_size": 265900032,
+              "rss": 366932,
+              "anon": 102764,
+              "db_rss": 251108,
+              "db_pss": 250494,
+              "small": 98332
+            },
+            {
+              "tick": 1051,
+              "db_size": 266051584,
+              "rss": 366496,
+              "anon": 102008,
+              "db_rss": 251428,
+              "db_pss": 250685,
+              "small": 97372
+            }
+          ]
+        }
+      },
+      "order": [
+        "cairn",
+        "original"
+      ],
+      "guest_sha256": "2cd6a279ca3cb40fc4ea22702700f8cd2477ef958a4c3e6c0b2971108fed6eb0",
+      "driver_sha256": "225c04cf68d3c97f2a25aee2dc41d439ace655b80eea318ade60c013813ed2f0",
+      "observer_sha256": "967c43e3b5967f627ea66c77206ad4435d7b4a4afd49eebf6b4cb3c6260e31a9",
+      "unmounted": true,
+      "filesystem": "ext4",
+      "seed_activity_rows": 1382400
+    }
+  ]
+}

@@ -14,7 +14,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EVIDENCE = ROOT / "docs/performance-evidence/2026-12"
+EVIDENCE = ROOT / "docs/performance-evidence"
 TRACKER = ROOT / "docs/io-archive-goal.md"
 CASES = ("put_4k", "put_1m", "get_4k", "get_1m", "head_4k", "list_4k",
          "mixed_1m", "multipart_5m", "multipart_put_5m", "delete_4k")
@@ -26,12 +26,12 @@ def require(ok, message):
 
 
 def evidence(name, extension="json", *, date="2026-12-30"):
-    path = EVIDENCE / f"{name}-{date}.{extension}"
+    path = EVIDENCE / date[:7] / f"{name}-{date}.{extension}"
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     doc = ROOT / "docs" / ("rdma-research.md" if name.startswith("rdma-") else "benchmarks.md")
     text = doc.read_text(encoding="utf-8")
-    require(f"(performance-evidence/2026-12/{path.name})" in text and digest in text,
+    require(f"(performance-evidence/{path.relative_to(EVIDENCE).as_posix()})" in text and digest in text,
             f"{name}: missing link or evidence digest mismatch")
     if extension == "txt":
         return data.decode()
@@ -857,9 +857,13 @@ def check_memory(report):
 
 def check_endurance(report):
     check_memory(report)
+    require(report["elapsed_secs"] >= 2400, "incomplete load interval")
+    return check_load_windows(report)
+
+
+def check_load_windows(report):
     windows, idle = report["load_windows"], report["post_load"]
-    require(len(windows) == 6 and report["elapsed_secs"] >= 2400 and report["samples"] >= 12,
-            "incomplete load interval")
+    require(len(windows) == 6 and report["samples"] >= 12, "incomplete load interval")
     require(len(idle) == 13 and idle[0]["elapsed_s"] == 0 and idle[-1]["elapsed_s"] >= 120,
             "incomplete idle interval")
     for i, sample in enumerate(idle):
@@ -1257,6 +1261,49 @@ def check_build_memory(report, retention):
                 and trial["direction_repeated"] and trial["requests"] == 122_880,
                 "reassess build memory comparison in each order")
     return defaults["contrasts_kib"]
+
+
+def check_seeded_arm(arm, binary):
+    """A short mixed-load screen is not an endurance pass, even if its own gates are green."""
+    run = arm["result"]
+    require(arm["binary_sha256"] == binary and arm["status"] == arm["server_exit"] == 0
+            and arm["activity_rows"] > 1_382_400 and min(arm["write_sector_delta"][k] for k in ("guest", "loop")) > 0
+            and run["elapsed_secs"] >= 1110 and run["samples"] >= 900, "invalid seeded workload arm")
+    check_memory(run)
+    require(check_load_windows(run), "reassess monotonic anonymous growth in the seeded screen")
+    maps = arm["maps"]
+    require([m["tick"] for m in maps] == list(range(1, run["samples"] + 1, 30))
+            and all(m["rss"] >= m["anon"] >= m["small"] >= 0
+                    and m["rss"] >= m["db_rss"] >= m["db_pss"] >= 0 for m in maps),
+            "incomplete mapping observations")
+    require(run["gib_moved"] > 0 and abs(run["cpu_secs"] / run["gib_moved"] - run["cpu_secs_per_gib"]) <= .051,
+            "inconsistent CPU per declared GiB")
+
+
+def check_seeded_builds(report, builds):
+    trials = report["runs"]
+    require(report["scope"] == "seeded_mixed_screen_only"
+            and [t["order"] for t in trials] == [["original", "cairn"], ["cairn", "original"]]
+            and all(len({t[k] for t in trials}) == 1 for k in ("driver_sha256", "observer_sha256", "harness_sha256")),
+            "missing reverse order or mismatched mixed workload")
+    default = builds["build_trials"][1]
+    receipts = set()
+    requests = cleanups = 0
+    for trial in trials:
+        require(trial["source"] == default["commit"] and trial["seed_activity_rows"] == default["seed"]["rows"]
+                and trial["filesystem"] == "ext4" and trial["unmounted"] and trial["exit"] == 0
+                and set(trial["arms"]) == set(trial["order"]), "invalid seeded comparison")
+        for name, arm in trial["arms"].items():
+            check_seeded_arm(arm, default["inputs"][name])
+            receipts.add(arm["sample_sha256"])
+            requests += arm["result"]["requests"]
+            cleanups += arm["result"]["terminal_cleanup"]["verified"]
+        a, b = (trial["arms"][k]["result"] for k in ("original", "cairn"))
+        require(b["rss_peak_kib"] < a["rss_peak_kib"] and b["rss_anon_late_kib"] < a["rss_anon_late_kib"]
+                and b["cpu_secs_per_gib"] > a["cpu_secs_per_gib"], "reassess mixed CPU and memory tradeoff")
+    require(len(receipts) == 4 and (requests, cleanups) == (205_006, 4493),
+            "reused samples or inconsistent seeded totals")
+    return requests, cleanups
 
 
 def check_recorder_upkeep(report):
@@ -1809,8 +1856,12 @@ if __name__ == "__main__":
         growth, requests, residual = check_retention(retention)
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
-        gaps = check_build_memory(evidence("build-memory", date="2026-12-31"), retention)
+        builds = evidence("build-memory", date="2026-12-31")
+        gaps = check_build_memory(builds, retention)
         print(f"Default-cache build comparison: anonymous growth differences {gaps} KiB; no throughput verdict.")
+        requests, cleanups = check_seeded_builds(evidence("seeded-builds", date="2027-01-01"), builds)
+        print(f"Seeded mixed screen: {requests:,} requests and {cleanups:,} cleanups; "
+              "lower peak RSS but higher CPU per declared GiB in both orders.")
         saving = check_recorder_upkeep(evidence("recorder-upkeep", date="2026-12-31"))
         print(f"Standalone recorder, no scrapes: pre-scrape RSS savings at least {saving:.1%} across two pairs.")
         check_server_recorder(evidence("server-upkeep", date="2026-12-31"))

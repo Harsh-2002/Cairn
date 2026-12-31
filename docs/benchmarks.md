@@ -4259,3 +4259,38 @@ slots to size-class free lists and unmaps large allocations. Retained slots
 are a plausible contributor to resident growth. The census in §71 measured
 the alternate link, not the release allocator. Neither the byte comparison
 nor the build comparison proves that all growth comes from those lists.
+
+## 72. Seeded mixed workload in both build orders
+
+**Memory improved at a CPU cost. No change to the release recipe.** The
+two uninstrumented §71.1 binaries ran on the same two-vCPU, 3 GiB disposable
+VM profile, with the default cache and mapping budgets. Each pair copied
+one stopped Writer-generated database with 1,382,400 activity rows to two
+fresh ext4 stores. The reverse pair used a new seed of the same cardinality.
+Each process ran the mixed feature workload for 1,110 seconds and idled for
+120 seconds. This reproduces a large history, not a server's allocator state
+after 13 hours. The driver retained its expiry, byte, cleanup and resource
+checks. Every 30th sampler tick also recorded mapping residency.
+
+| Order | Profile | Requests | Peak RSS MiB | Last-third anonymous MiB | CPU seconds / declared GiB |
+|---|---|---:|---:|---:|---:|
+| A/B | A: release recipe | 51,651 | 451.19 | 179.86 | 17.8 |
+| A/B | B: alternate | 51,770 | 361.17 | 97.33 | 18.9 |
+| B/A | B: alternate | 50,356 | 359.19 | 97.34 | 19.0 |
+| B/A | A: release recipe | 51,229 | 459.88 | 185.85 | 17.9 |
+
+All four short screens passed: 145,434 operations, 205,006 requests,
+4,493 verified terminal multipart cleanups, zero 5xx responses and no
+reported mismatches. B reduced peak RSS by 20.0% and 21.9%. Its CPU seconds
+per declared GiB rose about 6% in both orders. The denominator sums declared
+request and response lengths; it is not a verified download-throughput
+measurement. Neither order qualifies the read or write adoption gates.
+
+The last mapping samples showed roughly 246 MiB of database pages on both
+builds. Anonymous memory rose through all six load windows in **every** arm.
+Passing the short-run thresholds does not establish a plateau. A production
+change needs repeatable performance controls and sustained memory evidence
+on the intended release profile, including the other supported architecture.
+
+[Both orders, binary identities, resource windows, expiry and cleanup results](performance-evidence/2027-01/seeded-builds-2027-01-01.json)
+SHA-256 `6430b9a903e7e06f89498108ccc9448493f1acb2171e96342b74b40ad39ed109`.

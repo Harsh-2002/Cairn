@@ -8,6 +8,23 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_short_seeded_pass_does_not_qualify_endurance(self):
+        report = gate.evidence("seeded-builds", date="2027-01-01")
+        with self.assertRaisesRegex(ValueError, "incomplete load interval"):
+            gate.check_endurance(report["runs"][0]["arms"]["original"]["result"])
+
+    def test_seeded_comparison_cannot_reuse_the_first_pair(self):
+        report = gate.evidence("seeded-builds", date="2027-01-01")
+        report["runs"][1]["arms"] = report["runs"][0]["arms"]
+        with self.assertRaisesRegex(ValueError, "reused samples"):
+            gate.check_seeded_builds(report, gate.evidence("build-memory", date="2026-12-31"))
+
+    def test_seeded_memory_saving_cannot_hide_incorrect_cpu_accounting(self):
+        report = gate.evidence("seeded-builds", date="2027-01-01")
+        report["runs"][1]["arms"]["cairn"]["result"]["gib_moved"] *= 2
+        with self.assertRaisesRegex(ValueError, "CPU per declared GiB"):
+            gate.check_seeded_builds(report, gate.evidence("build-memory", date="2026-12-31"))
+
     def test_matching_allocator_code_does_not_prove_whole_executable_equivalence(self):
         report = gate.evidence("build-memory", date="2026-12-31")
         report["symbol_rebuilds"]["original"]["same_text"] = True
