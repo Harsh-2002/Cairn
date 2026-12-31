@@ -1433,6 +1433,30 @@ def check_ownership_control(report):
     return ratio - 1
 
 
+def check_overlay_visibility(report, control):
+    """A new correctness run cannot replace the failed performance arm."""
+    release = report["release"]
+    require(release["scope"] == "read_after_write_only" and release["unmounted"]
+            and release["guest_written_sectors"] > 0 and release["inputs"]["cairn"] not in {
+                control["inputs"]["original"], control["inputs"]["cairn"]}
+            and report["before"] == "missing acknowledged row"
+            and report["after"] == "acknowledged row and tags visible", "invalid overlay regression evidence")
+    require(set(report["debug"]) == {"default", "fast"} and all(
+        run["concurrency_cases"] == 11 and run["independent_overwrites"] == 512
+        and run["signed_sequences"] == 2048 and run["after_restart"] == 64
+        for run in report["debug"].values()), "incomplete debug visibility checks")
+    warm, load, restart = release["stages"]
+    for stage, offset, n in ((warm, 0, 1280), (load, 1280, 10240)):
+        require(stage["stage"] == "load" and stage["offset"] == offset and stage["verified"] == n
+                and stage["delta"] == {"PUT": n, "GET": n, "HEAD": n}
+                and stage["state"]["rows"] == 1_382_400 + 64 + offset + n
+                and stage["state"]["keys"] == [64, 64], "incomplete signed read-after-write evidence")
+    require(restart["stage"] == "restart" and restart["server_exit"] == 0 and restart["keys"] == 64
+            and restart["state"]["rows"] == load["state"]["rows"]
+            and restart["state"]["keys"] == [64, 64], "incomplete post-restart readback")
+    return warm["verified"] + load["verified"]
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1987,8 +2011,11 @@ if __name__ == "__main__":
         savings = check_owned_allocations(evidence("owned-request-cleanup", date="2027-01-01"))
         print(f"Fewer allocation calls (short GET, long GET, cleanup; both orders): {savings}. "
               "Short GET cumulative bytes increased.")
-        tail = check_ownership_control(evidence("ownership-control", date="2027-01-01"))
+        control = evidence("ownership-control", date="2027-01-01")
+        tail = check_ownership_control(control)
         print(f"Ownership control rejected: unstable A/A, PUT p99 {tail:+.2%}, reverse baseline GET mismatch.")
+        verified = check_overlay_visibility(evidence("overlay-visibility", date="2027-01-01"), control)
+        print(f"Separate release readback: {verified:,} signed PUT/GET/HEAD sequences and 64 keys after restart.")
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         builds = evidence("build-memory", date="2026-12-31")

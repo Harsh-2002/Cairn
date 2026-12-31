@@ -1,0 +1,91 @@
+{
+  "commit": "9286039561c70e0cf67f5286d9fbb3da64f26024",
+  "debug": {
+    "default": {
+      "concurrency_cases": 11,
+      "independent_overwrites": 512,
+      "signed_sequences": 2048,
+      "after_restart": 64,
+      "concurrency_log_sha256": "68ac0cf87a7c952cfcd1a422a7ef72f3f71025e4c6384ef93da06f6beca84639",
+      "signed_log_sha256": "317ccb824ebccb5b0a6a530ecccaf687492b2fc9871d137d958b488e687567c2"
+    },
+    "fast": {
+      "concurrency_cases": 11,
+      "independent_overwrites": 512,
+      "signed_sequences": 2048,
+      "after_restart": 64,
+      "concurrency_log_sha256": "68ac0cf87a7c952cfcd1a422a7ef72f3f71025e4c6384ef93da06f6beca84639",
+      "signed_log_sha256": "317ccb824ebccb5b0a6a530ecccaf687492b2fc9871d137d958b488e687567c2"
+    }
+  },
+  "release": {
+    "inputs": {
+      "lab_seed": "25a352fd7a5aad1025f9cf5d88d28c2d81a9ca3fcddb752747466c4a27e5c91f",
+      "cairn": "670b9cb00c49659e562e242bea4f488fc087f7b327dc203ff0eb8a3c71cf7eeb",
+      "guest.sh": "13241c9d33140179ac011219f1f17026cb2a10b64a877247b719ba140fa7b5ba",
+      "measure.py": "c3b8c51a6dcc8d88610882492cf93a102336dafb2e6a53d9ff2178ecdd60bf29",
+      "driver.tar": "571994ffb242dfb0887fcc7855acb8f2659adac12d08aa8708e299e669fcd99f",
+      "revision": "f6a0c1f37bd9d1a5cedd5eb4fadeb14a1971a3ba54498a9b3361ae5bd0c74793"
+    },
+    "stages": [
+      {
+        "at_ms": 1798760079911,
+        "stage": "load",
+        "offset": 0,
+        "verified": 1280,
+        "delta": {
+          "HEAD": 1280,
+          "PUT": 1280,
+          "GET": 1280
+        },
+        "state": {
+          "rows": 1383744,
+          "bytes": 260218880,
+          "keys": [
+            64,
+            64
+          ]
+        }
+      },
+      {
+        "at_ms": 1798760419096,
+        "stage": "load",
+        "offset": 1280,
+        "verified": 10240,
+        "delta": {
+          "HEAD": 10240,
+          "GET": 10240,
+          "PUT": 10240
+        },
+        "state": {
+          "rows": 1393984,
+          "bytes": 262176768,
+          "keys": [
+            64,
+            64
+          ]
+        }
+      },
+      {
+        "at_ms": 1798760420010,
+        "stage": "restart",
+        "keys": 64,
+        "state": {
+          "rows": 1393984,
+          "bytes": 262176768,
+          "keys": [
+            64,
+            64
+          ]
+        },
+        "server_exit": 0
+      }
+    ],
+    "guest_written_sectors": 23405552,
+    "unmounted": true,
+    "archive_sha256": "4ab3dfb5178da5e4f67bbc21d464c764f42ff4c2842bb3cc5b994c4d44dd1dfc",
+    "scope": "read_after_write_only"
+  },
+  "before": "missing acknowledged row",
+  "after": "acknowledged row and tags visible"
+}

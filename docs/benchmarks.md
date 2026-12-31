@@ -4446,3 +4446,27 @@ specific payload returned by the interrupted arm.
 
 [Completed arms and unscored failure](performance-evidence/2027-01/ownership-control-2027-01-01.json)
 SHA-256 `ea2e9731b7c16f755ecdd5bb1800bf05b818cf28ac281f3df11bd6f80564dd8d`.
+
+### 76.1 Corrected release readback
+
+The static `9286039` executable used the §76 shipping recipe and a fresh
+ext4 fixture seeded with 1,382,400 activity rows. Eight clients owned
+disjoint subsets of 64 keys. Unlike the failed control, each overwrite
+used a unique 4 KiB payload derived from key and sequence. The driver
+verified the exact bytes and ETag on the immediate GET and the same ETag
+on HEAD before issuing another PUT for that key. It would stop and retain
+the request IDs, lengths and expected/observed digests on a mismatch.
+
+Both phases reconciled: 1,280 then 10,240 signed PUT/GET/HEAD sequences.
+All 64 final versions matched after a clean restart. The index still held
+64 distinct keys and 64 version rows; activity remained at 1,393,984
+rows across restart. The guest was removed after unmount. This was a
+correctness drill, **not** a replacement B/A arm or latency result.
+
+On pinned Rust 1.101.0, both default and fast-I/O debug builds passed
+the create/CAS/last-writer checks and independently verified 512 immediate
+overwrites plus 2,048 signed PUT/GET/HEAD sequences per build. The signed
+fixture also verified all 64 final keys after restart in each build.
+
+[Regression, executable and signed readback receipts](performance-evidence/2027-01/overlay-visibility-2027-01-01.json)
+SHA-256 `5513f200a5e3aa45dede57f611df65b891fdb690cd0a569454017a093d9c412a`.

@@ -8,6 +8,19 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_overlay_correctness_requires_matches_before_and_after_restart(self):
+        control = gate.evidence("ownership-control", date="2027-01-01")
+        for stage in ("load", "restart"):
+            with self.subTest(stage=stage):
+                report = gate.evidence("overlay-visibility", date="2027-01-01")
+                _, load, restart = report["release"]["stages"]
+                if stage == "load":
+                    load["delta"]["GET"] -= 1
+                else:
+                    restart["keys"] -= 1
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    gate.check_overlay_visibility(report, control)
+
     def test_failed_reverse_readback_cannot_be_replaced_by_an_earlier_control(self):
         report = gate.evidence("ownership-control", date="2027-01-01")
         rows = report["arms"]
