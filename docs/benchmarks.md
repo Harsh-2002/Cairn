@@ -4335,3 +4335,41 @@ not a reconstruction of the failed runner's missing observations.
 
 [Original failure, sparse window, burst attribution and validation results](performance-evidence/2027-01/fd-sampling-2027-01-01.json)
 SHA-256 `27f10dc94a6f502f5053eb329445047878d5e23f0892e2dec53809fb47954360`.
+
+## 74. Single-executable allocator isolation
+
+**Rejected. Keep the release allocator.** A diagnostic `ec5daaa` build
+linked both allocation paths into one fixed-layout Linux x86-64 executable.
+Z selected the pinned Zig C allocation entry points using `SmpAllocator`;
+M selected musl. Both selections passed startup calibration. The binary,
+executable mapping and stopped database snapshot hashes matched in all six
+arms. Only the selector differed. The switch applies to wrapped allocation
+calls, not private calls inside libc. No selector ships in Cairn.
+
+On a two-vCPU, 3 GiB guest with ext4, FULL durability and default database
+budgets, eight clients repeatedly overwrote and verified 64 keys. Each
+fresh process warmed up for 1,280 pairs, idled 30 seconds, ran 10,240
+4 KiB PUT/GET pairs targeting 32 pairs/s and idled another 30 seconds.
+Growth compares the two idle medians. Server CPU covers both operations
+per verified payload GiB. Each p99 uses 10,240 observations of that
+operation in that arm, without pooling or retries.
+
+| Arm | Idle anonymous MiB | Growth MiB | Peak RSS MiB | CPU s/GiB | PUT p99 ms | GET p99 ms | Starts >500 ms late |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Z control 1 | 115.47 | 79.51 | 362.11 | 254.85 | 520.533 | 4.297 | 292 |
+| Z control 2 | 102.00 | 68.29 | 348.29 | 247.68 | 542.216 | 4.674 | 3,875 |
+| Z first | 102.29 | 69.28 | 347.07 | 251.78 | 544.070 | 4.792 | 1,281 |
+| M second | 61.30 | 38.45 | 308.06 | 272.77 | 525.422 | 4.777 | 1,175 |
+| M first | 61.42 | 39.10 | 306.54 | 286.21 | 548.698 | 5.303 | 866 |
+| Z second | 102.06 | 69.65 | 347.73 | 257.79 | 544.691 | 6.983 | 3,107 |
+
+All 122,880 scored operations reconciled. Wall rates were within 2% of target;
+late starts remain visible. M lowered idle anonymous RSS by 40.07% and 39.82%
+but increased CPU per GiB by 8.34% and 11.02%. Both paired tails met the 5%
+limit, but unchanged Z controls differed by **+8.77% GET p99**, so latency
+does not qualify. Both allocators retained additional memory. The result
+supports an allocator contribution, not a leak diagnosis or an end to the
+memory hold. Reduce allocation demand in the existing paths instead.
+
+[Build, mapping, seed and timing hashes, per-arm counts and rejection gates](performance-evidence/2027-01/allocator-isolation-2027-01-01.json)
+SHA-256 `8ef92dee18157ecc3f60f95e317b455ec53f24341f954f505a1f120a12bf3b89`.

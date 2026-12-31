@@ -8,6 +8,18 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_allocator_control_must_use_the_same_executable_mapping(self):
+        report = gate.evidence("allocator-isolation", date="2027-01-01")
+        report["arms"][3]["selection"]["layout"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "layout or seed"):
+            gate.check_allocator_isolation(report)
+
+    def test_lower_residency_does_not_override_allocator_cpu_and_control_failures(self):
+        report = gate.evidence("allocator-isolation", date="2027-01-01")
+        report["passed_screen"] = True
+        with self.assertRaisesRegex(ValueError, "allocator rejection"):
+            gate.check_allocator_isolation(report)
+
     def test_fd_samples_in_other_thirds_cannot_fill_a_missing_window(self):
         report = gate.evidence("fd-sampling", date="2027-01-01")
         counts = report["validation"][0]["fd_window_counts"]

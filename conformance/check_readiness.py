@@ -1335,6 +1335,51 @@ def check_fd_sampling(report, retention):
             "missing FD validation profile")
 
 
+def check_allocator_isolation(report):
+    """Reject a lower RSS result if the allocator costs CPU or the A/A tail is unstable."""
+    arms = report["arms"]
+    order = ["ctrl-Z0", "ctrl-Z1", "ab-Z", "ab-M", "ba-M", "ba-Z"]
+    require(report["order"] == [a["arm"] for a in arms] == order
+            and report["binary"] == report["input_sha256"]["cairn"]
+            and report["filesystem"] == "ext4" and report["unmounted"] and report["guest_exit"] == 0
+            and report["bytes_per_op"] == 4096 and report["rate_pairs_per_second"] == 32
+            and report["workers"] == 8 and report["warmup_pairs"] == 1280,
+            "invalid allocator isolation fixture")
+    for arm, mode in zip(arms, "ZZZMMZ", strict=True):
+        require(arm["heap"] == mode and arm["selection"] == {
+            "binary": report["binary"], "layout": report["executable_layout_hash"],
+            "seed": report["seed_sha256"], "server_exit": 0,
+        }, "allocator selection, layout or seed changed")
+        n = arm["ops_each"]
+        require(n == 10_240 and arm["counters"] == {"PUT": n, "GET": n}
+                and arm["state"]["keys"] == [64, 64] and arm["state"]["rows"] == 1_393_984
+                and arm["idle_growth_kib"] == arm["anonymous_idle_kib"] - arm["warm_idle_kib"]
+                and min(arm["written_sectors"][k] for k in ("guest", "loop")) > 0
+                and math.isclose(n / arm["seconds"], arm["pairs_per_sec"])
+                and math.isclose((arm["user_ticks"] + arm["system_ticks"]) / arm["hz"]
+                                 / (n * 2 * 4096 / 2**30), arm["cpu_per_gib"]),
+                "inconsistent allocator workload or resource counters")
+        for op in ("put", "get"):
+            left, rank, right = arm[f"{op}_p99_bracket_ns"]
+            require(0 < arm[f"{op}_p50_ns"] <= left <= rank == arm[f"{op}_p99_ns"] <= right,
+                    "invalid allocator latency bracket")
+    pairs = [(arms[2], arms[3]), (arms[5], arms[4])]
+    tails = ("put_p99_ns", "get_p99_ns")
+    gates = {
+        "matched_rate": all(abs(a["pairs_per_sec"] / 32 - 1) <= .02 for a in arms),
+        "stable_control": all(abs(arms[1][k] / arms[0][k] - 1) <= .05 for k in (*tails, "cpu_per_gib")),
+        "paired_tail_limit": all(m[k] <= z[k] * 1.05 for z, m in pairs for k in tails),
+        "lower_anonymous_and_growth": all(m[k] < z[k] for z, m in pairs
+                                         for k in ("anonymous_idle_kib", "idle_growth_kib")),
+        "no_cpu_increase": all(m["cpu_per_gib"] <= z["cpu_per_gib"] for z, m in pairs),
+    }
+    require(report["gates"] == gates and report["passed_screen"] == all(gates.values())
+            and not gates["stable_control"] and arms[1]["get_p99_ns"] > arms[0]["get_p99_ns"] * 1.05
+            and all(m["cpu_per_gib"] > z["cpu_per_gib"] for z, m in pairs),
+            "reassess allocator rejection")
+    return [round(100 * (m["cpu_per_gib"] / z["cpu_per_gib"] - 1), 2) for z, m in pairs]
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1884,6 +1929,8 @@ if __name__ == "__main__":
         retention = evidence("retention", date="2026-12-31")
         growth, requests, residual = check_retention(retention)
         check_fd_sampling(evidence("fd-sampling", date="2027-01-01"), retention)
+        penalties = check_allocator_isolation(evidence("allocator-isolation", date="2027-01-01"))
+        print(f"Allocator switch rejected: CPU/GiB increases (%) {penalties}; unstable GET p99 control.")
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         builds = evidence("build-memory", date="2026-12-31")

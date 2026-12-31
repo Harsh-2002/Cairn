@@ -75,8 +75,10 @@ a plateau. [Uninstrumented builds](benchmarks.md#711-build-profiles-without-the-
 showed lower anonymous growth with an alternate static link in both orders,
 but both builds still grew with defaults. The [seeded mixed comparison](benchmarks.md#72-seeded-mixed-workload-in-both-build-orders)
 confirmed lower peak RSS at about 6% higher CPU per declared GiB. All
-four arms showed rising anonymous memory. Keep the shipping build, memory
-hold and 72-hour release-candidate soak gate.
+four arms showed rising anonymous memory. The [single-executable isolation](benchmarks.md#74-single-executable-allocator-isolation)
+rejected the allocator switch: CPU/GiB rose 8.34% and 11.02%, and control
+GET p99 drifted 8.77%. Keep the shipping build, memory hold and 72-hour
+release-candidate soak gate.
 
 ### Milestone log
 
@@ -186,6 +188,7 @@ hold and 72-hour release-candidate soak gate.
 | `5ee9981` [CI](https://github.com/Harsh-2002/Cairn/actions/runs/52984399459) and [build controls](benchmarks.md#71-allocation-census-and-uninstrumented-build-controls) | All 66 jobs and CodeQL passed. Across 245,760 verified fixed-key requests, the alternate static profile reduced anonymous growth by 33,440 and 37,180 KiB in the default-cache pairs. | Check the linked runtime and seeded mixed workload before considering a build change. No throughput or sustained stability verdict. |
 | `5ee9981` [allocator evidence](benchmarks.md#712-allocator-identity-and-limits-of-attribution) and [mixed screen](benchmarks.md#72-seeded-mixed-workload-in-both-build-orders) | Seven allocator code ranges matched on the release profile, not the entire code section. All 205,006 mixed requests and 4,493 cleanups reconciled across both orders. Alternate peak RAM fell 20–22%; CPU per declared GiB rose about 6%. | Hold the alternate profile. Separate allocator behavior from other build differences; qualify CPU, latency and steady-state memory before any switch. |
 | `d751cca` [mixed-soak FD failure and investigation](benchmarks.md#73-mixed-soak-file-descriptors) | CI failed at 69 → 104 FDs. A local trace found 99 bursts above the usual baseline. At 20 ms sampling, debug and release-profile means were 82 → 82 and 83 → 82. Both clocks contribute to the peak. | Keep the +25% and +32 limits and reject gaps. CI did not retain descriptor classes; the local bursts do not prove the cause of that specific failure. |
+| `ec5daaa` [CI](https://github.com/Harsh-2002/Cairn/actions/runs/53030839904) and [allocator isolation](benchmarks.md#74-single-executable-allocator-isolation) | 66 CI jobs and CodeQL passed. The FD gate measured 75 → 75 across 8,964 observations. In a separate fixed-layout experiment, 122,880 operations verified; musl lowered idle anonymous RSS by about 40% in both orders. | **Allocator change rejected.** CPU cost increased and the control missed the 5% tail-stability limit. Reduce request and cleanup allocations without changing the allocator or durability barriers. |
 | [Independent scheduling control](benchmarks.md#55-independent-scheduling-control) | 40,000 PUTs and 80,000 byte-verified GETs. Null p99s differed by 5.91%; snapshot cost reached 6.08% of observer-phase time. | Inconclusive. Disjoint affinity alone did not provide repeatable control tails. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
