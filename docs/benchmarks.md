@@ -4171,3 +4171,23 @@ change or endurance qualification follows from these controls.
 
 [Partial sample sums, process and disk checks, per-cycle measurements and build hashes](performance-evidence/2026-12/retention-2026-12-31.json)
 SHA-256 `b5afee062ee3b0b2c5fd7a87d496da2e31f0e5f19690d58c0ac328615bfd18e1`.
+
+## 70. Archive grant and reclamation boundaries
+
+**Process recovery passed; power loss remains unqualified.** On a disposable
+ext4 filesystem, Rust 1.101.0 built two debug executables using `fc1aa2f`'s
+code and harness inputs. The failpoints build passed the four locked-inode
+SIGKILL cases and [three additional process exits](testing-performance.md#294-crash-consistency-tests).
+The full file existed after sync, but a wrong-version response on replay
+kept reads denied. After the grant commit, offline full and range GETs
+returned exact bytes without changing the deadline. After expiry reclamation,
+offline GET stayed denied and a second restore succeeded. Each exit preserved
+both receipt copies and the original quota charge before repair.
+
+The ordinary build separately passed the interrupted expiry claim, index
+rebuild, snapshot rejection, disconnected recovery and deletion checks.
+Neither process exit nor SIGKILL removes power from the disk or its cache.
+No real bucket or remote version participated.
+
+[Build hashes, fixture checks and process-only scope](performance-evidence/2026-12/archive-publication-2026-12-31.json)
+SHA-256 `2166089a20c4d50b9b5e55052663eaa7f049eb5673246126d25c16e5f9d80755`.

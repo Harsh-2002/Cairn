@@ -284,6 +284,19 @@ class ReadinessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmatched disk cache"):
             gate.check_disk_cache_control(default, limited)
 
+    def test_rename_drills_cannot_replace_archive_grant_recovery(self):
+        report = gate.evidence("archive-publication", date="2026-12-31")
+        passed = report["builds"]["diagnostic"]["passed"]
+        passed[:] = [line for line in passed if not line.startswith("sync alone")]
+        with self.assertRaisesRegex(ValueError, "missing archive recovery witness"):
+            gate.check_archive_publication(report)
+
+    def test_archive_process_exit_cannot_be_claimed_as_power_loss(self):
+        report = gate.evidence("archive-publication", date="2026-12-31")
+        report["scope"] = "power_loss"
+        with self.assertRaisesRegex(ValueError, "process-exit scope"):
+            gate.check_archive_publication(report)
+
     def test_archive_download_budget_cannot_omit_mandatory_verification(self):
         report = gate.evidence("archive-pressure")
         report["provider"]["get_bodies_written_bytes"]["initial"] = 0

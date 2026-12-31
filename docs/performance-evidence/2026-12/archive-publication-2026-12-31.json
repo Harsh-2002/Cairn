@@ -1,0 +1,45 @@
+{
+  "scope": "process_exit_only",
+  "source": "fc1aa2fe5565b3345529197d1258145d35a098fe",
+  "toolchain": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "filesystem": "ext4",
+  "unmounted": true,
+  "source_sha256": {
+    "conformance/archive_restore.py": "f89c5dbea4d668fc37b6b27c6bf43824bf66dde5c503691260e83b86ae6e18f7",
+    "conformance/goal_archive_crash.py": "f9ec22b4b18f6188e3a76333cb90734df663ddf0aea96b5ee8422e3e9af61b02",
+    "crates/cairn-server/src/archive.rs": "48e3417067b8e941f56c545fe77ef7288b4575e4560e36d6948b2e5e7baf2b0a"
+  },
+  "builds": {
+    "diagnostic": {
+      "binary_sha256": "ad56ee54554e6ec6b5f6e4b97d21daf895d4e96a7b8841b25ff3ce0cec084651",
+      "log_sha256": "006dc8b41e44397d3eccc777504f6fa728fecf6cfac626991ffb7b46a9b6ffbf",
+      "exit": 0,
+      "passed": [
+        "SIGKILL before rename on eviction and restore; version, quota and bytes exact",
+        "SIGKILL after rename on eviction and restore; version, quota and bytes exact",
+        "lost PUT acknowledgment recovered; full TLS readback preceded CRNA eviction",
+        "sync alone denied reads; committed grant survived restart and offline full/range GET",
+        "corrupt restore stayed gated; valid remote restore rebuilt CRNI and enabled reads",
+        "durable expiry stayed cold offline; exact second restore after lifecycle rule removal"
+      ]
+    },
+    "standard": {
+      "binary_sha256": "44140477769fdedb3a906a575a8a0d7225661b4bd02ba3c3884ecab6221a74c2",
+      "log_sha256": "44e82376df5de67a4e4d9789e18ad8695f7b2216834cb9fbfc42981f0229e39b",
+      "exit": 0,
+      "passed": [
+        "lost PUT acknowledgment recovered; full TLS readback preceded CRNA eviction",
+        "disconnected index rebuild from CRNA; HEAD is GLACIER and GET is gated",
+        "cold backup rejected damaged, short, missing and wrong-version responses before publication",
+        "corrupt restore stayed gated; valid remote restore rebuilt CRNI and enabled reads",
+        "full inode with Restoring receipt stayed gated until validated replay",
+        "SIGKILL after Writer expiry claim with old inode held",
+        "expiry, re-eviction and second restore in 1.05s; 262144 payload bytes, 1216 stub bytes",
+        "deleted version absent after restart",
+        "exact version count, logical quota and owner charge through rebuild and delete",
+        "tampered cold snapshot rejected before offline publication",
+        "disconnected fresh-node restore from pre-restore cold snapshot"
+      ]
+    }
+  }
+}

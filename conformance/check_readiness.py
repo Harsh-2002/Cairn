@@ -1416,6 +1416,26 @@ def check_handshakes(arms):
                 "fresh-connection count or engagement mismatch")
 
 
+def check_archive_publication(report):
+    builds = report["builds"]
+    require(report["scope"] == "process_exit_only" and report["filesystem"] == "ext4"
+            and report["unmounted"] and set(builds) == {"diagnostic", "standard"}
+            and all(b["exit"] == 0 for b in builds.values())
+            and len({b["binary_sha256"] for b in builds.values()}) == 2,
+            "invalid archive process-exit scope or builds")
+    for role, checks in (
+        ("diagnostic", ("SIGKILL before rename on eviction and restore",
+                        "SIGKILL after rename on eviction and restore",
+                        "sync alone denied reads; committed grant survived restart and offline full/range GET",
+                        "durable expiry stayed cold offline; exact second restore after lifecycle rule removal")),
+        ("standard", ("SIGKILL after Writer expiry claim with old inode held",
+                      "exact version count, logical quota and owner charge through rebuild and delete",
+                      "disconnected fresh-node restore from pre-restore cold snapshot")),
+    ):
+        require(all(any(line.startswith(check) for line in builds[role]["passed"]) for check in checks),
+                f"{role}: missing archive recovery witness")
+
+
 def check_archive_accounting(report):
     provider = report["provider"]
     recovery = report["archive_file_space_and_drain"]
@@ -1618,6 +1638,7 @@ def verdicts():
     check_handshakes(fresh)
     check_archive_peer(evidence("archive-peer"), {r["binary_sha256"] for r in fresh})
     check_archive_sizes(evidence("archive-sizes"))
+    check_archive_publication(evidence("archive-publication", date="2026-12-31"))
     builds = {r["arm"]: r["binary_sha256"] for r in fresh}
     plain_cpu, stream_cpu, file_cpu = check_cpu_split(evidence("transport-attribution")["arms"], builds)
     _, bulk_stream, bulk_file = check_cpu_split(evidence("transport-attribution-8m")["arms"], builds, mib=8)
@@ -1663,7 +1684,7 @@ def verdicts():
                               f"proxy {proxy-1:+.1%} ({proxy_n}/5), {large_proxy-1:+.1%} ({p_n}/5); "
                               f"file p99 unqualified ({missed_run} then {timed_run} of 60000)"),
         ("Externally blocked", f"real peer passed both builds; {archive['archived_versions']} fixture restores; "
-                               "production power-loss and sizing gates open"),
+                               "process recovery passed; production power-loss and sizing gates open"),
         ("Passed — virtual scope", "Software RoCE: two single cancellations, 24 MiB survivor, 48/8 MiB clean"),
     ]
 
