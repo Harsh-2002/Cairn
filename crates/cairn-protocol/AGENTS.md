@@ -21,8 +21,9 @@ Clock/Crypto>`) — never a concrete engine.
   per-key stripes and its FIFO fold task. An ordinary PUT inserts its row before the ACK; GET/HEAD
   read the overlay before the index, and mutations and listings drain it first. Waiters use a watch
   notification (no polling), an empty overlay fast-paths without cloning the key, the fold task is
-  retained so `shutdown()` can drain and join it before the final checkpoint, and the cached row
-  identity compares the bucket's immutable `incarnation_id` (schema v48; legacy plans without the
+  retained so `shutdown()` can drain and join it before the final checkpoint. Publish the fast-path
+  count under the same write lock as every map mutation, before separate fold-failure bookkeeping.
+  The cached row identity compares the bucket's immutable `incarnation_id` (schema v48; legacy plans without the
   field keep the conservative owner+creation-time fallback). Fold items store an `Arc<Mutation>` and
   submit through `MetadataStore::submit_shared` on success and retry, so the publication mutation is
   never deep-cloned by the fold path (PERF-16).
