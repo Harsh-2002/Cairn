@@ -1038,6 +1038,7 @@ jobs:
       run: BIN=target/debug/cairn DURATION=8s LEVELS="8 32 128 256" ESC_DURATION=6s LEAK_PCT=50 bash conformance/stress.sh
       env:
         GH_TOKEN: ${{ github.token }}
+        WARP_PHASE_TIMEOUT: 180s
     if: ${{ inputs.profile == 'full' }}
   stress-encrypted:
     name: encrypted-path stress (A/B plaintext vs at-rest)

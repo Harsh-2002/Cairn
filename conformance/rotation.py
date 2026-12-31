@@ -330,8 +330,10 @@ log = ""
 p = os.path.join(ROOT, "p4b.log")
 if os.path.exists(p):
     with open(p, errors="replace") as f: log = f.read()
-check("[P4] refusal diagnostic names the retire-gate", "retire-gate" in log, log[-300:])
-check("[P4] refusal diagnostic names the removed key id 1", "[1]" in log, log[-300:])
+check("[P4] refusal diagnostic names the retire-gate", "retire-gate" in log)
+check("[P4] refusal diagnostic names the removed key id 1", "[1]" in log and "removed_key_ids" in log)
+check("[P4] refusal gives recovery advice without key material",
+      "retire_eligible" in log and K1 not in log and K2 not in log)
 check("[P4] no plaintext ever leaked (server never served a request)", "PLAINTEXT" not in log, "")
 stop()
 

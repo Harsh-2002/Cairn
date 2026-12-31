@@ -2947,7 +2947,7 @@ fn run_server(cfg: Config, node_lock: Arc<node_lock::NodeLock>) -> ExitCode {
 }
 
 // Stack initialization returns free text. Map fixed stage prefixes to bounded diagnostics; never
-// emit the detail, which can contain paths, user-provided values, or a remote backend's response.
+// emit raw details, which can contain paths, user-provided values, or a remote backend's response.
 fn startup_failure(error: &str) -> (&'static str, &'static str) {
     if error.starts_with("storage baseline is held;") {
         (
@@ -2962,7 +2962,8 @@ fn startup_failure(error: &str) -> (&'static str, &'static str) {
     } else if error.starts_with("audit #29 retire-gate:") {
         (
             "master_key_retire_gate",
-            "Master-key retire-gate refused startup; restore the removed key and wait for GET /api/v1/system/crypto-status to report retire_eligible",
+            "Master-key retire-gate refused startup; restore the removed keys to CAIRN_MASTER_KEY_RING \
+             and wait for GET /api/v1/system/crypto-status to report retire_eligible before removing them again",
         )
     } else if error.starts_with("invalid CAIRN_MASTER_KEY")
         || error.starts_with("invalid master")
