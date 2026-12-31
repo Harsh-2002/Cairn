@@ -1410,6 +1410,29 @@ def check_owned_allocations(report):
     return savings
 
 
+def check_ownership_control(report):
+    """Never credit an incomplete comparison or erase its original readback failure."""
+    rows = report["arms"]
+    require(report["qualification"] == "rejected" and report["supervisor_exit"] != 0 and report["vm_removed"]
+            and [r["name"] for r in rows] == ["ctrl-A0", "ctrl-A1", "ab-A", "ab-B", "ba-B", "ba-A"]
+            and len({r["seed_sha256"] for r in rows}) == 1
+            and all(r["binary_sha256"] == report["inputs"][name] for r, name in zip(
+                rows, ("original", "original", "original", "cairn", "cairn", "original"), strict=True)),
+            "incomplete ownership control history")
+    require(all(r["completed"] and r["counts"] == {"GET": 10240, "PUT": 10240}
+                and math.isclose(r["rate"], 10240 / r["seconds"]) for r in rows[:-1]),
+            "missing ownership control observations")
+    failure = rows[-1]
+    require(not failure["completed"] and failure["counts"] is None and failure["sample_sha256"] is None
+            and failure["get_status"] == 200 and failure["failure"] == "GET byte mismatch after acknowledged PUT",
+            "lost failed readback or substituted reverse arm")
+    ratio = rows[3]["put_p99_ns"] / rows[2]["put_p99_ns"]
+    require(rows[1]["rate"] < 32 * .98 and ratio > 1.05
+            and all(rows[1][k] > rows[0][k] * 1.05 for k in ("put_p99_ns", "get_p99_ns")),
+            "reassess ownership latency control")
+    return ratio - 1
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -1964,6 +1987,8 @@ if __name__ == "__main__":
         savings = check_owned_allocations(evidence("owned-request-cleanup", date="2027-01-01"))
         print(f"Fewer allocation calls (short GET, long GET, cleanup; both orders): {savings}. "
               "Short GET cumulative bytes increased.")
+        tail = check_ownership_control(evidence("ownership-control", date="2027-01-01"))
+        print(f"Ownership control rejected: unstable A/A, PUT p99 {tail:+.2%}, reverse baseline GET mismatch.")
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         builds = evidence("build-memory", date="2026-12-31")

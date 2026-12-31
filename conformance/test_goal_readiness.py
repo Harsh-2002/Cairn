@@ -8,6 +8,13 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_failed_reverse_readback_cannot_be_replaced_by_an_earlier_control(self):
+        report = gate.evidence("ownership-control", date="2027-01-01")
+        rows = report["arms"]
+        rows[-1].update(completed=True, counts=rows[0]["counts"], sample_sha256=rows[0]["sample_sha256"])
+        with self.assertRaisesRegex(ValueError, "substituted reverse arm"):
+            gate.check_ownership_control(report)
+
     def test_ownership_comparison_requires_identical_cleanup_snapshot(self):
         report = gate.evidence("owned-request-cleanup", date="2027-01-01")
         report["arms"][-1]["seed"] = "0" * 64

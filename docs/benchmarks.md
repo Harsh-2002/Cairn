@@ -4409,3 +4409,40 @@ lower RSS, throughput, latency or a steady-state plateau on the release build.
 
 [Per-arm heap counters and executable identities](performance-evidence/2027-01/owned-request-cleanup-2027-01-01.json)
 SHA-256 `761004cef143569e5491a9e756f04be58e0579dc161b7e79561f58723b4a12c1`.
+
+## 76. Ownership control and acknowledged-write visibility
+
+**Comparison rejected.** Both static builds used the shipping allocator,
+toolchain, lockfile, console and FULL durability. A was `5ee9981`, B
+`945dfa3`. The §74 fixture assigned each key to exactly one client. Each
+scored PUT had to succeed before the GET of that key, with no intervening
+write. Each completed arm verified 10,240 pairs independently.
+
+| Arm | Pairs/s | CPU s/GiB | PUT p99 ms | GET p99 ms | Starts >500 ms late |
+|---|---:|---:|---:|---:|---:|
+| A control 1 | 31.98 | 236.54 | 537.919 | 3.991 | 722 |
+| A control 2 | 27.25 | 231.30 | 1,519.339 | 5.152 | 6,937 |
+| A first | 31.96 | 234.37 | 502.937 | 4.445 | 780 |
+| B second | 31.95 | 237.31 | 562.592 | 4.364 | 1,578 |
+| B first | 31.97 | 239.87 | 542.145 | 4.177 | 854 |
+| A second | — | — | — | — | — |
+
+The second control missed the ±2% rate band at 32 pairs/s and both
+unchanged-control p99s missed the ±5% band. In the completed A/B pair,
+PUT p99 rose 11.86%. The last A arm stopped on a 200 GET whose bytes did
+not match the acknowledged PUT. It produced no completed timing record.
+Do not substitute observations or infer a causal latency change from this
+run. The driver did not retain the mismatching body or ETag.
+
+**Independent regression.** Both binaries could publish a stale zero
+pending count after a fold removed the last row, released the overlay
+lock and waited for failure bookkeeping. A concurrent PUT could insert
+and acknowledge its row during that gap. The old zero then let reads and
+per-key waits skip the new row. The regression test blocks bookkeeping
+to force this ordering. It failed before `9286039` and passed after the
+count was published inside the map write lock. The same test checks
+initial tags. This establishes a real visibility defect, not proof of the
+specific payload returned by the interrupted arm.
+
+[Completed arms and unscored failure](performance-evidence/2027-01/ownership-control-2027-01-01.json)
+SHA-256 `ea2e9731b7c16f755ecdd5bb1800bf05b818cf28ac281f3df11bd6f80564dd8d`.
