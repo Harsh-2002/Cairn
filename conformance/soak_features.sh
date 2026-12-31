@@ -104,9 +104,8 @@ WAL_CEILING_BYTES="${WAL_CEILING_BYTES:-$((512*1024*1024))}"
 # so a further 10% AND 64 MiB in the last third is not warm-up — it is unreclaimed allocation.
 RSS_LEAK_PCT="${RSS_LEAK_PCT:-10}"
 RSS_LEAK_MIN_KIB="${RSS_LEAK_MIN_KIB:-65536}"
-# fds: the client pool is fixed-size and every server-side file handle is scoped to one request, so
-# the steady-state fd count is flat by construction. 25% is generous for keep-alive churn; +32 fds is
-# far outside that wobble and is what a per-request handle leak looks like after a few thousand ops.
+# A one-second scrape can repeatedly land on the cleanup sweep. Use the driver's 20 ms FD
+# observations for the mean, retain the sparse comparison, and gate the peak across both clocks.
 FD_LEAK_PCT="${FD_LEAK_PCT:-25}"
 FD_LEAK_MIN="${FD_LEAK_MIN:-32}"
 # threads: tokio's worker count is fixed at startup, but the blocking pool scales lazily with the
@@ -179,6 +178,7 @@ fi
 # green-with-no-coverage (the provenance lesson from stress_encrypted.sh).
 "$PY" -c "import boto3" 2>/dev/null || fail "boto3 not importable by '$PY' — this harness IS the boto3 driver"
 "$PY" "$ROOT/conformance/test_soak_cleanup.py" || fail "terminal cleanup verifier regression tests failed"
+"$PY" "$ROOT/conformance/test_soak_fds.py" || fail "FD observer regression tests failed"
 [ "$SOAK_SECS" -ge 60 ] 2>/dev/null || fail "SOAK_SECS must be >= 60 (got $SOAK_SECS): the sampler's \
 third-vs-third leak windows need enough samples to mean anything"
 [ "$HEAVY_EVERY" -ge 1 ] 2>/dev/null || fail "SOAK_HEAVY_EVERY must be >= 1 (got $HEAVY_EVERY)"
@@ -307,7 +307,7 @@ bytes_start="$(scrape_sum '^cairn_bytes_(received|sent)_total')"
 SOAK_JSON="$DATA/driver.json"
 DRIVER_RC=0
 "$PY" "$ROOT/conformance/soak_features.py" "$AK" "$SK" "http://127.0.0.1:$PORT" \
-  "$CAIRN_DATA_DIR" "$KEY_ID" "$SOAK_JSON" || DRIVER_RC=$?
+  "$CAIRN_DATA_DIR" "$KEY_ID" "$SOAK_JSON" "$SRV" || DRIVER_RC=$?
 
 # The driver marks workload stop before its bounded terminal-cleanup drain; the sampler excludes
 # that drain. Also stop it here on any driver error. Everything below (scrapes, liveness probe)
@@ -363,7 +363,7 @@ col_monotonic() { # <col> -> "min_late max_mid delta"
   }' "$SAMPLES" 2>/dev/null
 }
 
-rss_peak="$(col_peak 1)"; fd_peak="$(col_peak 2)"; thread_peak="$(col_peak 3)"
+rss_peak="$(col_peak 1)"; sparse_peak="$(col_peak 2)"; thread_peak="$(col_peak 3)"
 wal_peak="$(col_peak 4)"; staging_peak="$(col_peak 6)"; sess_peak="$(col_peak 7)"
 wq_peak="$(col_peak 8)"
 read -r rss_mid rss_late rss_pct <<EOF
@@ -372,9 +372,10 @@ EOF
 read -r anon_mid anon_late anon_pct <<<"$(col_climb 9)"
 read -r file_mid file_late file_pct <<<"$(col_climb 10)"
 read -r shmem_mid shmem_late shmem_pct <<<"$(col_climb 11)"
-read -r fd_mid fd_late fd_pct <<EOF
-$(col_climb 2)
-EOF
+read -r sparse_mid sparse_late sparse_pct <<<"$(col_climb 2)"
+fd_mid="$(jget fd_mid)"; fd_late="$(jget fd_late)"; fd_pct="$(jget fd_climb_pct)"
+fd_observations="$(jget fd_observations)"; fd_peak="$(jget fd_peak)"
+if [ "$sparse_peak" -gt "$fd_peak" ]; then fd_peak="$sparse_peak"; fi
 read -r th_mid th_late th_pct <<EOF
 $(col_climb 3)
 EOF
@@ -409,6 +410,7 @@ case "$declared_5xx" in ''|*[!0-9]*) declared_5xx=0 ;; esac
 # --- 6. gates -------------------------------------------------------------------------------------
 GATE_FAIL=""
 [ "$DRIVER_RC" -eq 0 ] || GATE_FAIL="$GATE_FAIL driver_assertions(rc=$DRIVER_RC)"
+[ "$fd_observations" -gt 0 ] || GATE_FAIL="$GATE_FAIL missing_fd_observations"
 [ "$alive" = "yes" ] || GATE_FAIL="$GATE_FAIL server_dead"
 [ "$fivexx_delta" -ne "$declared_5xx" ] 2>/dev/null &&
   GATE_FAIL="$GATE_FAIL unexpected_http_5xx($fivexx_delta!=$declared_5xx)"
@@ -468,6 +470,7 @@ printf '  %-16s %12s %12s %9s%% %14s\n' "file-backed KiB" "$file_mid" "$file_lat
 printf '  %-16s %12s %12s %9s%% %14s\n' "shared KiB" "$shmem_mid" "$shmem_late" "$shmem_pct" "diagnostic"
 printf '  %-16s %12s %12s %9s%% %14s\n' "open fds" "$fd_mid" "$fd_late" "$fd_pct" \
   ">${FD_LEAK_PCT}% & +${FD_LEAK_MIN}"
+printf '  %-16s %12s %12s %9s%% %14s\n' "fds at scrape" "$sparse_mid" "$sparse_late" "$sparse_pct" "diagnostic"
 printf '  %-16s %12s %12s %9s%% %14s\n' "threads" "$th_mid" "$th_late" "$th_pct" "plateau"
 printf '  %-16s %12s %12s %9s%% %14s\n' "WAL bytes" "$wal_mid" "$wal_late" "$wal_pct" "plateau"
 printf '  %-16s %12s %12s %9s%% %14s\n' "staging bytes" "$stg_mid" "$stg_late" "$stg_pct" "plateau"
@@ -516,6 +519,7 @@ if [ -n "${SOAK_OUT:-}" ]; then
   "$PY" - "$SOAK_JSON" "$SOAK_OUT" \
       "${rss_mid:-0}" "${rss_late:-0}" "${rss_pct:-0}" "${rss_peak:-0}" \
       "${fd_mid:-0}" "${fd_late:-0}" "${fd_pct:-0}" "${fd_peak:-0}" \
+      "$sparse_mid" "$sparse_late" "$sparse_pct" "$sparse_peak" \
       "${th_mid:-0}" "${th_late:-0}" "${th_pct:-0}" "${thread_peak:-0}" \
       "${th_minlate:-0}" "${th_maxmid:-0}" \
       "${wal_mid:-0}" "${wal_late:-0}" "${wal_pct:-0}" "${wal_peak:-0}" \
@@ -547,6 +551,7 @@ except Exception:
 a = sys.argv
 keys = ["rss_mid_kib", "rss_late_kib", "rss_climb_pct", "rss_peak_kib",
         "fd_mid", "fd_late", "fd_climb_pct", "fd_peak",
+        "fd_scrape_mid", "fd_scrape_late", "fd_scrape_climb_pct", "fd_scrape_peak",
         "thread_mid", "thread_late", "thread_climb_pct", "thread_peak",
         "thread_min_late", "thread_max_mid",
         "wal_mid_bytes", "wal_late_bytes", "wal_climb_pct", "wal_peak_bytes",
