@@ -172,8 +172,10 @@ data file and the index spool — not five. Legacy protocol-2 plans remain decod
 intents can still be recovered. Section 8.2 defines the ordering.
 
 An acknowledged row is visible immediately: GET/HEAD read the newest row from a bounded in-memory
-overlay keyed by (bucket, key) before the index. The overlay carries the acknowledged version's
-initial tag set too: all current and named-version lookups (copy/UploadPartCopy sources, tag and
+overlay keyed by (bucket, key) before the index. The empty-overlay shortcut bypasses the map lock,
+so each map change publishes the pending count under its write lock. Publishing a detached length
+after unlocking could let a previous fold hide a later acknowledgement. The overlay carries the
+acknowledged version's initial tag set too: all current and named-version lookups (copy/UploadPartCopy sources, tag and
 ACL reads, and tag-conditioned authorization) observe it rather than stale index rows. Every key
 mutation takes that key's stripe and waits for its pending fold; tag/ACL mutations serialize behind
 that fold so they target the exact authoritative row, and both listings and the bucket-emptiness

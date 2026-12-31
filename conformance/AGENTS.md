@@ -141,7 +141,9 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   `?subresource` → 501 (ARCH 13). Asserts exact status codes and that bucket + canary survive.
 - `replication_chaos.sh` (+`.py`) — break replication on purpose (target down, source SIGKILL); no loss.
 - `crash_multipoint.sh` (+`.py`) — crash at every blob-commit seam (PUT + multipart); reconcile reclaims.
-- `concurrency.sh` (+`.py`) — N clients race one key (create / CAS / last-writer); atomic, no corruption.
+- `concurrency.sh` (+`.py`) — N clients race one key (create / CAS / last-writer), then
+  overwrite independent keys. Every acknowledged overwrite must immediately match GET bytes,
+  GET ETag and HEAD ETag without an intervening listing or drain.
 - `stress.sh` (+`warp`) — the unified **"is it still fast AND stable?"** check to run after a change.
   Parses warp's throughput into a table (peak write/read/mixed obj/s + MiB/s), ramps concurrency to
   prove the server bends-not-breaks past the single-writer ceiling, and samples the **server process**

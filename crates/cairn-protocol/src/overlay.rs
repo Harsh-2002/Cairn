@@ -228,8 +228,10 @@ impl Overlay {
         self.stripes[index].lock().await
     }
 
-    /// Rows acknowledged but not yet folded (unique keys, not counting the in-flight window).
-    fn record_pending_len(&self, len: usize) {
+    /// Publish under the same write guard as the map change. An older fold must never store a
+    /// stale zero after a new acknowledgement: GET and wait_key would both skip that row.
+    fn record_pending_len(&self, latest: &HashMap<(BucketName, ObjectKey), Latest>) {
+        let len = latest.len();
         self.pending.store(len, Ordering::Release);
         metrics::gauge!("cairn_overlay_pending").set(len as f64);
     }
@@ -247,22 +249,18 @@ impl Overlay {
         row: Arc<ObjectVersionRow>,
         tags: Vec<(String, String)>,
     ) {
-        let len = {
-            let mut latest = self
-                .latest
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            latest.insert(
-                (bucket.name.clone(), key.clone()),
-                Latest {
-                    incarnation_id: bucket.incarnation_id.clone(),
-                    row,
-                    tags: Arc::new(tags),
-                },
-            );
-            latest.len()
+        let lookup = (bucket.name.clone(), key.clone());
+        let entry = Latest {
+            incarnation_id: bucket.incarnation_id.clone(),
+            row,
+            tags: Arc::new(tags),
         };
-        self.record_pending_len(len);
+        let mut latest = self
+            .latest
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.insert(lookup, entry);
+        self.record_pending_len(&latest);
     }
 
     /// The newest acknowledged row for a key that is not yet folded, provided it belongs to the
@@ -380,24 +378,29 @@ impl Overlay {
     }
 
     fn forget(&self, bucket: &BucketName, key: &ObjectKey, row_id: &str) {
-        let len = {
+        let lookup = (bucket.clone(), key.clone());
+        {
             let mut latest = self
                 .latest
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if latest
-                .get(&(bucket.clone(), key.clone()))
+                .get(&lookup)
                 .is_some_and(|entry| entry.row.id == row_id)
             {
-                latest.remove(&(bucket.clone(), key.clone()));
+                latest.remove(&lookup);
+                self.record_pending_len(&latest);
             }
-            latest.len()
-        };
-        self.failed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&(bucket.clone(), key.clone(), row_id.to_owned()));
-        self.record_pending_len(len);
+        }
+        {
+            let mut failed = self
+                .failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !failed.is_empty() {
+                failed.remove(&(lookup.0, lookup.1, row_id.to_owned()));
+            }
+        }
         // PERF-06: wake every synchronous publication waiting for this key to fold.
         self.changed.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
@@ -1014,6 +1017,41 @@ mod tests {
             current.id, row_b.id,
             "B, acknowledged after A, must remain the final row after A's retry"
         );
+    }
+
+    #[tokio::test]
+    async fn finishing_last_fold_cannot_hide_a_new_acknowledgement() {
+        let overlay = Overlay::start(Arc::new(InMemoryMetadataStore::new()), 8);
+        let bucket = bucket();
+        let old = ObjectKey::parse("folding").unwrap();
+        let new = ObjectKey::parse("just-written").unwrap();
+        let folded = Arc::new(row(&bucket, &old));
+        overlay.insert_latest(&bucket, &old, folded.clone());
+        let pending = Arc::new(row(&bucket, &new));
+        let tags = vec![("color".to_owned(), "blue".to_owned())];
+
+        std::thread::scope(|scope| {
+            // Stop the fold between removing its row and completing its failure bookkeeping.
+            // The next PUT can now acknowledge on another stripe before the fold finishes.
+            let hold = overlay.failed.lock().unwrap();
+            let finishing = scope.spawn(|| overlay.forget(&bucket.name, &old, &folded.id));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !overlay.latest.read().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "fold did not remove the old row");
+                std::thread::yield_now();
+            }
+            overlay.insert_latest_with_tags(&bucket, &new, pending.clone(), tags.clone());
+            drop(hold);
+            finishing.join().unwrap();
+        });
+
+        let (visible, visible_tags) = overlay
+            .latest_with_tags(&bucket, &new)
+            .expect("an older fold hid the newly acknowledged row");
+        assert!(Arc::ptr_eq(&visible, &pending));
+        assert_eq!(*visible_tags, tags);
+        overlay.forget(&bucket.name, &new, &pending.id);
+        assert!(overlay.latest(&bucket, &new).is_none());
     }
 
     #[tokio::test]

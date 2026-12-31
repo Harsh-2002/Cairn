@@ -8,6 +8,8 @@ TOCTOU guards.
   B  CAS race     : N clients PUT with `If-Match: <same etag>`         -> EXACTLY one wins, rest 412
   C  last-writer  : N clients PUT one key, distinct bodies, no precond -> all 2xx; final body is
                     EXACTLY one of the writes (never torn/mixed) and its ETag is consistent
+  D  visibility   : N independent keys; immediately verify each acknowledged overwrite while
+                    other keys are folding into the index
 
 Config via env: BIN, DATA, PORT, N (clients).
 """
@@ -113,6 +115,27 @@ try:
     st, body, etag = req("GET", f"/{BUCKET}/lww")
     check("[C] final body is exactly one of the writes (no torn/mixed content)", body in bodies, f"{body!r}")
     check("[C] final object has a valid ETag", st == 200 and bool(etag), f"{st} {etag}")
+
+    # No LIST or other index barrier between the write and the reads. Each worker owns its
+    # key, so no intervening writer can legitimately change either the payload or the ETag.
+    def verify_overwrites(lane):
+        path = f"/{BUCKET}/visibility-{lane}"
+        for revision in range(16):
+            expected = f"{lane:08x}{revision:08x}".encode() * 256
+            status, _, tag = req("PUT", path, body=expected)
+            if status != 200 or not tag:
+                raise RuntimeError(f"PUT lane={lane} revision={revision}: status={status}, tag={bool(tag)}")
+            status, actual, got_tag = req("GET", path)
+            if status != 200 or actual != expected or got_tag != tag:
+                raise RuntimeError(f"GET lane={lane} revision={revision}: status={status}, "
+                                   f"bytes={len(actual)}, body_match={actual == expected}, etag_match={got_tag == tag}")
+            status, _, head_tag = req("HEAD", path)
+            if status != 200 or head_tag != tag:
+                raise RuntimeError(f"HEAD lane={lane} revision={revision}: status={status}, etag_match={head_tag == tag}")
+        return 16
+
+    res = race(verify_overwrites)
+    check("[D] each acknowledged overwrite is immediately visible to GET and HEAD", sum(res) == 16 * N)
 finally:
     cleanup()
 
