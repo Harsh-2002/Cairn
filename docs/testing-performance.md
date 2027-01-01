@@ -82,6 +82,21 @@ baseline retain their explicit skip coverage in the server unit suite.
 
 ### 29.6 Benchmarks and load
 
+The mixed-feature soak measures FD growth on a 20 ms monotonic schedule
+inside the load driver. The one-second resource scrape can land repeatedly
+on the cleanup sweep. Each sweep may briefly hold the root, parent and
+unlinked inode for up to 64 concurrent claims while the directory barrier
+is pending. The sparse FD measurements remain visible as `fd_scrape_*`.
+
+Use the middle and final load thirds on the driver clock for the mean FD
+comparison. Growth fails when it exceeds **both 25% and 32 descriptors**.
+The higher peak across both samplers must stay within 4,096 descriptors.
+Count every observation, including bursts. Never substitute observations
+for missed slots. Missing data, an empty FD directory, less than 80% of
+scheduled observations in any third, or a gap over one second fails the
+run. The observer retains only counts, sums, maximum gap and peak, never
+file names. The slower resource samples still govern RSS and WAL checks.
+
 The bounded storage laboratory lives in `conformance/storage_lab/` (launcher, Python campaign
 coordinator and separately locked Rust layer drivers). Its shared 3,600-second/100-GB ledger
 includes preparation, verification, profiles, retained artifacts and cleanup. Missing profilers,

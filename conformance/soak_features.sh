@@ -69,6 +69,7 @@
 #   SOAK_SECS=1800 conformance/soak_features.sh                   # deep run (gates sweeper + STS expiry)
 #   BIN=target/release/cairn SOAK_SECS=600 conformance/soak_features.sh
 #   SOAK_OUT=/tmp/cairn-soak-features.json conformance/soak_features.sh
+#   SOAK_SECS=2400 SOAK_IDLE_SECS=120 SOAK_OUT=/tmp/memory.json conformance/soak_features.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -78,6 +79,7 @@ PORT="${PORT:-9105}"
 KEY_ID="${KEY_ID:-alias/cairn-soak}"
 
 SOAK_SECS="${SOAK_SECS:-180}"
+SOAK_IDLE_SECS="${SOAK_IDLE_SECS:-0}"
 SAMPLE_SECS="${SAMPLE_SECS:-1}"
 HEAVY_EVERY="${SOAK_HEAVY_EVERY:-5}"   # ticks between the two expensive samples (du + row count)
 
@@ -102,9 +104,8 @@ WAL_CEILING_BYTES="${WAL_CEILING_BYTES:-$((512*1024*1024))}"
 # so a further 10% AND 64 MiB in the last third is not warm-up — it is unreclaimed allocation.
 RSS_LEAK_PCT="${RSS_LEAK_PCT:-10}"
 RSS_LEAK_MIN_KIB="${RSS_LEAK_MIN_KIB:-65536}"
-# fds: the client pool is fixed-size and every server-side file handle is scoped to one request, so
-# the steady-state fd count is flat by construction. 25% is generous for keep-alive churn; +32 fds is
-# far outside that wobble and is what a per-request handle leak looks like after a few thousand ops.
+# A one-second scrape can repeatedly land on the cleanup sweep. Use the driver's 20 ms FD
+# observations for the mean, retain the sparse comparison, and gate the peak across both clocks.
 FD_LEAK_PCT="${FD_LEAK_PCT:-25}"
 FD_LEAK_MIN="${FD_LEAK_MIN:-32}"
 # threads: tokio's worker count is fixed at startup, but the blocking pool scales lazily with the
@@ -167,10 +168,17 @@ log_tail() { [ -f "$DATA/server.log" ] && printf '\n--- server.log (tail) ---\n%
 
 [ -x "$BIN" ] || fail "binary not found: $BIN (build it: cargo build --bin cairn)"
 command -v "$PY" >/dev/null 2>&1 || fail "python interpreter not found: $PY"
+if ! [[ "$SOAK_IDLE_SECS" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( SOAK_IDLE_SECS > 1800 )); then
+  fail "SOAK_IDLE_SECS must be an integer in 0..1800"
+fi
+if (( SOAK_IDLE_SECS > 0 )) && [ -z "${SOAK_OUT:-}" ]; then
+  fail "post-load memory observations require SOAK_OUT"
+fi
 # boto3 is NOT optional: it IS the harness. A box that quietly lost boto3 must go red rather than
 # green-with-no-coverage (the provenance lesson from stress_encrypted.sh).
 "$PY" -c "import boto3" 2>/dev/null || fail "boto3 not importable by '$PY' — this harness IS the boto3 driver"
 "$PY" "$ROOT/conformance/test_soak_cleanup.py" || fail "terminal cleanup verifier regression tests failed"
+"$PY" "$ROOT/conformance/test_soak_fds.py" || fail "FD observer regression tests failed"
 [ "$SOAK_SECS" -ge 60 ] 2>/dev/null || fail "SOAK_SECS must be >= 60 (got $SOAK_SECS): the sampler's \
 third-vs-third leak windows need enough samples to mean anything"
 [ "$HEAVY_EVERY" -ge 1 ] 2>/dev/null || fail "SOAK_HEAVY_EVERY must be >= 1 (got $HEAVY_EVERY)"
@@ -229,7 +237,8 @@ printf '\n=== cairn (pid %s) on 127.0.0.1:%s — %s, %s cores; soak %ss ===\n' \
 
 # --- 2. per-second sampler ---------------------------------------------------------------------
 # Columns: RSS(KiB)  fd  threads  wal_bytes  cpu_ticks  staging_bytes  session_rows  writer_queue
-# The first five are the stress.sh signals; the last three are what a MIXED-feature soak adds.
+# Then RssAnon, RssFile, RssShmem (KiB). Keep the existing field indices and total RSS
+# gate. File-backed growth alone cannot distinguish a leak from SQLite mmap warming.
 SAMPLES="$DATA/samples.tsv"
 WAL_GLOB="${CAIRN_DB_PATH}*-wal"
 STAGING="$CAIRN_DATA_DIR/.staging"
@@ -264,7 +273,10 @@ PYEOF
   tick=0; staging=0; sess=0
   while kill -0 "$SRV" 2>/dev/null && [ ! -e "$SOAK_WORKLOAD_DONE" ]; do
     tick=$((tick + 1))
-    rss="$(ps -o rss= -p "$SRV" 2>/dev/null | tr -d ' ')"
+    read -r rss anon file_rss shmem < <(
+      awk '/^VmRSS:/ {r=$2} /^RssAnon:/ {a=$2} /^RssFile:/ {f=$2} /^RssShmem:/ {s=$2}
+           END {if (r>0 && a>0 && f!="" && s!="") print r,a,f,s}' "/proc/$SRV/status" 2>/dev/null
+    )
     fd="$(ls "/proc/$SRV/fd" 2>/dev/null | wc -l)"
     th="$(ls "/proc/$SRV/task" 2>/dev/null | wc -l)"
     # shellcheck disable=SC2086
@@ -280,9 +292,9 @@ PYEOF
       sess="$(sess_rows | tr -dc '0-9')"
     fi
     [ ! -e "$SOAK_WORKLOAD_DONE" ] || break
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${rss:-0}" "${fd:-0}" "${th:-0}" "${wal:-0}" "${cpu:-0}" \
-      "${staging:-0}" "${sess:-0}" "${wq:-0}" >>"$SAMPLES"
+      "${staging:-0}" "${sess:-0}" "${wq:-0}" "${anon:-0}" "${file_rss:-0}" "${shmem:-0}" >>"$SAMPLES"
     sleep "$SAMPLE_SECS"
   done
 ) &
@@ -295,7 +307,7 @@ bytes_start="$(scrape_sum '^cairn_bytes_(received|sent)_total')"
 SOAK_JSON="$DATA/driver.json"
 DRIVER_RC=0
 "$PY" "$ROOT/conformance/soak_features.py" "$AK" "$SK" "http://127.0.0.1:$PORT" \
-  "$CAIRN_DATA_DIR" "$KEY_ID" "$SOAK_JSON" || DRIVER_RC=$?
+  "$CAIRN_DATA_DIR" "$KEY_ID" "$SOAK_JSON" "$SRV" || DRIVER_RC=$?
 
 # The driver marks workload stop before its bounded terminal-cleanup drain; the sampler excludes
 # that drain. Also stop it here on any driver error. Everything below (scrapes, liveness probe)
@@ -351,15 +363,19 @@ col_monotonic() { # <col> -> "min_late max_mid delta"
   }' "$SAMPLES" 2>/dev/null
 }
 
-rss_peak="$(col_peak 1)"; fd_peak="$(col_peak 2)"; thread_peak="$(col_peak 3)"
+rss_peak="$(col_peak 1)"; sparse_peak="$(col_peak 2)"; thread_peak="$(col_peak 3)"
 wal_peak="$(col_peak 4)"; staging_peak="$(col_peak 6)"; sess_peak="$(col_peak 7)"
 wq_peak="$(col_peak 8)"
 read -r rss_mid rss_late rss_pct <<EOF
 $(col_climb 1)
 EOF
-read -r fd_mid fd_late fd_pct <<EOF
-$(col_climb 2)
-EOF
+read -r anon_mid anon_late anon_pct <<<"$(col_climb 9)"
+read -r file_mid file_late file_pct <<<"$(col_climb 10)"
+read -r shmem_mid shmem_late shmem_pct <<<"$(col_climb 11)"
+read -r sparse_mid sparse_late sparse_pct <<<"$(col_climb 2)"
+fd_mid="$(jget fd_mid)"; fd_late="$(jget fd_late)"; fd_pct="$(jget fd_climb_pct)"
+fd_observations="$(jget fd_observations)"; fd_peak="$(jget fd_peak)"
+if [ "$sparse_peak" -gt "$fd_peak" ]; then fd_peak="$sparse_peak"; fi
 read -r th_mid th_late th_pct <<EOF
 $(col_climb 3)
 EOF
@@ -394,6 +410,7 @@ case "$declared_5xx" in ''|*[!0-9]*) declared_5xx=0 ;; esac
 # --- 6. gates -------------------------------------------------------------------------------------
 GATE_FAIL=""
 [ "$DRIVER_RC" -eq 0 ] || GATE_FAIL="$GATE_FAIL driver_assertions(rc=$DRIVER_RC)"
+[ "$fd_observations" -gt 0 ] || GATE_FAIL="$GATE_FAIL missing_fd_observations"
 [ "$alive" = "yes" ] || GATE_FAIL="$GATE_FAIL server_dead"
 [ "$fivexx_delta" -ne "$declared_5xx" ] 2>/dev/null &&
   GATE_FAIL="$GATE_FAIL unexpected_http_5xx($fivexx_delta!=$declared_5xx)"
@@ -426,6 +443,9 @@ leak_gate() { # <name> <mid> <late> <pct> <pct-threshold> <abs-threshold>
     'BEGIN{ if (p > pt && (late-mid) > at) printf "%s(+%.1f%%,+%d)", n, p, late-mid }'
 }
 GATE_FAIL="$GATE_FAIL $(leak_gate rss_leak   "$rss_mid" "$rss_late" "$rss_pct" "$RSS_LEAK_PCT"    "$RSS_LEAK_MIN_KIB")"
+if ! awk -F'\t' 'NF != 11 || $9 <= 0 || $1 != $9 + $10 + $11 {exit 1}' "$SAMPLES"; then
+  GATE_FAIL="$GATE_FAIL invalid_rss_breakdown"
+fi
 GATE_FAIL="$GATE_FAIL $(leak_gate fd_leak    "$fd_mid"  "$fd_late"  "$fd_pct"  "$FD_LEAK_PCT"     "$FD_LEAK_MIN")"
 # Plateau gates: threads, staging bytes and WAL bytes must come back DOWN, not just grow slowly.
 if [ "${th_delta:-0}" -gt "$THREAD_PLATEAU_MIN" ] 2>/dev/null; then
@@ -445,8 +465,12 @@ printf '\n=== steady-state shape (GATED: constant load, so a climb IS a leak) ==
 printf '  %-16s %12s %12s %10s %14s\n' signal middle-third last-third growth gate
 printf '  %-16s %12s %12s %9s%% %14s\n' "RSS (KiB)" "$rss_mid" "$rss_late" "$rss_pct" \
   ">${RSS_LEAK_PCT}% & +${RSS_LEAK_MIN_KIB}"
+printf '  %-16s %12s %12s %9s%% %14s\n' "anonymous KiB" "$anon_mid" "$anon_late" "$anon_pct" "diagnostic"
+printf '  %-16s %12s %12s %9s%% %14s\n' "file-backed KiB" "$file_mid" "$file_late" "$file_pct" "diagnostic"
+printf '  %-16s %12s %12s %9s%% %14s\n' "shared KiB" "$shmem_mid" "$shmem_late" "$shmem_pct" "diagnostic"
 printf '  %-16s %12s %12s %9s%% %14s\n' "open fds" "$fd_mid" "$fd_late" "$fd_pct" \
   ">${FD_LEAK_PCT}% & +${FD_LEAK_MIN}"
+printf '  %-16s %12s %12s %9s%% %14s\n' "fds at scrape" "$sparse_mid" "$sparse_late" "$sparse_pct" "diagnostic"
 printf '  %-16s %12s %12s %9s%% %14s\n' "threads" "$th_mid" "$th_late" "$th_pct" "plateau"
 printf '  %-16s %12s %12s %9s%% %14s\n' "WAL bytes" "$wal_mid" "$wal_late" "$wal_pct" "plateau"
 printf '  %-16s %12s %12s %9s%% %14s\n' "staging bytes" "$stg_mid" "$stg_late" "$stg_pct" "plateau"
@@ -495,6 +519,7 @@ if [ -n "${SOAK_OUT:-}" ]; then
   "$PY" - "$SOAK_JSON" "$SOAK_OUT" \
       "${rss_mid:-0}" "${rss_late:-0}" "${rss_pct:-0}" "${rss_peak:-0}" \
       "${fd_mid:-0}" "${fd_late:-0}" "${fd_pct:-0}" "${fd_peak:-0}" \
+      "$sparse_mid" "$sparse_late" "$sparse_pct" "$sparse_peak" \
       "${th_mid:-0}" "${th_late:-0}" "${th_pct:-0}" "${thread_peak:-0}" \
       "${th_minlate:-0}" "${th_maxmid:-0}" \
       "${wal_mid:-0}" "${wal_late:-0}" "${wal_pct:-0}" "${wal_peak:-0}" \
@@ -504,8 +529,9 @@ if [ -n "${SOAK_OUT:-}" ]; then
       "${sess_mid:-0}" "${sess_late:-0}" "${sess_peak:-0}" \
       "${cpu_secs:-0}" "${cpu_per_gib:-0}" "${gib:-0}" "${fivexx_delta:-0}" "${requests:-0}" \
       "${commit_p99:-0}" "${batch_mean:-0}" "${wq_peak:-0}" "${samples:-0}" \
-      "${DRIVER_RC}" "${GATE_FAIL:-none}" <<'PYEOF'
-import json, sys, math
+      "$anon_mid" "$anon_late" "$file_mid" "$file_late" "$shmem_mid" "$shmem_late" \
+      "${DRIVER_RC}" "${GATE_FAIL:-none}" "$SAMPLES" "$SRV" "$SOAK_IDLE_SECS" <<'PYEOF' || fail "soak evidence export failed"
+import json, sys, math, time
 
 def num(v):
     """Coerce a scraped value to a JSON-safe number (NaN/Inf/garbage -> 0)."""
@@ -525,6 +551,7 @@ except Exception:
 a = sys.argv
 keys = ["rss_mid_kib", "rss_late_kib", "rss_climb_pct", "rss_peak_kib",
         "fd_mid", "fd_late", "fd_climb_pct", "fd_peak",
+        "fd_scrape_mid", "fd_scrape_late", "fd_scrape_climb_pct", "fd_scrape_peak",
         "thread_mid", "thread_late", "thread_climb_pct", "thread_peak",
         "thread_min_late", "thread_max_mid",
         "wal_mid_bytes", "wal_late_bytes", "wal_climb_pct", "wal_peak_bytes",
@@ -533,12 +560,44 @@ keys = ["rss_mid_kib", "rss_late_kib", "rss_climb_pct", "rss_peak_kib",
         "staging_min_late", "staging_max_mid",
         "session_rows_mid", "session_rows_late", "session_rows_peak",
         "cpu_secs", "cpu_secs_per_gib", "gib_moved", "http_5xx", "requests",
-        "commit_p99", "batch_mean", "wq_peak", "samples", "driver_rc"]
+        "commit_p99", "batch_mean", "wq_peak", "samples",
+        "rss_anon_mid_kib", "rss_anon_late_kib", "rss_file_mid_kib", "rss_file_late_kib",
+        "rss_shmem_mid_kib", "rss_shmem_late_kib", "driver_rc"]
 adv.update({k: num(v) for k, v in zip(keys, a[3:3 + len(keys)])})
 adv["gates"] = a[3 + len(keys)]
+sample_path, pid, idle = a[-3:]
+if int(idle) > 0 and adv["gates"] == "none":
+    # The six equal-count slices end with the workload, before cleanup and idle.
+    # Keep every idle observation separate so it cannot improve a load gate.
+    with open(sample_path, encoding="ascii") as samples:
+        rows = [tuple(int(v) for v in line.split()) for line in samples]
+    if len(rows) != adv["samples"] or len(rows) < 12:
+        raise ValueError("incomplete workload sample history")
+    slices = []
+    for index in range(6):
+        group = rows[index * len(rows) // 6:(index + 1) * len(rows) // 6]
+        slices.append({name: round(sum(row[col] for row in group) / len(group))
+                       for col, name in [(0, "rss_kib"), (1, "fds"), (2, "threads"),
+                                         (8, "anonymous_kib"), (9, "file_kib"), (10, "shared_kib")]})
+    adv["load_windows"] = slices
+    adv["post_load"] = []
+    start = time.monotonic()
+    for seconds in [*range(0, int(idle), 10), int(idle)]:
+        time.sleep(max(0, start + seconds - time.monotonic()))
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            memory = {line.split(":")[0]: int(line.split()[1]) for line in status
+                      if line.startswith(("VmRSS:", "RssAnon:", "RssFile:", "RssShmem:", "Threads:"))}
+        if (memory["RssAnon"] <= 0 or memory["VmRSS"] !=
+                memory["RssAnon"] + memory["RssFile"] + memory["RssShmem"]):
+            raise ValueError("invalid idle RSS breakdown")
+        adv["post_load"].append({"elapsed_s": round(time.monotonic() - start, 1), **memory})
 with open(sys.argv[2], "w", encoding="utf-8") as fh:
     json.dump(adv, fh, indent=1)
 PYEOF
+  if (( SOAK_IDLE_SECS > 0 )); then
+    curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$PORT/healthz" ||
+      fail "server unhealthy after post-load observation"
+  fi
   note "results written to $SOAK_OUT"
 fi
 

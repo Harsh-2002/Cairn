@@ -42,7 +42,7 @@ session token, "the scanner deleted something and never touched the control pref
 errors, `/healthz` never STOPPING (a wedge timeout, not a latency budget). Every rate, wall time and
 throughput number it reports is ADVISORY: CI drives a DEBUG artifact whose AES-GCM is unoptimized.
 
-Usage: soak_features.py <ak> <sk> <s3-endpoint> <data-dir> <key-id> <out-json>
+Usage: soak_features.py <ak> <sk> <s3-endpoint> <data-dir> <key-id> <out-json> [server-pid]
 """
 import collections
 import concurrent.futures
@@ -60,10 +60,12 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from soak_cleanup import CleanupProbe, TerminalCleanup
+from soak_fds import measure_fds
 
 AK, SK, EP, DATA_DIR = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 KEY_ID = sys.argv[5] if len(sys.argv) > 5 else "alias/cairn-soak"
 OUT_JSON = sys.argv[6] if len(sys.argv) > 6 else ""
+SERVER_PID = int(sys.argv[7]) if len(sys.argv) > 7 else None
 
 
 def env_int(name, default):
@@ -762,7 +764,9 @@ def main():
         except Exception as exc:  # noqa: BLE001 — a worker must never take the run down silently
             oops(f"{kind}-{i} worker", exc)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+    # Use the workers' clock, never the setup or terminal-cleanup interval.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
+        fd_probe = pool.submit(measure_fds, SERVER_PID, t0, deadline) if SERVER_PID else None
         list(pool.map(run, jobs))
     elapsed = time.monotonic() - t0
     # Exclude the bounded idle drain from the shell's constant-load leak windows. The sampler also
@@ -785,6 +789,14 @@ def main():
             fails.append(label)
 
     print("\n  === correctness gates (load-independent) ===", flush=True)
+    if fd_probe is not None:
+        try:
+            adv.update(fd_probe.result())
+        except (OSError, RuntimeError) as exc:
+            gate(f"FD observer failed: {exc}", False)
+        else:
+            print(f"    FD observations by third: {adv['fd_window_counts']}, "
+                  f"longest gap {adv['fd_max_gap_ms']} ms", flush=True)
     gate(f"zero operation errors ({c['errors']}; sample {ERRORS[:3] or 'none'})", c["errors"] == 0)
     gate(f"every sampled read was BYTE-EXACT ({len(MISMATCH)} violations; {MISMATCH[:3] or 'none'})",
          not MISMATCH)

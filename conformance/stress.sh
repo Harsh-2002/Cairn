@@ -75,6 +75,11 @@ WARP_VERSION="${WARP_VERSION:-1.0.0}"
 WARP_URL="https://github.com/minio/warp/releases/download/v${WARP_VERSION}/warp_Linux_x86_64.tar.gz"
 WARP_CACHE="${WARP_CACHE:-/tmp/cairn-warp}"
 WARP="${WARP:-}"
+# CI bounds each command including setup and teardown. Local long runs can opt in.
+warp_limit=()
+if [ -n "${WARP_PHASE_TIMEOUT:-}" ]; then
+  warp_limit=(timeout --kill-after=10s "$WARP_PHASE_TIMEOUT")
+fi
 DATA="$(mktemp -d)"
 
 export CAIRN_DATA_DIR="$DATA/data"
@@ -189,11 +194,29 @@ common=(--host "127.0.0.1:$PORT" --access-key "$AK" --secret-key "$SK"
 total_errors=0
 declare -A OBJS MIBS
 
+# Report numeric evidence before CI kills the job. Never print Warp arguments or raw output.
+phase_failed() {
+  local phase="$1" rc="$2" health
+  health="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/healthz")"
+  printf 'Warp %s failed: exit=%s limit=%s health=%s\n' \
+    "$phase" "$rc" "${WARP_PHASE_TIMEOUT:-none}" "${health:-unavailable}" >&2
+  tail -n 10 "$SAMPLES" | awk 'NF == 6 {printf "rss_kib=%d queue=%d fds=%d wal_bytes=%d threads=%d cpu_ticks=%d\n",$1,$2,$3,$4,$5,$6}' >&2
+  curl -fsS --max-time 3 "http://127.0.0.1:$PORT/metrics" 2>/dev/null |
+    awk '/^cairn_requests_total\{/ && /route="s3"/ && /method="GET"/ {gets+=$2}
+         /^cairn_response_body_completed_total\{/ && /route="s3"/ && /method="GET"/ {
+           if (/outcome="complete"/) complete+=$2; else interrupted+=$2
+         }
+         END {if (NR) printf "S3 GET totals: heads=%d complete=%d interrupted=%d\n",gets,complete,interrupted}' >&2
+  fail "Warp $phase did not finish successfully"
+}
+
 # Run one warp op, print its throughput, accumulate errors, capture obj/s + MiB/s into OBJS/MIBS.
 run_phase() {
   local label="$1" op="$2"; shift 2
-  local out rc
-  out="$(cd "$DATA" && "$WARP" "$op" "${common[@]}" --obj.size "$OBJ_SIZE" "$@" 2>&1)"; rc=$?
+  local out
+  note "starting $label"
+  out="$(cd "$DATA" && "${warp_limit[@]}" "$WARP" "$op" "${common[@]}" --obj.size "$OBJ_SIZE" "$@" 2>&1)" ||
+    phase_failed "$label" "$?"
   local objs mibs errs raw
   # put/get report `* Average: X MiB/s, Y obj/s`; mixed reports `Cluster Total: X MiB/s, Y obj/s`.
   objs="$(printf '%s\n' "$out" | sed -n 's/.*Average:[^,]*, \([0-9.]*\) obj\/s.*/\1/p' | head -1)"
@@ -202,10 +225,11 @@ run_phase() {
   [ -z "$mibs" ] && mibs="$(printf '%s\n' "$out" | sed -n 's/.*Cluster Total: \([0-9.]*\) MiB\/s.*/\1/p' | head -1)"
   errs="$(printf '%s\n' "$out" | sed -n 's/^Errors: \([0-9]*\).*/\1/p' | tail -1)"; [ -z "$errs" ] && errs=0
   raw="$(printf '%s\n' "$out" | grep -cE '<ERROR>.*(signature does not match|error)' 2>/dev/null || true)"
-  total_errors=$((total_errors + errs + (rc != 0 ? (raw > 0 ? raw : 1) : 0)))
+  errs=$((errs > raw ? errs : raw))
+  total_errors=$((total_errors + errs))
   OBJS[$label]="${objs:-0}"; MIBS[$label]="${mibs:-0}"
   printf '  %-7s obj.size=%-7s conc=%-3s  ->  %8s obj/s  %8s MiB/s  (errors: %s)\n' \
-    "$label" "$OBJ_SIZE" "$CONCURRENT" "${objs:-?}" "${mibs:-?}" "$((errs + (rc!=0?raw:0)))"
+    "$label" "$OBJ_SIZE" "$CONCURRENT" "${objs:-?}" "${mibs:-?}" "$errs"
 }
 
 printf '\n=== throughput (concurrency %s, %s) ===\n' "$CONCURRENT" "$OBJ_SIZE"
@@ -227,15 +251,17 @@ for lvl in $LEVELS; do
     batch_pre_sum="$(scrape_val cairn_writer_batch_size_sum)"
     batch_pre_cnt="$(scrape_val cairn_writer_batch_size_count)"
   fi
-  out="$(cd "$DATA" && "$WARP" put --host "127.0.0.1:$PORT" --access-key "$AK" --secret-key "$SK" \
+  note "starting escalation at concurrency $lvl"
+  out="$(cd "$DATA" && "${warp_limit[@]}" "$WARP" put --host "127.0.0.1:$PORT" --access-key "$AK" --secret-key "$SK" \
         --region "$REGION" --bucket "stress-esc" --obj.size "$ESC_OBJ_SIZE" \
-        --concurrent "$lvl" --duration "$ESC_DURATION" --noclear 2>&1)"; rc=$?
+        --concurrent "$lvl" --duration "$ESC_DURATION" --noclear 2>&1)" ||
+    phase_failed "escalation c$lvl" "$?"
   objs="$(printf '%s\n' "$out" | sed -n 's/.*Average:[^,]*, \([0-9.]*\) obj\/s.*/\1/p' | head -1)"
   errs="$(printf '%s\n' "$out" | grep -cE '<ERROR>.*(signature does not match|error)' 2>/dev/null || true)"
   errs="${errs:-0}"
   alive="no"; kill -0 "$SRV" 2>/dev/null && curl -fsS -o /dev/null "http://127.0.0.1:$PORT/healthz" 2>/dev/null && alive="yes"
-  # count per-op errors always (warp put exits 0 even with them); +1 if it aborted with none parsed
-  total_errors=$(( total_errors + errs + ( rc != 0 && errs == 0 ? 1 : 0 ) ))
+  # Warp put may exit successfully even with per-operation errors.
+  total_errors=$((total_errors + errs))
   printf '  concurrency %-4s  ->  %8s obj/s   alive=%s  errors=%s\n' "$lvl" "${objs:-?}" "$alive" "$errs"
   esc_report="${esc_report}${lvl}:${objs:-0} "
   [ "$alive" = "yes" ] || { total_errors=$((total_errors+1)); note "server NOT alive at concurrency $lvl"; }
