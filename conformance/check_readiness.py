@@ -1457,6 +1457,29 @@ def check_overlay_visibility(report, control):
     return warm["verified"] + load["verified"]
 
 
+def check_visibility_soak(report, visibility):
+    soak, archive = report["soak"], report["archive"]
+    binary = visibility["release"]["inputs"]["cairn"]
+    require(soak["source"] == visibility["commit"] and soak["scope"] == "seeded_40min_only"
+            and soak["filesystem"] == "ext4" and soak["unmounted"] and soak["exit"] == 0
+            and soak["seed_activity_rows"] == 1_382_400, "invalid corrected soak scope")
+    arm = soak["arms"]["cairn"]
+    check_seeded_arm(arm, binary)
+    run = arm["result"]
+    require(check_endurance(run) and len(run["fd_window_counts"]) == 3
+            and min(run["fd_window_counts"]) >= 32_000 and 0 < run["fd_max_gap_ms"] <= 1000
+            and sum(run["fd_window_counts"]) == run["fd_observations"]
+            and 0 < run["fd_scrape_peak"] <= run["fd_peak"] <= 4096,
+            "incomplete corrected soak or changed growth trend")
+    events = archive["events"]
+    require(archive["scope"] == "forced_guest_shutdown_only" and archive["binary_sha256"] == binary
+            and [(e["phase"], e["forced"], e["exec_status"]) for e in events]
+            == [("cold", True, 1), ("restored", True, 1), ("expired", True, 1), ("final", False, 0)]
+            and len({e["boot_sha256"] for e in events}) == 4
+            and len({e["disk_sha256"] for e in events}) == 1, "invalid guest-only archive recovery")
+    return run["requests"], run["terminal_cleanup"]["verified"]
+
+
 def check_recorder_upkeep(report):
     arms = report["arms"]
     require(report["exporter"] == "0.16.2" and report["ticks_per_second"] == 100
@@ -2014,8 +2037,12 @@ if __name__ == "__main__":
         control = evidence("ownership-control", date="2027-01-01")
         tail = check_ownership_control(control)
         print(f"Ownership control rejected: unstable A/A, PUT p99 {tail:+.2%}, reverse baseline GET mismatch.")
-        verified = check_overlay_visibility(evidence("overlay-visibility", date="2027-01-01"), control)
+        visibility = evidence("overlay-visibility", date="2027-01-01")
+        verified = check_overlay_visibility(visibility, control)
         print(f"Separate release readback: {verified:,} signed PUT/GET/HEAD sequences and 64 keys after restart.")
+        requests, cleanups = check_visibility_soak(evidence("visibility-soak-cuts", date="2027-01-01"), visibility)
+        print(f"Corrected 40-minute soak: {requests:,} requests, {cleanups:,} cleanups, anonymous RSS still rising. "
+              "Three guest cuts passed; physical power loss untested.")
         print(f"Partial soak only: RSS {growth:+.1%}. Separate probes: {requests:,} requests; "
               f"14-cycle anonymous RSS {residual:+.2f} MiB with mapping disabled and cache limited.")
         builds = evidence("build-memory", date="2026-12-31")

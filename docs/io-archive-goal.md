@@ -83,7 +83,9 @@ confirmed lower peak RSS at about 6% higher CPU per declared GiB. All
 four arms showed rising anonymous memory. The [single-executable isolation](benchmarks.md#74-single-executable-allocator-isolation)
 rejected the allocator switch: CPU/GiB rose 8.34% and 11.02%, and control
 GET p99 drifted 8.77%. Keep the shipping build, memory hold and 72-hour
-release-candidate soak gate.
+release-candidate soak gate. The [corrected 40-minute mixed workload](benchmarks.md#77-corrected-mixed-soak-and-forced-guest-shutdowns)
+passed its short-run checks; six rising anonymous RSS means still preclude
+a plateau claim.
 
 ### Milestone log
 
@@ -196,6 +198,7 @@ release-candidate soak gate.
 | `ec5daaa` [CI](https://github.com/Harsh-2002/Cairn/actions/runs/53030839904) and [allocator isolation](benchmarks.md#74-single-executable-allocator-isolation) | 66 CI jobs and CodeQL passed. The FD gate measured 75 → 75 across 8,964 observations. In a separate fixed-layout experiment, 122,880 operations verified; musl lowered idle anonymous RSS by about 40% in both orders. | **Allocator change rejected.** CPU cost increased and the control missed the 5% tail-stability limit. Reduce request and cleanup allocations without changing the allocator or durability barriers. |
 | `945dfa3` [request and cleanup ownership](benchmarks.md#75-request-labels-and-cleanup-ownership) | Both orders used fewer allocation calls across 8,192 verified GETs and 4,096 cleanup rows. Long targets and cleanup used fewer requested bytes; short GETs used slightly more. | Keep the existing allocator, claim fences and sync ordering. This is an allocation diagnostic, not a latency or endurance pass. |
 | `9286039` [overlay visibility](benchmarks.md#76-ownership-control-and-acknowledged-write-visibility) | The final baseline GET returned mismatching bytes. A forced interleaving separately reproduced a stale empty-overlay hint; publishing under the map lock fixed that test. The [corrected release drill](benchmarks.md#761-corrected-release-readback) verified 11,520 signed overwrite sequences and 64 keys after restart. | No replacement arm. The unchanged control missed rate and tail stability; the completed pair's PUT p99 rose 11.86%. Correctness checks do not waive performance gates. |
+| `9286039` [seeded soak and guest resets](benchmarks.md#77-corrected-mixed-soak-and-forced-guest-shutdowns) | 110,152 requests, zero 5xx, 2,410 cleanups. Three forced VM stops, four boots, one verified disk. The same runtime inputs passed [CI at `0e595a2`](https://github.com/Harsh-2002/Cairn/actions/runs/53057713854). | Keep the memory hold. Physical storage remained powered; production eviction still needs device-level evidence and sizing. |
 | [Independent scheduling control](benchmarks.md#55-independent-scheduling-control) | 40,000 PUTs and 80,000 byte-verified GETs. Null p99s differed by 5.91%; snapshot cost reached 6.08% of observer-phase time. | Inconclusive. Disjoint affinity alone did not provide repeatable control tails. |
 | `044c4ae` pooled TLS | [Strict replay](benchmarks.md#36-pooled-native-https-after-protocol-negotiation): 15 matched arms, 3,600 verified GETs, no scored reconnects. Native CPU/GiB −11.7% with sendfile, +12.8% streaming. | Functional pass, performance rejection. No p99 qualification. |
 | `2bab685` pinned refresh | All 67 changed non-document Cargo and crate inputs matched. Both pinned Clippy profiles passed. All 201 ring-enabled blob cases passed, five skipped. The pressure harness initially required cgroup files absent in this guest; measuring its actual process high-water mark directly verified three waves of 72 partial uploads and no leftover staging aliases. | 79,462,400 bytes peak RSS. Scored CPU benchmarks still require matched cgroup settings. |
@@ -331,6 +334,8 @@ release-candidate soak gate.
 - [x] [Interrupt restore after directory sync, after Writer publication and after expiry reclamation](testing-performance.md#294-crash-consistency-tests).
   Check the projection against the receipt before repair, retry with a wrong remote version,
   boot disconnected on both sides of expiry and restore again after lifecycle removal.
+- [x] [Recover from abrupt loss of the guest](benchmarks.md#77-corrected-mixed-soak-and-forced-guest-shutdowns)
+  at cold, restored and expired states with offline checks on the same virtual disk.
 - [ ] Qualify full crash/race coverage at Writer commit, reclamation, restore publication and
   expiry, including concurrent bucket recreation, Object Lock, TTL, tags, replication and
   target rotation. Keep unsupported combinations ineligible.

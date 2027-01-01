@@ -8,6 +8,22 @@ import check_readiness as gate
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_guest_shutdown_needs_four_boots_on_one_disk_and_cannot_claim_device_loss(self):
+        visibility = gate.evidence("overlay-visibility", date="2027-01-01")
+        for fault in ("boot", "disk", "scope"):
+            with self.subTest(fault=fault):
+                report = gate.evidence("visibility-soak-cuts", date="2027-01-01")
+                archive = report["archive"]
+                events = archive["events"]
+                if fault == "boot":
+                    events[2]["boot_sha256"] = events[0]["boot_sha256"]
+                elif fault == "disk":
+                    events[-1]["disk_sha256"] = "0" * 64
+                else:
+                    archive["scope"] = "physical_power_loss"
+                with self.assertRaisesRegex(ValueError, "guest-only archive"):
+                    gate.check_visibility_soak(report, visibility)
+
     def test_overlay_correctness_requires_matches_before_and_after_restart(self):
         control = gate.evidence("ownership-control", date="2027-01-01")
         for stage in ("load", "restart"):

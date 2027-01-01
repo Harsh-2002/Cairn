@@ -4470,3 +4470,42 @@ fixture also verified all 64 final keys after restart in each build.
 
 [Regression, executable and signed readback receipts](performance-evidence/2027-01/overlay-visibility-2027-01-01.json)
 SHA-256 `5513f200a5e3aa45dede57f611df65b891fdb690cd0a569454017a093d9c412a`.
+
+## 77. Corrected mixed soak and forced guest shutdowns
+
+**Short soak passed; sustained stability is open.** The §76.1 static
+executable ran the mixed feature driver on ext4 in a two-vCPU, 3 GiB guest
+seeded with 1,382,400 activity rows. In 2,400.8 seconds it served 110,152
+requests and completed 78,158 workload operations with no reported errors,
+byte mismatches or 5xx responses. All 2,410 terminal multipart cleanups
+verified. Expired credentials were refused and the sweeper reclaimed
+abandoned sessions. The 119,961 FD observations gave 83 → 83 mean FDs and
+a 284 peak across both clocks.
+
+Middle to last third total RSS rose 430.80 → 438.58 MiB (+1.8%); peak
+443.09 MiB. Anonymous means over six load slices were 85.43, 146.72,
+170.12, 174.97, 176.39 and 178.34 MiB. The final mapping sample showed
+250.89 MiB of database pages resident. Anonymous RSS reached 173.93 MiB
+after 120 seconds idle. The growth slowed but never reversed during
+load. The history seed does not recreate hours of allocation churn.
+
+**Virtual disk recovery passed.** A separate network-isolated VM ran the
+same uninstrumented binary with an ext4 loop filesystem. The controller
+forced the guest off without server shutdown three times, checking four
+distinct boot IDs and the same disk UUID. It inspected both receipt copies
+and quota before each server restart.
+
+| Last witnessed state before forced stop | Verified after reboot |
+|---|---|
+| Cold stub after remote verification | Offline metadata preserved the exact version and ETag; payload GET remained denied. |
+| Temporary grant after full restore | Offline full and ranged reads matched. Restart preserved the grant deadline. |
+| Expired grant, eviction counter and exact stub | Offline GET remained denied; a second restore returned the original bytes with no orphan scratch. |
+
+The TLS fixture used a persisted synthetic remote payload and fixed version.
+The expiry deadline was backdated in the stopped fixture before live
+reclamation. The host and physical storage remained powered. This tests
+guest memory loss at witnessed boundaries, **not** host cache loss, torn
+device writes or representative production hardware. Both guests were removed.
+
+[Soak counters, mapped pages and boot/disk identity receipts](performance-evidence/2027-01/visibility-soak-cuts-2027-01-01.json)
+SHA-256 `047714cd3c583d9f4815145642abdc07ce8fc98798c3efb8a810a8d42c58716b`.
