@@ -294,9 +294,8 @@ impl S3Service {
             Ok(()) => error,
             Err(abandon) => {
                 tracing::error!(
-                    %abandon,
-                    original = %error,
-                    "failed to durably abandon rejected staged object"
+                    original = crate::error_map::map(&error).1,
+                    "Could not record cleanup for the rejected staged object"
                 );
                 Error::Internal(format!(
                     "object rejection could not be made durable: {abandon}"
@@ -4345,12 +4344,8 @@ impl S3Service {
                     )
                     .await
                 {
-                    let (code, message) = delete_objects_error_fields(
-                        &e,
-                        &req.request_id,
-                        bucket.name.as_str(),
-                        &key_s,
-                    );
+                    let (code, message) =
+                        delete_objects_error_fields(&e, &req.request_id, "authorization");
                     out.error = Some((key_s, code, message));
                     return out;
                 }
@@ -4374,8 +4369,7 @@ impl S3Service {
                             let (code, message) = delete_objects_error_fields(
                                 &error,
                                 &req.request_id,
-                                bucket.name.as_str(),
-                                &key_s,
+                                "retention_check",
                             );
                             out.error = Some((key_s, code, message));
                             return out;
@@ -4403,8 +4397,7 @@ impl S3Service {
                                     let (code, message) = delete_objects_error_fields(
                                         error,
                                         &req.request_id,
-                                        bucket.name.as_str(),
-                                        &key_s,
+                                        "replication_configuration",
                                     );
                                     out.error = Some((key_s, code, message));
                                     return out;
@@ -4443,8 +4436,7 @@ impl S3Service {
                                     let (code, message) = delete_objects_error_fields(
                                         &error,
                                         &req.request_id,
-                                        bucket.name.as_str(),
-                                        &key_s,
+                                        "retention_check",
                                     );
                                     out.error = Some((key_s, code, message));
                                     return out;
@@ -4474,8 +4466,7 @@ impl S3Service {
                                     let (code, message) = delete_objects_error_fields(
                                         &error,
                                         &req.request_id,
-                                        bucket.name.as_str(),
-                                        &key_s,
+                                        "retention_check",
                                     );
                                     out.error = Some((key_s, code, message));
                                     return out;
@@ -4566,8 +4557,7 @@ impl S3Service {
                         let (code, message) = delete_objects_error_fields(
                             &error,
                             &req.request_id,
-                            bucket.name.as_str(),
-                            &key_s,
+                            "unexpected_writer_outcome",
                         );
                         out.error = Some((key_s, code, message));
                     }
@@ -4582,12 +4572,8 @@ impl S3Service {
                             }
                             other => other.into(),
                         };
-                        let (code, message) = delete_objects_error_fields(
-                            &err,
-                            &req.request_id,
-                            bucket.name.as_str(),
-                            &key_s,
-                        );
+                        let (code, message) =
+                            delete_objects_error_fields(&err, &req.request_id, "metadata_write");
                         out.error = Some((key_s, code, message));
                     }
                 }
@@ -4642,12 +4628,13 @@ impl S3Service {
         }
         // One outbox mutation for the whole batch instead of one per deleted key.
         if !pending_webhooks.is_empty()
-            && let Err(error) = self
+            && self
                 .meta
                 .submit(Mutation::EnqueueWebhooks(pending_webhooks))
                 .await
+                .is_err()
         {
-            tracing::warn!(bucket = %bucket.name.as_str(), %error, "batch event notification enqueue failed (best-effort)");
+            tracing::warn!("Could not queue notifications for the batch delete");
         }
         // Audit the batch as ONE aggregate entry (ARCH 26.3, best-effort): a per-key entry inside the
         // bounded-concurrent fan-out would multiply writer submits on the hot delete path, so record a
@@ -5888,12 +5875,8 @@ impl S3Service {
         else {
             return Ok(None);
         };
-        let config: ObjectTtlConfig = serde_json::from_str(&doc.0).map_err(|error| {
-            tracing::error!(
-                bucket = %bucket.as_str(),
-                error = %error,
-                "invalid object TTL bucket configuration"
-            );
+        let config: ObjectTtlConfig = serde_json::from_str(&doc.0).map_err(|_| {
+            tracing::error!("Stored bucket object TTL configuration is invalid");
             Error::Internal("invalid object TTL configuration".to_owned())
         })?;
         Ok(config.enabled.then_some(config))
@@ -5939,22 +5922,16 @@ impl S3Service {
         {
             Ok(Some(doc)) => doc,
             Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(
-                    bucket = %bucket.as_str(),
-                    error = %error,
-                    "lifecycle expiration header: bucket configuration read failed"
-                );
+            Err(_) => {
+                tracing::warn!("Could not read lifecycle configuration for the expiration header");
                 return None;
             }
         };
         let rules = match cairn_lifecycle::parse_lifecycle(doc.0.as_bytes()) {
             Ok(rules) => rules,
-            Err(error) => {
+            Err(_) => {
                 tracing::warn!(
-                    bucket = %bucket.as_str(),
-                    error = %error,
-                    "lifecycle expiration header: stored lifecycle configuration is invalid"
+                    "Stored lifecycle configuration is invalid; omitting the expiration header"
                 );
                 return None;
             }
@@ -5965,12 +5942,8 @@ impl S3Service {
         {
             match self.meta.get_object_tags(bucket, key, version).await {
                 Ok(tags) => tags,
-                Err(error) => {
-                    tracing::warn!(
-                        bucket = %bucket.as_str(),
-                        error = %error,
-                        "lifecycle expiration header: object tags read failed"
-                    );
+                Err(_) => {
+                    tracing::warn!("Could not read object tags for the expiration header");
                     return None;
                 }
             }
@@ -6081,8 +6054,8 @@ impl S3Service {
                 Some(serde_json::from_str::<NotificationConfig>(&doc.0).unwrap_or_default())
             }
             Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(bucket = %bucket.as_str(), %error, "notification configuration read failed (best-effort)");
+            Err(_) => {
+                tracing::warn!("Could not read notification configuration; skipping notifications");
                 None
             }
         }
@@ -6173,8 +6146,13 @@ impl S3Service {
         if entries.is_empty() {
             return;
         }
-        if let Err(error) = self.meta.submit(Mutation::EnqueueWebhooks(entries)).await {
-            tracing::warn!(bucket = %bucket.as_str(), key = ?key.as_str(), %error, "event notification enqueue failed (best-effort)");
+        if self
+            .meta
+            .submit(Mutation::EnqueueWebhooks(entries))
+            .await
+            .is_err()
+        {
+            tracing::warn!("Could not queue object event notifications");
         }
     }
 
@@ -8228,22 +8206,20 @@ fn map_object_commit_error(
 /// Render the code/message pair for a `DeleteObjects` per-key error.
 ///
 /// A multi-delete response is assembled directly rather than passing through `error_response`, so
-/// it must independently preserve the audit-#28 rule: internal details are logged server-side and
-/// every genuine 5xx gets the same opaque client message as a top-level S3 error.
+/// it must independently log internal failures and use the same opaque client message as a
+/// top-level S3 error.
 fn delete_objects_error_fields(
     error: &Error,
     request_id: &str,
-    bucket: &str,
-    key: &str,
+    stage: &'static str,
 ) -> (String, String) {
     let (status, code) = crate::error_map::map(error);
     let message = if status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED {
         tracing::error!(
-            error = %error,
+            error = code,
             request_id,
-            bucket,
-            key,
-            "internal error serving DeleteObjects key"
+            stage,
+            "An item in the batch delete failed internally"
         );
         "We encountered an internal error. Please try again.".to_owned()
     } else {
@@ -8787,15 +8763,15 @@ fn replica_acl(req: &S3Request) -> Option<Acl> {
         .filter(|v| !v.is_empty())?;
     let bytes = match base64::engine::general_purpose::STANDARD.decode(raw) {
         Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = %e, "inbound replica ACL header is not valid base64; ignoring (fail-open)");
+        Err(_) => {
+            tracing::warn!("Ignoring inbound replica ACL: invalid base64");
             return None;
         }
     };
     match serde_json::from_slice::<Acl>(&bytes) {
         Ok(acl) => Some(acl),
-        Err(e) => {
-            tracing::warn!(error = %e, "inbound replica ACL header is not valid JSON; ignoring (fail-open)");
+        Err(_) => {
+            tracing::warn!("Ignoring inbound replica ACL: invalid JSON");
             None
         }
     }

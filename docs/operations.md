@@ -34,7 +34,7 @@ without starting: `cairn validate-config`.
 | Max object size | `CAIRN_MAX_OBJECT_SIZE` | 5 TiB | Hard per-object ceiling. |
 | Concurrency limit | `CAIRN_CONCURRENCY_LIMIT` | 1024 | Max in-flight requests. |
 | Request timeout | `CAIRN_REQUEST_TIMEOUT_SECS` | 300 | Per-request timeout. |
-| Log level / format | `CAIRN_LOG_LEVEL` / `CAIRN_LOG_FORMAT` | `info` / `text` | Verbosity; `text` or `json`. |
+| Log level / format | `CAIRN_LOG_LEVEL` / `CAIRN_LOG_FORMAT` | `info` / `text` | `text` or `json`. Match `x-amz-request-id` with `request_id` in [server logs](observability.md#261-tracing-and-logging). |
 | Dev auth | `CAIRN_DEV_AUTH` | `false` | Loopback-only auth bypass (debug builds only). |
 | Encrypt at rest | `CAIRN_ENCRYPT_AT_REST` | `false` | Transparently encrypt every stored object (an operator storage property; not advertised as SSE). |
 | KMS key-id allow-list | `CAIRN_KMS_KEY_IDS` | *(unset = accept-all)* | Comma-separated `aws:kms` key ids accepted on writes; a label, not key isolation. Gates writes only. |
@@ -173,17 +173,24 @@ monitor public TLS validity and reverse-proxy reachability separately.
 
 ## 5. Day-two operations
 
-Liveness `/healthz`, readiness `/readyz` (ready only after migrations + reconciliation),
-Prometheus metrics `/metrics`. Signals to watch:
+Use `/healthz` for liveness and `/readyz` to check whether the node can serve
+traffic. Scrape [Prometheus metrics](observability.md#262-metrics) on the
+private S3/API listener. For a plaintext local node:
 
-- **write-queue depth** — the single-writer ceiling; growth under load means small-object writes
-  are the binding constraint (enlarge the group-commit linger, relax the synchronous setting if
-  the durability trade is acceptable, or scale out with replication).
-- **WAL size** — a log growing without bound indicates long-lived readers starving the
-  checkpointer.
-- **reconciliation counts** at startup — integrity.
-- **out-of-space (507) rate** vs capacity.
-- **replication lag and failures** — the health of redundancy.
+```sh
+curl -fsS http://127.0.0.1:7373/metrics
+```
+
+- **Slow writes:** compare `cairn_writer_queue_depth` with writer stage timings,
+  `cairn_wal_bytes` and `cairn_wal_write_paused` before changing settings.
+- **Failed downloads:** compare HTTP status with response-body outcomes.
+  A 200 response can still end in a partial transfer.
+- **Capacity:** investigate 507 responses against actual free space. Indexed
+  payload size is not filesystem usage.
+- **Replication:** check `cairn_replication_unreplicated` as well as lag. A
+  failed entry can leave the retry queue without reaching the destination.
+- **Gaps in console history:** check `cairn_request_metrics_flush_failures_total`
+  and writer errors. Stored analytics and live scrapes have separate paths.
 
 ### Connect with the CLI or an MCP host
 

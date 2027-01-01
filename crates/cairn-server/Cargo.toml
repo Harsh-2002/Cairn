@@ -114,7 +114,7 @@ metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile.workspace = true
 futures-util.workspace = true
 cairn-types = { workspace = true, features = ["testing"] }

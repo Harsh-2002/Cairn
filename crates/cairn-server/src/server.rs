@@ -255,7 +255,8 @@ pub async fn serve(
     // handler atomically publishes a new one (a bad new cert is logged and the old config kept).
     let (tls_rx, tls_reload_task) = match (&config.tls_cert_path, &config.tls_key_path) {
         (Some(cert), Some(key)) => {
-            let cfg = crate::tls::load_server_config(cert, key).map_err(std::io::Error::other)?;
+            let cfg = crate::tls::load_server_config(cert, key)
+                .map_err(|cause| std::io::Error::new(std::io::ErrorKind::InvalidData, cause))?;
             let (tx, rx) = watch::channel(cfg);
             let task = RetainedTask::spawn(
                 "TLS reload",
@@ -288,8 +289,13 @@ pub async fn serve(
 
     // Background subsystems: multipart sweeper, lifecycle scanner, WAL checkpointer, metrics, and
     // the replication worker pool (which takes the shutdown receiver).
-    let background = crate::background::spawn(state.stack.clone(), &config, shutdown_rx.clone());
-    tracing::info!(s3_api = %local, web_console = ?web_local, tls = tls_rx.is_some(), "cairn listening");
+    let background = crate::background::spawn(
+        state.stack.clone(),
+        &config,
+        state.metrics.clone(),
+        shutdown_rx.clone(),
+    );
+    tracing::info!(s3_api = %local, web_console = ?web_local, tls = tls_rx.is_some(), "Cairn is ready to accept requests");
 
     // Run the API and optional console accept loops concurrently. Their roles are
     // values captured at wiring time, not a per-request decision.
@@ -856,7 +862,7 @@ async fn serve_io<S>(
             let _ = conn.await;
         }
         res = conn.as_mut() => {
-            if let Err(e) = res { tracing::debug!(error = %e, "connection ended"); }
+            if res.is_err() { tracing::debug!("HTTP connection ended with an error"); }
         }
     }
 }
@@ -879,15 +885,110 @@ fn next_request_id() -> String {
     format!("{salt:016x}{seq:016x}")
 }
 
-/// Redact the object-share token from a path before it is logged. `GET /share/{token}` carries a 256-bit
-/// revocable capability in the path, and the request span is recorded at info level — anyone with
-/// access-log access (a broader, less-trusted audience than DB/filesystem access) could otherwise
-/// extract and replay it until revoked (audit 2026-07). Correlation is preserved via the request_id.
-fn redact_log_path(path: &str) -> &str {
-    if path.starts_with("/share/") {
-        "/share/<redacted>"
+/// The route is a fixed label from `classify_route`; never attach a request target to this span.
+pub(crate) fn request_log_span(
+    method: &Method,
+    route: &'static str,
+    request_id: &str,
+) -> tracing::Span {
+    // Keep correlation on warnings and errors even when INFO events are filtered out.
+    tracing::error_span!("request", request_id, method = method_label(method), route)
+}
+
+pub(crate) enum ResponseLogOutcome {
+    Response,
+    SuccessfulProbe,
+    BudgetExhausted,
+    HandlerTimedOut,
+}
+
+/// Log response-head availability inside the request span; streaming delivery can still fail.
+pub(crate) fn log_response_head(
+    status: StatusCode,
+    elapsed: Duration,
+    outcome: ResponseLogOutcome,
+) {
+    let reason = status.canonical_reason().unwrap_or("Unknown status");
+    let status = status.as_u16();
+    let elapsed_ms = (elapsed.as_secs_f64() * 1_000_000.0).round() / 1000.0;
+    match outcome {
+        ResponseLogOutcome::SuccessfulProbe => {
+            tracing::debug!(status, elapsed_ms, outcome = "response", "Probe succeeded");
+        }
+        ResponseLogOutcome::Response if status >= 500 => {
+            tracing::warn!(
+                status,
+                reason,
+                elapsed_ms,
+                outcome = "response",
+                "HTTP request failed"
+            );
+        }
+        ResponseLogOutcome::Response if status >= 400 => {
+            tracing::info!(
+                status,
+                reason,
+                elapsed_ms,
+                outcome = "response",
+                "HTTP request returned a client error"
+            );
+        }
+        ResponseLogOutcome::Response => {
+            tracing::info!(
+                status,
+                elapsed_ms,
+                outcome = "response",
+                "HTTP response ready"
+            );
+        }
+        ResponseLogOutcome::BudgetExhausted => {
+            tracing::warn!(
+                status,
+                elapsed_ms,
+                outcome = "request_budget_exhausted",
+                "Request rejected: concurrency limit reached"
+            );
+        }
+        ResponseLogOutcome::HandlerTimedOut => {
+            tracing::warn!(
+                status,
+                elapsed_ms,
+                outcome = "handler_timed_out",
+                "Request timed out before the response was ready"
+            );
+        }
+    }
+}
+
+/// One observation per HTTP response head, including rejections before admission.
+pub(crate) fn record_http_head(
+    method: &'static str,
+    route: &'static str,
+    status: StatusCode,
+    elapsed: Duration,
+) {
+    metrics::counter!(
+        "cairn_requests_total",
+        "method" => method,
+        "status" => status_label(status),
+        "route" => route,
+    )
+    .increment(1);
+    metrics::histogram!(
+        "cairn_request_duration_seconds",
+        "method" => method,
+        "route" => route,
+    )
+    .record(elapsed.as_secs_f64());
+}
+
+fn response_log_outcome(timed_out: bool, infra: bool, status: StatusCode) -> ResponseLogOutcome {
+    if timed_out {
+        ResponseLogOutcome::HandlerTimedOut
+    } else if infra && status.is_success() {
+        ResponseLogOutcome::SuccessfulProbe
     } else {
-        path
+        ResponseLogOutcome::Response
     }
 }
 
@@ -904,31 +1005,17 @@ async fn handle(
     let request_id = next_request_id();
     let method = req.method().clone();
     let method_label = method_label(&method);
-    let path = req.uri().path().to_owned();
-    // Capture the raw query before `req` is consumed by the router only when request metrics need
-    // it; otherwise avoid the per-request allocation (PERF-17).
-    let query = if state.request_metrics_enabled {
-        req.uri().query().unwrap_or("").to_owned()
-    } else {
-        String::new()
-    };
+    let path = req.uri().path();
     // Approximate inbound payload size from the declared content-length (the body itself is streamed
     // and never fully buffered here, so the header is the cheapest available proxy).
-    let req_bytes = content_length(req.headers());
-    // Redact the share token from logs (see `redact_log_path`).
-    let log_path = redact_log_path(&path);
-    let route = classify_route(role, &path);
-    let span = tracing::info_span!(
-        "request",
-        request_id = %request_id,
-        method = %method,
-        path = %log_path,
-        %peer,
-    );
+    let req_bytes = content_length(req.headers()).unwrap_or(0);
+    let route = classify_route(role, path);
+    let span = request_log_span(&method, route, &request_id);
 
     let infra = role.is_api()
         && method == Method::GET
-        && matches!(path.as_str(), "/healthz" | "/readyz" | "/metrics");
+        && matches!(path, "/healthz" | "/readyz" | "/metrics");
+    let scrape = infra && path == "/metrics";
     // Load-shed and timeout are the two failures a person is most likely to meet under load, and
     // both answer before the request ever reaches the S3 adapter. Decide here, while the head is
     // still in hand, whether this caller is a browser navigating (ARCH 25.1.1); machine clients keep
@@ -936,28 +1023,43 @@ async fn handle(
     // the hot path does not clone every request header (PERF-17).
     let shed_wants_html = crate::error_page::wants_html_headers(&method, req.headers());
 
-    let response = async move {
+    let mut response = async {
         // Infra endpoints use a small dedicated budget, independent of saturated S3 traffic but
         // still bounded against unauthenticated probe/scrape floods. Metrics has a sub-budget so
         // rendering scrapes cannot occupy every infrastructure lane and starve `/readyz`.
-        let _permits = match state
-            .budgets
-            .try_acquire(infra, infra && path == "/metrics")
-        {
+        let _permits = match state.budgets.try_acquire(infra, scrape) {
             Ok(permits) => permits,
             Err(_) => {
-                return shed_response(
+                let start = Instant::now();
+                let response = shed_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "TooManyRequests",
                     shed_wants_html,
                     &request_id,
                 );
+                let elapsed = start.elapsed();
+                record_http_head(method_label, route, response.status(), elapsed);
+                log_response_head(
+                    response.status(),
+                    elapsed,
+                    ResponseLogOutcome::BudgetExhausted,
+                );
+                return response;
             }
         };
+        // Keep only the labels needed after dispatch. The adapter consumes the request; copying
+        // its full path and signed query here would retain both across a potentially long upload.
+        let usage = state.request_metrics_enabled.then(|| {
+            let uri = req.uri();
+            let operation =
+                classify_operation(role, &method, uri.path(), uri.query().unwrap_or(""));
+            let deletion = deleted_bucket_label(&method, uri.path()).map(str::to_owned);
+            (operation, deletion)
+        });
         let start = Instant::now();
         let work = async {
             if infra {
-                route_infra(&state, &path).await
+                route_infra(&state, req.uri().path()).await
             } else {
                 adapter::handle(
                     state.stack.clone(),
@@ -969,47 +1071,44 @@ async fn handle(
                 .await
             }
         };
-        let mut resp = match tokio::time::timeout(state.request_timeout, work).await {
-            Ok(r) => r,
-            Err(_) => shed_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "RequestTimeout",
-                shed_wants_html,
-                &request_id,
+        let (mut resp, timed_out) = match tokio::time::timeout(state.request_timeout, work).await {
+            Ok(r) => (r, false),
+            Err(_) => (
+                shed_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "RequestTimeout",
+                    shed_wants_html,
+                    &request_id,
+                ),
+                true,
             ),
         };
         let status = resp.status();
+        let declared = content_length(resp.headers());
         // The request counters below describe the response head, not the bytes a client received:
         // a lazily streamed object body can still fail, be dropped by the peer, or end early. Wrap
         // S3/management bodies so the produced-bytes and completion outcome are observable too.
         // Infrastructure responses keep their dedicated budget and are left untouched.
         if !infra {
             let (parts, body) = resp.into_parts();
-            resp = Response::from_parts(parts, measured_body(body, method_label, route));
+            let expected = if method == Method::HEAD
+                || status.is_informational()
+                || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+            {
+                Some(0)
+            } else {
+                declared
+            };
+            resp = Response::from_parts(parts, measured_body(body, method_label, route, expected));
         }
         let elapsed_dur = start.elapsed();
-        let elapsed = elapsed_dur.as_secs_f64();
-        // A low-cardinality `route` label (ARCH 26): the request is bucketed into a small fixed set
-        // of route classes rather than the raw path, so the time series stay bounded.
-        metrics::counter!(
-            "cairn_requests_total",
-            "method" => method_label,
-            "status" => status_label(status),
-            "route" => route,
-        )
-        .increment(1);
-        metrics::histogram!(
-            "cairn_request_duration_seconds",
-            "method" => method_label,
-            "route" => route,
-        )
-        .record(elapsed);
+        record_http_head(method_label, route, status, elapsed_dur);
         // Throughput counters (ARCH 26). Sizes are taken from the content-length declarations, the
         // only bounded-cost proxy at this layer (bodies stream past without being buffered).
         if req_bytes > 0 {
             metrics::counter!("cairn_bytes_received_total").increment(req_bytes);
         }
-        let resp_bytes = content_length(resp.headers());
+        let resp_bytes = declared.unwrap_or(0);
         if resp_bytes > 0 {
             metrics::counter!("cairn_bytes_sent_total").increment(resp_bytes);
         }
@@ -1017,7 +1116,7 @@ async fn handle(
         // aggregator. This is a single sharded hashmap bump — zero DB I/O on the hot path; the
         // background flush loop drains it periodically. Gated on the subsystem being enabled, and
         // skipped for infra/web console/share/root paths the classifier returns `None` for.
-        if state.request_metrics_enabled {
+        if let Some((operation, deletion)) = usage {
             // A successful bucket deletion — whether through the raw S3 path (`DELETE /{bucket}`) or
             // the management console/CLI (`DELETE /api/v1/buckets/{name}`) — removes the bucket and
             // its persisted analytics (cleared in the delete's own metadata commit). Evict the
@@ -1026,16 +1125,16 @@ async fn handle(
             // resurrect a per-bucket series. Both delete paths reach this shared handler, so one
             // check here covers console, CLI, bulk, and S3 uniformly.
             if status.is_success()
-                && let Some(deleted) = deleted_bucket_label(&method, &path)
+                && let Some(deleted) = deletion
             {
-                state.stack.request_metrics.forget_bucket(deleted);
+                state.stack.request_metrics.forget_bucket(&deleted);
             }
-            if let Some((op, mut bucket)) = classify_operation(role, &method, &path, &query) {
+            if let Some((op, mut bucket)) = operation {
                 // The raw S3 DeleteBucket request itself: attribute it to the non-bucket sentinel so
                 // it does not re-create a per-bucket row for the bucket just deleted. (The management
                 // delete is already classified as Management/"".)
                 if op == "DeleteBucket" && status.is_success() {
-                    bucket.clear();
+                    bucket = String::new();
                 }
                 let now_secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1045,7 +1144,7 @@ async fn handle(
                 let latency_ms = elapsed_dur.as_millis() as u64;
                 state.stack.request_metrics.record(
                     op,
-                    &bucket,
+                    bucket,
                     status.as_u16(),
                     latency_ms,
                     req_bytes,
@@ -1054,30 +1153,28 @@ async fn handle(
                 );
             }
         }
-        tracing::info!(
-            status = status.as_u16(),
-            elapsed_ms = elapsed * 1000.0,
-            "handled"
+        log_response_head(
+            status,
+            elapsed_dur,
+            response_log_outcome(timed_out, infra, status),
         );
-        if let Ok(v) = request_id.parse() {
-            resp.headers_mut().insert("x-amz-request-id", v);
-        }
         resp
     }
     .instrument(span)
     .await;
 
+    if let Ok(value) = request_id.parse() {
+        response.headers_mut().insert("x-amz-request-id", value);
+    }
     Ok(response)
 }
 
-/// Read a `content-length` header as a byte count, or `0` when absent/unparseable. Used as the
-/// bounded-cost proxy for the declared-byte counters (the bodies themselves stream past unbuffered).
-fn content_length(headers: &hyper::HeaderMap) -> u64 {
+/// A missing length is not an empty body: an open-ended stream needs an explicit end.
+fn content_length(headers: &hyper::HeaderMap) -> Option<u64> {
     headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 /// A response body that records what the transport was actually handed.
@@ -1093,10 +1190,21 @@ struct MeasuredBody {
     route: &'static str,
     started: Instant,
     bytes: u64,
+    expected: Option<u64>,
     finished: bool,
 }
 
 impl MeasuredBody {
+    fn finish_at_end(&mut self, ended: bool) {
+        let outcome = match self.expected {
+            Some(n) if self.bytes == n => "complete",
+            Some(n) if ended || self.bytes > n => "error",
+            None if ended => "complete",
+            _ => "dropped",
+        };
+        self.finish(outcome);
+    }
+
     fn finish(&mut self, outcome: &'static str) {
         if self.finished {
             return;
@@ -1185,9 +1293,12 @@ fn status_label(status: StatusCode) -> &'static str {
 
 impl Drop for MeasuredBody {
     fn drop(&mut self) {
-        // A body that neither ended nor errored was dropped before completion — typically a client
-        // disconnect or a canceled connection. Record it explicitly instead of losing the sample.
-        self.finish("dropped");
+        // Hyper can stop polling at Content-Length or skip an empty body entirely.
+        // Count bytes handed to the transport, not an acknowledgement by the peer.
+        if !self.finished {
+            use hyper::body::Body as _;
+            self.finish_at_end(self.inner.is_end_stream());
+        }
     }
 }
 
@@ -1212,7 +1323,7 @@ impl hyper::body::Body for MeasuredBody {
                 std::task::Poll::Ready(Some(Err(error)))
             }
             std::task::Poll::Ready(None) => {
-                this.finish("complete");
+                this.finish_at_end(true);
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -1228,7 +1339,12 @@ impl hyper::body::Body for MeasuredBody {
     }
 }
 
-fn measured_body(inner: ResponseBody, method: &'static str, route: &'static str) -> ResponseBody {
+fn measured_body(
+    inner: ResponseBody,
+    method: &'static str,
+    route: &'static str,
+    expected: Option<u64>,
+) -> ResponseBody {
     use http_body_util::BodyExt;
     MeasuredBody {
         inner,
@@ -1236,6 +1352,7 @@ fn measured_body(inner: ResponseBody, method: &'static str, route: &'static str)
         route,
         started: Instant::now(),
         bytes: 0,
+        expected,
         finished: false,
     }
     .boxed_unsync()
@@ -1277,6 +1394,7 @@ mod measured_body_tests {
             route: "object",
             started: Instant::now(),
             bytes: 0,
+            expected: Some(11),
             finished: false,
         };
         let (frames, bytes) = poll_body(&mut body);
@@ -1287,24 +1405,82 @@ mod measured_body_tests {
     }
 
     #[test]
-    fn a_dropped_partial_body_is_not_reported_complete() {
-        let mut body = MeasuredBody {
-            inner: full_body(Bytes::from_static(b"hello world")),
-            method: "GET",
-            route: "object",
-            started: Instant::now(),
-            bytes: 0,
-            finished: false,
-        };
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let first = std::pin::Pin::new(&mut body).poll_frame(&mut cx);
-        assert!(matches!(first, std::task::Poll::Ready(Some(Ok(_)))));
-        assert!(!body.finished, "one frame is not a completed response");
-        assert_eq!(body.bytes, 11);
+    fn observed_body_error_takes_precedence_over_matching_byte_count() {
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::body::Frame;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let frames = [
+            Ok(Frame::data(Bytes::from_static(b"ok"))),
+            Err(cairn_types::error::BodyError::Transport("fixture".into())),
+        ];
+        let stream = StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync();
+        let mut body = measured_body(stream, "GET", "object", Some(2));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx),
+            std::task::Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx),
+            std::task::Poll::Ready(Some(Err(_)))
+        ));
         drop(body);
-        // `Drop` records the dropped outcome; the assertion is that teardown neither panics nor
-        // treats an unfinished body as complete.
+        let rendered = recorder.handle().render();
+        let mut outcomes = rendered
+            .lines()
+            .filter(|line| line.starts_with("cairn_response_body_completed_total{"));
+        assert!(outcomes.next().unwrap().contains("outcome=\"error\""));
+        assert_eq!(outcomes.next(), None);
+        assert!(rendered.lines().any(|line| {
+            line.starts_with("cairn_response_body_bytes_total{") && line.ends_with(" 2")
+        }));
+    }
+
+    #[test]
+    fn outcomes_follow_produced_bytes_even_without_a_final_poll() {
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::body::Frame;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let stream = || {
+            let chunks = [b"hello", b"world"].map(|b| Ok(Frame::data(Bytes::from_static(b))));
+            StreamBody::new(futures_util::stream::iter(chunks)).boxed_unsync()
+        };
+        // A full fixed-length transfer need not get a third poll for EOF.
+        for (route, length, polls) in [
+            ("full", Some(10), 2),
+            ("partial", Some(10), 1),
+            ("unknown", None, 1),
+            ("short", Some(11), 3),
+        ] {
+            let mut body = measured_body(stream(), "GET", route, length);
+            for i in 0..polls {
+                let frame = std::pin::Pin::new(&mut body).poll_frame(&mut cx);
+                assert_eq!(matches!(frame, std::task::Poll::Ready(Some(Ok(_)))), i < 2);
+            }
+        }
+        drop(measured_body(full_body(Bytes::new()), "PUT", "empty", None));
+        let rendered = recorder.handle().render();
+        for (route, outcome) in [
+            ("full", "complete"),
+            ("partial", "dropped"),
+            ("unknown", "dropped"),
+            ("short", "error"),
+            ("empty", "complete"),
+        ] {
+            let lines: Vec<_> = rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("cairn_response_body_completed_total{")
+                        && line.contains(&format!("route=\"{route}\""))
+                })
+                .collect();
+            assert_eq!(lines.len(), 1, "{route}");
+            assert!(lines[0].contains(&format!("outcome=\"{outcome}\"")));
+            assert!(lines[0].ends_with(" 1"));
+        }
     }
 }
 
@@ -1579,14 +1755,10 @@ async fn reload_tls_on_sighup(
             return;
         }
         match crate::tls::reload_into(&tls_tx, &cert_path, &key_path) {
-            Ok(_) => tracing::info!(
-                cert = %cert_path.display(),
-                key = %key_path.display(),
-                "TLS certificate reloaded on SIGHUP"
-            ),
-            Err(e) => tracing::error!(
-                error = %e,
-                "TLS reload failed; keeping the previously-served certificate"
+            Ok(_) => tracing::info!("TLS certificate and key reloaded on SIGHUP"),
+            Err(cause) => tracing::error!(
+                %cause,
+                "Could not reload the TLS certificate and key; continuing with the previous configuration"
             ),
         }
     }
@@ -2464,19 +2636,83 @@ mod redirect_tests {
 }
 
 #[cfg(test)]
-mod redact_tests {
-    use super::redact_log_path;
+mod request_log_tests {
+    use super::*;
+    use std::io::Seek;
 
     #[test]
-    fn share_token_is_redacted() {
-        // Audit 2026-07: the share capability must never reach the access log.
-        assert_eq!(
-            redact_log_path("/share/abc123deadbeef"),
-            "/share/<redacted>"
-        );
-        assert_eq!(redact_log_path("/share/"), "/share/<redacted>");
-        // Other paths pass through unchanged.
-        assert_eq!(redact_log_path("/bucket/key"), "/bucket/key");
-        assert_eq!(redact_log_path("/healthz"), "/healthz");
+    fn request_events_keep_correlation_without_logging_request_data() {
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(Arc::new(log.try_clone().unwrap()))
+            .finish();
+        let request_id = next_request_id();
+        tracing::subscriber::with_default(subscriber, || {
+            let request = Request::builder()
+                .method("PRIVATE-METHOD")
+                .uri("/private-bucket/private-object?X-Amz-Signature=private-signature")
+                .header("authorization", "private-authorization")
+                .body(())
+                .unwrap();
+            let route = classify_route(ListenerRole::Api, request.uri().path());
+            request_log_span(request.method(), route, &request_id).in_scope(|| {
+                let response = cairn_protocol::error_response(
+                    &cairn_types::error::Error::Internal("private-diagnostic\nforged line".into()),
+                    request.uri().path(),
+                    &request_id,
+                );
+                log_response_head(
+                    response.status,
+                    Duration::from_millis(1),
+                    ResponseLogOutcome::Response,
+                );
+            });
+            request_log_span(
+                &Method::GET,
+                classify_route(ListenerRole::Console, "/share/private-token"),
+                &request_id,
+            )
+            .in_scope(|| {
+                log_response_head(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Duration::ZERO,
+                    ResponseLogOutcome::BudgetExhausted,
+                );
+            });
+            request_log_span(&Method::GET, "metrics", &request_id).in_scope(|| {
+                log_response_head(
+                    StatusCode::OK,
+                    Duration::ZERO,
+                    response_log_outcome(false, true, StatusCode::OK),
+                );
+            });
+        });
+
+        log.rewind().unwrap();
+        let log = std::io::read_to_string(log).unwrap();
+        assert!(!log.contains("private-"));
+        assert!(!log.contains("PRIVATE-METHOD"));
+        assert!(!log.contains("forged line"));
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let [fault, response, rejected] = events.as_slice() else {
+            panic!("expected exactly three INFO-or-higher events, got {log}");
+        };
+        assert_eq!(fault["fields"]["request_id"], request_id);
+        assert_eq!(fault["fields"]["error"], "InternalError");
+        assert_eq!(response["span"]["method"], "OTHER");
+        assert_eq!(response["span"]["route"], "s3");
+        assert_eq!(response["span"]["request_id"], request_id);
+        assert_eq!(response["fields"]["status"], 500);
+        assert_eq!(rejected["span"]["method"], "GET");
+        assert_eq!(rejected["span"]["route"], "share");
+        assert_eq!(rejected["span"]["request_id"], request_id);
+        assert_eq!(rejected["fields"]["status"], 503);
+        assert_eq!(rejected["fields"]["outcome"], "request_budget_exhausted");
     }
 }

@@ -2101,11 +2101,10 @@ impl ControlService {
         // so the session-only authorization path cannot restore access the parent was denied.
         let parent_policy = match self.meta.get_user_policy(&parent).await {
             Ok(policy) => policy,
-            Err(e) => {
+            Err(_) => {
                 tracing::warn!(
-                    user_id = %parent,
-                    error = ?e,
-                    "refusing management session mint because the parent policy could not be loaded"
+                    error = "parent_policy_read_failed",
+                    "Management session could not load the parent policy"
                 );
                 return ControlResponse::error_internal("authorization policy unavailable");
             }
@@ -2115,11 +2114,10 @@ impl ControlService {
             Some(&policy_json),
         ) {
             Ok(policy) => policy,
-            Err(e) => {
+            Err(_) => {
                 tracing::warn!(
-                    user_id = %parent,
-                    error = ?e,
-                    "refusing management session mint because the parent policy is malformed"
+                    error = "parent_policy_invalid",
+                    "Management session could not compose the parent policy"
                 );
                 return ControlResponse::error_internal("authorization policy unavailable");
             }
@@ -3978,20 +3976,15 @@ async fn requeue_all(
             // No other outcome is reachable; stop rather than spinning the writer on a mutation
             // that is not reporting progress. NOT convergence — say so.
             Ok(_) => break,
-            Err(e) => {
+            Err(_) => {
                 // The LOUDER of the two non-convergence paths, so it gets at least as much
                 // operator-visible signal as the truncation below: a log line alone is invisible to
                 // anyone who was not tailing logs at the moment the spawned task failed, and the 202
                 // went out long ago. Same shape, same `resume_after` cursor, different action.
                 tracing::error!(
-                    bucket = %bucket.as_str(),
                     only_encrypted,
                     rows = requeued,
-                    resume_after = after_key.as_deref().unwrap_or(""),
-                    error = %e,
-                    "forced replication resync: requeue FAILED part-way; the rows already requeued \
-                     WILL re-ship, keys at or past `resume_after` were NOT requeued and will not — \
-                     re-run the resync"
+                    "Replication requeue failed part-way; check the activity feed and re-run resync"
                 );
                 record_resync_incident(
                     meta,
@@ -4017,14 +4010,10 @@ async fn requeue_all(
         // not tailing logs will still see it. The 202 was already sent, so it cannot ride the HTTP
         // response; `resume_after` is the cursor to hand back on a re-run.
         tracing::error!(
-            bucket = %bucket.as_str(),
             only_encrypted,
             rows = requeued,
             max_batches = REQUEUE_MAX_BATCHES,
-            resume_after = after_key.as_deref().unwrap_or(""),
-            "forced replication resync: requeue DID NOT CONVERGE — the batch budget was exhausted \
-             with keys still unrequeued. The repair is INCOMPLETE: keys at or past `resume_after` \
-             were NOT requeued and will NOT re-ship. Re-run the resync."
+            "Replication requeue stopped before completion; check the activity feed and re-run resync"
         );
         record_resync_incident(
             meta,
@@ -4038,11 +4027,9 @@ async fn requeue_all(
         return;
     }
     tracing::warn!(
-        bucket = %bucket.as_str(),
         only_encrypted,
         rows = requeued,
-        "forced replication resync: terminal outbox entries requeued for UNCONDITIONAL re-ship \
-         (expect a drain surge and destination egress)"
+        "Forced replication resync requeued terminal entries for delivery"
     );
 }
 
@@ -4098,9 +4085,8 @@ async fn backfill_replication(
         };
         let page = match meta.list_current(&bucket, &query).await {
             Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(bucket = %bucket.as_str(), error = %e,
-                    "replication backfill: listing current objects failed");
+            Err(_) => {
+                tracing::warn!("Replication backfill could not list current objects");
                 return;
             }
         };
@@ -4137,12 +4123,15 @@ async fn backfill_replication(
                     clock.now(),
                     rule.priority,
                 );
-                if let Err(e) = meta
+                if meta
                     .submit(Mutation::EnqueueReplication(Box::new(entry)))
                     .await
+                    .is_err()
                 {
-                    tracing::warn!(bucket = %bucket.as_str(), error = %e,
-                        "replication backfill: enqueue failed");
+                    tracing::warn!(
+                        enqueued,
+                        "Replication backfill stopped; could not enqueue an object"
+                    );
                     return;
                 }
                 enqueued += 1;
@@ -4161,7 +4150,7 @@ async fn backfill_replication(
             None => break,
         }
     }
-    tracing::info!(bucket = %bucket.as_str(), enqueued, "replication backfill complete");
+    tracing::info!(enqueued, "Replication backfill complete");
 }
 
 #[cfg(test)]

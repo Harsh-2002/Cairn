@@ -147,12 +147,11 @@ class Tab:
 ov = Tab("overview", "Overview")
 ov.stat("Buckets", "cairn_buckets", desc="Buckets on this node.")
 ov.stat("Objects", "cairn_objects", desc="Current objects, excluding noncurrent versions.")
-ov.stat("Stored on disk", "cairn_physical_bytes", unit="bytes",
-        desc="Physical bytes after compression — what actually occupies the filesystem.")
-ov.stat("Compression saved", "clamp_min(cairn_logical_bytes - cairn_physical_bytes, 0)",
+ov.stat("Stored payload bytes", "cairn_physical_bytes", unit="bytes",
+        desc="Accounted physical payload across versions. Excludes filesystem overhead and temporary data.")
+ov.stat("Logical bytes saved", "clamp_min(cairn_logical_bytes - cairn_physical_bytes, 0)",
         unit="bytes",
-        desc="Logical minus physical. Reads 0 for incompressible data, where the block container "
-             "costs marginally more than it saves.")
+        desc="Logical minus accounted physical bytes, floored at zero. Not a free-space measurement.")
 ov.row()
 ov.line("Request rate by route",
         [("sum by (route) (rate(cairn_requests_total[5m]))", "{route}")], unit="ops",
@@ -160,28 +159,30 @@ ov.line("Request rate by route",
 ov.line("Errors by status",
         [('sum by (status) (rate(cairn_requests_total{status=~"4..|5.."}[5m]))', "{status}")],
         unit="ops", desc="Only 4xx and 5xx. A rising 5xx line is the thing to alert on.")
-ov.line("Throughput",
+ov.line("Declared traffic",
         [("rate(cairn_bytes_sent_total[5m])", "sent"),
          ("rate(cairn_bytes_received_total[5m])", "received")], unit="Bps",
-        desc="Object bytes leaving and entering the node.")
-ov.line("S3 latency",
+        desc="Request and response lengths at header time, not confirmed transfer completion.")
+ov.line("S3 request latency",
         # The summary is labelled by method+route, so aggregate — otherwise each quantile draws a
         # dozen identically-named series.
         [('max(cairn_request_duration_seconds{route="s3",quantile="0.5"})', "p50"),
          ('max(cairn_request_duration_seconds{route="s3",quantile="0.9"})', "p90"),
          ('max(cairn_request_duration_seconds{route="s3",quantile="0.99"})', "p99")],
         unit="seconds", decimals=4,
-        desc="Worst-case data-plane handling latency across methods, by quantile.")
+        desc="Highest reported S3 quantile across methods. Not an end-to-end download percentile.")
 
 # ── Requests — the traffic breakdowns Overview does not show. ────────────────────────────────
 rq = Tab("requests", "Requests")
 rq.stat("Requests/sec", "sum(rate(cairn_requests_total[5m]))", unit="ops", decimals=2,
         desc="All surfaces combined.")
 rq.stat("Error ratio",
-        '100 * sum(rate(cairn_requests_total{status=~"4..|5.."}[5m])) '
+        '100 * (sum(rate(cairn_requests_total{status=~"4..|5.."}[5m])) '
+        'or 0 * sum(rate(cairn_requests_total[5m]))) '
         "/ clamp_min(sum(rate(cairn_requests_total[5m])), 0.0001)",
         unit="percent", decimals=2, desc="Share of requests that failed.")
-rq.stat("5xx/sec", 'sum(rate(cairn_requests_total{status=~"5.."}[5m]))', unit="ops", decimals=3,
+rq.stat("5xx/sec", 'sum(rate(cairn_requests_total{status=~"5.."}[5m])) or 0 * sum(rate(cairn_requests_total[5m]))',
+        unit="ops", decimals=3,
         desc="Server faults only — should sit at zero.")
 rq.stat("Slowest route p99", 'max(cairn_request_duration_seconds{quantile="0.99"})',
         unit="seconds", decimals=4, desc="The worst p99 across every surface.")
@@ -203,17 +204,16 @@ rq.line("Share-link responses",
 
 # ── Storage — shape of what is stored. No counters repeated from Overview. ───────────────────
 st = Tab("storage", "Storage")
-st.stat("Noncurrent versions", "clamp_min(cairn_versions - cairn_objects, 0)",
-        desc="Superseded versions still retained. Lifecycle rules expire these.")
-st.stat("Average object size", "cairn_logical_bytes / clamp_min(cairn_objects, 1)", unit="bytes",
-        desc="Logical bytes per current object — small-object workloads stress metadata, not disk.")
+st.stat("Other versions and markers", "clamp_min(cairn_versions - cairn_objects, 0)",
+        desc="All version rows excluding currently visible objects, including delete markers.")
+st.stat("Average version size", "cairn_logical_bytes / clamp_min(cairn_versions, 1)", unit="bytes",
+        desc="Logical bytes across all versions divided by all version rows, including delete markers.")
 st.stat("Compression ratio", "cairn_compression_ratio", decimals=4,
-        desc="Physical / logical. Below 1.0 means compression is winning.")
+        desc="Logical / physical. Above 1 means logical bytes exceed accounted physical bytes.")
 st.row()
 st.area("Logical bytes stored",
         [("cairn_logical_bytes", "logical")], unit="bytes",
-        desc="Bytes as clients see them, before compression. What this costs on disk is the "
-             "'Stored on disk' tile on Overview; the ratio between them is the tile to the left.")
+        desc="Logical payload across all versions before compression. Compare Stored payload bytes on Overview.")
 st.line("Versions over time", [("cairn_versions", "versions")],
         desc="Total versions, current plus noncurrent. A rising line with a flat object count "
              "means superseded versions are accumulating — what lifecycle rules expire.")
@@ -222,8 +222,8 @@ st.line("Versions over time", [("cairn_versions", "versions")],
 md = Tab("metadata", "Metadata engine")
 md.stat("Writer queue depth", "cairn_writer_queue_depth",
         desc="Admitted mutations not yet batched. Sustained growth is write saturation.")
-md.stat("Commits/sec", "rate(cairn_writer_commit_seconds_count[5m])", unit="ops", decimals=2,
-        desc="Group commits per second — each one is a durability barrier (fsync).")
+md.stat("Sampled commits/sec", "rate(cairn_writer_commit_seconds_count[5m])", unit="ops", decimals=2,
+        desc="Retained successful group-commit samples per second. A busy writer can evict samples.")
 md.stat("WAL size", "cairn_wal_bytes", unit="bytes",
         desc="Unbounded growth means a long-lived reader is starving the checkpointer.")
 md.stat("Cache hit ratio",
@@ -258,19 +258,29 @@ md.line("WAL checkpoints",
 rp = Tab("replication", "Replication & integrity")
 rp.stat("Failed", "cairn_replication_failed",
         desc="Terminally failed outbox entries, after the retry budget. Should be 0.")
-rp.stat("Unreplicated", "cairn_replication_unreplicated",
-        desc="Versions with no replica yet.")
+rp.stat("Outstanding entries", "cairn_replication_unreplicated",
+        desc="Pending, claimed and terminally failed replication entries, not a distinct object count.")
 rp.stat("Claimed", "cairn_replication_claimed", desc="Entries currently leased by a worker.")
 rp.stat("Plaintext length mismatch", "cairn_blob_plaintext_length_mismatch_total",
         desc="Metadata-declared plaintext reads refused because file and logical lengths differ. "
              "Non-zero indicates missing/inconsistent metadata or truncated local storage.")
 rp.row()
-rp.line("Replication lag", [("cairn_replication_lag_seconds", "oldest due entry")], unit="seconds",
+rp.line("Replication lag", [("cairn_replication_lag_seconds", "oldest pending entry")], unit="seconds",
         decimals=1,
         desc="Age of the oldest entry still owed. Cross-host redundancy is asynchronous, so this "
              "is the observable window of exposure.")
-rp.line("Outbox depth", [("cairn_replication_queue_depth", "due")],
-        desc="Entries due for shipping. Draining to zero is healthy; a rising floor is not.")
+rp.line("Outbox depth", [("cairn_replication_queue_depth", "pending")],
+        desc="Pending entries including retry delays. Check Failed and Claimed even if this reaches zero.")
+
+# Append new panels here so existing global panel IDs remain stable across imports.
+rq.line("Response body outcomes",
+        [("sum by (outcome) (rate(cairn_response_body_completed_total[5m]))", "{outcome}")],
+        unit="ops", desc="Complete, failed or interrupted bodies on the standard HTTP path. "
+        "A success status alone cannot detect a truncated response.")
+rq.line("Produced response bytes",
+        [("sum by (route) (rate(cairn_response_body_bytes_total[5m]))", "{route}")],
+        unit="Bps", desc="Bytes handed to the standard HTTP transport, including partial bodies. "
+        "Excludes infrastructure probes and the separate fast GET path.")
 
 tabs = [ov, rq, st, md, rp]
 dashboard = {

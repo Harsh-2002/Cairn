@@ -835,11 +835,10 @@ impl ReplicationEngine {
         M: MetadataStore + ?Sized,
     {
         tracing::warn!(
-            bucket = %entry.bucket.as_str(),
-            key = ?entry.key.as_str(),
+            operation = ?entry.operation,
+            attempt = entry.attempts.saturating_add(1),
             terminal = next_attempt_at.is_none(),
-            error,
-            "replication delivery failed"
+            "Replication delivery failed"
         );
         // MarkReplicationFailed stamps the version's replication_status=Failed itself (via a targeted
         // UPDATE) when the failure is terminal (next_attempt_at is None) — no whole-row re-upsert
@@ -960,18 +959,14 @@ impl ReplicationEngine {
         let dek_unavailable = matches!(cause, UnavailableCause::SourceKey);
         match cause {
             UnavailableCause::Destination => tracing::warn!(
-                bucket = %entry.bucket.as_str(),
-                key = ?entry.key.as_str(),
-                error = msg,
-                "replication target unavailable; retrying without consuming the attempt budget"
+                operation = ?entry.operation,
+                retry_delay_seconds = delay,
+                "Replication target unavailable; retrying without counting an attempt"
             ),
             UnavailableCause::SourceKey => tracing::error!(
-                bucket = %entry.bucket.as_str(),
-                key = ?entry.key.as_str(),
-                error = msg,
-                "replication cannot unseal the SOURCE object's data key on this node's master \
-                 ring; the destination is not implicated. Retrying without consuming the attempt \
-                 budget — if the key id was removed permanently this object will never ship"
+                operation = ?entry.operation,
+                retry_delay_seconds = delay,
+                "Replication could not open the source data key on this node; retrying without counting an attempt"
             ),
         }
         entry.settling()?;

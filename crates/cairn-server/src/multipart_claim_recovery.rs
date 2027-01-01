@@ -3,7 +3,9 @@
 //! Request Drop only cancels child-I/O admission and queues the exact plan. The worker waits for
 //! actual userspace and kernel quiescence before resolving durable ownership through the Writer.
 
+use crate::background::metadata_error_code;
 use cairn_protocol::{StorageRecoveryAdmission, StorageRecoveryPermit, StorageWriteRecovery};
+use cairn_types::error::BlobError;
 use cairn_types::meta::{ClaimReleaseOutcome, Mutation, MutationOutcome};
 use cairn_types::storage::io::StorageIoWatch;
 use cairn_types::storage::{StorageCleanup, StorageMutation, StorageToken, StorageWriteTarget};
@@ -95,9 +97,13 @@ impl MultipartClaimRecoveryQueue {
             while let Some(command) = receiver.recv().await {
                 match command {
                     Command::Resolve(record) => {
-                        if let Err(error) = recover_one(&*meta, &*blob, *record).await {
+                        if let Err((stage, error)) = recover_one(&*meta, &*blob, *record).await {
                             failed.store(true, Ordering::Release);
-                            tracing::error!(%error, "storage ownership remains unresolved; exclusive startup recovery is required");
+                            tracing::error!(
+                                stage,
+                                error,
+                                "Storage ownership remains unresolved; exclusive startup recovery is required"
+                            );
                         }
                     }
                     Command::DrainAndStop => return,
@@ -126,7 +132,7 @@ async fn recover_one(
     meta: &dyn MetadataStore,
     blob: &dyn BlobStore,
     mut record: StorageWriteRecovery,
-) -> Result<(), String> {
+) -> Result<(), (&'static str, &'static str)> {
     // Ordinary object plans are never journaled, so there is no intent to cancel. Their FIFO
     // ordering against publication is the proof: the publication either already committed (the
     // final path is referenced and stays authoritative) or was never enqueued and never will be.
@@ -155,11 +161,11 @@ async fn recover_one(
     );
     blob.confirm_storage_quiescence(&record.plan, lease)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ("confirm_quiescence", blob_error_code(&error)))?;
     if let Some(cancellation) = cancellation {
-        match cancellation.map_err(|error| error.to_string())? {
+        match cancellation.map_err(|error| ("cancel_write", metadata_error_code(&error)))? {
             MutationOutcome::StorageUpdated { .. } => {}
-            _ => return Err("unexpected storage cancellation outcome".into()),
+            _ => return Err(("cancel_write", "unexpected_outcome")),
         }
     }
     if let StorageWriteTarget::Completion {
@@ -174,12 +180,12 @@ async fn recover_one(
                 claim_token: cairn_types::id::MultipartClaimToken::from_string(claim_token.clone()),
             })
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ("release_multipart_claim", metadata_error_code(&error)))?
         {
             MutationOutcome::MultipartClaimRelease(
                 ClaimReleaseOutcome::Released | ClaimReleaseOutcome::NotOwner,
             ) => {}
-            _ => return Err("unexpected storage completion release outcome".into()),
+            _ => return Err(("release_multipart_claim", "unexpected_outcome")),
         }
     }
     let resolution = if is_object {
@@ -195,9 +201,19 @@ async fn recover_one(
         })
         .await
     };
-    match resolution.map_err(|error| error.to_string())? {
+    match resolution.map_err(|error| ("resolve_write", metadata_error_code(&error)))? {
         MutationOutcome::StorageUpdated { .. } => Ok(()),
-        _ => Err("unexpected storage resolution outcome".into()),
+        _ => Err(("resolve_write", "unexpected_outcome")),
+    }
+}
+
+fn blob_error_code(error: &BlobError) -> &'static str {
+    match error {
+        BlobError::Io(_) => "blob_io_error",
+        BlobError::OutOfSpace => "blob_out_of_space",
+        BlobError::NotFound => "blob_not_found",
+        BlobError::Corruption(_) => "blob_integrity_error",
+        BlobError::Body(_) | BlobError::SizeExceeded => "unexpected_blob_error",
     }
 }
 
@@ -261,30 +277,31 @@ pub(crate) async fn drain_storage_cleanup(
             let node_lifetime = node_lifetime.clone();
             async move {
                 let (_watch, lease) = StorageIoWatch::new(
-                    cleanup.id.clone(), cleanup.generation.clone(), node_lifetime,
+                    cleanup.id.clone(),
+                    cleanup.generation.clone(),
+                    node_lifetime,
                 );
                 match blob.cleanup_storage(&cleanup, lease).await {
                     Ok(()) => Ok::<Option<StorageCleanup>, String>(Some(cleanup)),
                     Err(error) => {
-                        tracing::warn!(%error, cleanup_id = %cleanup.id.as_str(), "storage cleanup remains pending");
+                        tracing::warn!(
+                            error = blob_error_code(&error),
+                            cleanup_id = cleanup.id.as_str(),
+                            "Storage cleanup remains pending"
+                        );
                         Ok(None)
                     }
                 }
             }
         })
         .buffer_unordered(CLEANUP_IO_CONCURRENCY);
-    let mut reclaimed: Vec<StorageCleanup> = Vec::with_capacity(claimed);
-    while let Some(result) = operations.next().await {
-        if let Some(cleanup) = result? {
-            reclaimed.push(cleanup);
-        }
-    }
-    // `Mutation::Storage` carries one bucket, so group the reclaimed rows by their retained bucket
-    // and keep claim order inside each group. Grouping is also what keeps the sharded router
-    // correct: the whole mutation is routed to its bucket's shard, where every row lives. A page
-    // is normally single-bucket; a mixed page only costs one submission per bucket.
+    // Group only successful completions by bucket for shard routing. Keep the first-seen
+    // bucket order and completion order within each group; retire nothing until I/O drains.
     let mut groups: Vec<(cairn_types::id::BucketName, Vec<StorageCleanup>)> = Vec::new();
-    for cleanup in reclaimed {
+    while let Some(result) = operations.next().await {
+        let Some(cleanup) = result? else {
+            continue;
+        };
         match groups
             .iter_mut()
             .find(|(bucket, _)| *bucket == cleanup.bucket)
@@ -295,15 +312,15 @@ pub(crate) async fn drain_storage_cleanup(
     }
     let now = clock.now();
     let mut retired = 0;
-    for (bucket, rows) in &groups {
-        for chunk in rows.chunks(RETIRE_BATCH) {
+    for (bucket, rows) in groups {
+        let mut rows = rows.into_iter();
+        while !rows.as_slice().is_empty() {
+            // Move the original paths, claim tokens and quota identities into the Writer.
+            let cleanups = rows.by_ref().take(RETIRE_BATCH).collect();
             let outcome = meta
                 .submit(Mutation::Storage {
                     bucket: bucket.clone(),
-                    operation: StorageMutation::FinishCleanupBatch {
-                        cleanups: chunk.to_vec(),
-                        now,
-                    },
+                    operation: StorageMutation::FinishCleanupBatch { cleanups, now },
                 })
                 .await
                 .map_err(|error| error.to_string())?;
@@ -684,6 +701,44 @@ mod tests {
         let drained = cleanup(&*meta, &*blob, &generation).await;
         assert!(drained.claimed >= 3);
         assert_eq!(drained.claimed, drained.retired);
+        assert_eq!(blob.blob_count(), 0);
+        assert_eq!(cleanup(&*meta, &*blob, &generation).await.claimed, 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_retires_multiple_batches_across_bucket_boundaries() {
+        let meta = Arc::new(InMemoryMetadataStore::new());
+        let blob = Arc::new(InMemoryBlobStore::new());
+        let large = BucketName::parse("cleanup-large").unwrap();
+        let small = BucketName::parse("cleanup-small").unwrap();
+        initialize(&*meta, &large).await;
+        let generation = initialize(&*meta, &small).await;
+        // More than a retirement batch in one bucket plus a second bucket on the same page.
+        let count = RETIRE_BATCH + 2;
+        let queue = MultipartClaimRecoveryQueue::new(count);
+        for i in 0..count {
+            let bucket = if i == count / 2 { &small } else { &large };
+            let (record, permit) = admitted(
+                &queue,
+                &*meta,
+                &*blob,
+                bucket,
+                &generation,
+                object_target(&format!("pending-{i}")),
+            )
+            .await;
+            blob.stage(permit.into(), body(), StageOptions::default())
+                .await
+                .unwrap();
+            enqueue(&queue, record);
+        }
+        stop(&queue, meta.clone(), blob.clone()).await;
+        assert_eq!(blob.blob_count(), count);
+        let drained = drain_storage_cleanup(&*meta, &*blob, &generation, Arc::new(()), 1000)
+            .await
+            .unwrap();
+        assert!(drained.claimed >= count);
+        assert_eq!(drained.retired, drained.claimed);
         assert_eq!(blob.blob_count(), 0);
         assert_eq!(cleanup(&*meta, &*blob, &generation).await.claimed, 0);
     }

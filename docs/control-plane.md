@@ -205,9 +205,14 @@ For scoped S3 users, call `s3 request` with `list-type=2` instead.
 Use `cairn s3 request METHOD PATH` for supported S3 operations without a named subcommand and
 `cairn api request METHOD PATH` for native management. Supply the path-style, percent-encoded
 request target for S3 and a path relative to `/api/v1` for management. Both accept repeatable
-`--header`, a streamed `--file` request body, and `--output` for the response. `--show-headers`
-writes response status and headers to stderr. Success bodies are raw S3 data/XML or management
-JSON; a failed request exits nonzero. These commands keep Cairn Bearer authorization and use an
+`--header`, a streamed `--file` request body, and `--output` for the response.
+`--show-headers` writes the response status and selected validated headers to
+stderr: content length, recognized content types, ETag, delete marker and
+Cairn request ID. It omits arbitrary metadata, redirects, cookies and unrecognized
+values. Success bodies are raw S3 data/XML or management JSON. A failed request
+exits nonzero with the HTTP status, a known diagnostic when available and a
+validated request ID for [log correlation](observability.md#261-tracing-and-logging).
+These commands keep Cairn Bearer authorization and use an
 HTTPS or literal loopback HTTP origin. AWS STS and other workflows that require SigV4 still use a
 standard S3 client. The [S3 operation matrix](s3-api-matrix.md) lists supported operations.
 

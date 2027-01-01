@@ -6,6 +6,7 @@
 //! re-seal that cannot open (e.g. its key was removed) is logged and skipped; data is never deleted
 //! or corrupted.
 
+use crate::background::metadata_error_code;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use cairn_crypto::SystemCrypto;
@@ -88,7 +89,10 @@ pub(crate) async fn rewrap_loop(
             return;
         }
         if let Err(e) = run_once(&store, &crypto, &cache).await {
-            tracing::warn!(error = %e, "master-key re-wrap pass failed");
+            tracing::warn!(
+                error = metadata_error_code(&e),
+                "Master-key re-wrap pass failed"
+            );
         }
         if !crate::background::wait_for_interval_or_shutdown(interval, &mut shutdown).await {
             return;
@@ -107,7 +111,10 @@ pub(crate) async fn counter_sync_loop(
     let interval = Duration::from_secs(interval_secs);
     while crate::background::wait_for_interval_or_shutdown(interval, &mut shutdown).await {
         if let Err(e) = sync_seal_count(&store, &crypto).await {
-            tracing::warn!(error = %e, "active-key seal-count flush failed");
+            tracing::warn!(
+                error = metadata_error_code(&e),
+                "Could not save the active master-key seal count"
+            );
         }
     }
 }
@@ -253,7 +260,7 @@ async fn rewrap_sse(store: &SqliteMetadataStore, crypto: &SystemCrypto) -> Resul
                 Ok(None) => {} // already active key — skip
                 Err(()) => {
                     failed += 1;
-                    tracing::warn!(version = %pk, "SSE re-wrap could not open the DEK; skipping");
+                    tracing::warn!(row_id = %pk, "Could not re-wrap the object data key");
                 }
             }
         }
@@ -337,9 +344,9 @@ async fn rewrap_users(store: &SqliteMetadataStore, crypto: &SystemCrypto) -> Res
                         Err(_) => failed += 1,
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     failed += 1;
-                    tracing::warn!(user = %id, "SigV4 secret re-wrap could not open; skipping");
+                    tracing::warn!(%error, "Could not re-wrap a SigV4 secret");
                 }
             }
         }
@@ -407,12 +414,9 @@ async fn rewrap_session_credentials(
                         Err(_) => failed += 1,
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     failed += 1;
-                    tracing::warn!(
-                        access_key_id = %access_key_id,
-                        "temporary-session secret re-wrap could not open; skipping"
-                    );
+                    tracing::warn!(%error, "Could not re-wrap a temporary-session secret");
                 }
             }
         }
@@ -480,11 +484,12 @@ async fn rewrap_import_jobs(
                         Err(_) => failed += 1,
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     failed += 1;
                     tracing::warn!(
                         job_id = %job_id,
-                        "import source secret re-wrap could not open; skipping"
+                        %error,
+                        "Could not re-wrap an import source secret"
                     );
                 }
             }
@@ -589,9 +594,9 @@ async fn rewrap_targets(
                     t.nonce = Vec::new();
                     changed = true;
                 }
-                Err(_) => {
+                Err(error) => {
                     pass_failed += 1;
-                    tracing::warn!(bucket = %b.name, "replication target re-wrap could not open; skipping");
+                    tracing::warn!(%error, "Could not re-wrap a replication target secret");
                 }
             }
         }
@@ -622,7 +627,9 @@ async fn rewrap_targets(
                     // still sealing a sibling target's secret — silent, unrecoverable loss. The next
                     // pass re-attempts.
                     pass_failed += 1;
-                    tracing::debug!(bucket = %b.name, "target re-wrap CAS miss; deferring completion to next pass");
+                    tracing::debug!(
+                        "Replication targets changed during re-wrap; retrying next pass"
+                    );
                 }
                 Err(e) => return Err(e),
             }
@@ -664,8 +671,8 @@ async fn rewrap_notifications(
             Err(()) => {
                 pass_failed += 1;
                 tracing::warn!(
-                    bucket = %bucket.name,
-                    "webhook secret re-wrap could not parse/open/seal configuration; skipping"
+                    error = "webhook_secret_rewrap_failed",
+                    "Could not re-wrap a webhook secret"
                 );
                 continue;
             }
@@ -687,10 +694,7 @@ async fn rewrap_notifications(
             }
             Ok(false) => {
                 pass_failed += 1;
-                tracing::debug!(
-                    bucket = %bucket.name,
-                    "notification re-wrap CAS miss; deferring completion to next pass"
-                );
+                tracing::debug!("Webhook configuration changed during re-wrap; retrying next pass");
             }
             Err(error) => return Err(error),
         }

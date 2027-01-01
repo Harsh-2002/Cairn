@@ -208,9 +208,8 @@ impl WebhookEngine {
                 // Never degrade to an unsigned delivery: a missing key-ring member or tampered
                 // envelope is an availability failure, not permission to weaken authenticity.
                 tracing::warn!(
-                    entry = %entry.id,
-                    endpoint = %endpoint.id,
-                    "webhook signing secret could not be opened; delivery withheld"
+                    attempt = entry.attempts.saturating_add(1),
+                    "Could not open the webhook signing secret; delivery withheld"
                 );
                 Err(WebhookError::Retryable(
                     "webhook signing secret unavailable".to_owned(),
@@ -238,7 +237,15 @@ impl WebhookEngine {
                     Some(Timestamp(clock.now().0 + delay as i64 * 1000))
                 };
                 if terminal {
-                    tracing::warn!(entry = %entry.id, endpoint = %endpoint.id, error = %err, "webhook delivery failed terminally");
+                    let cause = match &err {
+                        WebhookError::Retryable(_) => "attempts_exhausted",
+                        WebhookError::Terminal(_) => "permanent_error",
+                    };
+                    tracing::warn!(
+                        attempt = entry.attempts.saturating_add(1),
+                        error = cause,
+                        "Webhook delivery stopped"
+                    );
                 }
                 meta.submit(Mutation::MarkWebhookFailed {
                     id: entry.id.clone(),

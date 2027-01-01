@@ -801,9 +801,7 @@ fn build_tls_connector_builder(
     if config.insecure_skip_verify {
         // A loud, operator-visible warning: skip-verify defeats TLS authentication entirely.
         tracing::warn!(
-            endpoint = %config.endpoint,
-            "replication TLS certificate verification DISABLED (insecure_skip_verify); the \
-             destination's identity is NOT authenticated — use only for testing"
+            "Replication target TLS certificate verification is disabled (insecure_skip_verify)"
         );
         let verifier = Arc::new(NoVerification::new());
         let tls = ClientConfig::builder()

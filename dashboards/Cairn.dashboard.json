@@ -178,8 +178,8 @@
         {
           "id": "Panel_003",
           "type": "metric",
-          "title": "Stored on disk",
-          "description": "Physical bytes after compression \u2014 what actually occupies the filesystem.",
+          "title": "Stored payload bytes",
+          "description": "Accounted physical payload across versions. Excludes filesystem overhead and temporary data.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -260,8 +260,8 @@
         {
           "id": "Panel_004",
           "type": "metric",
-          "title": "Compression saved",
-          "description": "Logical minus physical. Reads 0 for incompressible data, where the block container costs marginally more than it saves.",
+          "title": "Logical bytes saved",
+          "description": "Logical minus accounted physical bytes, floored at zero. Not a free-space measurement.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -506,8 +506,8 @@
         {
           "id": "Panel_007",
           "type": "line",
-          "title": "Throughput",
-          "description": "Object bytes leaving and entering the node.",
+          "title": "Declared traffic",
+          "description": "Request and response lengths at header time, not confirmed transfer completion.",
           "config": {
             "show_legends": true,
             "legends_position": null,
@@ -609,8 +609,8 @@
         {
           "id": "Panel_008",
           "type": "line",
-          "title": "S3 latency",
-          "description": "Worst-case data-plane handling latency across methods, by quantile.",
+          "title": "S3 request latency",
+          "description": "Highest reported S3 quantile across methods. Not an end-to-end download percentile.",
           "config": {
             "show_legends": true,
             "legends_position": null,
@@ -869,7 +869,7 @@
           "queryType": "promql",
           "queries": [
             {
-              "query": "100 * sum(rate(cairn_requests_total{status=~\"4..|5..\"}[5m])) / clamp_min(sum(rate(cairn_requests_total[5m])), 0.0001)",
+              "query": "100 * (sum(rate(cairn_requests_total{status=~\"4..|5..\"}[5m])) or 0 * sum(rate(cairn_requests_total[5m]))) / clamp_min(sum(rate(cairn_requests_total[5m])), 0.0001)",
               "vrlFunctionQuery": "",
               "customQuery": true,
               "fields": {
@@ -951,7 +951,7 @@
           "queryType": "promql",
           "queries": [
             {
-              "query": "sum(rate(cairn_requests_total{status=~\"5..\"}[5m]))",
+              "query": "sum(rate(cairn_requests_total{status=~\"5..\"}[5m])) or 0 * sum(rate(cairn_requests_total[5m]))",
               "vrlFunctionQuery": "",
               "customQuery": true,
               "fields": {
@@ -1391,6 +1391,170 @@
           },
           "htmlContent": "",
           "markdownContent": ""
+        },
+        {
+          "id": "Panel_037",
+          "type": "line",
+          "title": "Response body outcomes",
+          "description": "Complete, failed or interrupted bodies on the standard HTTP path. A success status alone cannot detect a truncated response.",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "ops",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0
+            },
+            "show_symbol": false,
+            "line_interpolation": "smooth",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": {
+              "type": "osm"
+            },
+            "map_type": {
+              "type": "world"
+            },
+            "map_view": {
+              "zoom": 1,
+              "lat": 0,
+              "lng": 0
+            },
+            "map_symbol_style": {
+              "size": "by Value",
+              "size_by_value": {
+                "min": 1,
+                "max": 100
+              },
+              "size_fixed": 2
+            },
+            "drilldown": [],
+            "mark_line": [],
+            "connect_nulls": false,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "sum by (outcome) (rate(cairn_response_body_completed_total[5m]))",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "cairn_requests_total",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "{outcome}"
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 22,
+            "w": 24,
+            "h": 9,
+            "i": 37
+          },
+          "htmlContent": "",
+          "markdownContent": ""
+        },
+        {
+          "id": "Panel_038",
+          "type": "line",
+          "title": "Produced response bytes",
+          "description": "Bytes handed to the standard HTTP transport, including partial bodies. Excludes infrastructure probes and the separate fast GET path.",
+          "config": {
+            "show_legends": true,
+            "legends_position": null,
+            "unit": "Bps",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0
+            },
+            "show_symbol": false,
+            "line_interpolation": "smooth",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": {
+              "type": "osm"
+            },
+            "map_type": {
+              "type": "world"
+            },
+            "map_view": {
+              "zoom": 1,
+              "lat": 0,
+              "lng": 0
+            },
+            "map_symbol_style": {
+              "size": "by Value",
+              "size_by_value": {
+                "min": 1,
+                "max": 100
+              },
+              "size_fixed": 2
+            },
+            "drilldown": [],
+            "mark_line": [],
+            "connect_nulls": false,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false
+          },
+          "queryType": "promql",
+          "queries": [
+            {
+              "query": "sum by (route) (rate(cairn_response_body_bytes_total[5m]))",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "cairn_requests_total",
+                "stream_type": "metrics",
+                "x": [],
+                "y": [],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "{route}"
+              }
+            }
+          ],
+          "layout": {
+            "x": 24,
+            "y": 22,
+            "w": 24,
+            "h": 9,
+            "i": 38
+          },
+          "htmlContent": "",
+          "markdownContent": ""
         }
       ]
     },
@@ -1401,8 +1565,8 @@
         {
           "id": "Panel_017",
           "type": "metric",
-          "title": "Noncurrent versions",
-          "description": "Superseded versions still retained. Lifecycle rules expire these.",
+          "title": "Other versions and markers",
+          "description": "All version rows excluding currently visible objects, including delete markers.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -1483,8 +1647,8 @@
         {
           "id": "Panel_018",
           "type": "metric",
-          "title": "Average object size",
-          "description": "Logical bytes per current object \u2014 small-object workloads stress metadata, not disk.",
+          "title": "Average version size",
+          "description": "Logical bytes across all versions divided by all version rows, including delete markers.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -1531,7 +1695,7 @@
           "queryType": "promql",
           "queries": [
             {
-              "query": "cairn_logical_bytes / clamp_min(cairn_objects, 1)",
+              "query": "cairn_logical_bytes / clamp_min(cairn_versions, 1)",
               "vrlFunctionQuery": "",
               "customQuery": true,
               "fields": {
@@ -1566,7 +1730,7 @@
           "id": "Panel_019",
           "type": "metric",
           "title": "Compression ratio",
-          "description": "Physical / logical. Below 1.0 means compression is winning.",
+          "description": "Logical / physical. Above 1 means logical bytes exceed accounted physical bytes.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -1648,7 +1812,7 @@
           "id": "Panel_020",
           "type": "area",
           "title": "Logical bytes stored",
-          "description": "Bytes as clients see them, before compression. What this costs on disk is the 'Stored on disk' tile on Overview; the ratio between them is the tile to the left.",
+          "description": "Logical payload across all versions before compression. Compare Stored payload bytes on Overview.",
           "config": {
             "show_legends": true,
             "legends_position": null,
@@ -1899,8 +2063,8 @@
         {
           "id": "Panel_023",
           "type": "metric",
-          "title": "Commits/sec",
-          "description": "Group commits per second \u2014 each one is a durability barrier (fsync).",
+          "title": "Sampled commits/sec",
+          "description": "Retained successful group-commit samples per second. A busy writer can evict samples.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -2748,8 +2912,8 @@
         {
           "id": "Panel_032",
           "type": "metric",
-          "title": "Unreplicated",
-          "description": "Versions with no replica yet.",
+          "title": "Outstanding entries",
+          "description": "Pending, claimed and terminally failed replication entries, not a distinct object count.",
           "config": {
             "show_legends": false,
             "legends_position": null,
@@ -3059,7 +3223,7 @@
                 }
               },
               "config": {
-                "promql_legend": "oldest due entry"
+                "promql_legend": "oldest pending entry"
               }
             }
           ],
@@ -3077,7 +3241,7 @@
           "id": "Panel_036",
           "type": "line",
           "title": "Outbox depth",
-          "description": "Entries due for shipping. Draining to zero is healthy; a rising floor is not.",
+          "description": "Pending entries including retry delays. Check Failed and Claimed even if this reaches zero.",
           "config": {
             "show_legends": true,
             "legends_position": null,
@@ -3141,7 +3305,7 @@
                 }
               },
               "config": {
-                "promql_legend": "due"
+                "promql_legend": "pending"
               }
             }
           ],

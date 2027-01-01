@@ -90,6 +90,8 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   request keeps the byte-identical `application/xml` `<Error><Code>` document (the invariant every
   other harness's `<Code>` assertions rest on), while only a real browser navigation gets HTML;
   `<img>`/`fetch()` subresources, `text/htmlx`, a bare java `Accept` and HEAD all stay machine-shaped.
+- `observability.py --bin target/debug/cairn` — check redacted text and JSON events, request IDs,
+  admission and timeout accounting, body counters and the persisted history after shutdown.
 - `healthcheck.py` — built-in container probe against real headless nodes on custom IPv4/IPv6
   ports and native TLS. Checks node-lock independence, no local-state creation, wrong-certificate
   refusal, bounded failure while the node is stopped, recovery, and failure after shutdown.
@@ -312,7 +314,12 @@ red, so treat a passing local run as load-bearing. Two kinds — keep them disti
   a 5xx counter EQUAL to the declared budget, which for this mix is exactly **zero** (every
   deliberate rejection here is a 4xx). **GATED, leak shape:** RSS and fd use the middle-third vs
   last-third mean window (each requiring BOTH a % growth AND a meaningful absolute delta so a +4 fd
-  wobble cannot fail a run). Threads, staging bytes and WAL bytes must **plateau** — asserted as
+  wobble cannot fail a run). `soak_fds.py` samples open descriptors every 20 ms during
+  load, independent of the slower resource scrape. Each third needs ≥80% coverage and no
+  observation gap may exceed one second. Use the denser means for the FD growth gate,
+  report the sparse means separately and gate the higher peak. `test_soak_fds.py` checks
+  burst aliasing, sustained growth and missing evidence before launch.
+  Threads, staging bytes and WAL bytes must **plateau** — asserted as
   *last-third minimum vs middle-third maximum* — because a healthy sawtooth comes back down and
   tokio's blocking pool warms lazily; the absolute ceilings still catch a runaway. **GATED,
   ceilings:** the same RSS/fd/thread/WAL knobs and defaults as `stress.sh`. The launcher pins `CAIRN_WAL_CHECKPOINT_INTERVAL_SECS=15` (the 300 s default is

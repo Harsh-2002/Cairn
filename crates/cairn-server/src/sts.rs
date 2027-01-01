@@ -22,6 +22,7 @@
 //! short-circuit (`cairn-protocol`'s authorize step), so the snapshotted Denies and optional
 //! boundary are the complete grant and a session can never reach the management API.
 
+use crate::background::metadata_error_code;
 use crate::stack::AppStack;
 use cairn_crypto::SystemClock;
 use cairn_types::auth::{Principal, Role};
@@ -406,14 +407,15 @@ async fn effective_access_policy(
 ) -> Result<String, StsError> {
     if role == Role::Administrator {
         let parent = stored_identity_policy(meta, user_id).await?;
-        return cairn_authz::intersect_admin_session_policy(parent.as_deref(), None).map_err(|e| {
-            tracing::warn!(
-                user_id = %user_id,
-                error = ?e,
-                "refusing session mint because the administrator policy could not be composed"
-            );
-            policy_resolution_error()
-        });
+        return cairn_authz::intersect_admin_session_policy(parent.as_deref(), None).map_err(
+            |_| {
+                tracing::warn!(
+                    error = "administrator_policy_invalid",
+                    "STS could not compose the administrator policy"
+                );
+                policy_resolution_error()
+            },
+        );
     }
 
     let mut statements = stored_identity_statements(meta, user_id).await?;
@@ -422,7 +424,7 @@ async fn effective_access_policy(
     if let Some(synth) = owned_buckets_statement(meta, user_id).await? {
         statements.push(synth);
     }
-    render_session_policy(user_id, statements)
+    render_session_policy(statements)
 }
 
 /// Apply an administrator's inline `AssumeRole` policy as an additional permissions boundary.
@@ -438,11 +440,10 @@ pub(crate) async fn administrator_bounded_policy(
 ) -> Result<String, StsError> {
     let parent = stored_identity_policy(meta, user_id).await?;
     cairn_authz::intersect_admin_session_policy(parent.as_deref(), Some(boundary_json)).map_err(
-        |e| {
+        |_| {
             tracing::warn!(
-                user_id = %user_id,
-                error = ?e,
-                "refusing session mint because the administrator boundary could not be composed"
+                error = "administrator_boundary_invalid",
+                "STS could not compose the administrator session boundary"
             );
             policy_resolution_error()
         },
@@ -457,9 +458,8 @@ async fn stored_identity_policy(
 ) -> Result<Option<String>, StsError> {
     meta.get_user_policy(user_id).await.map_err(|e| {
         tracing::warn!(
-            user_id = %user_id,
-            error = ?e,
-            "refusing session mint because the caller policy could not be loaded"
+            error = metadata_error_code(&e),
+            "STS could not load the caller policy"
         );
         policy_resolution_error()
     })
@@ -476,18 +476,17 @@ async fn stored_identity_statements(
     let Some(raw) = stored_policy else {
         return Ok(Vec::new());
     };
-    cairn_authz::parse_user_policy(&raw).map_err(|e| {
+    cairn_authz::parse_user_policy(&raw).map_err(|_| {
         tracing::warn!(
-            user_id = %user_id,
-            error = ?e,
-            "refusing session mint because the stored caller policy is malformed"
+            error = "stored_policy_invalid",
+            "STS found a malformed stored caller policy"
         );
         policy_resolution_error()
     })?;
     policy_statement_values(&raw).ok_or_else(|| {
         tracing::warn!(
-            user_id = %user_id,
-            "refusing session mint because the stored caller policy has an invalid statement shape"
+            error = "stored_policy_statement_invalid",
+            "STS found an invalid stored policy statement"
         );
         policy_resolution_error()
     })
@@ -506,7 +505,7 @@ fn policy_statement_values(raw: &str) -> Option<Vec<Value>> {
 }
 
 /// Render and defensively validate the one policy persisted on a session row.
-fn render_session_policy(user_id: &UserId, statements: Vec<Value>) -> Result<String, StsError> {
+fn render_session_policy(statements: Vec<Value>) -> Result<String, StsError> {
     let doc = serde_json::json!({
         "Version": "2012-10-17",
         "Statement": statements,
@@ -514,11 +513,10 @@ fn render_session_policy(user_id: &UserId, statements: Vec<Value>) -> Result<Str
     .to_string();
     // Defensive: the merged document must remain valid. Falling back to only the synthesized owner
     // grant would erase identity Denies and widen the minted credential, so any merge failure aborts.
-    cairn_authz::parse_user_policy(&doc).map_err(|e| {
+    cairn_authz::parse_user_policy(&doc).map_err(|_| {
         tracing::warn!(
-            user_id = %user_id,
-            error = ?e,
-            "refusing session mint because the effective policy could not be synthesized"
+            error = "effective_policy_invalid",
+            "STS could not synthesize the effective session policy"
         );
         policy_resolution_error()
     })?;
@@ -533,9 +531,8 @@ async fn owned_buckets_statement(
 ) -> Result<Option<Value>, StsError> {
     let buckets = meta.list_buckets(Some(user_id)).await.map_err(|e| {
         tracing::warn!(
-            user_id = %user_id,
-            error = ?e,
-            "refusing session mint because owned buckets could not be listed"
+            error = metadata_error_code(&e),
+            "STS could not list the caller's owned buckets"
         );
         policy_resolution_error()
     })?;
