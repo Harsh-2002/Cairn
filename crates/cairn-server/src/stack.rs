@@ -275,6 +275,13 @@ fn validate_key_gate_reads(
     let recorded: Vec<u16> = states.iter().map(|row| row.id).collect();
     let unsafe_ids = retire_gate_unsafe_ids(&recorded, env_ids, active, min_done);
     if !unsafe_ids.is_empty() {
+        // Report typed numeric IDs here, before startup reduces free-text errors to recovery advice.
+        tracing::error!(
+            shard,
+            removed_key_ids = ?unsafe_ids,
+            active_key_id = active,
+            "This shard still needs the removed master keys"
+        );
         return Err(format!(
             "audit #29 retire-gate: shard {shard} still holds data sealed under master key id(s) \
              {unsafe_ids:?} that were removed from CAIRN_MASTER_KEY_RING before re-wrap onto the \

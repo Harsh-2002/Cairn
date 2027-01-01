@@ -335,9 +335,18 @@ fn main() -> ExitCode {
         match node_lock::NodeLock::acquire(&cfg.data_dir, &cfg.db_path) {
             Ok(lock) => Some(Arc::new(lock)),
             Err(error) => {
+                let advice = match error.kind() {
+                    std::io::ErrorKind::WouldBlock => {
+                        "stop the running Cairn server or other node-local command and retry"
+                    }
+                    std::io::ErrorKind::InvalidInput => {
+                        "check the configured data and database locations; use ordinary files and directories without links"
+                    }
+                    _ => "check data and database permissions and filesystem availability",
+                };
                 eprintln!(
-                    "cannot access node-local state exclusively: {error}; stop the running Cairn \
-                     server or other node-local command and retry"
+                    "cannot access node-local state exclusively ({:?}); {advice}",
+                    error.kind()
                 );
                 return ExitCode::FAILURE;
             }
@@ -747,8 +756,8 @@ fn replication_audit(
     };
     let created_before = match replication_audit::parse_cutoff(raw) {
         Ok(ts) => ts,
-        Err(e) => {
-            eprintln!("--before: {e}");
+        Err(_) => {
+            eprintln!("--before: expected an RFC 3339 timestamp or whole Unix epoch seconds");
             return ExitCode::FAILURE;
         }
     };
@@ -2889,19 +2898,140 @@ fn run_server(cfg: Config, node_lock: Arc<node_lock::NodeLock>) -> ExitCode {
     rt.block_on(async {
         let stack = match stack::build(&cfg, node_lock.clone()).await {
             Ok(s) => Arc::new(s),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to build engine stack");
+            Err(error) => {
+                let (code, message) = startup_failure(&error);
+                tracing::error!(error = code, "{message}");
                 return ExitCode::FAILURE;
             }
         };
         match server::serve(cfg, metrics, stack).await {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                tracing::error!(error = %e, "server exited with error");
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::error!(cause = %error, "Could not load the TLS configuration");
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                let action = match error.kind() {
+                    std::io::ErrorKind::InvalidInput => "check the listener and trusted-proxy configuration",
+                    std::io::ErrorKind::AddrInUse => "check whether another process is using a configured listener port",
+                    std::io::ErrorKind::AddrNotAvailable => "check the configured listener addresses",
+                    std::io::ErrorKind::PermissionDenied => "check permissions for the configured listeners",
+                    _ => "check the listener and TLS configuration",
+                };
+                tracing::error!(error = ?error.kind(), os_code = error.raw_os_error(), "Could not start Cairn listeners; {action}");
                 ExitCode::FAILURE
             }
         }
     })
+}
+
+// Stack initialization returns free text. Map fixed stage prefixes to bounded diagnostics; never
+// emit raw details, which can contain paths, user-provided values, or a remote backend's response.
+fn startup_failure(error: &str) -> (&'static str, &'static str) {
+    if error.starts_with("storage baseline is held;") {
+        (
+            "storage_baseline_held",
+            "Storage baseline is held; resume with cairn storage-baseline <empty-backup-dir>",
+        )
+    } else if error.starts_with("master-key identity mismatch") {
+        (
+            "master_key_identity_mismatch",
+            "Master-key identity mismatch; restore the original key or rotate by adding a new key ID",
+        )
+    } else if error.starts_with("audit #29 retire-gate:") {
+        (
+            "master_key_retire_gate",
+            "Master-key retire-gate refused startup; restore the removed keys to CAIRN_MASTER_KEY_RING \
+             and wait for GET /api/v1/system/crypto-status to report retire_eligible before removing them again",
+        )
+    } else if error.starts_with("invalid CAIRN_MASTER_KEY")
+        || error.starts_with("invalid master")
+        || error.starts_with("master-key gate:")
+    {
+        (
+            "master_key_initialization",
+            "Could not initialize the master key; check CAIRN_MASTER_KEY or CAIRN_MASTER_KEY_RING and the metadata store",
+        )
+    } else if error.contains("unsupported metadata schema")
+        || error.contains("unsupported storage journal")
+        || error.contains("unsupported or missing storage protocol state")
+    {
+        (
+            "storage_incompatible",
+            "Cairn could not open an incompatible storage format; use a compatible binary or restore a compatible backup",
+        )
+    } else if error.starts_with("open metadata store")
+        || error.starts_with("inspect metadata shard")
+    {
+        (
+            "metadata_open_failed",
+            "Could not open the metadata store; check its configuration, permissions, and available space",
+        )
+    } else if error.starts_with("open blob store") && error.contains("storage requires openat2") {
+        (
+            "storage_openat2_unavailable",
+            "Object storage needs openat2; check the kernel and service sandbox syscall policy",
+        )
+    } else if error.starts_with("single-filesystem check failed") {
+        (
+            "storage_filesystem_mismatch",
+            "Check that the staging and object directories are on the same filesystem",
+        )
+    } else if error.starts_with("create data_dir") || error.starts_with("open blob store") {
+        (
+            "data_store_open_failed",
+            "Could not open object storage; check the configured data directory, permissions, and available space",
+        )
+    } else if error.starts_with("object index rebuild")
+        || error.starts_with("startup reconciliation")
+    {
+        (
+            "startup_recovery_failed",
+            "Startup storage recovery failed; check storage health and resolve the incomplete recovery before restarting",
+        )
+    } else {
+        (
+            "startup_initialization_failed",
+            "Could not initialize Cairn storage and services; check configuration and preceding startup events",
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_failure_keeps_the_action_without_exposing_private_details() {
+    for (raw, code, action) in [
+        (
+            "open blob store: storage requires openat2 /private/path",
+            "storage_openat2_unavailable",
+            "syscall policy",
+        ),
+        (
+            "open metadata store (sqlite) at /private/path: failed",
+            "metadata_open_failed",
+            "permissions",
+        ),
+        (
+            "master-key identity mismatch on shard 0: id private-value",
+            "master_key_identity_mismatch",
+            "original key",
+        ),
+        (
+            "audit #29 retire-gate: private-key",
+            "master_key_retire_gate",
+            "retire-gate",
+        ),
+        (
+            "storage baseline is held; resume with cairn storage-baseline <empty-backup-dir>",
+            "storage_baseline_held",
+            "cairn storage-baseline",
+        ),
+    ] {
+        let (actual_code, message) = startup_failure(raw);
+        assert_eq!(actual_code, code);
+        assert!(message.contains(action));
+        assert!(!message.contains("private"));
+    }
 }
 
 fn bootstrap(cfg: Config) -> ExitCode {

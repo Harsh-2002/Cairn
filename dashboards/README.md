@@ -10,16 +10,21 @@ generator that produces it.
 
 ## What it shows
 
-Five tabs, 36 panels, shaped around Cairn's actual architecture rather than a generic
+Five tabs, 38 panels, shaped around Cairn's actual architecture rather than a generic
 object-store template:
 
 | Tab | Answers |
 |---|---|
-| **Overview** | Is it healthy? Buckets, objects, bytes on disk, compression saved; request rate by route, errors by status, throughput, S3 latency quantiles. |
-| **Requests** | Where is traffic going and what is failing? Rate, error ratio, 5xx, worst p99; breakdowns by method and status, mean latency per route, share-link responses. |
-| **Storage** | What is stored and how efficiently? Noncurrent versions, average object size, compression ratio, logical bytes and version growth. |
+| **Overview** | How busy is the node? Buckets, visible objects, stored payload, declared traffic, request rate, errors and S3 latency quantiles. |
+| **Requests** | Which requests or transfers fail? Status, method, latency, share responses, body outcomes and bytes actually produced. |
+| **Storage** | How much history is retained? Other versions and markers, average version size, logical-to-physical ratio, logical bytes and version growth. |
 | **Metadata engine** | Cairn's distinctive core: the single group-committing writer. Queue depth, completed-stage timings, commits/sec, group-commit duration and batch-size quantiles, cache hit ratio, WAL size and checkpoints. |
-| **Replication & integrity** | Asynchronous redundancy and fail-closed crypto: outbox depth, replication lag, failed/unreplicated entries, and refused key-less encrypted reads. |
+| **Replication & integrity** | Pending, claimed and failed entries, lag and refused plaintext reads with mismatched lengths. |
+
+The two response-body panels cover the standard HTTP path. A `complete` body
+means the transport took the expected bytes, not that a remote client verified
+them. Use the separate fast-path counters for experimental file sends. See
+[metric definitions and boundaries](../docs/observability.md#262-metrics).
 
 Two invariants are enforced by `generate.py` at build time rather than by eye:
 
@@ -42,9 +47,12 @@ curl -u "$O2_USER:$O2_PASS" -X POST \
 
 ## Getting Cairn's metrics into OpenObserve
 
-Cairn exposes Prometheus metrics at `/metrics` on the S3 port (`:7373`), unauthenticated and ahead
-of the concurrency limiter. OpenObserve does not scrape; point any Prometheus-compatible collector
-at it. An OpenTelemetry Collector is the smallest thing that works:
+Cairn serves Prometheus text at `GET /metrics` on the S3/API listener
+(`:7373` by default). It has a separate, bounded concurrency budget and
+does not require an S3 signature. Use an internal route for the scraper.
+Cairn does not push OTLP. An external OpenTelemetry Collector with the
+Prometheus receiver can scrape Cairn and forward the results to OpenObserve.
+This example assumes both endpoints are on the collector's loopback network:
 
 ```yaml
 receivers:
@@ -54,9 +62,7 @@ receivers:
         - job_name: cairn
           scrape_interval: 15s
           metrics_path: /metrics
-          scheme: https                    # http:// if the node serves plaintext
-          tls_config:
-            insecure_skip_verify: true     # only for a self-signed dev cert
+          scheme: http
           static_configs:
             - targets: ['127.0.0.1:7373']
               labels:
@@ -89,5 +95,5 @@ Prometheus itself with `remote_write` to
 python3 generate.py     # rewrites Cairn.dashboard.json, failing on duplicate data or bad units
 ```
 
-The metric names come from `crates/cairn-server/src/observability.rs`; see `docs/observability.md`
-(ARCH 26) for what each one means.
+The metric definitions are in `crates/cairn-server/src/observability.rs`. For
+TLS listeners use `scheme: https`, the matching server name and a trusted CA.

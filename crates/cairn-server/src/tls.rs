@@ -31,7 +31,10 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<Serve
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| format!("invalid certificate/key: {e}"))?;
+        .map_err(|_| {
+            "invalid certificate/key: check that the TLS certificate chain and private key match"
+                .to_owned()
+        })?;
     // kTLS offload (feature `fast-io`): the kernel can only perform the record crypto if rustls is
     // allowed to hand out the negotiated traffic secrets after the handshake, so opt in to secret
     // extraction here. This is the *only* TLS-config difference the feature introduces; with the
@@ -46,19 +49,29 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<Serve
 }
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let file = File::open(path).map_err(|e| format!("open cert {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|error| {
+        format!(
+            "could not open the configured TLS certificate ({})",
+            error.kind()
+        )
+    })?;
     let mut reader = BufReader::new(file);
     rustls_pemfile::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("parse certs: {e}"))
+        .map_err(|_| "could not read the configured PEM TLS certificate chain".to_owned())
 }
 
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    let file = File::open(path).map_err(|e| format!("open key {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|error| {
+        format!(
+            "could not open the configured TLS private key ({})",
+            error.kind()
+        )
+    })?;
     let mut reader = BufReader::new(file);
     rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| format!("parse key: {e}"))?
-        .ok_or_else(|| format!("no private key found in {}", path.display()))
+        .map_err(|_| "could not read the configured PEM TLS private key".to_owned())?
+        .ok_or_else(|| "no private key found in the configured TLS key file".to_owned())
 }
 
 /// Reload the certificate and key from `cert_path`/`key_path` and atomically publish the new

@@ -20,6 +20,7 @@ use cairn_types::traits::{Clock, Crypto, MetadataStore};
 use cairn_types::{MAX_IMPORT_JOB_PRUNE_BATCH, Mutation, MutationOutcome};
 use futures_util::StreamExt;
 
+use crate::background::metadata_error_code;
 use crate::import_dest::{LocalDestWriter, import_principal};
 use crate::stack::AppStack;
 
@@ -170,7 +171,10 @@ async fn reclaim_running(
             Ok(Some(id)) => id,
             Ok(None) => return true,
             Err(error) => {
-                tracing::warn!(%error, "failed to select orphaned import job; retrying");
+                tracing::warn!(
+                    error = metadata_error_code(&error),
+                    "Could not select an orphaned import job; retrying"
+                );
                 if !sleep_or_shutdown(backoff, shutdown).await {
                     return false;
                 }
@@ -197,7 +201,11 @@ async fn reclaim_running(
         {
             Ok(_) | Err(cairn_types::MetaError::PreconditionFailed) => {}
             Err(error) => {
-                tracing::warn!(job = %id, %error, "failed to reclaim orphaned import job; retrying");
+                tracing::warn!(
+                    job = %id,
+                    error = metadata_error_code(&error),
+                    "Could not reclaim an orphaned import job; retrying"
+                );
                 if !sleep_or_shutdown(backoff, shutdown).await {
                     return false;
                 }
@@ -227,7 +235,10 @@ async fn reclaim_stale_running_in(
     let ids = match meta.expired_running_import_job_ids(now).await {
         Ok(ids) => ids,
         Err(error) => {
-            tracing::warn!(%error, "failed to list stale import job leases");
+            tracing::warn!(
+                error = metadata_error_code(&error),
+                "Could not list stale import job leases"
+            );
             return;
         }
     };
@@ -251,7 +262,11 @@ async fn reclaim_stale_running_in(
             Ok(_) => {}
             Err(cairn_types::MetaError::PreconditionFailed) => {}
             Err(error) => {
-                tracing::warn!(job = %id, %error, "failed to reclaim stale import job lease");
+                tracing::warn!(
+                    job = %id,
+                    error = metadata_error_code(&error),
+                    "Could not reclaim a stale import job lease"
+                );
             }
         }
     }
@@ -309,12 +324,18 @@ async fn prune_import_history(
                 return;
             }
             Ok(MutationOutcome::ImportJobsPruned(_)) => {}
-            Ok(other) => {
-                tracing::warn!(?other, "unexpected import prune outcome");
+            Ok(_) => {
+                tracing::warn!(
+                    error = "unexpected_import_prune_outcome",
+                    "Import history pruning returned an unexpected outcome"
+                );
                 return;
             }
             Err(error) => {
-                tracing::warn!(%error, "failed to prune terminal import history");
+                tracing::warn!(
+                    error = metadata_error_code(&error),
+                    "Could not prune terminal import history"
+                );
                 return;
             }
         }
@@ -346,7 +367,11 @@ async fn claim_next(stack: &Arc<AppStack>) -> Option<(String, String)> {
             Ok(_) => return Some((id, token)),
             Err(cairn_types::MetaError::PreconditionFailed) => continue,
             Err(error) => {
-                tracing::warn!(job = %id, %error, "failed to claim import job");
+                tracing::warn!(
+                    job = %id,
+                    error = metadata_error_code(&error),
+                    "Could not claim an import job"
+                );
                 return None;
             }
         }
@@ -377,9 +402,9 @@ fn transition_state(
     }
 }
 
-async fn fail_job(stack: &Arc<AppStack>, id: &str, token: &str, msg: String) {
+async fn fail_job(stack: &Arc<AppStack>, id: &str, token: &str, stage: &'static str, msg: String) {
     let now = SystemClock::new().now();
-    tracing::warn!(job = %id, error = %msg, "import job failed");
+    tracing::warn!(job = %id, stage, "Import job could not start");
     let _ = stack
         .meta
         .submit(transition_state(
@@ -419,6 +444,7 @@ async fn run_one(
                     &stack,
                     &id,
                     &run_token,
+                    "source_credentials",
                     "source secret is not valid UTF-8".to_owned(),
                 )
                 .await;
@@ -429,6 +455,7 @@ async fn run_one(
                 &stack,
                 &id,
                 &run_token,
+                "source_credentials",
                 format!("unsealing source secret failed: {e}"),
             )
             .await;
@@ -451,6 +478,7 @@ async fn run_one(
                 &stack,
                 &id,
                 &run_token,
+                "source_connection_setup",
                 format!("building source client: {e}"),
             )
             .await;
@@ -460,7 +488,7 @@ async fn run_one(
     let plan = match build_plan(&source, &record, &stack, &id).await {
         Ok(Some(p)) => p,
         Ok(None) => return, // cancelled while listing the source; state is already Cancelled
-        Err(e) => return fail_job(&stack, &id, &run_token, e).await,
+        Err(e) => return fail_job(&stack, &id, &run_token, "plan", e).await,
     };
 
     let principal = build_principal(&stack, &cfg.root_access_key).await;
@@ -524,7 +552,8 @@ async fn run_one(
         .await;
     tracing::info!(
         job = %id, objects = report.objects_copied, bytes = report.bytes_copied,
-        cancelled = report.cancelled, "import job finished"
+        objects_failed = report.objects_failed,
+        cancelled = report.cancelled, "Import worker finished processing"
     );
 }
 
